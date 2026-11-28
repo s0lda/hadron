@@ -418,6 +418,86 @@ pub(super) fn build_gate_line_sink(
     })
 }
 
+/// Persist the quark's latest terminal turn verdict to `<hadron_dir>/state/outcomes/<quark>.json`
+/// so its next turn prompt surfaces what happened to its previous branch.
+pub(super) fn record_quark_turn_outcome(
+    hadron_dir: &std::path::Path,
+    target: &QuarkId,
+    commit_sha: Option<&str>,
+    branch: Option<&str>,
+    verdict: hadron_lattice::quark_state::TurnVerdict,
+    summary: &str,
+) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let record = hadron_lattice::quark_state::TurnOutcomeRecord {
+        schema_version: hadron_lattice::quark_state::QUARK_STATE_SCHEMA_VERSION,
+        quark: target.as_str().to_string(),
+        commit_sha: commit_sha.map(str::to_string),
+        branch: branch.map(str::to_string),
+        verdict,
+        summary: summary.to_string(),
+        recorded_at_epoch_secs: now_secs,
+    };
+    if let Err(e) = hadron_lattice::quark_state::save_turn_outcome(hadron_dir, &record) {
+        term::warn(
+            Source::Gluon,
+            &format!(
+                "saving turn outcome for {} failed (non-fatal): {e}",
+                target.as_str()
+            ),
+        );
+    }
+}
+
+/// Parse aggregate cargo test summary counts and failing test names from gate tail output
+/// using the workspace SSOT parser (`hadron_lattice::wire::parse_cargo_test_line`).
+fn parse_gate_summary_counts(tail: &str) -> (Option<usize>, Option<usize>, Option<usize>, Vec<String>) {
+    use hadron_lattice::wire::{parse_cargo_test_line, GateTestEvent, GateTestOutcome};
+    let mut saw_summary = false;
+    let mut passed_total = 0usize;
+    let mut failed_total = 0usize;
+    let mut ignored_total = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for line in tail.lines() {
+        if let Some(ev) = parse_cargo_test_line(line) {
+            match ev {
+                GateTestEvent::Summary {
+                    passed,
+                    failed,
+                    ignored,
+                } => {
+                    saw_summary = true;
+                    passed_total += passed;
+                    failed_total += failed;
+                    ignored_total += ignored;
+                }
+                GateTestEvent::Case {
+                    name,
+                    outcome: GateTestOutcome::Failed,
+                } => {
+                    if !failures.contains(&name) {
+                        failures.push(name);
+                    }
+                }
+                GateTestEvent::Case { .. } => {}
+            }
+        }
+    }
+    if saw_summary {
+        (
+            Some(passed_total),
+            Some(failed_total),
+            Some(ignored_total),
+            failures,
+        )
+    } else {
+        (None, None, None, failures)
+    }
+}
+
 /// Format non-blocking Rule 1 Liveness & Evidence Claim advisories for a merge-gate run.
 /// Returns `None` when neither auditor found anything actionable.
 pub(super) fn format_gate_advisory(
@@ -732,6 +812,7 @@ impl super::Engine {
             }
         };
 
+        let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
         let (state, tests_passed, tail, _gate_permit) = match outcome {
             // Nothing to land (a pure-conversation turn): quiesce normally, silently.
             PreGateOutcome::NoCommits => return Ok(false),
@@ -739,6 +820,14 @@ impl super::Engine {
                 // A conflict a machine must not resolve *unattended* — but the quark
                 // whose branch it is may absolutely resolve it, in its own tree, with
                 // its own judgment. Hand it back rather than freezing it.
+                record_quark_turn_outcome(
+                    &hadron_dir,
+                    target,
+                    crate::worktree::head(&t.wt.path).as_deref(),
+                    Some(&t.wt.branch),
+                    hadron_lattice::quark_state::TurnVerdict::Conflicted,
+                    &err,
+                );
                 self.hand_back_to_quark(
                     target,
                     t.assignment,
@@ -755,6 +844,14 @@ impl super::Engine {
             // indistinguishable from the gate breaking. `Actor::Gluon` + `to: None` + no
             // line starting with `@` prints without waking a seat.
             PreGateOutcome::Emptied => {
+                record_quark_turn_outcome(
+                    &hadron_dir,
+                    target,
+                    crate::worktree::head(root).as_deref(),
+                    Some(&t.wt.branch),
+                    hadron_lattice::quark_state::TurnVerdict::Landed,
+                    &format!("already on {}", t.base),
+                );
                 self.append(
                     Event::new(
                         Actor::Gluon,
@@ -781,7 +878,6 @@ impl super::Engine {
             } => (state, passed, tail, permit),
         };
 
-        let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
         if crate::bakeoff::BakeOffManager::active_path(&hadron_dir).is_file() {
             let duration_ms = chrono::Utc::now()
                 .signed_duration_since(heartbeat.started)
@@ -852,6 +948,41 @@ impl super::Engine {
         let events = read_events(&self.field_path)?;
 
         // Non-blocking Rule 1 Liveness & Evidence Claim advisories.
+        let (gate_prog, gate_args) = crate::merge::detect_affected_runner(&t.wt.path, &t.base);
+        let gate_cmd = if gate_args.is_empty() {
+            gate_prog.to_string()
+        } else {
+            format!("{gate_prog} {}", gate_args.join(" "))
+        };
+        if let Err(e) = hadron_lattice::evidence::append_evidence(
+            &hadron_dir,
+            "gate",
+            Some(target.as_str()),
+            gate_prog,
+            &gate_args,
+            if tests_passed { Some(0) } else { Some(1) },
+            tail.contains("timed out"),
+            &tail,
+        ) {
+            term::warn(
+                Source::Gluon,
+                &format!("recording merge-gate evidence failed (non-fatal): {e}"),
+            );
+        }
+
+        let mut evidence_entries: Vec<hadron_lattice::evidence::EvidenceEntry> = Vec::new();
+        for scope in [target.as_str(), "exec", "gate"] {
+            match hadron_lattice::evidence::load_evidence_ledger(&hadron_dir, scope) {
+                Ok(ledger) => evidence_entries.extend(ledger.entries),
+                Err(e) => {
+                    term::warn(
+                        Source::Gluon,
+                        &format!("loading evidence ledger `{scope}` failed (non-fatal): {e}"),
+                    );
+                }
+            }
+        }
+
         let advisory_diff_range = format!("{}...{}", t.base, t.wt.branch);
         let liveness_report = crate::snapshot::git(&t.wt.path, &["diff", &advisory_diff_range])
             .ok()
@@ -871,13 +1002,12 @@ impl super::Engine {
                 None
             })
             .map(|body| {
-                let (prog, args) = crate::merge::detect_affected_runner(&t.wt.path, &t.base);
-                let gate_cmd = if args.is_empty() {
-                    prog.to_string()
-                } else {
-                    format!("{prog} {}", args.join(" "))
-                };
-                hadron_gatekeeper::audit_evidence_claims(body, tests_passed, &gate_cmd)
+                hadron_gatekeeper::audit_evidence_claims_with_ledger(
+                    body,
+                    tests_passed,
+                    &gate_cmd,
+                    &evidence_entries,
+                )
             });
         if let Some(advisory) = format_gate_advisory(
             target.as_str(),
@@ -969,6 +1099,14 @@ impl super::Engine {
                         .map(|c| format!("- `{}` block `{}` [hash: {}]", c.file, c.block_name, c.base_hash))
                         .collect::<Vec<_>>()
                         .join("\n");
+                    record_quark_turn_outcome(
+                        &hadron_dir,
+                        target,
+                        crate::worktree::head(&t.wt.path).as_deref(),
+                        Some(&t.wt.branch),
+                        hadron_lattice::quark_state::TurnVerdict::Conflicted,
+                        &format!("AST block conflict across {} block(s)", conflicts.len()),
+                    );
                     self.hand_back_to_quark(
                         target,
                         t.assignment,
@@ -988,6 +1126,14 @@ impl super::Engine {
                 let landed = match runner.land_with_strategy(root, &t.wt, &t.base, strategy) {
                     Ok(landed) => landed,
                     Err(e) => {
+                        record_quark_turn_outcome(
+                            &hadron_dir,
+                            target,
+                            crate::worktree::head(&t.wt.path).as_deref(),
+                            Some(&t.wt.branch),
+                            hadron_lattice::quark_state::TurnVerdict::Blocked,
+                            &format!("target checkout merge error: {e:#}"),
+                        );
                         // **Deliberately NOT a hand-back.** This failure is in the TARGET
                         // checkout, not the quark's worktree — the realistic cause is the
                         // human's own tree carrying an uncommitted change to a file this
@@ -1013,11 +1159,60 @@ impl super::Engine {
 
                 if matches!(landed, crate::merge::Landed::Conflicted(_)) {
                     let desc = landed.describe(&t.wt.branch, &t.base);
+                    record_quark_turn_outcome(
+                        &hadron_dir,
+                        target,
+                        crate::worktree::head(&t.wt.path).as_deref(),
+                        Some(&t.wt.branch),
+                        hadron_lattice::quark_state::TurnVerdict::Conflicted,
+                        &desc,
+                    );
                     self.hand_back_to_quark(target, t.assignment, &desc).await?;
                     return Ok(true);
                 }
 
                 let body = landed.describe(&t.wt.branch, &t.base);
+                let landed_head = crate::worktree::head(root)
+                    .or_else(|| crate::worktree::head(&t.wt.path));
+                record_quark_turn_outcome(
+                    &hadron_dir,
+                    target,
+                    landed_head.as_deref(),
+                    Some(&t.wt.branch),
+                    hadron_lattice::quark_state::TurnVerdict::Landed,
+                    &body,
+                );
+                if tests_passed && !tail.starts_with("fast-path:") {
+                    if let Some(ref commit_sha) = landed_head {
+                        let (passed_count, failed_count, ignored_count, pre_existing_failures) =
+                            parse_gate_summary_counts(&tail);
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let baseline_entry = hadron_lattice::gate_baseline::GateBaselineEntry {
+                            commit_sha: commit_sha.clone(),
+                            branch: t.base.clone(),
+                            command: gate_cmd.clone(),
+                            passed: tests_passed,
+                            passed_count,
+                            failed_count,
+                            ignored_count,
+                            pre_existing_failures,
+                            recorded_at_epoch_secs: now_secs,
+                            summary_tail: tail.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"),
+                        };
+                        if let Err(e) = hadron_lattice::gate_baseline::record_gate_baseline(
+                            &hadron_dir,
+                            baseline_entry,
+                        ) {
+                            term::warn(
+                                Source::Gluon,
+                                &format!("recording gate baseline cache failed (non-fatal): {e}"),
+                            );
+                        }
+                    }
+                }
                 self.append(
                     Event::new(Actor::Gluon, None, Kind::Message { body })
                         .with_severity(hadron_lattice::Severity::Info),
@@ -1159,6 +1354,14 @@ impl super::Engine {
                 Ok(false) // landed → the quark grounds normally
             }
             MergeVerdict::Block(BlockReason::NotApproved) => {
+                record_quark_turn_outcome(
+                    &hadron_dir,
+                    target,
+                    crate::worktree::head(&t.wt.path).as_deref(),
+                    Some(&t.wt.branch),
+                    hadron_lattice::quark_state::TurnVerdict::Blocked,
+                    "awaiting merge approval",
+                );
                 // Idempotent: if the ask is already outstanding for this branch, stay
                 // Waiting rather than appending a second request.
                 let already_asked = hadron_gatekeeper::pending_permission(&events, target)
@@ -1183,6 +1386,18 @@ impl super::Engine {
                 Ok(true)
             }
             MergeVerdict::Block(reason) => {
+                let verdict = match reason {
+                    BlockReason::TestsFailed => hadron_lattice::quark_state::TurnVerdict::GateFailed,
+                    _ => hadron_lattice::quark_state::TurnVerdict::Blocked,
+                };
+                record_quark_turn_outcome(
+                    &hadron_dir,
+                    target,
+                    crate::worktree::head(&t.wt.path).as_deref(),
+                    Some(&t.wt.branch),
+                    verdict,
+                    reason.describe(),
+                );
                 // Red tests / a dirty tree / a branch that is somehow the default one.
                 // The branch STAYS. Nothing is deleted — the work is evidence.
                 let why = format!(

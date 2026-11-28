@@ -439,6 +439,10 @@ async fn build_seat_watched_wires_a_streaming_cli_seat_and_leaves_a_plain_one_al
         named_specifically: true,
         from_human_directly: false,
         has_forge_tools: false,
+        gate_baseline_summary: None,
+        last_turn_outcome: None,
+        rotation_handoff: None,
+        peer_touched_files: vec![],
     };
     let outcome = q.excite(t).await.expect("streaming CLI turn");
 
@@ -541,6 +545,10 @@ fn http_turn() -> hadron_lattice::Projection {
         named_specifically: true,
         from_human_directly: false,
         has_forge_tools: false,
+        gate_baseline_summary: None,
+        last_turn_outcome: None,
+        rotation_handoff: None,
+        peer_touched_files: vec![],
     }
 }
 

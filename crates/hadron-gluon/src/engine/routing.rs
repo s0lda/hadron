@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use hadron_lattice::term::{self, Source};
 use hadron_lattice::{
     Actor, EnergyState, Event, Flavor, Kind, Projection, QuarkId,
 };
@@ -616,16 +617,17 @@ impl super::Engine {
         let (nucleus_index, nucleus_index_truncated) = read_nucleus_index_with_fallback(&workspace_root);
 
         let live_dir = hadron_lattice::live::live_dir(&self.field_path);
-        let sibling_touched: std::collections::HashMap<String, Vec<String>> = self
+        let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
+        let peer_touched_files: Vec<(String, Vec<String>)> = self
             .repo_root
             .as_deref()
             .map(|root| {
                 let base_branch = crate::worktree::default_branch(root);
                 crate::worktree::collect_sibling_touched_files(root, target, &base_branch)
-                    .into_iter()
-                    .collect()
             })
             .unwrap_or_default();
+        let sibling_touched: std::collections::HashMap<String, Vec<String>> =
+            peer_touched_files.iter().cloned().collect();
         let mut live_activities = Vec::new();
         let now = chrono::Utc::now();
         for c in &self.roster {
@@ -648,6 +650,62 @@ impl super::Engine {
                 }
             }
         }
+
+        let gate_baseline_summary = if slim_turn {
+            None
+        } else {
+            self.repo_root
+                .as_deref()
+                .and_then(|root| crate::worktree::head(root))
+                .and_then(|head_sha| {
+                    match hadron_lattice::gate_baseline::lookup_gate_baseline(&hadron_dir, &head_sha) {
+                        Ok(Some(entry)) => {
+                            Some(hadron_lattice::gate_baseline::format_baseline_prompt_line(&entry))
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            term::warn(
+                                Source::Gluon,
+                                &format!("loading cached gate baseline failed (non-fatal): {e}"),
+                            );
+                            None
+                        }
+                    }
+                })
+        };
+
+        let last_turn_outcome = if slim_turn {
+            None
+        } else {
+            match hadron_lattice::quark_state::load_turn_outcome(&hadron_dir, target.as_str()) {
+                Ok(Some(record)) => {
+                    Some(hadron_lattice::quark_state::format_outcome_prompt_line(&record))
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    term::warn(
+                        Source::Gluon,
+                        &format!("loading last turn outcome for {} failed (non-fatal): {e}", target.as_str()),
+                    );
+                    None
+                }
+            }
+        };
+
+        let rotation_handoff =
+            match hadron_lattice::quark_state::take_rotation_handoff(&hadron_dir, target.as_str()) {
+                Ok(Some(handoff)) => {
+                    Some(hadron_lattice::quark_state::format_handoff_prompt_section(&handoff))
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    term::warn(
+                        Source::Gluon,
+                        &format!("taking rotation handoff for {} failed (non-fatal): {e}", target.as_str()),
+                    );
+                    None
+                }
+            };
 
         let has_forge_tools = self
             .roster
@@ -686,6 +744,10 @@ impl super::Engine {
             named_specifically,
             from_human_directly,
             has_forge_tools,
+            gate_baseline_summary,
+            last_turn_outcome,
+            rotation_handoff,
+            peer_touched_files,
         }
     }
 }

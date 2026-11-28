@@ -28,6 +28,13 @@ pub struct AcceptanceGateArgs {
     pub custom_commands: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct GateBaselineArgs {
+    /// Optional commit SHA (full or >=7 char prefix) to look up. Omit to list recent cached baselines.
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+}
+
 #[tool_router(router = gate_router, vis = "pub(super)")]
 impl ForgeMcpServer {
     #[tool(
@@ -99,6 +106,48 @@ impl ForgeMcpServer {
             Err(e) => Json(ToolResponse::error(format!("Acceptance gate task failed: {e}"))),
         }
     }
+
+    #[tool(
+        name = "hadron_forge_gate_baseline",
+        description = "Read cached merge-gate baseline results from .hadron/gates/baseline.json (Rule 5 baseline without re-running the full suite when main HEAD is already cached)"
+    )]
+    pub async fn gate_baseline(
+        &self,
+        Parameters(args): Parameters<GateBaselineArgs>,
+    ) -> Json<ToolResponse> {
+        let hadron_dir = self.hadron_dir();
+        if let Some(sha) = args.commit_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return match hadron_lattice::gate_baseline::lookup_gate_baseline(&hadron_dir, sha) {
+                Ok(Some(entry)) => {
+                    let line = hadron_lattice::gate_baseline::format_baseline_prompt_line(&entry);
+                    let json = serde_json::to_string_pretty(&entry).unwrap_or_default();
+                    Json(ToolResponse::success(Some(format!("{line}\n\n{json}"))))
+                }
+                Ok(None) => Json(ToolResponse::success(Some(format!(
+                    "No cached gate baseline found for commit `{sha}`."
+                )))),
+                Err(e) => Json(ToolResponse::error(e)),
+            };
+        }
+
+        match hadron_lattice::gate_baseline::load_baseline_cache(&hadron_dir) {
+            Ok(cache) if cache.entries.is_empty() => Json(ToolResponse::success(Some(
+                "No cached gate baselines recorded yet.".to_string(),
+            ))),
+            Ok(cache) => {
+                let mut entries: Vec<_> = cache.entries.into_values().collect();
+                entries.sort_by(|a, b| b.recorded_at_epoch_secs.cmp(&a.recorded_at_epoch_secs));
+                let mut out = format!("Cached gate baselines ({}):\n", entries.len());
+                for entry in entries {
+                    out.push_str("- ");
+                    out.push_str(&hadron_lattice::gate_baseline::format_baseline_prompt_line(&entry));
+                    out.push('\n');
+                }
+                Json(ToolResponse::success(Some(out)))
+            }
+            Err(e) => Json(ToolResponse::error(e)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +206,51 @@ mod tests {
             }))
             .await;
         assert!(res.0.blocks.is_some());
+    }
+
+    #[tokio::test]
+    async fn gate_baseline_tool_reads_ssot_cache_by_sha_and_list() {
+        let dir = fixture_repo();
+        let server = ForgeMcpServer::new(dir.path());
+        let empty = server
+            .gate_baseline(Parameters(GateBaselineArgs::default()))
+            .await;
+        assert!(empty.0.ok);
+        assert!(empty.0.blocks.as_deref().unwrap_or("").contains("No cached gate baselines"));
+
+        let entry = hadron_lattice::gate_baseline::GateBaselineEntry {
+            commit_sha: "abcdef1234567890".to_string(),
+            branch: "main".to_string(),
+            command: "cargo test --workspace".to_string(),
+            passed: true,
+            passed_count: Some(812),
+            failed_count: Some(0),
+            ignored_count: Some(3),
+            pre_existing_failures: vec![],
+            recorded_at_epoch_secs: 1_700_000_000,
+            summary_tail: "test result: ok.".to_string(),
+        };
+        hadron_lattice::gate_baseline::record_gate_baseline(&server.hadron_dir(), entry).unwrap();
+
+        let by_sha = server
+            .gate_baseline(Parameters(GateBaselineArgs {
+                commit_sha: Some("abcdef12".to_string()),
+            }))
+            .await;
+        assert!(by_sha.0.ok);
+        let text = by_sha.0.blocks.as_deref().unwrap_or("");
+        assert!(text.contains("main@abcdef12: PASSED"), "{text}");
+        assert!(text.contains("812 passed"), "{text}");
+
+        let list = server
+            .gate_baseline(Parameters(GateBaselineArgs::default()))
+            .await;
+        assert!(list.0.ok);
+        assert!(
+            list.0.blocks.as_deref().unwrap_or("").contains("Cached gate baselines (1)"),
+            "{:?}",
+            list.0.blocks
+        );
     }
 }
 

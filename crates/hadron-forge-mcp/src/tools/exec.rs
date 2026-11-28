@@ -100,24 +100,42 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_evidence_list",
-        description = "List recorded [ev-N] command executions from hadron_forge_exec with exit codes and output summaries."
+        description = "List recorded [ev-N] command executions from the SSOT evidence ledger with exit codes and output summaries."
     )]
     pub async fn evidence_list(
         &self,
         Parameters(args): Parameters<EvidenceListArgs>,
     ) -> Json<ToolResponse> {
-        let entries = match self.exec_evidence.lock() {
-            Ok(guard) => {
-                let len = guard.len();
-                let keep = args.limit.unwrap_or(len).min(len);
-                guard[len - keep..].to_vec()
-            }
-            Err(e) => {
-                return Json(ToolResponse::error(format!(
-                    "Failed to lock evidence log: {e}"
-                )));
-            }
-        };
+        let entries: Vec<super::RecordedExecEvidence> =
+            match hadron_lattice::evidence::load_evidence_ledger(&self.hadron_dir(), "exec") {
+                Ok(ledger) if !ledger.entries.is_empty() => {
+                    let len = ledger.entries.len();
+                    let keep = args.limit.unwrap_or(len).min(len);
+                    ledger.entries[len - keep..]
+                        .iter()
+                        .map(|e| super::RecordedExecEvidence {
+                            id: e.id.clone(),
+                            program: e.program.clone(),
+                            args: e.args.clone(),
+                            exit_code: e.exit_code,
+                            timed_out: e.timed_out,
+                            tail_summary: e.tail_summary.clone(),
+                        })
+                        .collect()
+                }
+                _ => match self.exec_evidence.lock() {
+                    Ok(guard) => {
+                        let len = guard.len();
+                        let keep = args.limit.unwrap_or(len).min(len);
+                        guard[len - keep..].to_vec()
+                    }
+                    Err(e) => {
+                        return Json(ToolResponse::error(format!(
+                            "Failed to lock evidence log: {e}"
+                        )));
+                    }
+                },
+            };
 
         if entries.is_empty() {
             return Json(ToolResponse::success(Some(
@@ -191,5 +209,17 @@ mod tests {
         assert!(list_blocks.contains("[ev-1]"), "{list_blocks}");
         assert!(list_blocks.contains("git status"), "{list_blocks}");
         assert!(list_blocks.contains("exit=Some("), "{list_blocks}");
+
+        // Verify SSOT disk persistence: a fresh server instance reads the same ledger from disk.
+        let fresh_server = ForgeMcpServer::new(dir.path());
+        let fresh_list = fresh_server
+            .evidence_list(Parameters(EvidenceListArgs::default()))
+            .await;
+        assert!(fresh_list.0.ok);
+        assert!(
+            fresh_list.0.blocks.as_deref().unwrap_or("").contains("[ev-1]"),
+            "fresh server must read persisted SSOT evidence ledger from disk: {:?}",
+            fresh_list.0.blocks
+        );
     }
 }

@@ -315,6 +315,10 @@ mod tests {
             named_specifically: true,
             from_human_directly: false,
             has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
         };
         let changed = SlidingContextPruner::prune_projection(&mut proj, &SlidingPrunerConfig::default());
         assert!(changed);

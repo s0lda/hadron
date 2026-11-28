@@ -153,6 +153,15 @@ impl super::Engine {
             if let Some(chat) = &lanes.chat {
                 chat.lock().await.reset_session();
             }
+            // Explicit `/clear` or `/reboot` must start genuinely cold, without a stale
+            // rotation handoff from before the reset.
+            let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
+            if let Err(e) = hadron_lattice::quark_state::clear_rotation_handoff(&hadron_dir, target.as_str()) {
+                term::warn(
+                    Source::Gluon,
+                    &format!("clearing rotation handoff for {} failed (non-fatal): {e}", target.as_str()),
+                );
+            }
             term::info(Source::Gluon, &format!("force-restarted quark {}", target.as_str()));
         }
 

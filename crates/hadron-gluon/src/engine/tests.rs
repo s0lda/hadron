@@ -7403,6 +7403,91 @@ async fn interrupted_turn_carries_wip_onto_resumed_branch_without_running_supers
     );
 }
 
+#[test]
+fn projection_for_populates_gate_baseline_turn_outcome_and_one_shot_handoff() {
+    let repo = git_init_repo();
+    let root = repo.path().to_path_buf();
+    let hadron_dir = root.join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field = hadron_dir.join("field.jsonl");
+    let w_id = QuarkId::new("worker");
+
+    let head_sha = crate::worktree::head(&root).expect("fixture repo head");
+    hadron_lattice::gate_baseline::record_gate_baseline(
+        &hadron_dir,
+        hadron_lattice::gate_baseline::GateBaselineEntry {
+            commit_sha: head_sha,
+            branch: "main".into(),
+            command: "cargo test --workspace".into(),
+            passed: true,
+            passed_count: Some(42),
+            failed_count: Some(0),
+            ignored_count: None,
+            pre_existing_failures: vec![],
+            recorded_at_epoch_secs: 100,
+            summary_tail: "test result: ok.".into(),
+        },
+    )
+    .unwrap();
+    hadron_lattice::quark_state::save_turn_outcome(
+        &hadron_dir,
+        &hadron_lattice::quark_state::TurnOutcomeRecord {
+            schema_version: 1,
+            quark: w_id.as_str().into(),
+            commit_sha: Some("12345678".into()),
+            branch: Some("quark/worker/01".into()),
+            verdict: hadron_lattice::quark_state::TurnVerdict::Landed,
+            summary: "merged cleanly".into(),
+            recorded_at_epoch_secs: 101,
+        },
+    )
+    .unwrap();
+    hadron_lattice::quark_state::save_rotation_handoff(
+        &hadron_dir,
+        &hadron_lattice::quark_state::RotationHandoff {
+            schema_version: 1,
+            quark: w_id.as_str().into(),
+            branch: Some("quark/worker/01".into()),
+            modified_files: vec!["src/a.rs".into()],
+            last_task_excerpt: "finish task".into(),
+            last_error_or_gate: None,
+            scratchpad: None,
+            created_at_epoch_secs: 102,
+        },
+    )
+    .unwrap();
+
+    let engine = Engine::new(field.clone(), vec![], 4).with_git(root.clone());
+    let driver = Driver {
+        assignment: ulid::Ulid::new(),
+        task: "@worker continue implementation".into(),
+        invariants: vec![],
+    };
+
+    let p1 = engine.projection_for(&[], &w_id, Some(&driver), String::new(), None);
+    assert!(
+        p1.gate_baseline_summary.as_deref().unwrap_or("").contains("PASSED"),
+        "expected cached baseline: {:?}",
+        p1.gate_baseline_summary
+    );
+    assert!(
+        p1.last_turn_outcome.as_deref().unwrap_or("").contains("landed"),
+        "expected last turn outcome: {:?}",
+        p1.last_turn_outcome
+    );
+    assert!(
+        p1.rotation_handoff.as_deref().unwrap_or("").contains("# Rotation Handoff"),
+        "expected one-shot rotation handoff on first projection: {:?}",
+        p1.rotation_handoff
+    );
+
+    let p2 = engine.projection_for(&[], &w_id, Some(&driver), String::new(), None);
+    assert!(
+        p2.rotation_handoff.is_none(),
+        "rotation handoff must be consumed one-shot on the first turn"
+    );
+}
+
 
 
 

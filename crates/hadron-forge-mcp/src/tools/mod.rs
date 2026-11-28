@@ -230,7 +230,20 @@ impl ForgeMcpServer {
         }
     }
 
-    /// Record a completed `hadron_forge_exec` invocation and return its `[ev-N]` identifier.
+    /// Shared `.hadron` state directory for this workspace (derived from `nucleus_root`,
+    /// so worktree-scoped MCP servers write to the repo's shared `.hadron/` rather than
+    /// creating a nested `<worktree>/.hadron/`).
+    pub fn hadron_dir(&self) -> std::path::PathBuf {
+        self.nucleus_root
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.root.path().join(".hadron"))
+    }
+
+    /// Record a completed `hadron_forge_exec` invocation into the SSOT
+    /// `hadron-lattice::evidence` disk ledger (`<hadron_dir>/evidence/exec.json`) and
+    /// mirror it in memory, returning its `[ev-N]` identifier.
     pub fn record_exec_evidence(
         &self,
         program: &str,
@@ -239,10 +252,24 @@ impl ForgeMcpServer {
         timed_out: bool,
         tail_summary: String,
     ) -> String {
-        let seq = self
-            .exec_evidence_seq
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let id = format!("ev-{seq}");
+        let id = match hadron_lattice::evidence::append_evidence(
+            &self.hadron_dir(),
+            "exec",
+            None,
+            program,
+            args,
+            exit_code,
+            timed_out,
+            &tail_summary,
+        ) {
+            Ok(entry) => entry.id,
+            Err(_) => {
+                let seq = self
+                    .exec_evidence_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!("ev-{seq}")
+            }
+        };
         let entry = RecordedExecEvidence {
             id: id.clone(),
             program: program.to_string(),

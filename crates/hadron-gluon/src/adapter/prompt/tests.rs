@@ -38,6 +38,10 @@ fn projection(task: &str) -> Projection {
         named_specifically: true,
         from_human_directly: false,
         has_forge_tools: false,
+        gate_baseline_summary: None,
+        last_turn_outcome: None,
+        rotation_handoff: None,
+        peer_touched_files: vec![],
     }
 }
 
@@ -1215,6 +1219,31 @@ fn format_peer_worktree_activity_formats_active_peers() {
     .expect("non-empty peers produce section");
     assert!(rendered.contains("# Peer Worktree Activity"));
     assert!(rendered.contains("**@Opus** touching: src/a.rs, src/b.rs"));
+}
+
+#[test]
+fn build_dynamic_suffix_renders_baseline_outcome_handoff_and_peer_activity() {
+    let mut proj = projection("implement feature X");
+    proj.gate_baseline_summary = Some("Gate baseline main@abcdef12: PASSED `cargo test`".into());
+    proj.last_turn_outcome = Some("Last turn outcome: landed (commit abcdef12)".into());
+    proj.rotation_handoff = Some("# Rotation Handoff\n- **Branch**: `quark/agy/01`".into());
+    proj.peer_touched_files = vec![("opus".to_string(), vec!["src/lib.rs".to_string()])];
+
+    let suffix = build_dynamic_suffix(&proj, &QuarkId::new("agy"));
+    assert!(suffix.contains("# Cached Gate Baseline\nGate baseline main@abcdef12"));
+    assert!(suffix.contains("# Last Turn Outcome\nLast turn outcome: landed"));
+    assert!(suffix.contains("# Rotation Handoff\n- **Branch**: `quark/agy/01`"));
+    assert!(suffix.contains("# Peer Worktree Activity"));
+    assert!(suffix.contains("**@opus** touching: src/lib.rs"));
+
+    // Slim broadcast hides baseline/outcome/peer-activity bulk while retaining handoff if present.
+    proj.task = "@team what do you think?".into();
+    proj.named_specifically = false;
+    let slim = build_dynamic_suffix(&proj, &QuarkId::new("agy"));
+    assert!(!slim.contains("# Cached Gate Baseline"));
+    assert!(!slim.contains("# Last Turn Outcome"));
+    assert!(!slim.contains("# Peer Worktree Activity"));
+    assert!(slim.contains("# Rotation Handoff"));
 }
 
 

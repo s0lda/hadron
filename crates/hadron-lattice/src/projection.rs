@@ -128,6 +128,18 @@ pub struct Projection {
     /// (rather than delegated by `@orchestrator` or a peer quark).
     #[serde(default)]
     pub from_human_directly: bool,
+    /// Cached merge-gate baseline summary line for `base` HEAD when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_baseline_summary: Option<String>,
+    /// One-line summary of this quark's previous turn outcome (landed, gate failed, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_outcome: Option<String>,
+    /// One-shot `# Rotation Handoff` section injected once after a context rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_handoff: Option<String>,
+    /// Active modified/ahead files across sibling quark worktrees `(peer_id, files)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_touched_files: Vec<(String, Vec<String>)>,
 }
 
 /// Returns `true` when a human-authored message is a casual greeting, sign-off,
@@ -294,6 +306,10 @@ mod tests {
             named_specifically: true,
             from_human_directly: false,
             has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
         };
         assert_eq!(proj.cwd, std::path::Path::new("/tmp/wt"));
         assert_eq!(proj.roster.len(), 1);

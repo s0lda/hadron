@@ -605,6 +605,10 @@ fn projection() -> Projection {
         named_specifically: true,
         from_human_directly: false,
         has_forge_tools: true,
+        gate_baseline_summary: None,
+        last_turn_outcome: None,
+        rotation_handoff: None,
+        peer_touched_files: vec![],
     }
 }
 
@@ -1676,6 +1680,10 @@ fn prepare_acp_turn_prompt_strips_static_prefix_on_resumed_session_and_prunes_ov
         named_specifically: true,
         from_human_directly: false,
         has_forge_tools: true,
+        gate_baseline_summary: None,
+        last_turn_outcome: None,
+        rotation_handoff: None,
+        peer_touched_files: vec![],
     };
 
     let (_, initial_prompt) = super::session::prepare_acp_turn_prompt(turn.clone(), &id, false);

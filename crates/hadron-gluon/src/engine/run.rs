@@ -1416,6 +1416,12 @@ impl super::Engine {
                                     }
                                 }
                                 if rotate_session {
+                                    self.persist_rotation_handoff(
+                                        &target,
+                                        tree.as_ref(),
+                                        assignment,
+                                        None,
+                                    );
                                     if let Some(quark) =
                                         self.quarks.get(&target).and_then(|lanes| lanes.get(lane)).cloned()
                                     {
@@ -1580,6 +1586,16 @@ impl super::Engine {
                         let already_dispatched =
                             mid_turn_dispatched.remove(&target).unwrap_or_default();
                         let rotate_session = should_rotate_session(&outcome.usage);
+                        let rotation_gate_note = match &pre_res {
+                            Ok(super::merge::PreGateOutcome::Ready { passed: false, tail, .. }) => {
+                                Some(format!("merge gate FAILED: {tail}"))
+                            }
+                            Ok(super::merge::PreGateOutcome::Conflicted(err)) => {
+                                Some(format!("merge gate conflicted: {err}"))
+                            }
+                            Err(err) => Some(format!("merge gate error: {err:#}")),
+                            _ => None,
+                        };
                         match pre_res {
                             Ok(pre_outcome) => {
                                 {
@@ -1653,6 +1669,12 @@ impl super::Engine {
                             }
                         }
                         if rotate_session {
+                            self.persist_rotation_handoff(
+                                &target,
+                                Some(&t),
+                                assignment,
+                                rotation_gate_note,
+                            );
                             if let Some(quark) =
                                 self.quarks.get(&target).and_then(|lanes| lanes.get(lane)).cloned()
                             {
@@ -1728,6 +1750,63 @@ impl super::Engine {
         }
 
         Ok(())
+    }
+
+    /// Persist a compact one-shot [`hadron_lattice::quark_state::RotationHandoff`] right
+    /// before rotating a quark's session at the 70% / 150k context threshold, so its next
+    /// fresh session wakes warm with its active branch, modified files, task excerpt, and
+    /// any recent gate failure.
+    fn persist_rotation_handoff(
+        &self,
+        target: &QuarkId,
+        tree: Option<&TurnTree>,
+        assignment: Option<ulid::Ulid>,
+        last_error_or_gate: Option<String>,
+    ) {
+        let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
+        let branch = tree.map(|t| t.wt.branch.clone());
+        let modified_files = tree
+            .and_then(|t| crate::worktree::changed_paths(&t.wt, &t.base).ok())
+            .unwrap_or_default();
+        let last_task_excerpt = assignment
+            .and_then(|asgn| {
+                read_events(&self.field_path).ok().and_then(|events| {
+                    events.into_iter().rev().find_map(|e| {
+                        if e.id == asgn {
+                            match e.kind {
+                                Kind::Message { body } | Kind::Assign { task: body, .. } => Some(body),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                })
+            })
+            .unwrap_or_default();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let handoff = hadron_lattice::quark_state::RotationHandoff {
+            schema_version: hadron_lattice::quark_state::QUARK_STATE_SCHEMA_VERSION,
+            quark: target.as_str().to_string(),
+            branch,
+            modified_files,
+            last_task_excerpt,
+            last_error_or_gate,
+            scratchpad: None,
+            created_at_epoch_secs: now_secs,
+        };
+        if let Err(e) = hadron_lattice::quark_state::save_rotation_handoff(&hadron_dir, &handoff) {
+            term::warn(
+                Source::Gluon,
+                &format!(
+                    "saving rotation handoff for {} failed (non-fatal): {e}",
+                    target.as_str()
+                ),
+            );
+        }
     }
 }
 
