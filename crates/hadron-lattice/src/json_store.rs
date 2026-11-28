@@ -39,7 +39,10 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     let tmp: PathBuf = path.with_file_name(tmp_name);
     std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+        let mut msg = format!("rename {} -> {}: {e}", tmp.display(), path.display());
+        if let Err(cleanup) = std::fs::remove_file(&tmp) {
+            msg.push_str(&format!("; temp file left behind: {cleanup}"));
+        }
+        msg
     })
 }
