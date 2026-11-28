@@ -20,6 +20,21 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.56",
+        date: Some("2026-11-28"),
+        added: &[
+            "Cached main Gate Baseline, Per-Quark Outcome/Handoff State & SSOT [ev-N] Command Evidence (hadron-lattice, hadron-gatekeeper, hadron-gluon, hadron-forge-mcp): Added schema-v1 atomic JSON persistence for cached main gate baselines (.hadron/gates/baseline.json), per-quark turn outcomes and one-shot context-rotation handoffs (.hadron/state/), and [ev-N] command evidence ledgers (.hadron/evidence/), wired them into prompts, merge-gate claim auditing (audit_evidence_claims_with_ledger), hadron_forge_gate_baseline, and hadron_forge_evidence_list",
+            "Tier-2 LSP Call Hierarchy & Semantic References (hadron-forge, hadron-forge-mcp): Added prepareCallHierarchy / callHierarchy/incomingCalls, upgraded hadron_forge_symbol_find_callers to prefer Tier-2 LSP with Tier-1 AST fallback, added hadron_forge_symbol_references, and extended hadron_forge_lsp_query with references and incoming_calls",
+            "Orchestrator Fan-In Reply Batching, Sibling Worktree Awareness & [Engine Receipt] Footers (hadron-gluon): Batched sibling worker replies before waking @orchestrator, injected active sibling touched-file summaries into prompts, and attached machine-verified [Engine Receipt] footers to worker-to-orchestrator reports",
+        ],
+        changed: &[
+            "Task-Scoped Compact Prompts, Native WSL Path Formatting & Honest ACP Forge Reflection (hadron-gluon): Emitted native Linux paths for WSL CLI prompts and spill files, gated AVAILABLE_FORGE_TOOLS_DESCRIPTION on real ACP MCP attachment, and compacted always.md/features.md by task scope with a slim broadcast prompt mode",
+        ],
+        fixed: &[
+            "Non-Contradictory Broadcast Skill Routing & Whole-Word Trigger Matching (hadron-gluon): Enforced whole-word, code-stripped, and handback-safe matching in skills::select and skipped coding/spec skills on read-only @team broadcasts so pasted test logs never trigger /release",
+        ],
+    },
+    Release {
         version: "0.33.55",
         date: Some("2026-11-25"),
         added: &[

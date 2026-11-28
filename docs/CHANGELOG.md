@@ -5,6 +5,26 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.56] - 2026-11-28
+
+### Added
+- **Cached `main` Gate Baseline, Per-Quark Outcome/Handoff State & SSOT `[ev-N]` Command Evidence (`hadron-lattice`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-forge-mcp`)**:
+  - Added schema-v1 atomic JSON persistence (`json_store.rs` with forward-version guards and strict `[A-Za-z0-9_-]` key validation) for cached `main` gate baselines (`.hadron/gates/baseline.json`), per-quark last-turn outcomes and one-shot context-rotation handoff scratchpads (`.hadron/state/outcomes/`, `.hadron/state/handoff/`), and `[ev-N]` command evidence ledgers (`.hadron/evidence/`) (`crates/hadron-lattice/src/gate_baseline.rs`, `crates/hadron-lattice/src/quark_state.rs`, `crates/hadron-lattice/src/evidence.rs`, `crates/hadron-lattice/src/json_store.rs`, `crates/hadron-lattice/src/projection.rs`).
+  - Wired `hadron-gluon` to record passing/failing `main` baselines on merge-gate runs, persist per-quark turn outcomes (`Landed`/`Blocked`/`Error`/`Aborted`) and one-shot rotation handoffs on 70%/150k context resets (cleared on `/clear` and `/reboot`), inject cached baselines, prior outcomes, handoffs, and sibling worktree touched files into quark prompts, and cross-check `[ev-N]` citations against the SSOT evidence ledger via `audit_evidence_claims_with_ledger` (`crates/hadron-gatekeeper/src/claim_auditor.rs`, `crates/hadron-gluon/src/engine/merge.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/engine/reboot.rs`, `crates/hadron-gluon/src/engine/turn.rs`, `crates/hadron-gluon/src/worktree.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`).
+  - Added `hadron_forge_gate_baseline` and `hadron_forge_evidence_list` MCP tools and wired `hadron_forge_exec` to emit `[evidence: ev-N]` headers persisted directly into `.hadron/evidence/<id>.json` (`crates/hadron-forge-mcp/src/tools/gate.rs`, `crates/hadron-forge-mcp/src/tools/exec.rs`, `crates/hadron-forge-mcp/src/tools/mod.rs`).
+- **Tier-2 LSP Call Hierarchy & Semantic References (`hadron-forge`, `hadron-forge-mcp`)**:
+  - Added `textDocument/prepareCallHierarchy` and `callHierarchy/incomingCalls` (`LspCallHierarchyItem`, `LspIncomingCall`, `GenericLspClient::query_incoming_calls`, `LspDaemon::incoming_calls`, `LspDaemon::find_references_with_options`), upgraded `hadron_forge_symbol_find_callers` to prefer Tier-2 LSP with Tier-1 AST fallback, added `hadron_forge_symbol_references`, and extended `hadron_forge_lsp_query` with `"references"` and `"incoming_calls"` (`crates/hadron-forge/src/lsp.rs`, `crates/hadron-forge/src/lsp_daemon.rs`, `crates/hadron-forge-mcp/src/tools/symbols.rs`).
+- **Orchestrator Fan-In Reply Batching & Machine-Verified `[Engine Receipt]` Footers (`hadron-gluon`)**:
+  - Held orchestrator wakeups while sibling workers in an active fan-out wave are still in flight (with bounded max-wait timeout) to eliminate interrupt storms, and appended machine-verified `[Engine Receipt]` footers (branch, commit SHA, files changed, gate status) derived from git/engine state onto worker-to-orchestrator replies (`crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/engine/turn.rs`).
+
+### Changed
+- **Task-Scoped Compact Prompts, Native WSL Path Formatting & Honest ACP Forge Reflection (`hadron-gluon`)**:
+  - Normalized `# Where you are` and argv prompt spill pointers to native Linux paths when `CliQuark` executes inside WSL, reflected actual attached `hadron-forge-mcp` declarations on ACP sessions (`has_forge_tools`), and added task-scoped `always.md` / `features.md` compaction with a slim broadcast prompt mode (`crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`, `crates/hadron-gluon/src/adapter/acp/session.rs`, `crates/hadron-gluon/src/engine/nucleus.rs`).
+
+### Fixed
+- **Non-Contradictory Broadcast Skill Routing & Whole-Word Trigger Matching (`hadron-gluon`)**:
+  - Fixed `skills::select` to enforce whole-word boundaries, strip markdown code spans/fences, exempt red-gate handback logs, and suppress coding/spec skills on read-only `@team` broadcasts so pasted panic text (such as `"released"`) never falsely activates `/release` or conflicting build procedures (`crates/hadron-gluon/src/skills/select.rs`, `crates/hadron-gluon/src/router/mod.rs`).
+
 ## [0.33.55] - 2026-11-25
 
 ### Added

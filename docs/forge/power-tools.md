@@ -8,7 +8,7 @@ Hadron Forge (`crates/hadron-forge` and `crates/hadron-forge-mcp`) provides a co
 
 | Tool Subsystem | MCP Tools | Key Capabilities |
 | :--- | :--- | :--- |
-| **Pre-Flight Merge Gate** | `hadron_forge_preflight_gate`, `hadron_forge_acceptance_gate` | In-worktree merge gate simulation, entrypoint mtime refreshing, branch rebase sync, test runner and acceptance suite execution. |
+| **Pre-Flight Merge Gate** | `hadron_forge_preflight_gate`, `hadron_forge_acceptance_gate`, `hadron_forge_gate_baseline` | In-worktree merge gate simulation, cached `main` gate baseline inspection (`.hadron/gates/baseline.json`), entrypoint mtime refreshing, branch rebase sync, test runner and acceptance suite execution. |
 | **Dynamic Tool Schema Pruning** | `ToolFilter` in `hadron-forge-mcp` | Category-based MCP tool router filtering by active skill to minimize prompt token consumption. |
 | **Peer Worktree Inspector**| `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts` | Inspect peer worktree commits, uncommitted diffs, export symbols, and detect cross-worktree merge conflicts before gate submission. |
 | **Nucleus Memory & Distillation** | `hadron_forge_nucleus_lint`, `hadron_forge_nucleus_distill_lesson` | Configured budget checking (16–128 KB), YAML schema validation, orphan detection, autonomous 1-line pointer distillation, and `.hadron/nucleus/usage.json` open tracking (`query_nucleus`/`read_file`) for `DreamDaemon` cold-note audits. |
@@ -18,15 +18,15 @@ Hadron Forge (`crates/hadron-forge` and `crates/hadron-forge-mcp`) provides a co
 | **Autonomous Scaffolder & Dependencies** | `hadron_forge_scaffold` | Multi-stack project scaffolder (Rust, Vite, Python, Next.js) and safe package installer with lockfile verification. |
 | **Security & Secret Scanner Gate** | `hadron_forge_security_audit` | AST and dependency scanner detecting hardcoded API secrets, private keys, command/SQL injections, and unjailed paths. |
 | **Runtime Service & Crash Watchdog** | `hadron_forge_service_watchdog` | Real-time monitoring of service log buffers for panics, tracebacks, port conflicts, and automated remediation advice. |
-| **AST Symbol Hierarchy** | `hadron_forge_symbol_hierarchy`, `hadron_forge_lsp_query` | Line-range scoped symbol tree with nested signatures across 14+ languages and generic in-process LSP queries. |
+| **AST Symbol Hierarchy** | `hadron_forge_symbol_hierarchy`, `hadron_forge_lsp_query` | Line-range scoped symbol tree with nested signatures across 14+ languages and generic in-process LSP queries (`definition`, `references`, `incoming_calls`, `document_symbols`). |
 | **Background Processes** | `process_start`, `process_logs`, `process_list`, `process_send_stdin`, `process_kill` | Process group isolation (`PGID`), ring-buffer streaming logs, dev server supervision. |
-| **3-Tier Code Intelligence** | `hadron_forge_symbol_definition`, `hadron_forge_symbol_find_callers`, `hadron_forge_symbol_document_outline` | Real `LspDaemon::discover_and_spawn` + Tier-1 AST fallback, caller resolution (Rule 1), and generic STDIO JSON-RPC 2.0 LSP client. |
+| **3-Tier Code Intelligence** | `hadron_forge_symbol_definition`, `hadron_forge_symbol_find_callers`, `hadron_forge_symbol_references`, `hadron_forge_symbol_document_outline` | Real `LspDaemon::discover_and_spawn` (`prepareCallHierarchy` / `callHierarchy/incomingCalls` & `textDocument/references`) + Tier-1 AST fallback, caller resolution (Rule 1), and generic STDIO JSON-RPC 2.0 LSP client. |
 | **Headless Browser** | `hadron_forge_browser_navigate`, `hadron_forge_browser_snapshot`, `hadron_forge_browser_screenshot`, `hadron_forge_browser_click`, `hadron_forge_browser_fill`, `hadron_forge_browser_eval` | Local CDP bridge (`localhost`, `127.0.0.1`, `file://`), accessibility tree snapshots, DOM inspection, UI testing. |
 | **Jailed Screenshots** | `hadron_forge_screenshot_capture`, `hadron_forge_screenshot_list`, `hadron_forge_screenshot_prune` | Strict `<repo_root>/.hadron/screenshots/` containment (gitignored), window/process capture, zero PII leakage. |
 | **Interactive PTY** | `hadron_forge_pty_start`, `hadron_forge_pty_write`, `hadron_forge_pty_read`, `hadron_forge_pty_resize`, `hadron_forge_pty_kill`, `hadron_forge_pty_list` | Unix pseudo-terminals (`libc::openpty`), raw keystrokes, interactive CLIs/TUIs. |
 | **In-Process Mock Server** | `hadron_forge_mock_start`, `hadron_forge_mock_route_add`, `hadron_forge_mock_requests_list`, `hadron_forge_mock_assert`, `hadron_forge_mock_stop`, `hadron_forge_mock_list` | Loopback HTTP/WS mock endpoints (`127.0.0.1`), request journaling, assertion testing. |
 | **Local SQLite Engine** | `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export` | Bundled `rusqlite`, schema introspection, transactional migrations, Markdown/CSV/JSON export. |
-| **Polyglot Diagnostics** | `hadron_forge_run_command`, `hadron_forge_parse_diagnostics` | Jailed execution allowlist (`node`, `npm`, `pnpm`, `bun`, `deno`, `python3`, `pytest`, `go`, `cargo`) + compiler error parsers. |
+| **Polyglot Diagnostics & Evidence** | `hadron_forge_run_command`, `hadron_forge_evidence_list`, `hadron_forge_parse_diagnostics` | Jailed execution allowlist (`node`, `npm`, `pnpm`, `bun`, `deno`, `python3`, `pytest`, `go`, `cargo`), SSOT `[ev-N]` command evidence recording (`.hadron/evidence/`), and compiler error parsers. |
 | **Blast Radius Analyzer** | `hadron_forge_blast_radius` | Zero-subprocess transitive workspace crate dependency graph (`resolve_affected_workspace_crates`), reverse caller traversal, and fail-closed affected test suite impact calculator. |
 | **Automated Git Bisect** | `hadron_forge_git_bisect` | Autonomous binary regression finder executing test predicates across commit ranges. |
 | **Wiretap Protocol Monitor** | `hadron_forge_wiretap` | Real-time NDJSON and HTTP IPC packet monitor, query filter, and frame assertion validator. |
@@ -71,9 +71,9 @@ Allows Quarks to boot long-running servers, test harnesses, or watcher processes
 
 ## 2. 3-Tier Polyglot Code Intelligence
 
-Operationalizes Standard Model Rule 1 ("Prove it runs. Find its caller") with compiler-grade precision (`hadron_forge_symbol_definition`, `hadron_forge_symbol_find_callers`, `hadron_forge_symbol_document_outline`):
+Operationalizes Standard Model Rule 1 ("Prove it runs. Find its caller") with compiler-grade precision (`hadron_forge_symbol_definition`, `hadron_forge_symbol_find_callers`, `hadron_forge_symbol_references`, `hadron_forge_symbol_document_outline`):
 - **Tier 1: Embedded Tree-Sitter AST (Zero-Config Fallback)**: In-process AST symbol, definition, and caller extraction across 14+ languages with zero external dependencies.
-- **Tier 2: Generic STDIO LSP Client**: Cached `LspDaemon::discover_and_spawn` JSON-RPC 2.0 client connecting dynamically to installed language servers (`rust-analyzer`, `vtsls`/`tsserver`, `pyright`, `gopls`, `clangd`), enforcing `32 MiB` frame caps, `resolve_jailed_path` on `textDocument/didOpen`, percent-encoded `file://` URIs, and `kill_on_drop` teardown.
+- **Tier 2: Generic STDIO LSP Client**: Cached `LspDaemon::discover_and_spawn` JSON-RPC 2.0 client connecting dynamically to installed language servers (`rust-analyzer`, `vtsls`/`tsserver`, `pyright`, `gopls`, `clangd`), supporting `textDocument/definition`, `textDocument/references`, `textDocument/prepareCallHierarchy`, and `callHierarchy/incomingCalls` while enforcing `32 MiB` frame caps, `resolve_jailed_path` on `textDocument/didOpen`, percent-encoded `file://` URIs, and `kill_on_drop` teardown.
 - **Tier 3: Ecosystem Context (Context7)**: Integration with third-party library signatures and public documentation.
 
 ## 3. Headless Browser Verification Bridge
@@ -116,6 +116,7 @@ Enables Quarks to simulate the daemon's merge gate before completing turns:
 - **Stale Target Invalidation**: Touches crate entrypoints (`src/lib.rs`) to prevent reusing foreign `.rlib` build artifacts across concurrent worktrees.
 - **Rebase Verification**: Performs `merge::sync` against the base branch to catch rebase conflicts early.
 - **Automatic Test Execution**: Runs workspace or crate test suites with environment variables matched to the Gluon Merge Gate.
+- **Cached Baseline Inspection**: Reads the last known `main` gate baseline (`hadron_forge_gate_baseline`, `.hadron/gates/baseline.json`) and recorded `[ev-N]` command evidence (`hadron_forge_evidence_list`, `.hadron/evidence/`) to satisfy Rules 5 and 6 without redundant reruns.
 - **Acceptance Verification**: Executes multi-modal acceptance test suites (`hadron_forge_acceptance_gate`) with bounded timeouts and failure isolation.
 
 ## 9. Cross-Worktree Peer Inspector & Conflict Detector
