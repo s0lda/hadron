@@ -1313,6 +1313,46 @@ fn build_dynamic_suffix_renders_baseline_outcome_handoff_and_peer_activity() {
     assert!(slim.contains("# Rotation Handoff"));
 }
 
+#[test]
+fn structured_event_receipt_renders_in_recent_field_and_is_measured() {
+    let mut proj = projection("verify worker report");
+    let worker = QuarkId::new("opus");
+    let orch = QuarkId::new("agy");
+    let ev = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Quark(worker.clone()),
+        Some(orch.clone()),
+        hadron_lattice::Kind::Message { body: "@orchestrator Task 1 done".into() },
+    )
+    .with_receipt("branch: `quark/opus/01` | head: `abcdef12` | gate: `passed`".into());
+    let legacy = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Quark(worker),
+        Some(orch.clone()),
+        hadron_lattice::Kind::Message {
+            body: "@orchestrator Legacy\n\n---\n**[Engine Receipt]** gate: `passed`".into(),
+        },
+    )
+    .with_receipt("gate: `passed`".into());
+    proj.field_window = vec![ev, legacy];
+
+    let suffix = build_dynamic_suffix(&proj, &orch);
+    assert!(
+        suffix.contains("@orchestrator Task 1 done\n[Engine Receipt] branch: `quark/opus/01` | head: `abcdef12` | gate: `passed`"),
+        "structured Event.receipt must render in # Recent field:\n{suffix}"
+    );
+    assert_eq!(
+        suffix.matches("gate: `passed`").count(),
+        2,
+        "legacy body already containing [Engine Receipt] must not duplicate the receipt:\n{suffix}"
+    );
+
+    let measured = measure(&proj, &orch);
+    let expected_cost: usize = render_field_window_lines(&proj.field_window, &proj.roster)
+        .iter()
+        .map(|l| l.len() + 1)
+        .sum();
+    assert_eq!(measured.field_window, expected_cost);
+}
+
 
 
 

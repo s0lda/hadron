@@ -394,7 +394,7 @@ impl super::Engine {
                     // yet been dispatched (i.e. have no `Kind::Assign` dispatch record
                     // in `events`), such as a worker's completion report followed
                     // immediately by a Gluon debugging-pass `/learn` nudge.
-                    let undispatched_messages: Vec<&str> = unanswered_triggers
+                    let undispatched_messages: Vec<String> = unanswered_triggers
                         .iter()
                         .filter_map(|e| match &e.kind {
                             Kind::Message { body } => {
@@ -403,7 +403,13 @@ impl super::Engine {
                                         && matches!(a.kind, Kind::Assign { .. })
                                         && a.answers == Some(e.id)
                                 });
-                                (!already_dispatched).then_some(body.as_str())
+                                (!already_dispatched).then(|| {
+                                    crate::adapter::prompt::append_structured_receipt(
+                                        body,
+                                        e.receipt.as_deref(),
+                                    )
+                                    .into_owned()
+                                })
                             }
                             _ => None,
                         })
@@ -411,7 +417,11 @@ impl super::Engine {
                     let task = if undispatched_messages.len() > 1 {
                         undispatched_messages.join("\n\n---\n\n")
                     } else {
-                        body.clone()
+                        crate::adapter::prompt::append_structured_receipt(
+                            body,
+                            trigger.receipt.as_deref(),
+                        )
+                        .into_owned()
                     };
                     Driver { assignment, task, invariants }
                 }

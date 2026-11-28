@@ -7587,6 +7587,54 @@ async fn state_io_warning_emits_non_waking_gluon_warning_event() {
     }
 }
 
+#[test]
+fn driver_for_surfaces_structured_receipt_for_single_and_coalesced_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let field = dir.path().join(".hadron").join("field.jsonl");
+    let engine = Engine::new(field, vec![], 4);
+    let orch = QuarkId::new("orch");
+    let w1 = QuarkId::new("w1");
+    let w2 = QuarkId::new("w2");
+
+    let e1 = Event::new(
+        Actor::Quark(w1),
+        Some(orch.clone()),
+        Kind::Message { body: "@orchestrator Task 1 complete".into() },
+    )
+    .with_receipt("branch: `quark/w1/01` | head: `11111111` | gate: `passed`".into());
+
+    let single = engine
+        .driver_for(std::slice::from_ref(&e1), &orch, None)
+        .expect("single report driver");
+    assert!(single.task.contains("@orchestrator Task 1 complete"));
+    assert!(
+        single.task.contains("[Engine Receipt] branch: `quark/w1/01` | head: `11111111` | gate: `passed`"),
+        "single driver task must include structured receipt: {}",
+        single.task
+    );
+
+    let e2 = Event::new(
+        Actor::Quark(w2),
+        Some(orch.clone()),
+        Kind::Message { body: "@orchestrator Task 2 complete".into() },
+    )
+    .with_receipt("branch: `quark/w2/02` | head: `22222222` | gate: `passed`".into());
+
+    let coalesced = engine
+        .driver_for(&[e1, e2], &orch, None)
+        .expect("coalesced report driver");
+    assert!(
+        coalesced.task.contains("[Engine Receipt] branch: `quark/w1/01` | head: `11111111` | gate: `passed`"),
+        "coalesced driver task must include first receipt: {}",
+        coalesced.task
+    );
+    assert!(
+        coalesced.task.contains("[Engine Receipt] branch: `quark/w2/02` | head: `22222222` | gate: `passed`"),
+        "coalesced driver task must include second receipt: {}",
+        coalesced.task
+    );
+}
+
 
 
 

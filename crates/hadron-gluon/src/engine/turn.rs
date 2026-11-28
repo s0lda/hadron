@@ -368,28 +368,31 @@ impl super::Engine {
             } else {
                 None
             };
-            // Attach a concise machine-verified `[Engine Receipt]` footer to worker ->
+            // Attach a concise machine-verified structured `Event.receipt` to worker ->
             // orchestrator worktree reports so the orchestrator can verify branch, commit
-            // SHA, changed files, and pre-gate verdict without manual git spelunking.
-            if !self.is_orchestrator(target)
+            // SHA, changed files, and pre-gate verdict without cluttering `Kind::Message.body`
+            // in the Chamber UI (which renders `Event.receipt` as a hoverable badge).
+            let worker_receipt = if !self.is_orchestrator(target)
                 && to.is_some()
                 && to.as_ref() == self.orchestrator_id().as_ref()
             {
-                if let Some(t) = tree {
-                    let receipt = build_worker_verification_receipt(
+                tree.map(|t| {
+                    build_worker_verification_receipt(
                         t,
                         pre_committed_edit.as_ref(),
                         pre_gate.as_ref().map(|(o, _)| o),
-                    );
-                    if !receipt.is_empty() && !body.contains("**[Engine Receipt]**") {
-                        body.push_str("\n\n");
-                        body.push_str(&receipt);
-                    }
-                }
-            }
-            let event = Event::new(Actor::Quark(target.clone()), to, Kind::Message { body })
+                    )
+                })
+                .filter(|r| !r.is_empty())
+            } else {
+                None
+            };
+            let mut event = Event::new(Actor::Quark(target.clone()), to, Kind::Message { body })
                 .with_turn(turn)
                 .answering(assignment);
+            if let Some(receipt) = worker_receipt {
+                event = event.with_receipt(receipt);
+            }
             self.append(event).await?;
         } else if !cancelled && outcome.permission.is_none() && dispatched_by_orchestrator {
             if let Some(orch) = self.orchestrator_id() {
@@ -765,8 +768,8 @@ impl super::Engine {
 /// Maximum number of changed file paths listed inline in an engine verification receipt.
 const MAX_RECEIPT_PATHS: usize = 8;
 
-/// Format a compact, machine-verified `[Engine Receipt]` footer summarizing a worker's
-/// actual branch, commit SHA, changed files, and pre-gate verdict.
+/// Format a compact, machine-verified structured receipt string summarizing a worker's
+/// actual branch, commit SHA, changed files, and pre-gate verdict for [`Event::receipt`].
 pub(super) fn format_worker_verification_receipt(
     branch: &str,
     head_sha: Option<&str>,
@@ -795,7 +798,7 @@ pub(super) fn format_worker_verification_receipt(
         parts.push(format!("files ({}): {file_list}", changed_paths.len()));
     }
     parts.push(format!("gate: `{gate_verdict}`"));
-    format!("---\n**[Engine Receipt]** {}", parts.join(" | "))
+    parts.join(" | ")
 }
 
 /// Derive a machine-verified `[Engine Receipt]` from the turn's real worktree, pre-commit
@@ -852,7 +855,10 @@ mod receipt_tests {
             &files,
             "passed",
         );
-        assert!(receipt.contains("**[Engine Receipt]**"));
+        assert!(
+            !receipt.contains("**[Engine Receipt]**"),
+            "structured Event.receipt must not include legacy markdown footer wrapper"
+        );
         assert!(receipt.contains("branch: `quark/cli-agy-2/01ABC`"));
         assert!(receipt.contains("head: `abcdef12`"));
         assert!(receipt.contains("files (2): `crates/hadron-gluon/src/engine/turn.rs`, `crates/hadron-gluon/src/engine/run.rs`"));

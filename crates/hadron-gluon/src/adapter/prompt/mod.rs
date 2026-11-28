@@ -133,6 +133,22 @@ pub(crate) fn compact_historical_field_body<'a>(
     }
 }
 
+/// Append a structured [`hadron_lattice::Event::receipt`] line when projecting a message
+/// into `# Your task` or `# Recent field` so quarks (especially `@orchestrator`) see
+/// machine-verified branch/commit/gate metadata while `Kind::Message.body` stays clean
+/// in `field.jsonl` for the Chamber badge UI (SSOT — Rule 3).
+pub(crate) fn append_structured_receipt<'a>(
+    body: &'a str,
+    receipt: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match receipt.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) if !body.contains("[Engine Receipt]") => {
+            std::borrow::Cow::Owned(format!("{body}\n[Engine Receipt] {r}"))
+        }
+        _ => std::borrow::Cow::Borrowed(body),
+    }
+}
+
 /// Render all `Kind::Message` events in `field_window` using the exact compaction rule
 /// shared by [`build_dynamic_suffix`] and [`field_window_cost`] (SSOT — Rule 3).
 fn render_field_window_lines(
@@ -151,7 +167,8 @@ fn render_field_window_lines(
         if let Kind::Message { body } = &e.kind {
             let is_recent_tail = msg_pos >= tail_cutoff;
             let compacted = compact_historical_field_body(&e.from, body, is_recent_tail);
-            lines.push(render_event_line(&e.from, &e.to, &compacted, roster));
+            let with_receipt = append_structured_receipt(&compacted, e.receipt.as_deref());
+            lines.push(render_event_line(&e.from, &e.to, &with_receipt, roster));
         }
     }
     lines
