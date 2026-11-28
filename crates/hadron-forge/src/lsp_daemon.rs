@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use crate::file::{ForgeError, Root};
-use crate::lsp::{GenericLspClient, LspLocation, LspSymbol};
+use crate::lsp::{GenericLspClient, LspIncomingCall, LspLocation, LspSymbol};
 
 #[derive(Clone)]
 pub struct LspDaemon {
@@ -93,7 +93,30 @@ impl LspDaemon {
         line: usize,
         col: usize,
     ) -> Result<Vec<LspLocation>, ForgeError> {
-        self.client.query_references(rel_path, line, col, true).await
+        self.find_references_with_options(rel_path, line, col, true).await
+    }
+
+    /// Queries references to a symbol at `rel_path:line:col`, optionally including the declaration.
+    pub async fn find_references_with_options(
+        &self,
+        rel_path: &str,
+        line: usize,
+        col: usize,
+        include_declaration: bool,
+    ) -> Result<Vec<LspLocation>, ForgeError> {
+        self.client
+            .query_references(rel_path, line, col, include_declaration)
+            .await
+    }
+
+    /// Queries incoming calls to a symbol at `rel_path:line:col`.
+    pub async fn incoming_calls(
+        &self,
+        rel_path: &str,
+        line: usize,
+        col: usize,
+    ) -> Result<Vec<LspIncomingCall>, ForgeError> {
+        self.client.query_incoming_calls(rel_path, line, col).await
     }
 
     /// Retrieves document symbols / outlines for a given file.
@@ -117,6 +140,18 @@ mod tests {
         let refs = daemon.find_references("src/lib.rs", 10, 4).await.unwrap();
         assert!(!refs.is_empty());
         assert!(refs[0].file.contains("src/main.rs"));
+
+        let refs_no_decl = daemon
+            .find_references_with_options("src/lib.rs", 10, 4, false)
+            .await
+            .unwrap();
+        assert!(!refs_no_decl.is_empty());
+
+        let incoming = daemon.incoming_calls("src/lib.rs", 10, 4).await.unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].from.name, "orchestrate");
+        assert_eq!(incoming[0].from.file, "src/main.rs");
+        assert_eq!(incoming[0].call_sites, vec![(22, 13)]);
 
         let symbols = daemon.document_symbols("src/lib.rs").await.unwrap();
         assert!(!symbols.is_empty());

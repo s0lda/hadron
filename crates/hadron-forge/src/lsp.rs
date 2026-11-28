@@ -37,6 +37,27 @@ pub struct LspSymbol {
     pub start_col: usize,
 }
 
+/// Call hierarchy item returned by `textDocument/prepareCallHierarchy` and
+/// `callHierarchy/incomingCalls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspCallHierarchyItem {
+    pub name: String,
+    pub kind: u32,
+    pub detail: Option<String>,
+    pub file: String,
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+/// Incoming call returned by `callHierarchy/incomingCalls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspIncomingCall {
+    pub from: LspCallHierarchyItem,
+    pub call_sites: Vec<(usize, usize)>,
+}
+
 /// Generic JSON-RPC 2.0 STDIO client for LSP servers.
 #[derive(Clone)]
 pub struct GenericLspClient {
@@ -267,7 +288,8 @@ impl GenericLspClient {
                 "textDocument": {
                     "definition": { "dynamicRegistration": false },
                     "references": { "dynamicRegistration": false },
-                    "documentSymbol": { "dynamicRegistration": false }
+                    "documentSymbol": { "dynamicRegistration": false },
+                    "callHierarchy": { "dynamicRegistration": false }
                 }
             }
         });
@@ -417,6 +439,41 @@ impl GenericLspClient {
         Ok(parse_locations(&resp, &self.root_path))
     }
 
+    /// Query incoming callers for a symbol at `rel_path:line:col` via
+    /// `textDocument/prepareCallHierarchy` followed by `callHierarchy/incomingCalls`.
+    pub async fn query_incoming_calls(
+        &self,
+        rel_path: &str,
+        line: usize,
+        col: usize,
+    ) -> Result<Vec<LspIncomingCall>, ForgeError> {
+        self.ensure_open(rel_path).await?;
+        let uri = self.uri_for(rel_path);
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) }
+        });
+
+        let prepared = self
+            .send_request("textDocument/prepareCallHierarchy", params)
+            .await?;
+        let Some(items) = prepared.as_array() else {
+            return Ok(Vec::new());
+        };
+
+        let mut incoming = Vec::new();
+        for item in items {
+            let resp = self
+                .send_request(
+                    "callHierarchy/incomingCalls",
+                    serde_json::json!({ "item": item }),
+                )
+                .await?;
+            incoming.extend(parse_incoming_calls(&resp, &self.root_path));
+        }
+        Ok(incoming)
+    }
+
     /// Query document symbols/outline for a file.
     pub async fn query_document_symbols(
         &self,
@@ -455,9 +512,43 @@ impl GenericLspClient {
     }
 }
 
+fn strip_root_uri_prefix(uri_str: &str, root_path: &str) -> String {
+    let root_prefix = format!("{}/", file_uri(root_path.trim_end_matches(['/', '\\'])));
+    uri_str
+        .strip_prefix(&root_prefix)
+        .unwrap_or(uri_str)
+        .to_string()
+}
+
+fn parse_range_1based(range: Option<&Value>) -> (usize, usize, usize, usize) {
+    let start = range.and_then(|r| r.get("start"));
+    let end = range.and_then(|r| r.get("end"));
+
+    let start_line = start
+        .and_then(|s| s.get("line"))
+        .and_then(|l| l.as_u64())
+        .unwrap_or(0) as usize
+        + 1;
+    let start_col = start
+        .and_then(|s| s.get("character"))
+        .and_then(|c| c.as_u64())
+        .unwrap_or(0) as usize
+        + 1;
+    let end_line = end
+        .and_then(|e| e.get("line"))
+        .and_then(|l| l.as_u64())
+        .unwrap_or(0) as usize
+        + 1;
+    let end_col = end
+        .and_then(|e| e.get("character"))
+        .and_then(|c| c.as_u64())
+        .unwrap_or(0) as usize
+        + 1;
+    (start_line, start_col, end_line, end_col)
+}
+
 fn parse_locations(val: &Value, root_path: &str) -> Vec<LspLocation> {
     let mut locs = Vec::new();
-    let root_prefix = format!("{}/", file_uri(root_path.trim_end_matches(['/', '\\'])));
 
     let items: Vec<&Value> = match val {
         Value::Array(arr) => arr.iter().collect(),
@@ -466,17 +557,18 @@ fn parse_locations(val: &Value, root_path: &str) -> Vec<LspLocation> {
     };
 
     for item in items {
-        let uri_str = item.get("uri").or_else(|| item.get("targetUri")).and_then(|u| u.as_str()).unwrap_or("");
-        let rel_file = uri_str.strip_prefix(&root_prefix).unwrap_or(uri_str).to_string();
+        let uri_str = item
+            .get("uri")
+            .or_else(|| item.get("targetUri"))
+            .and_then(|u| u.as_str())
+            .unwrap_or("");
+        let rel_file = strip_root_uri_prefix(uri_str, root_path);
 
-        let range = item.get("range").or_else(|| item.get("targetRange")).or_else(|| item.get("targetSelectionRange"));
-        let start = range.and_then(|r| r.get("start"));
-        let end = range.and_then(|r| r.get("end"));
-
-        let start_line = start.and_then(|s| s.get("line")).and_then(|l| l.as_u64()).unwrap_or(0) as usize + 1;
-        let start_col = start.and_then(|s| s.get("character")).and_then(|c| c.as_u64()).unwrap_or(0) as usize + 1;
-        let end_line = end.and_then(|e| e.get("line")).and_then(|l| l.as_u64()).unwrap_or(0) as usize + 1;
-        let end_col = end.and_then(|e| e.get("character")).and_then(|c| c.as_u64()).unwrap_or(0) as usize + 1;
+        let range = item
+            .get("range")
+            .or_else(|| item.get("targetRange"))
+            .or_else(|| item.get("targetSelectionRange"));
+        let (start_line, start_col, end_line, end_col) = parse_range_1based(range);
 
         if !rel_file.is_empty() {
             locs.push(LspLocation {
@@ -490,6 +582,68 @@ fn parse_locations(val: &Value, root_path: &str) -> Vec<LspLocation> {
     }
 
     locs
+}
+
+fn parse_call_hierarchy_item(val: &Value, root_path: &str) -> Option<LspCallHierarchyItem> {
+    let name = val.get("name").and_then(|n| n.as_str())?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let uri_str = val.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+    let file = strip_root_uri_prefix(uri_str, root_path);
+    if file.is_empty() {
+        return None;
+    }
+    let kind = val.get("kind").and_then(|k| k.as_u64()).unwrap_or(0) as u32;
+    let detail = val
+        .get("detail")
+        .and_then(|d| d.as_str())
+        .map(str::to_string);
+    let range = val.get("range").or_else(|| val.get("selectionRange"));
+    let (start_line, start_col, end_line, end_col) = parse_range_1based(range);
+
+    Some(LspCallHierarchyItem {
+        name,
+        kind,
+        detail,
+        file,
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+    })
+}
+
+fn parse_incoming_calls(val: &Value, root_path: &str) -> Vec<LspIncomingCall> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(from) = entry
+            .get("from")
+            .and_then(|f| parse_call_hierarchy_item(f, root_path))
+        else {
+            continue;
+        };
+        let call_sites = entry
+            .get("fromRanges")
+            .and_then(|r| r.as_array())
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .filter_map(|r| {
+                        let start = r.get("start")?;
+                        let line = start.get("line")?.as_u64()? as usize + 1;
+                        let col = start.get("character")?.as_u64()? as usize + 1;
+                        Some((line, col))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(LspIncomingCall { from, call_sites });
+    }
+    out
 }
 
 /// Canned answers for [`GenericLspClient::new_mock`]. Test-only: production code must
@@ -514,6 +668,46 @@ fn mock_response(method: &str, root_path: &str) -> Value {
                     "start": { "line": 25, "character": 8 },
                     "end": { "line": 25, "character": 24 }
                 }
+            }
+        ]),
+        "textDocument/prepareCallHierarchy" => serde_json::json!([
+            {
+                "name": "calculate_hash",
+                "kind": 12,
+                "detail": "fn(data: &[u8]) -> Hash",
+                "uri": format!("file://{root_path}/src/lib.rs"),
+                "range": {
+                    "start": { "line": 5, "character": 0 },
+                    "end": { "line": 15, "character": 1 }
+                },
+                "selectionRange": {
+                    "start": { "line": 5, "character": 7 },
+                    "end": { "line": 5, "character": 21 }
+                }
+            }
+        ]),
+        "callHierarchy/incomingCalls" => serde_json::json!([
+            {
+                "from": {
+                    "name": "orchestrate",
+                    "kind": 12,
+                    "detail": "fn orchestrate()",
+                    "uri": format!("file://{root_path}/src/main.rs"),
+                    "range": {
+                        "start": { "line": 19, "character": 0 },
+                        "end": { "line": 24, "character": 1 }
+                    },
+                    "selectionRange": {
+                        "start": { "line": 19, "character": 7 },
+                        "end": { "line": 19, "character": 18 }
+                    }
+                },
+                "fromRanges": [
+                    {
+                        "start": { "line": 21, "character": 12 },
+                        "end": { "line": 21, "character": 26 }
+                    }
+                ]
             }
         ]),
         "textDocument/documentSymbol" => serde_json::json!([
@@ -556,6 +750,13 @@ mod tests {
         let syms = client.query_document_symbols("src/lib.rs").await.unwrap();
         assert_eq!(syms.len(), 1);
         assert_eq!(syms[0].name, "calculate_hash");
+
+        let incoming = client.query_incoming_calls("src/lib.rs", 6, 8).await.unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].from.name, "orchestrate");
+        assert_eq!(incoming[0].from.file, "src/main.rs");
+        assert_eq!(incoming[0].from.start_line, 20);
+        assert_eq!(incoming[0].call_sites, vec![(22, 13)]);
     }
 
     #[test]

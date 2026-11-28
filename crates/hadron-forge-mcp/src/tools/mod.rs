@@ -71,6 +71,20 @@ use serde::Serialize;
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ForgeMcpServer {}
 
+/// Maximum number of `hadron_forge_exec` runs retained in memory per server instance.
+pub const MAX_RECORDED_EXEC_EVIDENCE: usize = 64;
+
+/// Recorded execution evidence entry for a `hadron_forge_exec` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RecordedExecEvidence {
+    pub id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub tail_summary: String,
+}
+
 #[derive(Clone)]
 pub struct ForgeMcpServer {
     tool_router: ToolRouter<Self>,
@@ -83,6 +97,10 @@ pub struct ForgeMcpServer {
     /// The resident language server, probed once on first use; `None` inside means no
     /// server could be started and Tier-1 AST lookups answer instead.
     pub lsp_daemon: std::sync::Arc<tokio::sync::OnceCell<Option<hadron_forge::lsp_daemon::LspDaemon>>>,
+    /// Bounded in-memory execution evidence log recorded by `hadron_forge_exec`.
+    pub exec_evidence: std::sync::Arc<std::sync::Mutex<Vec<RecordedExecEvidence>>>,
+    /// Monotonic sequence generator for `[ev-N]` evidence identifiers.
+    pub exec_evidence_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ForgeMcpServer {
@@ -122,6 +140,8 @@ impl ForgeMcpServer {
         let mock_manager = MockServerManager::new();
         let vcr_manager = VcrProxyManager::new();
         let lsp_daemon = std::sync::Arc::new(tokio::sync::OnceCell::new());
+        let exec_evidence = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let exec_evidence_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
 
         let mut tool_router = Self::edit_router()
             + Self::exec_router()
@@ -205,7 +225,40 @@ impl ForgeMcpServer {
             mock_manager,
             vcr_manager,
             lsp_daemon,
+            exec_evidence,
+            exec_evidence_seq,
         }
+    }
+
+    /// Record a completed `hadron_forge_exec` invocation and return its `[ev-N]` identifier.
+    pub fn record_exec_evidence(
+        &self,
+        program: &str,
+        args: &[String],
+        exit_code: Option<i32>,
+        timed_out: bool,
+        tail_summary: String,
+    ) -> String {
+        let seq = self
+            .exec_evidence_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let id = format!("ev-{seq}");
+        let entry = RecordedExecEvidence {
+            id: id.clone(),
+            program: program.to_string(),
+            args: args.to_vec(),
+            exit_code,
+            timed_out,
+            tail_summary,
+        };
+        if let Ok(mut guard) = self.exec_evidence.lock() {
+            guard.push(entry);
+            if guard.len() > MAX_RECORDED_EXEC_EVIDENCE {
+                let excess = guard.len() - MAX_RECORDED_EXEC_EVIDENCE;
+                guard.drain(..excess);
+            }
+        }
+        id
     }
 
     /// The resident language server for this workspace, started on first call via

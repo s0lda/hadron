@@ -21,6 +21,37 @@ pub struct ExecArgs {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct EvidenceListArgs {
+    /// Optional maximum number of most-recent `[ev-N]` entries to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Trim `text` to at most `max_bytes` from the tail on a valid UTF-8 char boundary.
+fn evidence_tail_summary(stdout: &str, stderr: &str, code: Option<i32>, timed_out: bool) -> String {
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+        (false, true) => stdout.trim().to_string(),
+        (true, false) => stderr.trim().to_string(),
+        (true, true) => {
+            if timed_out {
+                return "[timed out]".to_string();
+            }
+            return format!("exit: {code:?}");
+        }
+    };
+    const MAX_TAIL_BYTES: usize = 512;
+    if combined.len() <= MAX_TAIL_BYTES {
+        return combined;
+    }
+    let mut start = combined.len() - MAX_TAIL_BYTES;
+    while !combined.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...{}", &combined[start..])
+}
+
 #[tool_router(router = exec_router, vis = "pub(super)")]
 impl ForgeMcpServer {
     #[tool(
@@ -39,7 +70,16 @@ impl ForgeMcpServer {
         };
         match exec(&self.root, program, &args.args, EXEC_DEADLINE) {
             Ok(out) => {
-                let mut body = String::new();
+                let tail_summary =
+                    evidence_tail_summary(&out.stdout, &out.stderr, out.code, out.timed_out);
+                let evidence_id = self.record_exec_evidence(
+                    program.as_str(),
+                    &args.args,
+                    out.code,
+                    out.timed_out,
+                    tail_summary,
+                );
+                let mut body = format!("[evidence: {evidence_id}]\n");
                 if out.timed_out {
                     body.push_str("[timed out — the process group was killed]\n");
                 }
@@ -56,6 +96,56 @@ impl ForgeMcpServer {
             }
             Err(e) => Json(ToolResponse::error(e.to_string())),
         }
+    }
+
+    #[tool(
+        name = "hadron_forge_evidence_list",
+        description = "List recorded [ev-N] command executions from hadron_forge_exec with exit codes and output summaries."
+    )]
+    pub async fn evidence_list(
+        &self,
+        Parameters(args): Parameters<EvidenceListArgs>,
+    ) -> Json<ToolResponse> {
+        let entries = match self.exec_evidence.lock() {
+            Ok(guard) => {
+                let len = guard.len();
+                let keep = args.limit.unwrap_or(len).min(len);
+                guard[len - keep..].to_vec()
+            }
+            Err(e) => {
+                return Json(ToolResponse::error(format!(
+                    "Failed to lock evidence log: {e}"
+                )));
+            }
+        };
+
+        if entries.is_empty() {
+            return Json(ToolResponse::success(Some(
+                "No command evidence recorded yet.".to_string(),
+            )));
+        }
+
+        let mut out = format!("Recorded command evidence ({} entry/entries):\n", entries.len());
+        for entry in entries {
+            let cmd = if entry.args.is_empty() {
+                entry.program
+            } else {
+                format!("{} {}", entry.program, entry.args.join(" "))
+            };
+            let status = if entry.timed_out {
+                "timed_out".to_string()
+            } else {
+                format!("exit={:?}", entry.exit_code)
+            };
+            out.push_str(&format!(
+                "- [{}] `{}` ({}) — {}\n",
+                entry.id,
+                cmd,
+                status,
+                entry.tail_summary.replace('\n', " | ")
+            ));
+        }
+        Json(ToolResponse::success(Some(out)))
     }
 }
 
@@ -89,6 +179,17 @@ mod tests {
             }))
             .await;
         assert!(res.0.ok, "the tool call succeeded even though git did not");
-        assert!(res.0.blocks.as_ref().unwrap().contains("exit:"));
+        let blocks = res.0.blocks.as_ref().unwrap();
+        assert!(blocks.starts_with("[evidence: ev-1]\n"), "{blocks}");
+        assert!(blocks.contains("exit:"), "{blocks}");
+
+        let list = server
+            .evidence_list(Parameters(EvidenceListArgs::default()))
+            .await;
+        assert!(list.0.ok);
+        let list_blocks = list.0.blocks.as_ref().unwrap();
+        assert!(list_blocks.contains("[ev-1]"), "{list_blocks}");
+        assert!(list_blocks.contains("git status"), "{list_blocks}");
+        assert!(list_blocks.contains("exit=Some("), "{list_blocks}");
     }
 }
