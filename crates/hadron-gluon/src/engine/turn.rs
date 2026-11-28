@@ -572,13 +572,15 @@ impl super::Engine {
             {
                 let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
                 super::merge::record_quark_turn_outcome(
+                    self,
                     &hadron_dir,
                     target,
                     None,
                     Some(&t.wt.branch),
                     hadron_lattice::quark_state::TurnVerdict::NoChanges,
                     &headline,
-                );
+                )
+                .await;
             }
 
             // The assignment is COMPLETE — so its branch is gated for landing — when the

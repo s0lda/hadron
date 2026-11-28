@@ -157,10 +157,11 @@ impl super::Engine {
             // rotation handoff from before the reset.
             let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
             if let Err(e) = hadron_lattice::quark_state::clear_rotation_handoff(&hadron_dir, target.as_str()) {
-                term::warn(
-                    Source::Gluon,
-                    &format!("clearing rotation handoff for {} failed (non-fatal): {e}", target.as_str()),
-                );
+                self.warn_state_io_failure(&format!(
+                    "clearing rotation handoff for {} failed (non-fatal): {e}",
+                    target.as_str()
+                ))
+                .await;
             }
             term::info(Source::Gluon, &format!("force-restarted quark {}", target.as_str()));
         }

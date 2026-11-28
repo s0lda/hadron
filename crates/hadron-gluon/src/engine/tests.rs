@@ -7488,6 +7488,105 @@ fn projection_for_populates_gate_baseline_turn_outcome_and_one_shot_handoff() {
     );
 }
 
+#[tokio::test]
+async fn slim_broadcast_omits_skill_catalog_and_filters_building_context_placeholder() {
+    let repo = git_init_repo();
+    let root = repo.path().to_path_buf();
+    let hadron_dir = root.join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field = hadron_dir.join("field.jsonl");
+    let live_dir = hadron_lattice::live::live_dir(&field);
+    std::fs::create_dir_all(&live_dir).unwrap();
+
+    let w1 = QuarkId::new("worker-1");
+    let w2 = QuarkId::new("worker-2");
+    let w3 = QuarkId::new("worker-3");
+
+    // w2 is still in transient "building context…" with no touched files -> must be hidden.
+    hadron_lattice::live::publish(
+        &live_dir,
+        &hadron_lattice::Activity::new(
+            w2.clone(),
+            hadron_lattice::live::Doing::Thinking,
+            "building context…",
+        ),
+    )
+    .unwrap();
+    // w3 has real active tool progress -> must remain visible.
+    hadron_lattice::live::publish(
+        &live_dir,
+        &hadron_lattice::Activity::new(
+            w3.clone(),
+            hadron_lattice::live::Doing::Working,
+            "running cargo test",
+        ),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new(field.clone(), vec![], 4).with_git(root.clone());
+    for id in [&w1, &w2, &w3] {
+        engine.roster.push(hadron_lattice::QuarkCard {
+            id: id.clone(),
+            display_name: None,
+            flavor: Flavor::Worker,
+            energy: hadron_lattice::EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: vec![],
+            has_forge_tools: false,
+        });
+    }
+
+    let broadcast_driver = Driver {
+        assignment: ulid::Ulid::new(),
+        task: "@team what do you think?".into(),
+        invariants: vec![],
+    };
+    let proj = engine.projection_for(&[], &w1, Some(&broadcast_driver), String::new(), None);
+    assert!(
+        !proj.invariants.contains("# Your skills"),
+        "slim broadcast must omit the full skill catalog"
+    );
+    assert!(
+        !proj.live_activities.iter().any(|a| a.quark == w2),
+        "generic 'building context…' placeholder with no files must be filtered out"
+    );
+    assert!(
+        proj.live_activities
+            .iter()
+            .any(|a| a.quark == w3 && a.detail.contains("running cargo test")),
+        "real sibling activity must remain visible"
+    );
+}
+
+#[tokio::test]
+async fn state_io_warning_emits_non_waking_gluon_warning_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let field = dir.path().join(".hadron").join("field.jsonl");
+    std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+    let engine = Engine::new(field.clone(), vec![], 4);
+
+    engine
+        .warn_state_io_failure("saving turn outcome for worker failed (non-fatal): permission denied")
+        .await;
+
+    let events = read_events(&field).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].from, Actor::Gluon);
+    assert_eq!(events[0].to, None);
+    assert_eq!(events[0].severity, Some(hadron_lattice::Severity::Warning));
+    match &events[0].kind {
+        Kind::Message { body } => {
+            assert!(body.contains("state-file warning:"));
+            assert!(body.contains("saving turn outcome for worker failed"));
+            assert!(!body.starts_with('@'), "warning event must not wake any quark");
+        }
+        other => panic!("expected Kind::Message warning event, got {other:?}"),
+    }
+}
+
 
 
 

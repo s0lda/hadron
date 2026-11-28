@@ -1191,10 +1191,77 @@ fn slim_broadcast_omits_bypass_loop_and_coding_report_template() {
         deny_skills: vec![],
         has_forge_tools: false,
     });
+    let prefix = build_cache_stable_prefix(&proj);
     let suffix = build_dynamic_suffix(&proj, &QuarkId::new("orch"));
+    assert!(prefix.contains("Read-only broadcast / discussion turn"));
+    assert!(!prefix.contains("Bypass — full tool access"));
     assert!(!suffix.contains("Autonomous Bypass Execution Loop"));
-    assert!(!suffix.contains("If you CHANGED files/refs this turn"));
-    assert!(suffix.contains("# Response Format"));
+    assert!(!suffix.contains("Structured Report Format"));
+    assert!(!suffix.contains("# Response Format\n"), "must not duplicate Response Format heading");
+}
+
+#[test]
+fn compact_historical_field_body_collapses_old_gate_dumps_and_keeps_tail_verbatim() {
+    let mut raw_dump = String::from(
+        "merge of `quark/cli-agy-2/01ABC` blocked: the workspace tests are red on this branch.\n\n",
+    );
+    for i in 0..30 {
+        raw_dump.push_str(&format!("test some::module::passing_test_{i} ... ok\n"));
+    }
+    raw_dump.push_str(
+        "thread 'worktree::tests::flaky' panicked at `crates/hadron-gluon/src/worktree.rs:2418:9`:\n\
+         test result: FAILED. 766 passed; 1 failed; 15 ignored; 0 measured; 0 filtered out\n\
+         error: test failed, to rerun pass `-p hadron-gluon --lib`\n",
+    );
+
+    let mut proj = projection("next task");
+    proj.field_window = vec![
+        Event::new(Actor::Gluon, None, Kind::Message { body: raw_dump.clone() }),
+        Event::new(Actor::Human, None, Kind::Message { body: "first follow-up".into() }),
+        Event::new(Actor::Gluon, None, Kind::Message { body: raw_dump.clone() }),
+    ];
+
+    let built = build(&proj, &QuarkId::new("agy"));
+    let breakdown = measure(&proj, &QuarkId::new("agy"));
+
+    // Historical dump (index 0, outside last 2 messages) is collapsed.
+    assert!(built.contains("historical gate log collapsed"));
+    assert!(built.contains("panicked at `crates/hadron-gluon/src/worktree.rs:2418:9`"));
+    assert!(built.contains("test result: FAILED. 766 passed; 1 failed"));
+    // Most recent dump (tail) stays verbatim.
+    assert!(built.contains("test some::module::passing_test_29 ... ok"));
+    // `measure()` uses the exact same compacted field lines as `build()`.
+    let expected_cost: usize = render_field_window_lines(&proj.field_window, &proj.roster)
+        .iter()
+        .map(|l| l.len() + 1)
+        .sum();
+    assert_eq!(breakdown.field_window, expected_cost);
+    assert!(
+        expected_cost < raw_dump.len() * 2,
+        "historical dump compaction must meaningfully reduce field_window cost"
+    );
+}
+
+#[test]
+fn who_you_are_includes_daemon_build_stamp_and_unified_index_format() {
+    let mut proj = projection("check status");
+    proj.nucleus_index_path = std::path::PathBuf::from("/repo/.hadron/nucleus/index.md");
+    proj.nucleus_notes_dir = std::path::PathBuf::from("/repo/.hadron/nucleus/notes");
+
+    let suffix = build_dynamic_suffix(&proj, &QuarkId::new("agy"));
+    assert!(
+        suffix.contains(&format!("You are `@agy` in this swarm ({}).", daemon_build_stamp())),
+        "expected daemon build stamp in # Who you are, got:\n{suffix}"
+    );
+    assert!(suffix.contains("hadron-gluon v"));
+    assert!(
+        suffix.contains("- [<slug>](notes/<slug>.md) — <one-line hook, <=100 chars>"),
+        "nucleus footer must match Standard Model Rule 9 index format"
+    );
+    assert!(
+        !suffix.contains("- **<slug>**"),
+        "conflicting legacy bold-slug index format must not appear"
+    );
 }
 
 #[test]

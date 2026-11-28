@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use hadron_lattice::term::{self, Source};
 use hadron_lattice::{
     Actor, EnergyState, Event, Flavor, Kind, Projection, QuarkId,
 };
@@ -550,7 +549,9 @@ impl super::Engine {
             .into_iter()
             .filter(|s| !card_deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&s.id)))
             .collect();
-        invariants_text.push_str(&skills::index(&allowed_skills));
+        if !slim_turn {
+            invariants_text.push_str(&skills::index(&allowed_skills));
+        }
 
         let mut active_skill = None;
         if let Some(m) = skills::select_for_turn(
@@ -633,12 +634,21 @@ impl super::Engine {
         for c in &self.roster {
             if c.id != *target {
                 if let Some(mut act) = hadron_lattice::live::read(&live_dir, &c.id, now) {
-                    if let Some(files) = sibling_touched.get(c.id.as_str()) {
-                        if !files.is_empty() {
-                            act.detail = format!("{} [touching: {}]", act.detail, files.join(", "));
-                        }
+                    let is_setup_placeholder = act.detail == "building context…"
+                        || act.detail == "provisioning worktree…";
+                    let touched = sibling_touched
+                        .get(c.id.as_str())
+                        .filter(|files| !files.is_empty());
+                    if let Some(files) = touched {
+                        act.detail = if is_setup_placeholder {
+                            format!("touching: {}", files.join(", "))
+                        } else {
+                            format!("{} [touching: {}]", act.detail, files.join(", "))
+                        };
+                        live_activities.push(act);
+                    } else if !is_setup_placeholder {
+                        live_activities.push(act);
                     }
-                    live_activities.push(act);
                 } else if let Some(files) = sibling_touched.get(c.id.as_str()) {
                     if !files.is_empty() {
                         live_activities.push(hadron_lattice::live::Activity::new(
@@ -664,8 +674,8 @@ impl super::Engine {
                         }
                         Ok(None) => None,
                         Err(e) => {
-                            term::warn(
-                                Source::Gluon,
+                            super::merge::warn_state_io_failure_sync(
+                                &self.field_path,
                                 &format!("loading cached gate baseline failed (non-fatal): {e}"),
                             );
                             None
@@ -683,9 +693,12 @@ impl super::Engine {
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    term::warn(
-                        Source::Gluon,
-                        &format!("loading last turn outcome for {} failed (non-fatal): {e}", target.as_str()),
+                    super::merge::warn_state_io_failure_sync(
+                        &self.field_path,
+                        &format!(
+                            "loading last turn outcome for {} failed (non-fatal): {e}",
+                            target.as_str()
+                        ),
                     );
                     None
                 }
@@ -699,9 +712,12 @@ impl super::Engine {
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    term::warn(
-                        Source::Gluon,
-                        &format!("taking rotation handoff for {} failed (non-fatal): {e}", target.as_str()),
+                    super::merge::warn_state_io_failure_sync(
+                        &self.field_path,
+                        &format!(
+                            "taking rotation handoff for {} failed (non-fatal): {e}",
+                            target.as_str()
+                        ),
                     );
                     None
                 }

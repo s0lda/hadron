@@ -428,8 +428,22 @@ impl super::Engine {
                     resuming_interrupted: bool,
                 }
                 let mut ready_candidates: Vec<ReadyCandidate> = Vec::new();
+                let pending = self.pending_targets(&events);
+                let pending_enabled_workers: Vec<QuarkId> = pending
+                    .iter()
+                    .filter_map(|(id, _)| {
+                        let is_eligible_worker = !self.is_orchestrator(id)
+                            && self.is_enabled(id)
+                            && !rebooted.contains(id)
+                            && self.quarks.contains_key(id)
+                            && self.roster.iter().any(|c| {
+                                c.id == *id && c.energy != hadron_lattice::EnergyState::Depleted
+                            });
+                        is_eligible_worker.then(|| id.clone())
+                    })
+                    .collect();
 
-                for (target, fallback_task) in self.pending_targets(&events) {
+                for (target, fallback_task) in pending {
                     // Resolved once, up front, so the in_flight check below and the
                     // worktree/branch logic further down (which used to call
                     // `driver_for` a second time) always agree on the same driver.
@@ -616,7 +630,10 @@ impl super::Engine {
                     // Orchestrator fan-in batching: when a worker replies to an idle orchestrator
                     // while sibling workers are still executing in `in_flight` or `in_gate`, hold
                     // the wake until those siblings finish so the orchestrator wakes once with all
-                    // parallel replies. Human messages and Gluon alerts never defer.
+                    // parallel replies. Also defer waking `@orchestrator` on non-conversational
+                    // `@team` broadcasts when enabled workers are active or queued in this tick
+                    // so `@orchestrator` doesn't waste an initial turn only to be interrupted on
+                    // fan-in. Direct human assignments and Gluon alerts never defer.
                     if should_defer_orchestrator_fan_in(
                         self.is_orchestrator(&target),
                         &target,
@@ -624,6 +641,14 @@ impl super::Engine {
                         driver.as_ref(),
                         &in_flight,
                         &in_gate,
+                    ) || should_defer_orchestrator_on_broadcast(
+                        self.is_orchestrator(&target),
+                        &target,
+                        &events,
+                        driver.as_ref(),
+                        &in_flight,
+                        &in_gate,
+                        &pending_enabled_workers,
                     ) {
                         continue;
                     }
@@ -1421,7 +1446,8 @@ impl super::Engine {
                                         tree.as_ref(),
                                         assignment,
                                         None,
-                                    );
+                                    )
+                                    .await;
                                     if let Some(quark) =
                                         self.quarks.get(&target).and_then(|lanes| lanes.get(lane)).cloned()
                                     {
@@ -1674,7 +1700,8 @@ impl super::Engine {
                                 Some(&t),
                                 assignment,
                                 rotation_gate_note,
-                            );
+                            )
+                            .await;
                             if let Some(quark) =
                                 self.quarks.get(&target).and_then(|lanes| lanes.get(lane)).cloned()
                             {
@@ -1756,7 +1783,7 @@ impl super::Engine {
     /// before rotating a quark's session at the 70% / 150k context threshold, so its next
     /// fresh session wakes warm with its active branch, modified files, task excerpt, and
     /// any recent gate failure.
-    fn persist_rotation_handoff(
+    async fn persist_rotation_handoff(
         &self,
         target: &QuarkId,
         tree: Option<&TurnTree>,
@@ -1799,15 +1826,51 @@ impl super::Engine {
             created_at_epoch_secs: now_secs,
         };
         if let Err(e) = hadron_lattice::quark_state::save_rotation_handoff(&hadron_dir, &handoff) {
-            term::warn(
-                Source::Gluon,
-                &format!(
-                    "saving rotation handoff for {} failed (non-fatal): {e}",
-                    target.as_str()
-                ),
-            );
+            self.warn_state_io_failure(&format!(
+                "saving rotation handoff for {} failed (non-fatal): {e}",
+                target.as_str()
+            ))
+            .await;
         }
     }
+}
+
+/// True when `@orchestrator` is pending on a non-conversational human `@team` broadcast
+/// AND at least one enabled non-orchestrator worker is either already executing
+/// (`in_flight` / `in_gate`) OR also pending on this tick.
+///
+/// Deferring `@orchestrator` until the worker broadcast wave settles avoids wasting an
+/// initial orchestrator turn that immediately gets interrupted when workers report back.
+/// Casual greetings (`@team goodnight`), direct `@orchestrator` tasks, and broadcasts with
+/// zero enabled workers wake `@orchestrator` immediately.
+pub(super) fn should_defer_orchestrator_on_broadcast(
+    is_orchestrator: bool,
+    orchestrator: &QuarkId,
+    events: &[Event],
+    driver: Option<&Driver>,
+    in_flight: &HashSet<(QuarkId, Lane)>,
+    in_gate: &HashSet<(QuarkId, Lane)>,
+    pending_enabled_workers: &[QuarkId],
+) -> bool {
+    if !is_orchestrator {
+        return false;
+    }
+    let Some(d) = driver else {
+        return false;
+    };
+    if !crate::router::is_broadcast_turn(&d.task)
+        || hadron_lattice::is_conversational_human_turn(&d.task)
+    {
+        return false;
+    }
+    let from_human = events
+        .iter()
+        .any(|e| e.id == d.assignment && e.from == Actor::Human);
+    if !from_human {
+        return false;
+    }
+    let has_pending_worker = pending_enabled_workers.iter().any(|w| w != orchestrator);
+    has_pending_worker || has_active_sibling_workers(in_flight, in_gate, orchestrator)
 }
 
 /// True when at least one non-orchestrator worker is currently executing a turn or
@@ -1974,6 +2037,110 @@ mod tests {
         // Non-orchestrator target never defers.
         assert!(!should_defer_orchestrator_fan_in(
             false, &w1, &events, Some(&worker_driver), &in_flight, &in_gate
+        ));
+    }
+
+    #[test]
+    fn orchestrator_broadcast_defers_while_workers_pending_or_active_and_wakes_when_empty() {
+        let orch = QuarkId::new("agy");
+        let w1 = QuarkId::new("opus");
+
+        let broadcast_ev = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "@team Let's brainstorm improvements".to_string() },
+        );
+        let casual_ev = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "@team goodnight".to_string() },
+        );
+        let direct_ev = Event::new(
+            Actor::Human,
+            Some(orch.clone()),
+            Kind::Message { body: "@orchestrator fix the bug".to_string() },
+        );
+        let events = vec![broadcast_ev.clone(), casual_ev.clone(), direct_ev.clone()];
+
+        let broadcast_driver = Driver {
+            assignment: broadcast_ev.id,
+            task: "@team Let's brainstorm improvements".to_string(),
+            invariants: vec![],
+        };
+        let casual_driver = Driver {
+            assignment: casual_ev.id,
+            task: "@team goodnight".to_string(),
+            invariants: vec![],
+        };
+        let direct_driver = Driver {
+            assignment: direct_ev.id,
+            task: "@orchestrator fix the bug".to_string(),
+            invariants: vec![],
+        };
+
+        let mut in_flight: HashSet<(QuarkId, Lane)> = HashSet::new();
+        let in_gate: HashSet<(QuarkId, Lane)> = HashSet::new();
+
+        // Pending enabled worker on same tick -> defer orchestrator.
+        assert!(should_defer_orchestrator_on_broadcast(
+            true,
+            &orch,
+            &events,
+            Some(&broadcast_driver),
+            &in_flight,
+            &in_gate,
+            &[w1.clone()],
+        ));
+        // Casual greeting -> never defer.
+        assert!(!should_defer_orchestrator_on_broadcast(
+            true,
+            &orch,
+            &events,
+            Some(&casual_driver),
+            &in_flight,
+            &in_gate,
+            &[w1.clone()],
+        ));
+        // Direct orchestrator task -> never defer.
+        assert!(!should_defer_orchestrator_on_broadcast(
+            true,
+            &orch,
+            &events,
+            Some(&direct_driver),
+            &in_flight,
+            &in_gate,
+            &[w1.clone()],
+        ));
+        // Non-orchestrator worker on broadcast -> never defer.
+        assert!(!should_defer_orchestrator_on_broadcast(
+            false,
+            &w1,
+            &events,
+            Some(&broadcast_driver),
+            &in_flight,
+            &in_gate,
+            &[w1.clone()],
+        ));
+        // Zero pending/active workers -> wake orchestrator immediately.
+        assert!(!should_defer_orchestrator_on_broadcast(
+            true,
+            &orch,
+            &events,
+            Some(&broadcast_driver),
+            &in_flight,
+            &in_gate,
+            &[],
+        ));
+        // Active worker still in_flight -> continue deferring orchestrator.
+        in_flight.insert((w1.clone(), Lane::Work));
+        assert!(should_defer_orchestrator_on_broadcast(
+            true,
+            &orch,
+            &events,
+            Some(&broadcast_driver),
+            &in_flight,
+            &in_gate,
+            &[],
         ));
     }
 }

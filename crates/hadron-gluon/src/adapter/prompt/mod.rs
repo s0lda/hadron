@@ -43,6 +43,120 @@ fn mode_guidance(mode: Mode) -> &'static str {
     }
 }
 
+/// Compact build stamp for `# Who you are`, e.g. `hadron-gluon v0.33.56 @ 58fd446e`.
+pub fn daemon_build_stamp() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    match option_env!("HADRON_GLUON_BUILD_SHA").filter(|s| !s.is_empty() && *s != "unknown") {
+        Some(sha) => format!("hadron-gluon v{ver} @ {sha}"),
+        None => format!("hadron-gluon v{ver}"),
+    }
+}
+
+/// Number of trailing `Kind::Message` events in `# Recent field` always kept verbatim
+/// so an active repair turn never loses the live failure output it is fixing.
+const RECENT_FIELD_VERBATIM_TAIL: usize = 2;
+
+/// Minimum byte length before an older `Actor::Gluon` merge-gate failure dump is collapsed.
+const HISTORICAL_GATE_DUMP_MIN_BYTES: usize = 600;
+
+/// Collapse verbose historical `Actor::Gluon` merge-gate failure dumps in `# Recent field`
+/// to their concise headline + panic / `test result:` / fault-point summary so old multi-KB
+/// raw cargo logs do not bloat every subsequent prompt.
+pub(crate) fn compact_historical_field_body<'a>(
+    from: &Actor,
+    body: &'a str,
+    is_recent_tail: bool,
+) -> std::borrow::Cow<'a, str> {
+    if is_recent_tail || *from != Actor::Gluon || body.len() <= HISTORICAL_GATE_DUMP_MIN_BYTES {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let is_gate_dump = (body.contains("merge of `") && body.contains("blocked:"))
+        || body.contains("test result: FAILED")
+        || body.contains("### Remediation Guidance")
+        || body.contains("### Test Failure Minimizer");
+    if !is_gate_dump {
+        return std::borrow::Cow::Borrowed(body);
+    }
+
+    let mut summary_lines: Vec<String> = Vec::new();
+    if let Some(first) = body.lines().find(|l| !l.trim().is_empty()) {
+        let trimmed = first.trim();
+        let headline = if trimmed.len() > 240 {
+            let mut end = 240;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &trimmed[..end])
+        } else {
+            trimmed.to_string()
+        };
+        summary_lines.push(headline);
+    }
+
+    let mut faults: Vec<String> = Vec::new();
+    let mut test_results: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("test result: FAILED") {
+            if test_results.len() < 3 && !test_results.iter().any(|x| x == t) {
+                test_results.push(t.to_string());
+            }
+        } else if (t.contains("panicked at ")
+            || t.starts_with("error[E")
+            || t.starts_with("error: test failed"))
+            && faults.len() < 3
+            && !faults.iter().any(|x| x == t)
+        {
+            faults.push(t.to_string());
+        }
+    }
+
+    for f in faults {
+        summary_lines.push(format!("  - {f}"));
+    }
+    for r in test_results {
+        summary_lines.push(format!("  - {r}"));
+    }
+
+    let compact = format!(
+        "{}\n  _(historical gate log collapsed — {} bytes omitted)_",
+        summary_lines.join("\n"),
+        body.len()
+    );
+    if compact.len() < body.len() {
+        std::borrow::Cow::Owned(compact)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
+/// Render all `Kind::Message` events in `field_window` using the exact compaction rule
+/// shared by [`build_dynamic_suffix`] and [`field_window_cost`] (SSOT — Rule 3).
+fn render_field_window_lines(
+    field_window: &[hadron_lattice::Event],
+    roster: &[QuarkCard],
+) -> Vec<String> {
+    let msg_indices: Vec<usize> = field_window
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e.kind, Kind::Message { .. }).then_some(i))
+        .collect();
+    let tail_cutoff = msg_indices.len().saturating_sub(RECENT_FIELD_VERBATIM_TAIL);
+    let mut lines = Vec::with_capacity(msg_indices.len());
+    for (msg_pos, ev_idx) in msg_indices.into_iter().enumerate() {
+        let e = &field_window[ev_idx];
+        if let Kind::Message { body } = &e.kind {
+            let is_recent_tail = msg_pos >= tail_cutoff;
+            let compacted = compact_historical_field_body(&e.from, body, is_recent_tail);
+            lines.push(render_event_line(&e.from, &e.to, &compacted, roster));
+        }
+    }
+    lines
+}
+
 /// Render one field event as a Markdown transcript line: `**from → to:** body`.
 /// Quark endpoints are named by display name (via `roster`) when they have one.
 fn render_event_line(
@@ -123,7 +237,15 @@ pub fn build_cache_stable_prefix(projection: &Projection) -> String {
 
     // 4. Authority & Permission Mode
     p.push_str("# Your authority this turn\n");
-    p.push_str(mode_guidance(projection.mode));
+    if is_slim_non_coding_turn(projection) {
+        p.push_str(
+            "**Read-only broadcast / discussion turn** — inspect freely, do NOT edit files, \
+             run state-changing commands, or commit this turn. Report only what you actually \
+             observed.",
+        );
+    } else {
+        p.push_str(mode_guidance(projection.mode));
+    }
     p.push_str("\n\n");
 
     // 5. Nucleus Digest
@@ -136,15 +258,11 @@ pub fn build_cache_stable_prefix(projection: &Projection) -> String {
     // 6. Response Format & Output Strictness (static core)
     p.push_str("# Response Format & Output Strictness\n");
     p.push_str(
-        "**Be short.** Write shorter, meaningful messages. Put the outcome in the first \
-         line, keep the evidence to the command and its result, and cut every restatement, \
-         preamble, and summary-of-your-summary. No TL;DR of your own answer, and no wall of \
-         text for a trivial ask — answer at the length the question deserves. Be concise but \
-         complete: never drop a critical detail just to be brief.\n\n\
-         Be truthful about your actions: report only what you actually did and verified this \
-         turn, and clearly separate what you PROPOSE from what you have DONE. Never state \
-         completed work — commits, passing tests, file edits — that you did not perform. If you \
-         could not do something, say so.\n\n",
+        "**Be short.** Lead with the outcome, keep evidence to command + result, and cut \
+         preambles, restatements, and summaries-of-summaries (Standard Model Rule 11). Be \
+         truthful: report only what you ran and observed, clearly separating proposals from \
+         completed actions. Never state completed work — commits, passing tests, or edits — \
+         that you did not perform.\n\n",
     );
 
     p
@@ -254,44 +372,30 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     if slim_turn {
         if is_worker(projection, self_id) && !conversational_human {
             p.push_str(
-                "# Response Format\n\
-                 This is a read-only broadcast/discussion turn. Start with `@orchestrator` and give a \
-                 direct, concise answer with no preamble or essays (Standard Model Rule 11).\n\n",
-            );
-        } else {
-            p.push_str(
-                "# Response Format\n\
-                 Reply directly and concisely with no preamble or essays (Standard Model Rule 11).\n\n",
+                "This is a read-only broadcast/discussion turn: start with `@orchestrator` and \
+                 give a direct, concise answer.\n\n",
             );
         }
     } else if is_worker(projection, self_id) {
         p.push_str(
-            "# CRITICAL Response Requirement: No Preamble or Essays\n\
-             Your entire response MUST consist ONLY of the structured report format below (or `@orchestrator` followed by a direct brief answer if you changed nothing or are requesting help).\n\
-             DO NOT write any narrative explanation, conversational intro (e.g. 'I have completed the requested changes...'), summary-of-your-summary, or closing essay before or after the report.\n\n\
-             If you CHANGED files/refs this turn, format strictly as:\n\n\
+            "**Structured Report Format** (ONLY when you CHANGED files/refs — no preamble or closing essay; if read-only / Q&A / asking help, start with `@orchestrator` and answer briefly):\n\n\
              @orchestrator\n\
              **Done**: [Brief outcome summary, including commit hash]\n\n\
              - **Done**:\n\
                - [Brief list of key completed tasks and files changed]\n\
              - **Evidence**: [Exact command run + concise summary output per Standard Model Rule 6]\n\
              - **Risks**: [Security impact per Rule 7, or omit bullet]\n\
-             - **What I did not verify / clean up**: [Explicit unverified items]\n\n\
-             If you changed NOTHING (read-only / Q&A, or requesting help / research / blocked tools), start your response with `@orchestrator` followed by a brief answer or question.\n\n",
+             - **What I did not verify / clean up**: [Explicit unverified items]\n\n",
         );
     } else {
         p.push_str(
-            "# CRITICAL Response Requirement: No Preamble or Essays\n\
-             Your entire response MUST consist ONLY of the structured report format below (or a direct brief answer if you changed nothing).\n\
-             DO NOT write any narrative explanation, conversational intro (e.g. 'I have completed the requested changes...'), summary-of-your-summary, or closing essay before or after the report.\n\n\
-             If you CHANGED files/refs this turn, format strictly as:\n\n\
+            "**Structured Report Format** (ONLY when you CHANGED files/refs — no preamble or closing essay; if read-only / Q&A, answer directly and briefly):\n\n\
              **Done**: [Brief outcome summary, including commit hash]\n\n\
              - **Done**:\n\
                - [Brief list of key completed tasks and files changed]\n\
              - **Evidence**: [Exact command run + concise summary output per Standard Model Rule 6]\n\
              - **Risks**: [Security impact per Rule 7, or omit bullet]\n\
-             - **What I did not verify / clean up**: [Explicit unverified items]\n\n\
-             If you changed NOTHING (read-only / Q&A), reply directly with a brief answer (Standard Model Rule 11).\n\n",
+             - **What I did not verify / clean up**: [Explicit unverified items]\n\n",
         );
     }
 
@@ -371,8 +475,9 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
 
     // Who you are
     p.push_str(&format!(
-        "# Who you are\nYou are `@{}` in this swarm.\n\n",
-        display_for(&projection.roster, self_id)
+        "# Who you are\nYou are `@{}` in this swarm ({}).\n\n",
+        display_for(&projection.roster, self_id),
+        daemon_build_stamp(),
     ));
 
     // Where you are
@@ -445,8 +550,7 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
              on the turn its line turns out to matter.\n\n\
              - The index lives at `{index}` (configured budget: {budget_kb} KB / {budget_bytes} B) — append to it (create it if it does not exist).\n\
              - Notes live in `{notes}/` — one file per lesson, named after its slug.\n\
-             - A line is `- **<slug>** — <the lesson, in one sentence>` and, if it has a \
-             note, ends with ` → `{notes}/<slug>.md`. Many lessons need no note at all.\n\n\
+             - A line is `- [<slug>](notes/<slug>.md) — <one-line hook, <=100 chars>` pointing to `{notes}/<slug>.md` (per Standard Model Rule 9).\n\n\
              Record what you could only learn by getting it wrong: a fact about this \
              codebase that cost you effort, a rule you were given that turned out to be \
              false, a mistake worth not repeating. Do not record what the code already \
@@ -580,11 +684,9 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
                  rather than assuming it was never said._\n\n",
             );
         }
-        for e in &projection.field_window {
-            if let Kind::Message { body } = &e.kind {
-                p.push_str(&render_event_line(&e.from, &e.to, body, &projection.roster));
-                p.push('\n');
-            }
+        for line in render_field_window_lines(&projection.field_window, &projection.roster) {
+            p.push_str(&line);
+            p.push('\n');
         }
         p.push('\n');
     }
@@ -652,12 +754,9 @@ pub fn measure(projection: &Projection, _self_id: &QuarkId) -> PromptBreakdown {
 /// (only `Kind::Message` events; each line plus its trailing newline), so `measure`
 /// and `build` cannot silently drift apart on what counts as this section.
 fn field_window_cost(field_window: &[hadron_lattice::Event], roster: &[QuarkCard]) -> usize {
-    field_window
-        .iter()
-        .filter_map(|e| match &e.kind {
-            Kind::Message { body } => Some(render_event_line(&e.from, &e.to, body, roster).len() + 1),
-            _ => None,
-        })
+    render_field_window_lines(field_window, roster)
+        .into_iter()
+        .map(|line| line.len() + 1)
         .sum()
 }
 
