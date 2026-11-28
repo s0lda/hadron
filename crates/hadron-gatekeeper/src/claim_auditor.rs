@@ -106,6 +106,58 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
     ClaimAuditReport { verdict, claimed_command, detail }
 }
 
+/// [`audit_evidence_claims`], plus a check of every `[ev-N]` the Evidence section
+/// cites against the engine-recorded ledger `entries`.
+///
+/// With no citations this is exactly [`audit_evidence_claims`]. Citing an id is
+/// itself a success claim unless the report admits failures:
+/// - a cited command that failed or timed out while success is claimed → `Contradicted`;
+/// - a cited id missing from the ledger → `Unverified` (`Contradicted` if the gate failed too);
+/// - every cited command succeeded and the gate passed → `Verified`;
+/// - otherwise the gate-vs-prose verdict of [`audit_evidence_claims`] stands.
+pub fn audit_evidence_claims_with_ledger(
+    message_body: &str,
+    gate_passed: bool,
+    gate_command: &str,
+    entries: &[hadron_lattice::evidence::EvidenceEntry],
+) -> ClaimAuditReport {
+    let base = audit_evidence_claims(message_body, gate_passed, gate_command);
+    let evidence = evidence_section(message_body);
+    let cited = hadron_lattice::evidence::extract_evidence_ids(evidence);
+    if cited.is_empty() {
+        return base;
+    }
+    let claims_success = !fail_re().is_match(evidence);
+    let lookup = |id: &str| entries.iter().find(|e| e.id == id);
+    let missing: Vec<&str> = cited.iter().map(String::as_str).filter(|id| lookup(id).is_none()).collect();
+    let failed: Vec<String> = cited
+        .iter()
+        .filter_map(|id| lookup(id))
+        .filter(|e| !e.succeeded())
+        .map(|e| match (e.timed_out, e.exit_code) {
+            (true, _) => format!("{} timed out", e.id),
+            (false, Some(code)) => format!("{} exited {code}", e.id),
+            (false, None) => format!("{} has no exit code", e.id),
+        })
+        .collect();
+    let with = |verdict: ClaimVerdict, detail: String| ClaimAuditReport {
+        verdict,
+        claimed_command: base.claimed_command.clone(),
+        detail: format!("{detail}; {}", base.detail),
+    };
+    if claims_success && !failed.is_empty() {
+        return with(ClaimVerdict::Contradicted, format!("report claims success but cited {}", failed.join(", ")));
+    }
+    if !missing.is_empty() {
+        let verdict = if claims_success && !gate_passed { ClaimVerdict::Contradicted } else { ClaimVerdict::Unverified };
+        return with(verdict, format!("cited {} not in the evidence ledger", missing.join(", ")));
+    }
+    if failed.is_empty() && gate_passed {
+        return with(ClaimVerdict::Verified, format!("verified {}", cited.join(", ")));
+    }
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +200,60 @@ mod tests {
         assert_eq!(audit_evidence_claims(&body, true, GATE).verdict, ClaimVerdict::Verified);
         // Without an Evidence bullet the whole body is read.
         assert_eq!(audit_evidence_claims("all good: test result: ok", true, "").verdict, ClaimVerdict::Verified);
+    }
+
+    fn ev(id: &str, exit_code: Option<i32>, timed_out: bool) -> hadron_lattice::evidence::EvidenceEntry {
+        hadron_lattice::evidence::EvidenceEntry {
+            id: id.to_string(),
+            quark: None,
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            exit_code,
+            timed_out,
+            tail_summary: String::new(),
+            recorded_at_epoch_secs: 0,
+        }
+    }
+
+    #[test]
+    fn ledger_audit_without_citations_is_the_prose_audit() {
+        let body = report("`cargo test --workspace` → test result: ok");
+        let ledger = [ev("ev-1", Some(1), false)];
+        assert_eq!(audit_evidence_claims_with_ledger(&body, false, GATE, &ledger), audit_evidence_claims(&body, false, GATE));
+    }
+
+    #[test]
+    fn cited_successes_verify_only_when_the_gate_passed() {
+        let ledger = [ev("ev-1", Some(0), false), ev("ev-2", Some(0), false)];
+        let body = report("[ev-1] and [ev-2]");
+        let r = audit_evidence_claims_with_ledger(&body, true, GATE, &ledger);
+        assert_eq!(r.verdict, ClaimVerdict::Verified);
+        assert!(r.detail.starts_with("verified ev-1, ev-2"), "{}", r.detail);
+        // Gate failed: the prose audit decides (pass claimed → contradicted).
+        let body = report("[ev-1] test result: ok");
+        assert_eq!(audit_evidence_claims_with_ledger(&body, false, GATE, &ledger).verdict, ClaimVerdict::Contradicted);
+    }
+
+    #[test]
+    fn cited_failures_contradict_a_success_claim() {
+        let ledger = [ev("ev-1", Some(101), false), ev("ev-2", Some(0), true)];
+        let r = audit_evidence_claims_with_ledger(&report("[ev-1] [ev-2] all green"), true, GATE, &ledger);
+        assert_eq!(r.verdict, ClaimVerdict::Contradicted);
+        assert!(r.detail.contains("ev-1 exited 101") && r.detail.contains("ev-2 timed out"), "{}", r.detail);
+        // Admitting the failure is honest: falls through to the prose audit.
+        let admits = report("[ev-1] 1 failed (pre-existing)");
+        assert_eq!(audit_evidence_claims_with_ledger(&admits, false, GATE, &ledger).verdict, ClaimVerdict::Verified);
+    }
+
+    #[test]
+    fn unknown_citations_are_unverified_or_contradicted() {
+        let ledger = [ev("ev-1", Some(0), false)];
+        let r = audit_evidence_claims_with_ledger(&report("[ev-1] [ev-9]"), true, GATE, &ledger);
+        assert_eq!(r.verdict, ClaimVerdict::Unverified);
+        assert!(r.detail.contains("cited ev-9 not in the evidence ledger"), "{}", r.detail);
+        assert_eq!(
+            audit_evidence_claims_with_ledger(&report("[ev-9]"), false, GATE, &ledger).verdict,
+            ClaimVerdict::Contradicted
+        );
     }
 }

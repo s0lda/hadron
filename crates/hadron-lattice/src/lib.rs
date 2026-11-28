@@ -85,3 +85,9 @@ pub use ledger::*;
 
 pub mod clipboard;
 pub use clipboard::*;
+
+// Module-qualified on purpose (`hadron_lattice::evidence::EvidenceEntry`): no glob re-export.
+mod json_store;
+pub mod gate_baseline;
+pub mod quark_state;
+pub mod evidence;
