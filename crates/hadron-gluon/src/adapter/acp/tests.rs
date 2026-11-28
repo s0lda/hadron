@@ -1874,14 +1874,59 @@ fn failed_set_session_config_option_for_effort_and_mode_warns_without_setting_lo
 #[test]
 fn resolve_forge_mcp_attached_honestly_reflects_binary_presence() {
     let missing = std::path::Path::new("/nonexistent/path/hadron-forge-mcp");
+    let temp = tempfile::NamedTempFile::new().expect("create temp host exe");
+    let existing_host_exe = temp.path();
+
     assert!(
         !super::session::resolve_forge_mcp_attached(missing, true, None),
         "WSL session with neither in-distro nor host binary must report forge_attached = false"
     );
     assert!(
-        super::session::resolve_forge_mcp_attached(missing, true, Some("/home/user/.cargo/bin/hadron-forge-mcp")),
+        !super::session::resolve_forge_mcp_attached(existing_host_exe, true, None),
+        "WSL session with only a Windows host binary and no in-distro Linux binary must report forge_attached = false"
+    );
+    assert!(
+        super::session::resolve_forge_mcp_attached(
+            missing,
+            true,
+            Some("/home/user/.cargo/bin/hadron-forge-mcp")
+        ),
         "WSL session with resolved in-distro binary must report forge_attached = true"
     );
+    assert!(
+        super::session::resolve_forge_mcp_attached(existing_host_exe, false, None),
+        "non-WSL session with existing host binary must report forge_attached = true"
+    );
+}
+
+#[test]
+fn acp_supports_stdio_mcp_gates_on_explicit_false_capability() {
+    use agent_client_protocol::schema::v1::AgentCapabilities;
+
+    let default_caps = AgentCapabilities::default();
+    assert!(super::session::acp_supports_stdio_mcp(&default_caps));
+
+    let disabled_in_mcp_meta: AgentCapabilities = serde_json::from_value(serde_json::json!({
+        "mcpCapabilities": {
+            "_meta": { "stdio": false }
+        }
+    }))
+    .expect("deserialize mcpCapabilities._meta.stdio=false");
+    assert!(!super::session::acp_supports_stdio_mcp(&disabled_in_mcp_meta));
+
+    let disabled_in_agent_meta: AgentCapabilities = serde_json::from_value(serde_json::json!({
+        "_meta": { "mcpCapabilities": { "stdio": false } }
+    }))
+    .expect("deserialize agentCapabilities._meta.mcpCapabilities.stdio=false");
+    assert!(!super::session::acp_supports_stdio_mcp(&disabled_in_agent_meta));
+
+    let enabled_in_mcp_meta: AgentCapabilities = serde_json::from_value(serde_json::json!({
+        "mcpCapabilities": {
+            "_meta": { "stdio": true }
+        }
+    }))
+    .expect("deserialize mcpCapabilities._meta.stdio=true");
+    assert!(super::session::acp_supports_stdio_mcp(&enabled_in_mcp_meta));
 }
 
 #[test]

@@ -408,9 +408,9 @@ fn a_plan_written_by_a_peer_is_not_a_conflict() {
     assert!(out.contains("independent pair of eyes"));
 }
 
-/// Hub-and-spoke: a worker under a live orchestrator is told to report to
-/// `@orchestrator` and RECOMMEND a peer — not to address the peer directly, which
-/// the prompt's worker addressing rules forbid.
+/// Hub-and-spoke: a worker under a live orchestrator omits the peer-delegation
+/// `## Who can take the next step` listing while keeping plan-author separation of duties
+/// and recommending the eligible peer via `@orchestrator`.
 #[test]
 fn a_worker_under_an_orchestrator_recommends_a_peer_via_the_orchestrator() {
     let me = QuarkId::new("opus");
@@ -422,16 +422,19 @@ fn a_worker_under_an_orchestrator_recommends_a_peer_via_the_orchestrator() {
     };
 
     let out = render(&m, &me, &handoff, true);
-    assert!(out.contains("report to `@orchestrator`"), "{out}");
+    assert!(
+        !out.contains("## Who can take the next step"),
+        "Hub-and-Spoke worker must not receive peer-delegation listing:\n{out}"
+    );
+    assert!(out.contains("you wrote this plan"), "must keep separation of duties:\n{out}");
     assert!(out.contains("`@agy`"), "still names the eligible peer:\n{out}");
-    assert!(out.contains("Do not address a peer worker directly"));
-    assert!(!out.contains("a line starting with one of these names will actually reach them"));
     assert!(out.contains("Ask `@orchestrator` to hand the verification"));
 
     // Without an orchestrator the direct handoff wording is unchanged.
     let direct = render(&m, &me, &Handoff { report_via_orchestrator: false, ..handoff }, true);
+    assert!(direct.contains("## Who can take the next step"));
     assert!(direct.contains("a line starting with one of these names will actually reach them"));
-    assert!(!direct.contains("report to `@orchestrator`"));
+    assert!(!direct.contains("Ask `@orchestrator`"));
 }
 
 /// Live state, not a hypothetical: opus is disabled and acp-agy cannot boot, so a
@@ -787,7 +790,7 @@ fn custom_skill_omitting_triggers_defaults_to_name_and_slash_command() {
 }
 
 #[test]
-fn select_for_turn_maps_broadcast_brainstorm_to_debate_and_suppresses_casual() {
+fn select_for_turn_suppresses_casual_broadcast_brainstorm_while_honoring_explicit_debate() {
     use hadron_lattice::{EnergyState, Flavor, QuarkCard};
     let builtins = builtins();
     let roster = vec![
@@ -817,28 +820,43 @@ fn select_for_turn_maps_broadcast_brainstorm_to_debate_and_suppresses_casual() {
         },
     ];
 
-    // `@team brainstorm` must NOT select coding/spec hard-gate `brainstorming`; maps to `debate`.
-    let m_worker = select_for_turn(
-        "@team Let's brainstorm what you need",
+    // `@team brainstorm` must return None (neither `brainstorming` nor `debate`'s ADR hard-gate).
+    assert!(
+        select_for_turn(
+            "@team Let's brainstorm what you need",
+            &QuarkId::new("opus"),
+            &roster,
+            &builtins,
+            false,
+            true,
+        )
+        .is_none(),
+        "casual broadcast brainstorm for worker must return None"
+    );
+    assert!(
+        select_for_turn(
+            "@team Let's brainstorm what you need",
+            &QuarkId::new("agy"),
+            &roster,
+            &builtins,
+            false,
+            true,
+        )
+        .is_none(),
+        "casual broadcast brainstorm for orchestrator must return None"
+    );
+
+    // Explicit `/debate` or `team debate` on `@team` still selects `debate`.
+    let m_debate = select_for_turn(
+        "@team team debate on database architecture",
         &QuarkId::new("opus"),
         &roster,
         &builtins,
         false,
         true,
     )
-    .expect("broadcast brainstorm should map to debate");
-    assert_eq!(m_worker.id, "debate");
-
-    let m_orch = select_for_turn(
-        "@team Let's brainstorm what you need",
-        &QuarkId::new("agy"),
-        &roster,
-        &builtins,
-        false,
-        true,
-    )
-    .expect("orchestrator on @team brainstorm should also map to debate");
-    assert_eq!(m_orch.id, "debate");
+    .expect("explicit debate broadcast must select debate");
+    assert_eq!(m_debate.id, "debate");
 
     // Direct non-broadcast orchestrator request still selects `brainstorming`.
     let m_direct = select_for_turn(

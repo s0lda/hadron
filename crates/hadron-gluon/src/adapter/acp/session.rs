@@ -165,14 +165,47 @@ pub(super) fn host_forge_mcp_available() -> bool {
     sibling || find_binary_on_path(&forge_bin)
 }
 
+/// Inspect ACP `InitializeResponse` capabilities to check whether the agent explicitly
+/// disabled stdio MCP support (`mcpCapabilities._meta.stdio == false` or
+/// `agentCapabilities._meta.mcpCapabilities.stdio == false`).
+///
+/// ACP v1 treats stdio MCP as the baseline transport when supported (`McpCapabilities`
+/// only exposes typed booleans for `http` and `sse`), so an absent flag defaults to
+/// `true` (supported), whereas an explicit `false` suppresses stdio MCP attachment.
+pub(super) fn acp_supports_stdio_mcp(
+    caps: &agent_client_protocol::schema::v1::AgentCapabilities,
+) -> bool {
+    if let Some(meta) = &caps.mcp_capabilities.meta {
+        if meta.get("stdio").and_then(|v| v.as_bool()) == Some(false) {
+            return false;
+        }
+    }
+    if let Some(meta) = &caps.meta {
+        if meta
+            .get("mcpCapabilities")
+            .and_then(|mc| mc.get("stdio"))
+            .and_then(|v| v.as_bool())
+            == Some(false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pure check for whether `hadron-forge-mcp` can actually be attached to an ACP session.
+///
+/// When `running_via_wsl` is `true`, the ACP agent runs inside the Linux distro namespace
+/// and requires a native in-distro Linux `hadron-forge-mcp` binary (`wsl_forge.is_some()`):
+/// falling back to a Windows `.exe` over `/mnt/c/...` with UNC paths does not reliably
+/// attach inside Linux ACP sessions and must never report `forge_attached = true`.
 pub(super) fn resolve_forge_mcp_attached(
     host_forge_exe: &std::path::Path,
     running_via_wsl: bool,
     wsl_forge: Option<&str>,
 ) -> bool {
     if running_via_wsl {
-        wsl_forge.is_some() || host_forge_exe.is_file()
+        wsl_forge.is_some()
     } else {
         host_forge_exe.is_file()
             || find_binary_on_path(&format!("hadron-forge-mcp{}", std::env::consts::EXE_SUFFIX))
@@ -1040,6 +1073,8 @@ impl super::AcpQuark {
                                 ),
                             );
 
+                            let stdio_mcp_supported =
+                                acp_supports_stdio_mcp(&init.agent_capabilities);
                             let forge_bin =
                                 format!("hadron-forge-mcp{}", std::env::consts::EXE_SUFFIX);
                             let host_forge_exe = std::env::current_exe()
@@ -1047,13 +1082,14 @@ impl super::AcpQuark {
                                 .and_then(|p| p.parent().map(|d| d.join(&forge_bin)))
                                 .unwrap_or_else(|| PathBuf::from(&forge_bin));
                             let running_via_wsl = descriptor_runs_via_wsl(&agent_source);
-                            let (session_cwd, forge_exe, forge_args, forge_attached) =
+                            let (session_cwd, forge_exe, forge_args, binary_attached) =
                                 resolve_session_cwd_and_forge(
                                     &cwd,
                                     &external_roots,
                                     &host_forge_exe,
                                     running_via_wsl,
                                 );
+                            let forge_attached = binary_attached && stdio_mcp_supported;
 
                             let mut mcp_servers = Vec::new();
                             if forge_attached {
@@ -1061,6 +1097,16 @@ impl super::AcpQuark {
                                     McpServerStdio::new("hadron-forge-mcp", forge_exe)
                                         .args(forge_args),
                                 ));
+                            } else if !stdio_mcp_supported {
+                                term::warn(
+                                    Source::Acp,
+                                    "ACP agent disabled stdio MCP in initialize capabilities; omitting hadron-forge-mcp and tool prompt section",
+                                );
+                            } else if running_via_wsl {
+                                term::warn(
+                                    Source::Acp,
+                                    "native Linux hadron-forge-mcp not found inside WSL distro; omitting forge MCP and tool prompt section",
+                                );
                             } else {
                                 term::warn(
                                     Source::Acp,

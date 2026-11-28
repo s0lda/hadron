@@ -110,9 +110,9 @@ pub fn is_implementation_gated_skill(skill_id: &str) -> bool {
 
 /// Pick the skill for `target` within `task`, accounting for turn posture:
 /// - Casual conversational human greetings receive no skill (`None`).
-/// - Broadcast turns (`!named_specifically`, e.g. `@team ...`) suppress implementation/spec
-///   hard-gate skills; a broadcast `"brainstorm"` maps to read-only `"debate"` when available
-///   in `skills`, else `None`.
+/// - Broadcast turns (`@team ...`) suppress implementation/spec hard-gate skills
+///   (including `brainstorming`) and return `None` unless an explicit read-only
+///   procedure such as `/debate` or `architectural debate` was requested.
 pub fn select_for_turn(
     task: &str,
     target: &QuarkId,
@@ -127,16 +127,6 @@ pub fn select_for_turn(
     let is_broadcast = crate::router::is_broadcast_turn(task);
     let matched = select_for_target(task, target, roster, skills)?;
     if is_broadcast && is_implementation_gated_skill(&matched.id) {
-        if matched.id == "brainstorming" {
-            if let Some(debate) = skills.iter().find(|s| s.id == "debate") {
-                return Some(Match {
-                    id: debate.id.clone(),
-                    body: debate.body.clone(),
-                    trigger: format!("broadcast:{}", matched.trigger),
-                    min_mode: debate.min_mode,
-                });
-            }
-        }
         return None;
     }
     Some(matched)
@@ -306,35 +296,25 @@ pub fn render(m: &Match, self_id: &QuarkId, handoff: &Handoff, include_body: boo
     ));
 
     // Who can take the next step. A named peer is a handoff; "@<quark-id>" is a wish.
-    out.push_str("\n## Who can take the next step\n\n");
-    if handoff.peers.is_empty() {
-        out.push_str(
-            "**Nobody. You are the only quark that can take a turn right now** — every \
-             other seat is disabled, depleted, or absent. Do the work, and say plainly in \
-             your report that it has NOT been independently reviewed and by whom it still \
-             should be. Do not invent a reviewer: a line addressed to a disabled quark \
-             excites nobody and the work stops dead in the field.\n",
-        );
-    } else {
-        let named = handoff
-            .peers
-            .iter()
-            .map(|p| format!("`@{}`", p.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if handoff.report_via_orchestrator {
-            out.push_str(&format!(
-                "These quarks can take a turn right now: {named}. They are enabled and not \
-                 depleted — the engine checked at dispatch.\n\n\
-                 You are a worker in a hub-and-spoke swarm: **report to `@orchestrator`**, \
-                 starting the line with `@orchestrator`, and recommend one of these peers \
-                 **by name** for the next step, saying what you want checked — the \
-                 orchestrator dispatches them. Do not address a peer worker directly. Do not \
-                 carry the whole cycle yourself: the failure this swarm keeps repeating is \
-                 one quark writing, executing, and grading its own work, and reporting it \
-                 green.\n"
-            ));
+    // Hub-and-Spoke workers (`report_via_orchestrator == true`) cannot dispatch peers directly,
+    // so omit the peer-delegation listing to avoid contradicting worker addressing rules.
+    if !handoff.report_via_orchestrator {
+        out.push_str("\n## Who can take the next step\n\n");
+        if handoff.peers.is_empty() {
+            out.push_str(
+                "**Nobody. You are the only quark that can take a turn right now** — every \
+                 other seat is disabled, depleted, or absent. Do the work, and say plainly in \
+                 your report that it has NOT been independently reviewed and by whom it still \
+                 should be. Do not invent a reviewer: a line addressed to a disabled quark \
+                 excites nobody and the work stops dead in the field.\n",
+            );
         } else {
+            let named = handoff
+                .peers
+                .iter()
+                .map(|p| format!("`@{}`", p.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
             out.push_str(&format!(
                 "These quarks can take a turn right now: {named}. They are enabled and not \
                  depleted — the engine checked at dispatch, so a line starting with one of \
@@ -366,10 +346,16 @@ pub fn render(m: &Match, self_id: &QuarkId, handoff: &Handoff, include_body: boo
                      therefore unreviewed.\n",
                 );
             } else if handoff.report_via_orchestrator {
-                out.push_str(
-                    "Ask `@orchestrator` to hand the verification to one of the peers named \
-                     above, by name, and say what they should check.\n",
-                );
+                let named = handoff
+                    .peers
+                    .iter()
+                    .map(|p| format!("`@{}`", p.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "Ask `@orchestrator` to hand the verification to an eligible peer ({named}) \
+                     and say what they should check.\n",
+                ));
             } else {
                 out.push_str(
                     "Hand the verification to one of the peers named above, by name, and \
