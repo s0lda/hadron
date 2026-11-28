@@ -520,6 +520,8 @@ fn reset_session_drops_the_session_and_stays_rebootable() {
         cancels: cancels_tx,
         in_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         live: None,
+        running_via_wsl: false,
+        forge_attached: false,
     });
     assert!(q.session.is_some(), "precondition: a session is open");
 
@@ -546,6 +548,8 @@ fn a_cancel_with_no_turn_in_flight_is_a_no_op() {
         cancels: cancels_tx,
         in_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         live: None,
+        running_via_wsl: false,
+        forge_attached: false,
     };
 
     assert!(!session.request_cancel(), "no turn is in flight — must report false");
@@ -568,6 +572,8 @@ fn a_cancel_with_a_turn_in_flight_signals_the_pump() {
         cancels: cancels_tx,
         in_turn: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         live: None,
+        running_via_wsl: false,
+        forge_attached: false,
     };
 
     assert!(session.request_cancel(), "a turn is in flight — must report true");
@@ -1855,6 +1861,46 @@ fn failed_set_session_config_option_for_effort_and_mode_warns_without_setting_lo
     assert_eq!(eff_ok.level, hadron_lattice::term::Level::Info);
     assert_eq!(eff_ok.message, "effort set to \"high\"");
     assert_eq!(eff_ok.fresh_options, Some(vec![]));
+}
+
+#[test]
+fn resolve_forge_mcp_attached_honestly_reflects_binary_presence() {
+    let missing = std::path::Path::new("/nonexistent/path/hadron-forge-mcp");
+    assert!(
+        !super::session::resolve_forge_mcp_attached(missing, true, None),
+        "WSL session with neither in-distro nor host binary must report forge_attached = false"
+    );
+    assert!(
+        super::session::resolve_forge_mcp_attached(missing, true, Some("/home/user/.cargo/bin/hadron-forge-mcp")),
+        "WSL session with resolved in-distro binary must report forge_attached = true"
+    );
+}
+
+#[test]
+fn acp_quark_has_forge_tools_reads_live_session_flag() {
+    let mut q = AcpQuark::new(
+        QuarkId::new("acp-test"),
+        Flavor::Worker,
+        "model",
+        None,
+        None,
+        AcpTarget::claude_adapter(),
+    );
+    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancels_tx, _cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    q.session = Some(AcpSession {
+        turns: turns_tx.clone(),
+        mode: Arc::new(Mutex::new(Mode::Ask)),
+        model: Arc::new(Mutex::new(None)),
+        cancels: cancels_tx.clone(),
+        in_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        live: None,
+        running_via_wsl: false,
+        forge_attached: false,
+    });
+    assert!(!q.has_forge_tools());
+    q.session.as_mut().unwrap().forge_attached = true;
+    assert!(q.has_forge_tools());
 }
 
 

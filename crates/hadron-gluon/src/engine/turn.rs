@@ -368,6 +368,25 @@ impl super::Engine {
             } else {
                 None
             };
+            // Attach a concise machine-verified `[Engine Receipt]` footer to worker ->
+            // orchestrator worktree reports so the orchestrator can verify branch, commit
+            // SHA, changed files, and pre-gate verdict without manual git spelunking.
+            if !self.is_orchestrator(target)
+                && to.is_some()
+                && to.as_ref() == self.orchestrator_id().as_ref()
+            {
+                if let Some(t) = tree {
+                    let receipt = build_worker_verification_receipt(
+                        t,
+                        pre_committed_edit.as_ref(),
+                        pre_gate.as_ref().map(|(o, _)| o),
+                    );
+                    if !receipt.is_empty() && !body.contains("**[Engine Receipt]**") {
+                        body.push_str("\n\n");
+                        body.push_str(&receipt);
+                    }
+                }
+            }
             let event = Event::new(Actor::Quark(target.clone()), to, Kind::Message { body })
                 .with_turn(turn)
                 .answering(assignment);
@@ -726,5 +745,116 @@ impl super::Engine {
         } else {
             rest.to_string()
         }
+    }
+}
+
+/// Maximum number of changed file paths listed inline in an engine verification receipt.
+const MAX_RECEIPT_PATHS: usize = 8;
+
+/// Format a compact, machine-verified `[Engine Receipt]` footer summarizing a worker's
+/// actual branch, commit SHA, changed files, and pre-gate verdict.
+pub(super) fn format_worker_verification_receipt(
+    branch: &str,
+    head_sha: Option<&str>,
+    changed_paths: &[String],
+    gate_verdict: &str,
+) -> String {
+    let mut parts = vec![format!("branch: `{branch}`")];
+    if let Some(sha) = head_sha.filter(|s| !s.trim().is_empty()) {
+        let short = &sha[..sha.len().min(8)];
+        parts.push(format!("head: `{short}`"));
+    }
+    if changed_paths.is_empty() {
+        parts.push("changes: `none`".to_string());
+    } else {
+        let shown: Vec<String> = changed_paths
+            .iter()
+            .take(MAX_RECEIPT_PATHS)
+            .map(|p| format!("`{p}`"))
+            .collect();
+        let extra = changed_paths.len().saturating_sub(MAX_RECEIPT_PATHS);
+        let file_list = if extra > 0 {
+            format!("{} (+{extra} more)", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        parts.push(format!("files ({}): {file_list}", changed_paths.len()));
+    }
+    parts.push(format!("gate: `{gate_verdict}`"));
+    format!("---\n**[Engine Receipt]** {}", parts.join(" | "))
+}
+
+/// Derive a machine-verified `[Engine Receipt]` from the turn's real worktree, pre-commit
+/// snapshot, and pre-gate outcome (never from self-reported worker prose).
+pub(super) fn build_worker_verification_receipt(
+    tree: &TurnTree,
+    pre_committed_edit: Option<&Option<(Vec<String>, String)>>,
+    pre_gate: Option<&super::merge::PreGateOutcome>,
+) -> String {
+    let (changed_paths, head_sha) = match pre_committed_edit {
+        Some(Some((paths, sha))) => (paths.clone(), Some(sha.clone())),
+        Some(None) => (Vec::new(), crate::worktree::head(&tree.wt.path)),
+        None => {
+            let paths = crate::worktree::changed_paths(&tree.wt, &tree.base).unwrap_or_default();
+            let sha = crate::worktree::head(&tree.wt.path);
+            (paths, sha)
+        }
+    };
+    let gate_verdict = match pre_gate {
+        Some(super::merge::PreGateOutcome::Ready { passed: true, .. }) => "passed",
+        Some(super::merge::PreGateOutcome::Ready { passed: false, .. }) => "FAILED",
+        Some(super::merge::PreGateOutcome::Conflicted(_)) => "conflicted",
+        Some(super::merge::PreGateOutcome::NoCommits) => "no commits",
+        Some(super::merge::PreGateOutcome::Emptied) => "already on base",
+        None => {
+            if changed_paths.is_empty() {
+                "no commits"
+            } else {
+                "pending"
+            }
+        }
+    };
+    format_worker_verification_receipt(
+        &tree.wt.branch,
+        head_sha.as_deref(),
+        &changed_paths,
+        gate_verdict,
+    )
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn worker_verification_receipt_formats_branch_sha_files_and_gate() {
+        let files = vec![
+            "crates/hadron-gluon/src/engine/turn.rs".to_string(),
+            "crates/hadron-gluon/src/engine/run.rs".to_string(),
+        ];
+        let receipt = format_worker_verification_receipt(
+            "quark/cli-agy-2/01ABC",
+            Some("abcdef1234567890"),
+            &files,
+            "passed",
+        );
+        assert!(receipt.contains("**[Engine Receipt]**"));
+        assert!(receipt.contains("branch: `quark/cli-agy-2/01ABC`"));
+        assert!(receipt.contains("head: `abcdef12`"));
+        assert!(receipt.contains("files (2): `crates/hadron-gluon/src/engine/turn.rs`, `crates/hadron-gluon/src/engine/run.rs`"));
+        assert!(receipt.contains("gate: `passed`"));
+    }
+
+    #[test]
+    fn worker_verification_receipt_caps_long_file_list_and_handles_empty() {
+        let empty = format_worker_verification_receipt("quark/w/1", None, &[], "no commits");
+        assert!(empty.contains("changes: `none`"));
+        assert!(empty.contains("gate: `no commits`"));
+
+        let many: Vec<String> = (0..11).map(|i| format!("src/f{i}.rs")).collect();
+        let capped = format_worker_verification_receipt("quark/w/2", Some("1234567890"), &many, "FAILED");
+        assert!(capped.contains("files (11):"));
+        assert!(capped.contains("(+3 more)"));
+        assert!(capped.contains("gate: `FAILED`"));
     }
 }

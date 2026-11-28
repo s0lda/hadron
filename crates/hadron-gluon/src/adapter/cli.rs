@@ -609,6 +609,13 @@ impl<R: CliRunner> CliQuark<R> {
         }
     }
 
+    /// True when this CLI seat will execute inside WSL for `cwd` (a Windows UNC WSL
+    /// workspace path whose target binary runs inside the distro).
+    fn runs_via_wsl(&self, cwd: &std::path::Path) -> bool {
+        hadron_lattice::wsl::parse_wsl_unc_path(cwd)
+            .is_some_and(|(distro, _)| hadron_lattice::wsl::should_run_in_wsl(&distro, &self.spec.program))
+    }
+
     /// Fit a prompt that must ride as one argv element.
     ///
     /// The argv budget ([`SAFE_ARG_BYTES`], 24 KiB on Windows) sheds the transcript,
@@ -617,7 +624,7 @@ impl<R: CliRunner> CliQuark<R> {
     /// prompt opens with a pointer to it — so nothing shed is out of the quark's reach,
     /// while the argv prompt still carries everything that fits (a model that skips
     /// the file is no worse off than before).
-    fn fit_argv_prompt(&self, turn: &Projection) -> (Projection, String) {
+    fn fit_argv_prompt(&self, turn: &Projection, wsl_runner: bool) -> (Projection, String) {
         let full = fit_projection_to_budget(turn, &self.id, SAFE_PIPE_PROMPT_BYTES);
         if full.1.len() <= SAFE_ARG_BYTES {
             return full;
@@ -628,7 +635,12 @@ impl<R: CliRunner> CliQuark<R> {
         };
         match spill_prompt(hadron_dir, &self.id, &full.1) {
             Ok(path) => {
-                let header = spill_header(&path);
+                let display_path = if wsl_runner {
+                    crate::adapter::prompt::display_path_for_wsl(&path)
+                } else {
+                    path
+                };
+                let header = spill_header(&display_path);
                 let budget = SAFE_ARG_BYTES.saturating_sub(header.len());
                 let (fitted, prompt) = fit_projection_to_budget(turn, &self.id, budget);
                 (fitted, format!("{header}{prompt}"))
@@ -1088,6 +1100,11 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                 }
             }
 
+            let wsl_runner = self.runs_via_wsl(&cwd);
+            if wsl_runner {
+                crate::adapter::prompt::normalize_projection_paths_for_wsl(&mut prepared_turn);
+            }
+
             // The argv guard only applies when the spec says the prompt rides as one
             // argv element with no stdin fallback (`execve` on Linux rejects an over-long one
             // with E2BIG; `CreateProcessW` on Windows returns error 206 before the CLI ever starts).
@@ -1095,7 +1112,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
             // pipe budget, which has no OS limit behind it.
             let (fitted_turn, prompt) =
                 if self.spec.argv_guard || matches!(self.spec.prompt, PromptChannel::Arg { .. }) {
-                    self.fit_argv_prompt(&prepared_turn)
+                    self.fit_argv_prompt(&prepared_turn, wsl_runner)
                 } else {
                     fit_projection_with_sliding_pruner(
                         &prepared_turn,

@@ -40,7 +40,10 @@ mod tests;
 
 pub use review_board::*;
 pub use grill_me::*;
-pub use select::{description, index, plan_author, plan_ref, research_ref, render, select, select_for_target, Handoff, Match};
+pub use select::{
+    description, index, is_implementation_gated_skill, plan_author, plan_ref, research_ref, render,
+    select, select_for_target, select_for_turn, Handoff, Match,
+};
 // `pub`, not `pub(crate)`: `/add-skill` (hadron-chamber) needs to inspect a
 // candidate skill's front-matter (the `tools:` warning, spec §10) before writing
 // it, and re-implementing this parser there would be a second definition of the
@@ -142,7 +145,7 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "brainstorming",
-        triggers: &["brainstorm", "explore ideas", "think about", "design feature", "design the feature"],
+        triggers: &["brainstorm", "brainstorming", "explore ideas", "think about", "design feature", "design the feature"],
         body: include_str!("../invariants/skills/brainstorming.md"),
         min_mode: Mode::Ask,
     },

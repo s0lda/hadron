@@ -162,7 +162,198 @@ fn read_invariant_dir(dir: &std::path::Path) -> Vec<(String, String)> {
 /// a quark that cannot tell a shipped rule from a project rule cannot reason about
 /// which one to question when they conflict. `requested` names extra repo rules to
 /// pull in for this specific turn.
+/// Threshold above which `always.md` is task-scoped on coding turns (small fixtures
+/// stay verbatim so unit tests and small repos see zero unexpected rewriting).
+const INVARIANTS_COMPACT_THRESHOLD_BYTES: usize = 4 * 1024;
+/// Threshold above which `features.md` digest is filtered on coding turns.
+const DIGEST_COMPACT_THRESHOLD_BYTES: usize = 4 * 1024;
+
+/// Extract lowercase search tokens (length >= 3, deduplicated) from a task string
+/// for task-scoped invariant and feature-map selection.
+fn task_keywords(task: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "your", "our", "are",
+        "not", "but", "can", "all", "you", "have", "has", "was", "were", "will", "what",
+        "when", "where", "how", "why", "who", "just", "also", "only", "make", "need",
+        "want", "like", "good", "would", "could", "should", "about", "there", "their",
+        "they", "them", "been", "then", "than", "some", "more", "very", "here", "let",
+    ];
+    let mut out = Vec::new();
+    for raw in task.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        let tok = raw.trim_matches(|c: char| c == '_' || c == '-').to_lowercase();
+        if tok.len() >= 3 && !STOP.contains(&tok.as_str()) && !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+/// Compact a project `always.md` invariants body for the current turn:
+/// - When `slim` is true (read-only broadcast or casual conversational turn), replaces the
+///   multi-kilobyte registry with a 1-line-per-section index pointing to `always.md`.
+/// - On coding turns when `always_body.len() > INVARIANTS_COMPACT_THRESHOLD_BYTES` and the
+///   task supplies keywords, keeps matching `## <Section>` blocks in full while compressing
+///   unrelated sections to 1-line rule-title pointers (`- **Rule** → always.md`).
+pub(super) fn compact_invariants_for_task(always_body: &str, task: &str, slim: bool) -> String {
+    let trimmed = always_body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Split into preamble + `## Heading` sections.
+    let mut preamble = String::new();
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in trimmed.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            sections.push((heading.trim().to_string(), Vec::new()));
+        } else if let Some((_, lines)) = sections.last_mut() {
+            lines.push(line);
+        } else {
+            preamble.push_str(line);
+            preamble.push('\n');
+        }
+    }
+
+    if sections.is_empty() {
+        if slim && trimmed.len() > 1024 {
+            return "_Invariants omitted for conversational/broadcast turn — open `.hadron/nucleus/invariants/always.md` on demand._".to_string();
+        }
+        return trimmed.to_string();
+    }
+
+    if slim {
+        let mut out = String::from(
+            "# Invariants Registry (index — open `.hadron/nucleus/invariants/always.md` before editing)\n",
+        );
+        for (heading, lines) in &sections {
+            let rule_count = lines.iter().filter(|l| l.trim_start().starts_with("- ")).count();
+            out.push_str(&format!("- **{heading}** ({rule_count} rules)\n"));
+        }
+        return out.trim_end().to_string();
+    }
+
+    if trimmed.len() <= INVARIANTS_COMPACT_THRESHOLD_BYTES {
+        return trimmed.to_string();
+    }
+
+    let keywords = task_keywords(task);
+    if keywords.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut out = preamble.trim().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+
+    let mut rendered_sections: Vec<String> = Vec::with_capacity(sections.len());
+    for (heading, lines) in &sections {
+        let haystack = format!("{}\n{}", heading.to_lowercase(), lines.join("\n").to_lowercase());
+        let matched = keywords.iter().any(|kw| haystack.contains(kw.as_str()));
+        if matched {
+            let body = lines.join("\n");
+            rendered_sections.push(format!("## {heading}\n{}", body.trim()));
+        } else {
+            // Index-only pointer for non-matching sections: preserve every rule title so
+            // quarks still discover constraints without paying paragraph prose.
+            let mut idx = format!("## {heading} _(index — full text in `.hadron/nucleus/invariants/always.md`)_\n");
+            let mut bullets = 0usize;
+            for l in lines {
+                let t = l.trim_start();
+                if let Some(after_dash) = t.strip_prefix("- **") {
+                    if let Some(end) = after_dash.find("**") {
+                        let title = &after_dash[..end];
+                        idx.push_str(&format!("- **{title}**\n"));
+                        bullets += 1;
+                    }
+                }
+            }
+            if bullets == 0 {
+                idx.push_str("- _(see `.hadron/nucleus/invariants/always.md`)_\n");
+            }
+            rendered_sections.push(idx.trim_end().to_string());
+        }
+    }
+
+    for block in rendered_sections {
+        out.push_str(&block);
+        out.push_str("\n\n");
+    }
+    out.trim().to_string()
+}
+
+/// Filter or compact the `features.md` nucleus digest for the current turn:
+/// - On `slim` (read-only broadcast / conversational) turns with a large digest, emits a
+///   1-line pointer to `.hadron/nucleus/features.md`.
+/// - On coding turns above `DIGEST_COMPACT_THRESHOLD_BYTES`, keeps matching table rows plus
+///   the compact `## Component Logic & Details` list and notes any omitted rows.
+pub(super) fn filter_nucleus_digest_for_task(digest: &str, task: &str, slim: bool) -> String {
+    let trimmed = digest.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if slim && trimmed.len() > 1024 {
+        return "_Omitted for conversational/broadcast turn — open `.hadron/nucleus/features.md` on demand._".to_string();
+    }
+    if slim || trimmed.len() <= DIGEST_COMPACT_THRESHOLD_BYTES {
+        return trimmed.to_string();
+    }
+    let keywords = task_keywords(task);
+    if keywords.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut out = String::new();
+    let mut in_table = false;
+    let mut omitted_rows = 0usize;
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.starts_with("| Feature |") || t.starts_with("|---") {
+            in_table = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_table && t.starts_with('|') {
+            let lower = line.to_lowercase();
+            if keywords.iter().any(|kw| lower.contains(kw.as_str())) {
+                out.push_str(line);
+                out.push('\n');
+            } else {
+                omitted_rows += 1;
+            }
+            continue;
+        }
+        if in_table && !t.starts_with('|') {
+            if omitted_rows > 0 {
+                out.push_str(&format!(
+                    "_({omitted_rows} other feature row(s) omitted for this task — open `.hadron/nucleus/features.md` to inspect all)_\n"
+                ));
+            }
+            in_table = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if in_table && omitted_rows > 0 {
+        out.push_str(&format!(
+            "_({omitted_rows} other feature row(s) omitted for this task — open `.hadron/nucleus/features.md` to inspect all)_\n"
+        ));
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
 pub(super) fn build_invariants(workspace_root: &std::path::Path, requested: &[String]) -> (String, Vec<String>) {
+    build_invariants_for_task(workspace_root, requested, "", false)
+}
+
+pub(super) fn build_invariants_for_task(
+    workspace_root: &std::path::Path,
+    requested: &[String],
+    task: &str,
+    slim: bool,
+) -> (String, Vec<String>) {
     let mut combined = String::new();
 
     // Tier 1 — always, whatever else is or isn't on disk.
@@ -207,9 +398,14 @@ pub(super) fn build_invariants(workspace_root: &std::path::Path, requested: &[St
     requested_sorted.sort();
 
     for (name, body) in &repo_rules {
-        // Repo rules named `always.md` load unconditionally; the rest load when the
-        // turn asks for them by name, so a big rulebook doesn't blow the budget.
-        if name == "always" || requested_sorted.contains(name) {
+        // Repo rules named `always.md` load unconditionally (task-scoped/compacted when
+        // large or on slim broadcast/conversational turns); other named rules load on request.
+        if name == "always" {
+            let compacted = compact_invariants_for_task(body, task, slim);
+            if !compacted.is_empty() {
+                combined.push_str(&format!("\n# Project rule: {name}\n{compacted}\n"));
+            }
+        } else if requested_sorted.contains(name) {
             combined.push_str(&format!("\n# Project rule: {name}\n{}\n", body.trim()));
         }
     }
@@ -1214,6 +1410,53 @@ mod tests {
         let window_huge = bounded_window(&events_huge, 1024);
         assert!(!window_huge.is_empty());
         assert!(window_huge.len() < 100);
+    }
+
+    #[test]
+    fn compact_invariants_for_task_compacts_slim_and_unrelated_sections() {
+        let padding = "x".repeat(2500);
+        let always = format!(
+            "# Invariants Registry\n\n\
+             ## GUI & Rendering Constraints\n\
+             - **UI Is Display Only**: {padding}\n\
+             - **Char Boundary Safety**: keep UTF-8 boundaries\n\n\
+             ## IPC & Swarm Protocol\n\
+             - **NDJSON Message Framing**: {padding}\n"
+        );
+        // Slim broadcast turn emits compact section index only.
+        let slim = super::compact_invariants_for_task(&always, "@team brainstorm", true);
+        assert!(slim.len() < 512, "slim invariants should be tiny, got {} bytes", slim.len());
+        assert!(slim.contains("**GUI & Rendering Constraints** (2 rules)"));
+        assert!(slim.contains("**IPC & Swarm Protocol** (1 rules)"));
+
+        // Coding turn mentioning NDJSON keeps IPC section full and compacts GUI section to rule titles.
+        let scoped = super::compact_invariants_for_task(&always, "fix NDJSON framing in daemon", false);
+        assert!(scoped.contains(&padding), "matching IPC section stays in full");
+        assert!(scoped.contains("- **UI Is Display Only**"));
+        assert!(scoped.contains("- **Char Boundary Safety**"));
+        assert!(!scoped.contains("keep UTF-8 boundaries"), "unrelated GUI body should be indexed, not verbatim");
+    }
+
+    #[test]
+    fn filter_nucleus_digest_for_task_omits_on_slim_and_filters_by_keyword() {
+        let padding = "detail ".repeat(400);
+        let digest = format!(
+            "# Hadron Workspace Feature Map\n\
+             | Feature | Description | Status | Entrypoint Files |\n\
+             |---|---|---|---|\n\
+             | **Chamber GUI** | GPUI desktop {padding} | Active | `crates/hadron-chamber/src/app/mod.rs` |\n\
+             | **Gluon Engine** | Swarm daemon {padding} | Active | `crates/hadron-gluon/src/engine.rs` |\n\
+             ## Component Logic & Details\n\
+             - PTY Terminal — Live\n"
+        );
+        let slim = super::filter_nucleus_digest_for_task(&digest, "@team hi", true);
+        assert!(slim.contains("Omitted for conversational/broadcast turn"));
+
+        let scoped = super::filter_nucleus_digest_for_task(&digest, "update Gluon daemon routing", false);
+        assert!(scoped.contains("**Gluon Engine**"));
+        assert!(!scoped.contains("**Chamber GUI**"));
+        assert!(scoped.contains("1 other feature row(s) omitted"));
+        assert!(scoped.contains("## Component Logic & Details"));
     }
 }
 

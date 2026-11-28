@@ -542,7 +542,14 @@ impl super::Engine {
                                 // anything. Only a genuinely new `Message` appended
                                 // since dispatch (`message_arrived_since`) is.
                                 let since = dispatched_at_len.get(&key).copied().unwrap_or(0);
+                                // Fan-in guard: do not interrupt an in-flight orchestrator on an
+                                // intermediate worker reply while sibling workers are still active
+                                // in `in_flight` or `in_gate`. Human messages ALWAYS interrupt.
+                                let defer_interrupt = self.is_orchestrator(&target)
+                                    && has_active_sibling_workers(&in_flight, &in_gate, &target)
+                                    && !self.human_message_arrived_since(&events, &target, since);
                                 let slot = self.cancel_slots.get(&key).cloned();
+                                if !defer_interrupt {
                                 if let Some(slot) = slot {
                                     if slot.is_filled()
                                         && self.message_arrived_since(&events, &target, since)
@@ -600,8 +607,24 @@ impl super::Engine {
                                         }
                                     }
                                 }
+                                }
                             }
                         }
+                        continue;
+                    }
+
+                    // Orchestrator fan-in batching: when a worker replies to an idle orchestrator
+                    // while sibling workers are still executing in `in_flight` or `in_gate`, hold
+                    // the wake until those siblings finish so the orchestrator wakes once with all
+                    // parallel replies. Human messages and Gluon alerts never defer.
+                    if should_defer_orchestrator_fan_in(
+                        self.is_orchestrator(&target),
+                        &target,
+                        &events,
+                        driver.as_ref(),
+                        &in_flight,
+                        &in_gate,
+                    ) {
                         continue;
                     }
 
@@ -643,14 +666,31 @@ impl super::Engine {
 
                     if let Some(card) = self.roster.iter().find(|c| c.id == target) {
                         let human_task = fallback_task.as_ref().map(|t| t.task.as_str());
-                        let task_text = self.driver_for(&events, &target, human_task)
-                            .map(|d| d.task)
+                        let task_driver = self.driver_for(&events, &target, human_task);
+                        let task_text = task_driver
+                            .as_ref()
+                            .map(|d| d.task.clone())
                             .unwrap_or_else(|| human_task.unwrap_or_default().to_string());
+                        let preons = self.loaded_preons();
+                        let named_specifically =
+                            crate::router::task_names_card_specifically(&task_text, card, &preons);
+                        let from_human_directly = task_driver.as_ref().is_some_and(|d| {
+                            events
+                                .iter()
+                                .any(|e| e.id == d.assignment && e.from == Actor::Human)
+                        });
                         let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                         let workspace_root = workspace_root_of(&self.field_path, &base);
                         let repo_skills_dir = workspace_root.join(".hadron").join("skills");
                         let skill_corpus = crate::skills::load_skills(self.global_skills_dir.as_deref(), Some(&repo_skills_dir));
-                        if let Some(m) = crate::skills::select_for_target(&task_text, &target, &self.roster, &skill_corpus) {
+                        if let Some(m) = crate::skills::select_for_turn(
+                            &task_text,
+                            &target,
+                            &self.roster,
+                            &skill_corpus,
+                            named_specifically,
+                            from_human_directly,
+                        ) {
                             if card.deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&m.id)) {
                                 let msg = format!(
                                     "@{} does not have skill '{}' enabled (deny_skills); skipping.",
@@ -1691,6 +1731,42 @@ impl super::Engine {
     }
 }
 
+/// True when at least one non-orchestrator worker is currently executing a turn or
+/// running its post-turn merge gate.
+pub(super) fn has_active_sibling_workers(
+    in_flight: &HashSet<(QuarkId, Lane)>,
+    in_gate: &HashSet<(QuarkId, Lane)>,
+    orchestrator: &QuarkId,
+) -> bool {
+    in_flight
+        .iter()
+        .chain(in_gate.iter())
+        .any(|(id, _)| id != orchestrator)
+}
+
+/// True when the orchestrator should defer waking on an intermediate worker reply
+/// because sibling workers are still executing in `in_flight` or `in_gate`.
+/// Human prompts and Gluon system messages NEVER defer.
+pub(super) fn should_defer_orchestrator_fan_in(
+    is_orchestrator: bool,
+    orchestrator: &QuarkId,
+    events: &[Event],
+    driver: Option<&Driver>,
+    in_flight: &HashSet<(QuarkId, Lane)>,
+    in_gate: &HashSet<(QuarkId, Lane)>,
+) -> bool {
+    if !is_orchestrator || !has_active_sibling_workers(in_flight, in_gate, orchestrator) {
+        return false;
+    }
+    let Some(d) = driver else {
+        return false;
+    };
+    events.iter().any(|e| {
+        e.id == d.assignment
+            && matches!(&e.from, Actor::Quark(sender) if sender != orchestrator)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,5 +1845,56 @@ mod tests {
         .await
         .expect("turn that recovers from error message must not be killed");
         assert_eq!(out.message.as_deref(), Some("recovered"));
+    }
+
+    #[test]
+    fn orchestrator_fan_in_defers_worker_reply_while_sibling_active_but_never_human() {
+        let orch = QuarkId::new("agy");
+        let w1 = QuarkId::new("opus");
+        let w2 = QuarkId::new("antigravity");
+
+        let worker_ev = Event::new(
+            Actor::Quark(w1.clone()),
+            Some(orch.clone()),
+            Kind::Message { body: "@orchestrator done".to_string() },
+        );
+        let human_ev = Event::new(
+            Actor::Human,
+            Some(orch.clone()),
+            Kind::Message { body: "stop and check".to_string() },
+        );
+        let events = vec![worker_ev.clone(), human_ev.clone()];
+
+        let worker_driver = Driver {
+            assignment: worker_ev.id,
+            task: "@orchestrator done".to_string(),
+            invariants: vec![],
+        };
+        let human_driver = Driver {
+            assignment: human_ev.id,
+            task: "stop and check".to_string(),
+            invariants: vec![],
+        };
+
+        let mut in_flight: HashSet<(QuarkId, Lane)> = HashSet::new();
+        let in_gate: HashSet<(QuarkId, Lane)> = HashSet::new();
+
+        // No sibling workers active -> never defer.
+        assert!(!should_defer_orchestrator_fan_in(
+            true, &orch, &events, Some(&worker_driver), &in_flight, &in_gate
+        ));
+
+        // Sibling worker w2 is still in flight -> defer worker reply, NEVER defer human reply.
+        in_flight.insert((w2.clone(), Lane::Work));
+        assert!(should_defer_orchestrator_fan_in(
+            true, &orch, &events, Some(&worker_driver), &in_flight, &in_gate
+        ));
+        assert!(!should_defer_orchestrator_fan_in(
+            true, &orch, &events, Some(&human_driver), &in_flight, &in_gate
+        ));
+        // Non-orchestrator target never defers.
+        assert!(!should_defer_orchestrator_fan_in(
+            false, &w1, &events, Some(&worker_driver), &in_flight, &in_gate
+        ));
     }
 }

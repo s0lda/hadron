@@ -162,9 +162,64 @@ pub fn without_static_prefix(mut projection: Projection) -> Projection {
     projection
 }
 
+/// Translate a Windows WSL UNC path (`\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`)
+/// into its native Linux path (`/home/...`) for a quark executing inside WSL.
+/// Non-WSL paths are returned unchanged.
+pub fn display_path_for_wsl(path: &std::path::Path) -> std::path::PathBuf {
+    match hadron_lattice::wsl::parse_wsl_unc_path(path) {
+        Some((_, linux_path)) => linux_path,
+        None => path.to_path_buf(),
+    }
+}
+
+/// Rewrite path fields on a [`Projection`] (`cwd`, `nucleus_index_path`, `nucleus_notes_dir`)
+/// from Windows WSL UNC form to Linux paths when the quark runs inside WSL.
+pub fn normalize_projection_paths_for_wsl(projection: &mut Projection) {
+    projection.cwd = display_path_for_wsl(&projection.cwd);
+    projection.nucleus_index_path = display_path_for_wsl(&projection.nucleus_index_path);
+    projection.nucleus_notes_dir = display_path_for_wsl(&projection.nucleus_notes_dir);
+}
+
+/// Format active modified/ahead files across sibling worktrees as a concise Markdown block.
+/// Returns `None` when no sibling worktree has touched files.
+pub fn format_peer_worktree_activity(
+    peers: &[(String, Vec<String>)],
+    roster: &[QuarkCard],
+) -> Option<String> {
+    let lines: Vec<String> = peers
+        .iter()
+        .filter(|(_, files)| !files.is_empty())
+        .map(|(peer_id, files)| {
+            let name = display_for(roster, &QuarkId::new(peer_id));
+            format!("- **@{name}** touching: {}", files.join(", "))
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "# Peer Worktree Activity\n\
+         Sibling worktrees currently have active edits on these paths (avoid overlapping edits where possible):\n\
+         {}\n\n",
+        lines.join("\n")
+    ))
+}
+
+/// True when this turn is a read-only broadcast or casual conversational greeting with no
+/// working diff — where coding-diff report templates and Bypass plan loops contradict the turn.
+fn is_slim_non_coding_turn(projection: &Projection) -> bool {
+    let conversational = projection.from_human_directly
+        && hadron_lattice::is_conversational_human_turn(&projection.task);
+    let broadcast = crate::router::is_broadcast_turn(&projection.task);
+    (conversational || broadcast) && projection.git_diff.trim().is_empty()
+}
+
 /// Part B: Dynamic per-turn suffix containing identities, task, field events, and working diff.
 pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> String {
     let mut p = String::new();
+    let slim_turn = is_slim_non_coding_turn(projection);
+    let conversational_human = projection.from_human_directly
+        && hadron_lattice::is_conversational_human_turn(&projection.task);
 
     // Role-specific addressing & delegation directives
     if is_orchestrator(projection, self_id) {
@@ -196,7 +251,20 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
         );
     }
 
-    if is_worker(projection, self_id) {
+    if slim_turn {
+        if is_worker(projection, self_id) && !conversational_human {
+            p.push_str(
+                "# Response Format\n\
+                 This is a read-only broadcast/discussion turn. Start with `@orchestrator` and give a \
+                 direct, concise answer with no preamble or essays (Standard Model Rule 11).\n\n",
+            );
+        } else {
+            p.push_str(
+                "# Response Format\n\
+                 Reply directly and concisely with no preamble or essays (Standard Model Rule 11).\n\n",
+            );
+        }
+    } else if is_worker(projection, self_id) {
         p.push_str(
             "# CRITICAL Response Requirement: No Preamble or Essays\n\
              Your entire response MUST consist ONLY of the structured report format below (or `@orchestrator` followed by a direct brief answer if you changed nothing or are requesting help).\n\
@@ -257,7 +325,7 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     }
 
     if is_orchestrator(projection, self_id) {
-        if projection.mode == Mode::Bypass {
+        if projection.mode == Mode::Bypass && !slim_turn {
             p.push_str(
                 "**Autonomous Bypass Execution Loop:** You are in Bypass Mode. Drive the overall task to 100% completion autonomously:\n\
                  1. **Plan State Update**: When a task is verified complete, update the active plan file on disk (`.hadron/docs/plans/*.md`) changing `- [ ]` to `- [x] Task N (commit <hash>)` (leave it on disk; do NOT commit `.hadron/` files).\n\
@@ -432,8 +500,6 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     }
 
     // Broadcast or Direct Conversational Status
-    let conversational_human = projection.from_human_directly
-        && hadron_lattice::is_conversational_human_turn(&projection.task);
     if is_worker(projection, self_id) && conversational_human {
         p.push_str(
             "# Direct Conversational Message\n\

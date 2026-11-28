@@ -37,7 +37,7 @@ pub(super) const DEBUGGING_PASS_NUDGE_MARKER: &str =
 /// happened, and it is what `is_gate_handback` matches to bound the retries. A
 /// visible sentence rather than a hidden token on purpose — the quark reads this body as
 /// its task, so a marker it can see is one it can quote back.
-pub(super) const GATE_HANDBACK_MARKER: &str = "The merge gate stopped this branch from landing.";
+pub(crate) const GATE_HANDBACK_MARKER: &str = "The merge gate stopped this branch from landing.";
 
 /// How many repair turns ONE assignment gets before the gate stops handing the branch
 /// back and asks a human instead. Each one costs a full test run plus a model turn, so

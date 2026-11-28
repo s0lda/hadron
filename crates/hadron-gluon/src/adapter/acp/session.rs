@@ -146,6 +146,39 @@ pub(super) fn descriptor_runs_via_wsl(descriptor_json: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when a bare executable name exists on the host `PATH`.
+fn find_binary_on_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+/// True when `hadron-forge-mcp` is available on the host (either sibling to `current_exe`
+/// or on `PATH`), used as the pre-boot default for `AcpQuark::has_forge_tools`.
+pub(super) fn host_forge_mcp_available() -> bool {
+    let forge_bin = format!("hadron-forge-mcp{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(&forge_bin)))
+        .is_some_and(|p| p.is_file());
+    sibling || find_binary_on_path(&forge_bin)
+}
+
+/// Pure check for whether `hadron-forge-mcp` can actually be attached to an ACP session.
+pub(super) fn resolve_forge_mcp_attached(
+    host_forge_exe: &std::path::Path,
+    running_via_wsl: bool,
+    wsl_forge: Option<&str>,
+) -> bool {
+    if running_via_wsl {
+        wsl_forge.is_some() || host_forge_exe.is_file()
+    } else {
+        host_forge_exe.is_file()
+            || find_binary_on_path(&format!("hadron-forge-mcp{}", std::env::consts::EXE_SUFFIX))
+    }
+}
+
 /// Resolve the `cwd` and `hadron-forge-mcp` `(executable, args)` handed to `session/new`.
 ///
 /// When Windows `hadron-gluon.exe` launches an ACP agent inside WSL (`running_via_wsl == true`,
@@ -160,7 +193,7 @@ pub(super) fn resolve_session_cwd_and_forge(
     external: &[hadron_lattice::ExternalRootSpec],
     host_forge_exe: &std::path::Path,
     running_via_wsl: bool,
-) -> (PathBuf, PathBuf, Vec<String>) {
+) -> (PathBuf, PathBuf, Vec<String>, bool) {
     let wsl_forge = if running_via_wsl {
         hadron_lattice::wsl::parse_wsl_unc_path(cwd).and_then(|(distro, _)| {
             hadron_lattice::wsl::resolve_wsl_program_path(&distro, "hadron-forge-mcp")
@@ -168,13 +201,16 @@ pub(super) fn resolve_session_cwd_and_forge(
     } else {
         None
     };
-    resolve_session_cwd_and_forge_with_wsl_bin(
+    let forge_attached =
+        resolve_forge_mcp_attached(host_forge_exe, running_via_wsl, wsl_forge.as_deref());
+    let (session_cwd, forge_exe, forge_args) = resolve_session_cwd_and_forge_with_wsl_bin(
         cwd,
         external,
         host_forge_exe,
         running_via_wsl,
         wsl_forge,
-    )
+    );
+    (session_cwd, forge_exe, forge_args, forge_attached)
 }
 
 pub(super) fn resolve_session_cwd_and_forge_with_wsl_bin(
@@ -537,6 +573,10 @@ pub(super) struct AcpSession {
     /// rather than silently queued for whatever turn starts next.
     pub(super) in_turn: Arc<std::sync::atomic::AtomicBool>,
     pub(super) live: Option<LiveFeed>,
+    /// True when the resident ACP subprocess executes inside WSL (`wsl.exe ...`).
+    pub(super) running_via_wsl: bool,
+    /// True only when `hadron-forge-mcp` was actually resolved and attached to `session/new`.
+    pub(super) forge_attached: bool,
 }
 
 impl AcpSession {
@@ -750,7 +790,7 @@ impl super::AcpQuark {
     ) -> anyhow::Result<AcpSession> {
         let (turns_tx, mut turns_rx) = tokio::sync::mpsc::unbounded_channel::<TurnRequest>();
         let (cancels_tx, mut cancels_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<(bool, bool)>>();
 
         let mode = Arc::new(Mutex::new(Mode::default()));
         let handler_mode = Arc::clone(&mode);
@@ -1007,7 +1047,7 @@ impl super::AcpQuark {
                                 .and_then(|p| p.parent().map(|d| d.join(&forge_bin)))
                                 .unwrap_or_else(|| PathBuf::from(&forge_bin));
                             let running_via_wsl = descriptor_runs_via_wsl(&agent_source);
-                            let (session_cwd, forge_exe, forge_args) =
+                            let (session_cwd, forge_exe, forge_args, forge_attached) =
                                 resolve_session_cwd_and_forge(
                                     &cwd,
                                     &external_roots,
@@ -1015,16 +1055,25 @@ impl super::AcpQuark {
                                     running_via_wsl,
                                 );
 
-                            let mcp_servers = vec![
-                                McpServer::Stdio(
+                            let mut mcp_servers = Vec::new();
+                            if forge_attached {
+                                mcp_servers.push(McpServer::Stdio(
                                     McpServerStdio::new("hadron-forge-mcp", forge_exe)
                                         .args(forge_args),
-                                ),
-                                McpServer::Stdio(
-                                    McpServerStdio::new("context7", "npx")
-                                        .args(vec!["-y".to_string(), "@context7/mcp".to_string()]),
-                                ),
-                            ];
+                                ));
+                            } else {
+                                term::warn(
+                                    Source::Acp,
+                                    &format!(
+                                        "hadron-forge-mcp not found at {}; omitting forge MCP and tool prompt section",
+                                        host_forge_exe.display()
+                                    ),
+                                );
+                            }
+                            mcp_servers.push(McpServer::Stdio(
+                                McpServerStdio::new("context7", "npx")
+                                    .args(vec!["-y".to_string(), "@context7/mcp".to_string()]),
+                            ));
 
                             let session = cx
                                 .send_request(
@@ -1149,7 +1198,9 @@ impl super::AcpQuark {
                             .await;
 
                             // The agent is up and has a session. Unblock `boot`.
-                            let _ = ready_tx.send(Ok(()));
+                            if ready_tx.send(Ok((running_via_wsl, forge_attached))).is_err() {
+                                term::warn(Source::Acp, "ACP boot receiver dropped before session became ready");
+                            }
 
                             // THE PUMP. This is what makes the session resident: the
                             // connection stays open across turns, and each turn is
@@ -1238,7 +1289,16 @@ impl super::AcpQuark {
         // `recv` errors only if the thread died without reporting — surface that as a
         // boot failure rather than hanging.
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(AcpSession { turns: turns_tx, mode, model, cancels: cancels_tx, in_turn, live }),
+            Ok(Ok((running_via_wsl, forge_attached))) => Ok(AcpSession {
+                turns: turns_tx,
+                mode,
+                model,
+                cancels: cancels_tx,
+                in_turn,
+                live,
+                running_via_wsl,
+                forge_attached,
+            }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(anyhow::anyhow!(
                 "the ACP agent ({}) exited before opening a session",
@@ -1247,22 +1307,17 @@ impl super::AcpQuark {
         }
     }
 
-    pub(super) async fn run_turn(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+    pub(super) async fn run_turn(&mut self, mut turn: Projection) -> anyhow::Result<TurnOutcome> {
         let mode = turn.mode;
         // If the chat history has been cleared/reset, discard the resident session so the agent boots fresh.
         if turn.field_window.is_empty() {
             self.session = None;
         }
+        let had_session = self.session.is_some();
 
-        let (turn, prompt) = prepare_acp_turn_prompt(turn, &self.id, self.session.is_some());
-        // Best-effort, same as quota's persistence right below: a failed write must
-        // never fail a turn.
-        if let Some(dir) = &self.prompt_cost_dir {
-            let breakdown = crate::adapter::prompt::measure(&turn, &self.id);
-            let _ = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown);
-        }
-
-        // Boot on the first turn, in the quark's own worktree, and keep it.
+        // Boot on the first turn, in the quark's own worktree, and keep it. Booting before
+        // prompt assembly lets us observe the session's true `running_via_wsl` and
+        // `forge_attached` state so paths and available tools in the prompt match reality.
         if self.session.is_none() {
             let boot_target = if crate::adapter::bridge::target_uses_agy_bridge(&self.target) {
                 let venv_py =
@@ -1291,6 +1346,27 @@ impl super::AcpQuark {
         // open) — sync once, rather than at both the reset-on-empty-window branch
         // and the boot branch separately.
         self.sync_cancel_slot();
+        let (running_via_wsl, forge_attached) = {
+            let Some(s) = self.session.as_ref() else {
+                anyhow::bail!("ACP session missing after boot");
+            };
+            (s.running_via_wsl, s.forge_attached)
+        };
+        if running_via_wsl {
+            crate::adapter::prompt::normalize_projection_paths_for_wsl(&mut turn);
+        }
+        turn.has_forge_tools = forge_attached;
+
+        let (turn, prompt) = prepare_acp_turn_prompt(turn, &self.id, had_session);
+        // Best-effort, same as quota's persistence right below: a failed write must
+        // never fail a turn.
+        if let Some(dir) = &self.prompt_cost_dir {
+            let breakdown = crate::adapter::prompt::measure(&turn, &self.id);
+            if let Err(e) = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown) {
+                term::warn(Source::Acp, &format!("saving prompt cost failed (non-fatal): {e:#}"));
+            }
+        }
+
         let session = self.session.as_ref().expect("just booted");
 
         // The posture the permission handler will apply for this turn.

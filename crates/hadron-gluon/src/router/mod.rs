@@ -636,6 +636,29 @@ pub fn task_names_card_specifically(task: &str, card: &QuarkCard, _preons: &[Pre
     false
 }
 
+/// True when `task` explicitly addresses the broadcast alias `@team` outside Markdown code.
+pub fn task_has_team_broadcast(task: &str) -> bool {
+    let clean = strip_markdown_code(task);
+    let mut i = 0;
+    while let Some(at_idx) = clean[i..].find('@') {
+        let actual_at = i + at_idx;
+        let valid_start = actual_at == 0
+            || clean.as_bytes()[actual_at - 1].is_ascii_whitespace()
+            || (actual_at >= 2 && &clean[actual_at - 2..actual_at] == "**");
+        if valid_start && boundary_match(&clean[actual_at + 1..], TEAM_ALIAS) {
+            return true;
+        }
+        i = actual_at + 1;
+    }
+    false
+}
+
+/// True when this turn is a `@team` broadcast (addressed to the whole swarm rather than a
+/// specific worker/orchestrator task).
+pub fn is_broadcast_turn(task: &str) -> bool {
+    task_has_team_broadcast(task)
+}
+
 /// Extracts the clause(s) addressed to `target` from a multi-quark message `body`.
 ///
 /// Consecutive `@mention`s separated only by whitespace, commas, `&`, `*`, or `"and"`

@@ -33,6 +33,7 @@ pub use shadow_gate::*;
 mod routing;
 mod turn;
 mod merge;
+pub(crate) use merge::GATE_HANDBACK_MARKER;
 mod reboot;
 pub mod run;
 pub use run::{excite_with_liveness_watchdog, should_rotate_session};

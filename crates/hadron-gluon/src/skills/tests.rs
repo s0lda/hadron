@@ -786,3 +786,107 @@ fn custom_skill_omitting_triggers_defaults_to_name_and_slash_command() {
     assert_eq!(matched_plain.trigger, "joke");
 }
 
+#[test]
+fn select_for_turn_maps_broadcast_brainstorm_to_debate_and_suppresses_casual() {
+    use hadron_lattice::{EnergyState, Flavor, QuarkCard};
+    let builtins = builtins();
+    let roster = vec![
+        QuarkCard {
+            id: QuarkId::new("agy"),
+            display_name: Some("Agy".to_string()),
+            flavor: Flavor::Orchestrator,
+            energy: EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: vec![],
+            has_forge_tools: false,
+        },
+        QuarkCard {
+            id: QuarkId::new("opus"),
+            display_name: Some("Opus".to_string()),
+            flavor: Flavor::Worker,
+            energy: EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: vec![],
+            has_forge_tools: false,
+        },
+    ];
+
+    // `@team brainstorm` must NOT select coding/spec hard-gate `brainstorming`; maps to `debate`.
+    let m_worker = select_for_turn(
+        "@team Let's brainstorm what you need",
+        &QuarkId::new("opus"),
+        &roster,
+        &builtins,
+        false,
+        true,
+    )
+    .expect("broadcast brainstorm should map to debate");
+    assert_eq!(m_worker.id, "debate");
+
+    let m_orch = select_for_turn(
+        "@team Let's brainstorm what you need",
+        &QuarkId::new("agy"),
+        &roster,
+        &builtins,
+        false,
+        true,
+    )
+    .expect("orchestrator on @team brainstorm should also map to debate");
+    assert_eq!(m_orch.id, "debate");
+
+    // Direct non-broadcast orchestrator request still selects `brainstorming`.
+    let m_direct = select_for_turn(
+        "Let's brainstorm a design for X",
+        &QuarkId::new("agy"),
+        &roster,
+        &builtins,
+        false,
+        true,
+    )
+    .expect("direct non-broadcast request selects brainstorming");
+    assert_eq!(m_direct.id, "brainstorming");
+
+    // Casual human greeting gets no skill.
+    assert!(select_for_turn(
+        "thanks!",
+        &QuarkId::new("agy"),
+        &roster,
+        &builtins,
+        false,
+        true,
+    )
+    .is_none());
+}
+
+#[test]
+fn select_matches_whole_words_and_ignores_code_and_gate_handbacks() {
+    let builtins = builtins();
+    // "released" must not trigger "release".
+    assert!(
+        select("the lock was not released before timeout", &builtins).is_none(),
+        "substring inside 'released' must not match 'release'"
+    );
+    // Code-fenced or backtick-wrapped triggers must not fire.
+    assert!(
+        select("fix `release` flag parsing in ```\nwrite a plan\n```", &builtins).is_none(),
+        "code-wrapped triggers must not fire"
+    );
+    // Merge-gate handbacks with pasted test logs must not trigger unrelated skills.
+    let handback = format!(
+        "@worker {} Nothing was merged.\n\npanicked at: lock was not released; execute project release",
+        crate::engine::GATE_HANDBACK_MARKER
+    );
+    assert!(
+        select(&handback, &builtins).is_none(),
+        "merge-gate handback must not trigger skills from pasted output"
+    );
+    // Real whole-word trigger still matches.
+    assert_eq!(select("please run release now", &builtins).unwrap().id, "release");
+}
+

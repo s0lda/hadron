@@ -1156,6 +1156,67 @@ fn direct_conversational_human_turn_emits_no_orchestrator_tag_instruction() {
     );
 }
 
+#[test]
+fn normalize_projection_paths_for_wsl_rewrites_unc_to_linux() {
+    let mut proj = projection("fix bug");
+    proj.cwd = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\trees\cli-agy");
+    proj.nucleus_index_path = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\nucleus\index.md");
+    proj.nucleus_notes_dir = std::path::PathBuf::from(r"\\wsl$\Ubuntu\home\Jake\dev\hadron\.hadron\nucleus\notes");
+
+    normalize_projection_paths_for_wsl(&mut proj);
+    assert_eq!(proj.cwd, std::path::PathBuf::from("/home/Jake/dev/hadron/.hadron/trees/cli-agy"));
+    assert_eq!(proj.nucleus_index_path, std::path::PathBuf::from("/home/Jake/dev/hadron/.hadron/nucleus/index.md"));
+    assert_eq!(proj.nucleus_notes_dir, std::path::PathBuf::from("/home/Jake/dev/hadron/.hadron/nucleus/notes"));
+}
+
+#[test]
+fn slim_broadcast_omits_bypass_loop_and_coding_report_template() {
+    let mut proj = projection("@team Let's brainstorm what you need");
+    proj.mode = hadron_lattice::Mode::Bypass;
+    proj.named_specifically = false;
+    proj.from_human_directly = true;
+    proj.roster.push(QuarkCard {
+        id: QuarkId::new("orch"),
+        display_name: Some("Agy".to_string()),
+        flavor: Flavor::Orchestrator,
+        energy: EnergyState::Available,
+        provider: String::new(),
+        model: String::new(),
+        commands: Default::default(),
+        energy_limit: None,
+        deny_skills: vec![],
+        has_forge_tools: false,
+    });
+    let suffix = build_dynamic_suffix(&proj, &QuarkId::new("orch"));
+    assert!(!suffix.contains("Autonomous Bypass Execution Loop"));
+    assert!(!suffix.contains("If you CHANGED files/refs this turn"));
+    assert!(suffix.contains("# Response Format"));
+}
+
+#[test]
+fn format_peer_worktree_activity_formats_active_peers() {
+    let roster = vec![QuarkCard {
+        id: QuarkId::new("cli-agy-2"),
+        display_name: Some("Opus".to_string()),
+        flavor: Flavor::Worker,
+        energy: EnergyState::Available,
+        provider: String::new(),
+        model: String::new(),
+        commands: Default::default(),
+        energy_limit: None,
+        deny_skills: vec![],
+        has_forge_tools: false,
+    }];
+    assert!(format_peer_worktree_activity(&[], &roster).is_none());
+    let rendered = format_peer_worktree_activity(
+        &[("cli-agy-2".to_string(), vec!["src/a.rs".to_string(), "src/b.rs".to_string()])],
+        &roster,
+    )
+    .expect("non-empty peers produce section");
+    assert!(rendered.contains("# Peer Worktree Activity"));
+    assert!(rendered.contains("**@Opus** touching: src/a.rs, src/b.rs"));
+}
+
 
 
 

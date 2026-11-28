@@ -1629,6 +1629,81 @@ pub fn stream_rebase_to_active_worktrees(
     outcomes
 }
 
+/// Maximum number of touched file paths reported per sibling worktree in prompts.
+pub const MAX_SIBLING_FILES_PER_PEER: usize = 12;
+
+/// Collect active uncommitted and unmerged-ahead file paths across sibling quark
+/// worktrees under `<repo_root>/.hadron/trees/*`, excluding `self_quark`.
+/// Read-only and best-effort: git failures on individual sibling trees are skipped.
+pub fn collect_sibling_touched_files(
+    repo_root: &Path,
+    self_quark: &QuarkId,
+    base: &str,
+) -> Vec<(String, Vec<String>)> {
+    let dir = trees_dir(repo_root);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut results: Vec<(String, Vec<String>)> = Vec::new();
+    for entry in entries.flatten() {
+        let peer_dir = entry.path();
+        if !peer_dir.is_dir() || !peer_dir.join(".git").exists() {
+            continue;
+        }
+        let Some(peer_name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if peer_name == self_quark.as_str() {
+            continue;
+        }
+        let mut files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+        // 1. Uncommitted / untracked files in sibling working tree.
+        if let Ok(Some(status_out)) = git_ok(&peer_dir, &["status", "--porcelain"]) {
+            for line in status_out.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let raw_path = line[3..].trim();
+                let path = raw_path
+                    .rsplit_once(" -> ")
+                    .map(|(_, new)| new)
+                    .unwrap_or(raw_path)
+                    .trim_matches('"');
+                if !path.is_empty() && !path.starts_with(".hadron/") && path != ".hadron" {
+                    files.insert(path.to_string());
+                }
+            }
+        }
+
+        // 2. Unmerged committed files ahead of `base` on the sibling's active branch.
+        if let Some(branch) = current_branch(&peer_dir) {
+            if branch != base {
+                let range = format!("{base}...HEAD");
+                if let Ok(Some(diff_out)) = git_ok(&peer_dir, &["diff", "--name-only", &range]) {
+                    for line in diff_out.lines() {
+                        let path = line.trim();
+                        if !path.is_empty() && !path.starts_with(".hadron/") && path != ".hadron" {
+                            files.insert(path.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if !files.is_empty() {
+            let total = files.len();
+            let mut list: Vec<String> = files.into_iter().take(MAX_SIBLING_FILES_PER_PEER).collect();
+            if total > MAX_SIBLING_FILES_PER_PEER {
+                list.push(format!("… (+{} more)", total - MAX_SIBLING_FILES_PER_PEER));
+            }
+            results.push((peer_name, list));
+        }
+    }
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2617,5 +2692,24 @@ pub(crate) mod tests {
         // Detached HEAD in worktree returns None from fast-path current_branch.
         git(&wt.path, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
         assert_eq!(current_branch(&wt.path), None);
+    }
+
+    #[test]
+    fn collect_sibling_touched_files_reports_dirty_and_ahead_siblings_excluding_self() {
+        let repo = git_repo();
+        let wt_self = ensure_with_base(repo.path(), &q("agy"), "01SELF", "main").unwrap();
+        let wt_peer = ensure_with_base(repo.path(), &q("opus"), "01PEER", "main").unwrap();
+
+        std::fs::write(wt_self.path.join("mine.txt"), "self edit").unwrap();
+        std::fs::write(wt_peer.path.join("committed.rs"), "pub fn a() {}").unwrap();
+        commit_turn(&wt_peer, "peer commit").unwrap();
+        std::fs::write(wt_peer.path.join("uncommitted.rs"), "pub fn b() {}").unwrap();
+
+        let peers = collect_sibling_touched_files(repo.path(), &q("agy"), "main");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].0, "opus");
+        assert!(peers[0].1.contains(&"committed.rs".to_string()));
+        assert!(peers[0].1.contains(&"uncommitted.rs".to_string()));
+        assert!(!peers[0].1.contains(&"mine.txt".to_string()));
     }
 }

@@ -10,7 +10,10 @@ use crate::skills;
 use std::fs;
 
 use super::*;
-use super::nucleus::{build_invariants, bounded_window, nucleus_index_path, nucleus_notes_dir, read_nucleus_index_with_fallback, FIELD_WINDOW_BUDGET_BYTES};
+use super::nucleus::{
+    bounded_window, build_invariants_for_task, filter_nucleus_digest_for_task, nucleus_index_path,
+    nucleus_notes_dir, read_nucleus_index_with_fallback, FIELD_WINDOW_BUDGET_BYTES,
+};
 
 impl super::Engine {
     /// Whether `id` holds the orchestrator seat — the SSOT this module uses
@@ -237,6 +240,29 @@ impl super::Engine {
                 }
                 Actor::Gluon => parse_all_addressees(body, &self.roster, None, &preons).contains(target),
             }
+        })
+    }
+
+    /// True when a **human** `Message` addressed to `target` arrived after `since_len`.
+    /// Used by orchestrator fan-in batching so human messages ALWAYS interrupt immediately,
+    /// while intermediate worker replies wait for sibling workers in flight to settle.
+    pub(super) fn human_message_arrived_since(
+        &self,
+        events: &[Event],
+        target: &QuarkId,
+        since_len: usize,
+    ) -> bool {
+        events.get(since_len..).unwrap_or_default().iter().any(|e| {
+            if e.from != Actor::Human {
+                return false;
+            }
+            let Kind::Message { body } = &e.kind else {
+                return false;
+            };
+            if let Some(to) = &e.to {
+                return to == target;
+            }
+            self.human_addressees(body).contains(target)
         })
     }
 
@@ -467,8 +493,17 @@ impl super::Engine {
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspace_root = workspace_root_of(&self.field_path, &base);
 
+        let from_human_directly = driver.is_some_and(|d| {
+            events
+                .iter()
+                .any(|e| e.id == d.assignment && e.from == Actor::Human)
+        });
+        let slim_turn = (from_human_directly
+            && hadron_lattice::is_conversational_human_turn(&task_desc))
+            || crate::router::is_broadcast_turn(&task_desc);
+
         let (mut invariants_text, available_invariants) =
-            build_invariants(&workspace_root, &requested_invariants);
+            build_invariants_for_task(&workspace_root, &requested_invariants, &task_desc, slim_turn);
 
         // The skill for THIS turn, appended after the static tiers so the long,
         // byte-stable prefix (Standard Model → global → repo) keeps its prompt cache
@@ -517,7 +552,14 @@ impl super::Engine {
         invariants_text.push_str(&skills::index(&allowed_skills));
 
         let mut active_skill = None;
-        if let Some(m) = skills::select_for_target(&task_desc, target, &self.roster, &allowed_skills) {
+        if let Some(m) = skills::select_for_turn(
+            &task_desc,
+            target,
+            &self.roster,
+            &allowed_skills,
+            named_specifically,
+            from_human_directly,
+        ) {
             let peers = self
                 .roster
                 .iter()
@@ -574,12 +616,35 @@ impl super::Engine {
         let (nucleus_index, nucleus_index_truncated) = read_nucleus_index_with_fallback(&workspace_root);
 
         let live_dir = hadron_lattice::live::live_dir(&self.field_path);
+        let sibling_touched: std::collections::HashMap<String, Vec<String>> = self
+            .repo_root
+            .as_deref()
+            .map(|root| {
+                let base_branch = crate::worktree::default_branch(root);
+                crate::worktree::collect_sibling_touched_files(root, target, &base_branch)
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut live_activities = Vec::new();
         let now = chrono::Utc::now();
         for c in &self.roster {
             if c.id != *target {
-                if let Some(act) = hadron_lattice::live::read(&live_dir, &c.id, now) {
+                if let Some(mut act) = hadron_lattice::live::read(&live_dir, &c.id, now) {
+                    if let Some(files) = sibling_touched.get(c.id.as_str()) {
+                        if !files.is_empty() {
+                            act.detail = format!("{} [touching: {}]", act.detail, files.join(", "));
+                        }
+                    }
                     live_activities.push(act);
+                } else if let Some(files) = sibling_touched.get(c.id.as_str()) {
+                    if !files.is_empty() {
+                        live_activities.push(hadron_lattice::live::Activity::new(
+                            c.id.clone(),
+                            hadron_lattice::live::Doing::Working,
+                            &format!("unmerged edits: {}", files.join(", ")),
+                        ));
+                    }
                 }
             }
         }
@@ -590,11 +655,8 @@ impl super::Engine {
             .find(|c| &c.id == target)
             .map(|c| c.has_forge_tools)
             .unwrap_or(false);
-        let from_human_directly = driver.is_some_and(|d| {
-            events
-                .iter()
-                .any(|e| e.id == d.assignment && e.from == Actor::Human)
-        });
+        let nucleus_digest =
+            filter_nucleus_digest_for_task(&self.nucleus_digest, &task_desc, slim_turn);
 
         Projection {
             nucleus_index,
@@ -605,7 +667,7 @@ impl super::Engine {
             task: task_desc,
             invariants: invariants_text,
             available_invariants,
-            nucleus_digest: self.nucleus_digest.clone(),
+            nucleus_digest,
             roster: self.roster.clone(),
             live_activities,
             // NOT `events.to_vec()`. The whole field is unbounded; it grew past the

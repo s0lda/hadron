@@ -267,7 +267,10 @@ impl Quark for AcpQuark {
         true
     }
     fn has_forge_tools(&self) -> bool {
-        true
+        self.session
+            .as_ref()
+            .map(|s| s.forge_attached)
+            .unwrap_or_else(session::host_forge_mcp_available)
     }
     fn attach_cancel_slot(&mut self, slot: crate::quark::CancelSlot) {
         self.cancel_slot = Some(slot);

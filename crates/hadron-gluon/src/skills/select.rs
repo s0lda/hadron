@@ -25,14 +25,53 @@ pub struct Match {
     pub min_mode: Mode,
 }
 
+/// Find the earliest whole-word occurrence of `needle` inside `haystack` (both lowercase).
+///
+/// Prevents substring misfires such as `"released"` matching the `"release"` skill trigger,
+/// while preserving non-alphanumeric triggers like `"/joke"`.
+fn find_whole_word(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let need_left = is_word(n[0]);
+    let need_right = is_word(n[n.len() - 1]);
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = !need_left || pos == 0 || !is_word(h[pos - 1]);
+        let right_ok = !need_right || end == h.len() || !is_word(h[end]);
+        if left_ok && right_ok {
+            return Some(pos);
+        }
+        start = pos + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    None
+}
+
 /// Pick the skill for a task, or `None` — which leaves the prompt exactly as it was.
 ///
 /// **Earliest-mentioned action wins.** "Write a plan for X, then have someone review
 /// it" is a plan-writing turn: the verb aimed at *this* quark comes first, and the
 /// review is what happens next, to somebody else. Ties break by declaration order in
 /// `skills`, so the choice is total and deterministic.
+///
+/// Code blocks/backticks are stripped before matching and triggers match on whole-word
+/// boundaries so pasted compiler/panic logs (e.g. `"released"`) never misfire a skill.
 pub fn select(task: &str, skills: &[ResolvedSkill]) -> Option<Match> {
-    let lower = task.to_lowercase();
+    // Merge-gate handbacks embed raw test/compiler logs that can mention arbitrary words
+    // ("release", "plan", "benchmark"); never misfire a skill from pasted gate output.
+    if task.contains(crate::engine::GATE_HANDBACK_MARKER) {
+        return None;
+    }
+    let clean = crate::router::strip_markdown_code(task);
+    let lower = clean.to_lowercase();
 
     let (_, skill, trigger) = skills
         .iter()
@@ -40,7 +79,7 @@ pub fn select(task: &str, skills: &[ResolvedSkill]) -> Option<Match> {
             skill
                 .triggers
                 .iter()
-                .filter_map(|t| lower.find(t.as_str()).map(|at| (at, t.clone())))
+                .filter_map(|t| find_whole_word(&lower, t.as_str()).map(|at| (at, t.clone())))
                 .min()
                 .map(|(at, trigger)| (at, skill, trigger))
         })
@@ -52,6 +91,55 @@ pub fn select(task: &str, skills: &[ResolvedSkill]) -> Option<Match> {
         trigger,
         min_mode: skill.min_mode,
     })
+}
+
+/// Skills whose procedure mandates authoring specs, plans, or code changes and therefore
+/// directly contradicts a read-only `@team` broadcast or casual conversational prompt.
+pub fn is_implementation_gated_skill(skill_id: &str) -> bool {
+    matches!(
+        skill_id,
+        "brainstorming"
+            | "writing-plans"
+            | "executing-plans"
+            | "subagent-driven-development"
+            | "test-driven-development"
+            | "finishing-a-development-branch"
+            | "using-git-worktrees"
+    )
+}
+
+/// Pick the skill for `target` within `task`, accounting for turn posture:
+/// - Casual conversational human greetings receive no skill (`None`).
+/// - Broadcast turns (`!named_specifically`, e.g. `@team ...`) suppress implementation/spec
+///   hard-gate skills; a broadcast `"brainstorm"` maps to read-only `"debate"` when available
+///   in `skills`, else `None`.
+pub fn select_for_turn(
+    task: &str,
+    target: &QuarkId,
+    roster: &[QuarkCard],
+    skills: &[ResolvedSkill],
+    _named_specifically: bool,
+    from_human_directly: bool,
+) -> Option<Match> {
+    if from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
+        return None;
+    }
+    let is_broadcast = crate::router::is_broadcast_turn(task);
+    let matched = select_for_target(task, target, roster, skills)?;
+    if is_broadcast && is_implementation_gated_skill(&matched.id) {
+        if matched.id == "brainstorming" {
+            if let Some(debate) = skills.iter().find(|s| s.id == "debate") {
+                return Some(Match {
+                    id: debate.id.clone(),
+                    body: debate.body.clone(),
+                    trigger: format!("broadcast:{}", matched.trigger),
+                    min_mode: debate.min_mode,
+                });
+            }
+        }
+        return None;
+    }
+    Some(matched)
 }
 
 /// Pick the skill for `target` within `task`: when `task` addresses multiple quarks,
