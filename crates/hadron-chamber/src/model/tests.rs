@@ -1435,6 +1435,7 @@ fn test_message_row_format_event_line_and_to_json() {
         legacy_used_tokens: None,
         turn: None,
         severity: None,
+        receipt: None,
     };
 
     let line = row.format_event_line(&chrono::Utc);
@@ -1738,4 +1739,43 @@ fn test_filtered_indices_of_a_pure_append_extend_the_old_prefix() {
             assert_eq!(&after[..before.len()], &before[..], "log query {query:?} kind {kind:?}");
         }
     }
+}
+
+#[test]
+fn a_structured_receipt_reaches_the_row_and_the_body_stays_clean() {
+    let quark = Actor::Quark(QuarkId::new("agy"));
+    let event = Event::new(quark, None, Kind::Message { body: "@orchestrator done".into() })
+        .with_receipt("branch: `b` | gate: `passed`".into());
+    let view = project(&[event]);
+    let row = &view.messages[0];
+    assert_eq!(row.body, "@orchestrator done");
+    assert_eq!(row.receipt.as_deref(), Some("branch: `b` | gate: `passed`"));
+}
+
+#[test]
+fn a_legacy_receipt_footer_is_lifted_out_of_the_body() {
+    let body = "@orchestrator done\n\n---\n**[Engine Receipt]** branch: `b` | gate: `FAILED`";
+    let event = Event::new(Actor::Quark(QuarkId::new("agy")), None, Kind::Message { body: body.into() });
+    let view = project(&[event]);
+    let row = &view.messages[0];
+    assert_eq!(row.body, "@orchestrator done");
+    assert_eq!(row.receipt.as_deref(), Some("branch: `b` | gate: `FAILED`"));
+}
+
+#[test]
+fn a_message_without_a_receipt_has_none() {
+    let event = Event::new(Actor::Human, None, Kind::Message { body: "hello".into() });
+    let view = project(&[event]);
+    assert_eq!(view.messages[0].body, "hello");
+    assert_eq!(view.messages[0].receipt, None);
+}
+
+#[test]
+fn a_structured_receipt_wins_over_a_leftover_footer_which_is_still_stripped() {
+    let body = "done\n\n---\n**[Engine Receipt]** gate: `pending`";
+    let event = Event::new(Actor::Quark(QuarkId::new("agy")), None, Kind::Message { body: body.into() })
+        .with_receipt("gate: `passed`".into());
+    let view = project(&[event]);
+    assert_eq!(view.messages[0].body, "done");
+    assert_eq!(view.messages[0].receipt.as_deref(), Some("gate: `passed`"));
 }

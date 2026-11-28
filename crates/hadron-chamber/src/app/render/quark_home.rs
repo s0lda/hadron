@@ -94,6 +94,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let snap = QuarkTelemetrySnapshot::from_stats_and_messages("cli-agy", &stats, &messages);

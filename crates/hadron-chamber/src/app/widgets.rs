@@ -2268,6 +2268,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         };
         let font = gpui::SharedString::from("monospace");
         let from_id = ResolvedIdentity {

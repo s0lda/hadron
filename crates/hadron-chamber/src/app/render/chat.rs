@@ -2288,7 +2288,8 @@ impl super::Chamber {
         };
         let has_summary_or_artifacts = summary.is_some_and(|(d, t)| d > 0 || t > 0)
             || !turn_commits.is_empty()
-            || !turn_files.is_empty();
+            || !turn_files.is_empty()
+            || m.receipt.is_some();
         let summary_chip = has_summary_or_artifacts.then(|| {
             let mut row = h_flex().gap_1p5().items_center().flex_wrap().mb_1();
             if let Some((duration_secs, num_tools)) = summary {
@@ -2328,6 +2329,24 @@ impl super::Chamber {
                             ),
                     );
                 }
+            }
+            if let Some(receipt) = m.receipt.as_deref() {
+                let tint = receipt_gate_tint(receipt);
+                let tip = SharedString::from(receipt_tooltip_text(receipt));
+                row = row.child(
+                    h_flex()
+                        .id(SharedString::from(format!("turn-receipt-{ix}")))
+                        .gap_1()
+                        .items_center()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(tint.opacity(0.12))
+                        .border_1()
+                        .border_color(tint.opacity(0.35))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(div().text_xs().text_color(tint).child("receipt")),
+                );
             }
             let primary_commit = turn_commits.first().cloned();
             for sha in turn_commits {
@@ -2937,11 +2956,69 @@ impl super::Chamber {
 
 /// The semantic theme accent for a gluon message's severity card, or `None` for
 /// an unlabelled message (no card).
+/// The gate verdict an engine receipt records (`gate: `<verdict>``), if any.
+fn receipt_gate_verdict(receipt: &str) -> Option<&str> {
+    let rest = &receipt[receipt.find("gate: `")? + "gate: `".len()..];
+    rest.find('`').map(|end| &rest[..end])
+}
+
+/// Badge tint for an engine receipt: green when the gate passed, red when it failed
+/// or conflicted, muted for everything else (pending, no commits, unknown).
+fn receipt_gate_tint(receipt: &str) -> gpui::Rgba {
+    match receipt_gate_verdict(receipt).map(str::to_ascii_lowercase).as_deref() {
+        Some("passed" | "pass" | "landed") => crate::theme::success(),
+        Some("failed" | "fail" | "conflicted" | "blocked") => crate::theme::error(),
+        _ => crate::theme::text_muted(),
+    }
+}
+
+/// Full receipt for the badge tooltip: one `key: value` part per line, backticks dropped.
+fn receipt_tooltip_text(receipt: &str) -> String {
+    let parts: Vec<String> = receipt
+        .split(" | ")
+        .map(|part| part.trim().replace('`', ""))
+        .filter(|part| !part.is_empty())
+        .collect();
+    format!("Engine Receipt\n{}", parts.join("\n"))
+}
+
 fn severity_accent(severity: Option<hadron_lattice::Severity>) -> Option<gpui::Rgba> {
     match severity? {
         hadron_lattice::Severity::Error => Some(crate::theme::error()),
         hadron_lattice::Severity::Warning => Some(crate::theme::warning()),
         hadron_lattice::Severity::Info => Some(crate::theme::info()),
+    }
+}
+
+#[cfg(test)]
+mod receipt_badge_tests {
+    use super::{receipt_gate_tint, receipt_gate_verdict, receipt_tooltip_text};
+
+    const PASSED: &str = "branch: `quark/a/01` | head: `abcdef12` | files (1): `a.rs` | gate: `passed`";
+
+    #[test]
+    fn reads_the_gate_verdict() {
+        assert_eq!(receipt_gate_verdict(PASSED), Some("passed"));
+        assert_eq!(receipt_gate_verdict("gate: `no commits`"), Some("no commits"));
+        assert_eq!(receipt_gate_verdict("branch: `b`"), None);
+        assert_eq!(receipt_gate_verdict("gate: `unterminated"), None);
+    }
+
+    #[test]
+    fn tint_follows_the_gate() {
+        assert_eq!(receipt_gate_tint(PASSED), crate::theme::success());
+        assert_eq!(receipt_gate_tint("gate: `FAILED`"), crate::theme::error());
+        assert_eq!(receipt_gate_tint("gate: `conflicted`"), crate::theme::error());
+        assert_eq!(receipt_gate_tint("gate: `pending`"), crate::theme::text_muted());
+        assert_eq!(receipt_gate_tint("branch: `b`"), crate::theme::text_muted());
+    }
+
+    #[test]
+    fn tooltip_lists_every_part_on_its_own_line() {
+        assert_eq!(
+            receipt_tooltip_text(PASSED),
+            "Engine Receipt\nbranch: quark/a/01\nhead: abcdef12\nfiles (1): a.rs\ngate: passed"
+        );
     }
 }
 
@@ -3081,6 +3158,7 @@ mod turn_summary_tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             },
             // Tool execution event at T=15s
             MessageRow {
@@ -3093,6 +3171,7 @@ mod turn_summary_tests {
                 legacy_used_tokens: None,
                 turn: Some(turn_id.clone()),
                 severity: None,
+                receipt: None,
             },
             // Final message row at T=15s
             MessageRow {
@@ -3105,6 +3184,7 @@ mod turn_summary_tests {
                 legacy_used_tokens: None,
                 turn: Some(turn_id.clone()),
                 severity: None,
+                receipt: None,
             },
         ];
 
@@ -3142,6 +3222,7 @@ mod gate_triage_tests {
             legacy_used_tokens: None,
             turn: None,
             severity: Some(hadron_lattice::Severity::Error),
+            receipt: None,
         }
     }
 

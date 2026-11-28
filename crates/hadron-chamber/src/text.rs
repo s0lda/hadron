@@ -3137,6 +3137,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         }
     }
 
@@ -3390,6 +3391,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         };
         let msg2 = MessageRow {
             from: "Human".to_string(),
@@ -3401,6 +3403,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         };
         let msgs = vec![msg1, msg2];
         assert_eq!(find_retryable_message(&msgs, Some("acp-claude")), Some("@acp-claude first prompt".to_string()));
@@ -3419,6 +3422,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         };
         let gluon_err = MessageRow {
             from: "gluon".to_string(),
@@ -3430,6 +3434,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: Some(hadron_lattice::Severity::Error),
+            receipt: None,
         };
         let msgs = vec![human_msg, gluon_err];
 

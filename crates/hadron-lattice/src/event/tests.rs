@@ -489,3 +489,58 @@ mod event_tests {
         assert!(Event::from_versioned_json(future_known).is_err());
     }
 }
+
+#[test]
+fn receipt_round_trips_and_is_omitted_when_absent() {
+    let bare = Event::new(Actor::Gluon, None, Kind::Message { body: "hi".into() });
+    let json = serde_json::to_string(&bare).unwrap();
+    assert!(!json.contains("receipt"), "absent receipt must not be written: {json}");
+    let back: Event = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.receipt, None);
+
+    let with = bare.with_receipt("branch: `b` | gate: `passed`".into());
+    let json = serde_json::to_string(&with).unwrap();
+    let back: Event = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+    assert!(
+        !matches!(back.kind, Kind::Unknown { .. }),
+        "receipt must not leak into the kind payload"
+    );
+}
+
+#[test]
+fn a_line_written_before_receipts_loads_with_none() {
+    let legacy = r#"{"v":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ts":"2026-07-10T14:00:00Z","from":"human","to":null,"kind":"message","body":"old"}"#;
+    let (ev, migrated) = Event::from_versioned_json(legacy).unwrap();
+    assert!(!migrated);
+    assert_eq!(ev.receipt, None);
+}
+
+#[test]
+fn split_legacy_engine_receipt_strips_a_trailing_footer() {
+    let body = "@orchestrator done\n\n---\n**[Engine Receipt]** branch: `b` | gate: `passed`";
+    assert_eq!(
+        split_legacy_engine_receipt(body),
+        ("@orchestrator done", Some("branch: `b` | gate: `passed`"))
+    );
+    assert_eq!(
+        split_legacy_engine_receipt("---\n**[Engine Receipt]** gate: `FAILED`"),
+        ("", Some("gate: `FAILED`"))
+    );
+}
+
+#[test]
+fn split_legacy_engine_receipt_leaves_other_bodies_alone() {
+    for body in [
+        "plain message",
+        "",
+        // The marker quoted mid-message, followed by more prose.
+        "see ---\n**[Engine Receipt]** branch: `b`\nthen more text",
+        // Not on its own line.
+        "inline ---\n**[Engine Receipt]** gate: `passed`",
+        // Marker with nothing after it.
+        "x\n\n---\n**[Engine Receipt]**   ",
+    ] {
+        assert_eq!(split_legacy_engine_receipt(body), (body, None), "{body:?}");
+    }
+}

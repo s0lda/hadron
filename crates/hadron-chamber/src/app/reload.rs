@@ -1613,6 +1613,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved = resolve_active_plan(root, &messages);
@@ -1729,6 +1730,7 @@ mod tests {
             legacy_used_tokens: None,
             turn: None,
             severity: None,
+            receipt: None,
         }];
         let resolved = resolve_active_plan(root, &messages).unwrap();
         assert!(
@@ -1813,6 +1815,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved = resolve_active_plan(root, &messages);
@@ -1831,6 +1834,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved_mention = resolve_active_plan(root, &messages_mention);
@@ -1849,6 +1853,7 @@ mod tests {
                 legacy_used_tokens: None,
                 turn: None,
                 severity: None,
+                receipt: None,
             }
         ];
         let resolved_typo = resolve_active_plan(root, &messages_typo);

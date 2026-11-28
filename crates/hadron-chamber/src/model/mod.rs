@@ -87,6 +87,10 @@ pub struct MessageRow {
     pub turn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub severity: Option<hadron_lattice::Severity>,
+    /// The engine's verification receipt for a worker report, shown as a badge.
+    /// Never part of `body`: legacy footers are split off in `render_row`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 impl MessageRow {
@@ -1035,6 +1039,15 @@ fn render_row(e: &Event, turn_usages: &HashMap<String, hadron_lattice::Usage>) -
         Kind::SessionName { name } => (format!("session renamed to \"{name}\""), "session_name"),
         Kind::Unknown { kind, .. } => (format!("unrecognized event: {kind}"), "unrecognized"),
     };
+    // Always lift a legacy footer out of a message body; a structured receipt wins.
+    let (body, legacy_receipt) = match &e.kind {
+        Kind::Message { .. } => match hadron_lattice::split_legacy_engine_receipt(&body) {
+            (clean, Some(r)) => (clean.to_string(), Some(r.to_string())),
+            (_, None) => (body, None),
+        },
+        _ => (body, None),
+    };
+    let receipt = e.receipt.clone().or(legacy_receipt);
     let severity = e.severity.or_else(|| {
         if matches!(e.kind, Kind::AttentionRequired { .. }) {
             Some(hadron_lattice::Severity::Error)
@@ -1059,6 +1072,7 @@ fn render_row(e: &Event, turn_usages: &HashMap<String, hadron_lattice::Usage>) -
         legacy_used_tokens,
         turn: e.turn.map(|t| t.to_string()),
         severity,
+        receipt,
     }
 }
 

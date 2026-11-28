@@ -550,6 +550,7 @@ mod tests {
                 severity: None,
                 usage: None,
                 legacy_used_tokens: None,
+                receipt: None,
             },
             crate::model::MessageRow {
                 from: "agy".into(),
@@ -561,6 +562,7 @@ mod tests {
                 severity: None,
                 usage: None,
                 legacy_used_tokens: None,
+                receipt: None,
             },
             crate::model::MessageRow {
                 from: "human".into(),
@@ -572,6 +574,7 @@ mod tests {
                 severity: None,
                 usage: None,
                 legacy_used_tokens: None,
+                receipt: None,
             },
         ];
 
