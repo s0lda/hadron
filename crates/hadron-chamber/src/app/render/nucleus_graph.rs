@@ -649,8 +649,19 @@ impl super::Chamber {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_nucleus_graph(cx);
                         let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                        this.repo_health_report =
-                            Some(hadron_gatekeeper::RepoMonitor::check_repo(&root));
+                        cx.spawn(async move |this, cx| {
+                            let report = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    hadron_gatekeeper::RepoMonitor::check_repo(&root)
+                                })
+                                .await;
+                            let _ = this.update(cx, |chamber, cx| {
+                                chamber.repo_health_report = Some(report);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     })),
             )

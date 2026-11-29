@@ -76,30 +76,62 @@ impl super::Chamber {
                                 .text_center()
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.85))
-                                .child("Initialize Git Workspace")
+                                .child(if self.git_initializing {
+                                    "Initializing Git Workspace…"
+                                } else {
+                                    "Initialize Git Workspace"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                                    match crate::vcs::init_repository(&root) {
-                                        Ok(msg) => {
-                                            this.post_chat_message(Actor::Gluon, msg, cx);
-                                            let repo = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                                            this.git_ready = true;
-                                            this.git_ready_verified = true;
-                                            this.git_branches = Some(crate::vcs::list_branches(&repo, "main"));
-                                            this.git_remote_branches =
-                                                Some(crate::vcs::list_remote_branches(&repo, "main"));
-                                            this.git_worktrees = Some(crate::vcs::list_worktrees(&repo));
-                                            this.git_log_graph = crate::vcs::commit_graph(&repo);
-                                            this.rebuild_graph_rows();
-                                        }
-                                        Err(e) => {
-                                            this.post_chat_message(
-                                                Actor::Gluon,
-                                                format!("Failed to initialize git repository: {e}"),
-                                                cx,
-                                            );
-                                        }
+                                    if this.git_initializing {
+                                        return;
                                     }
+                                    this.git_initializing = true;
+                                    let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
+                                    cx.spawn(async move |this, cx| {
+                                        let outcome = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let msg = crate::vcs::init_repository(&root)
+                                                    .map_err(|e| e.to_string())?;
+                                                let branches = crate::vcs::list_branches(&root, "main");
+                                                let remote_branches =
+                                                    crate::vcs::list_remote_branches(&root, "main");
+                                                let worktrees = crate::vcs::list_worktrees(&root);
+                                                let graph = crate::vcs::commit_graph(&root);
+                                                Ok::<_, String>((
+                                                    msg,
+                                                    branches,
+                                                    remote_branches,
+                                                    worktrees,
+                                                    graph,
+                                                ))
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |chamber, cx| {
+                                            chamber.git_initializing = false;
+                                            match outcome {
+                                                Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                                                    chamber.post_chat_message(Actor::Gluon, msg, cx);
+                                                    chamber.git_ready = true;
+                                                    chamber.git_ready_verified = true;
+                                                    chamber.git_branches = Some(branches);
+                                                    chamber.git_remote_branches = Some(remote_branches);
+                                                    chamber.git_worktrees = Some(worktrees);
+                                                    chamber.git_log_graph = graph;
+                                                    chamber.rebuild_graph_rows();
+                                                }
+                                                Err(e) => {
+                                                    chamber.post_chat_message(
+                                                        Actor::Gluon,
+                                                        format!("Failed to initialize git repository: {e}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                     cx.notify();
                                 })),
                         ),
@@ -363,7 +395,7 @@ impl super::Chamber {
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.git_focus, cx);
                 this.git_cursor_branch = Some(cursor_ix);
-                this.select_branch(name.clone());
+                this.select_branch(name.clone(), cx);
                 cx.notify();
             }))
             .child(Self::commit_token(&branch.head, color, mono_font))
@@ -657,49 +689,75 @@ impl super::Chamber {
             .child(rows)
     }
 
-    /// Compute (or toggle off) the diff of a branch against `main`. Clicking the
-    /// already-selected branch clears the panel.
-    pub(crate) fn select_branch(&mut self, name: String) {
+    /// Compute (or toggle off) the diff of a branch against `main` off the UI thread.
+    /// Clicking the already-selected branch clears the panel.
+    pub(crate) fn select_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        self.git_branch_diff_seq = self.git_branch_diff_seq.wrapping_add(1);
         if self.git_selected_branch.as_deref() == Some(name.as_str()) {
             self.git_selected_branch = None;
             self.git_branch_diff = None;
+            self.git_branch_diff_loading = false;
             return;
         }
+        let seq = self.git_branch_diff_seq;
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-        self.git_branch_diff = crate::vcs::branch_diff(&root, "main", &name);
+        let name_bg = name.clone();
+        let name_ui = name.clone();
+        self.git_branch_diff = None;
+        self.git_branch_diff_loading = true;
         self.git_branch_open_ixs.clear();
         self.git_selected_branch = Some(name);
+        cx.spawn(async move |this, cx| {
+            let diff = cx
+                .background_executor()
+                .spawn(async move { crate::vcs::branch_diff(&root, "main", &name_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.git_branch_diff_seq == seq
+                    && chamber.git_selected_branch.as_deref() == Some(name_ui.as_str())
+                {
+                    chamber.git_branch_diff = diff;
+                    chamber.git_branch_diff_loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The changed-files panel for the selected branch: a `N files  +A −R` header over
     /// the shared collapsible file-diff list.
     fn branch_diff_panel(&self, branch: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: gpui::AnyElement = match &self.git_branch_diff {
-            None => Self::muted("Could not diff this branch against main.").into_any_element(),
-            Some(files) if files.is_empty() => {
-                Self::muted("No changes relative to main.").into_any_element()
-            }
-            Some(files) => {
-                let added: usize = files.iter().map(|f| f.added).sum();
-                let removed: usize = files.iter().map(|f| f.removed).sum();
-                let n = files.len();
-                let stats = h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(theme::text_muted())
-                            .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
-                    )
-                    .child(div().text_color(gpui::rgb(ADD_COLOR)).child(format!("+{added}")))
-                    .child(div().text_color(gpui::rgb(DEL_COLOR)).child(format!("−{removed}")));
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(stats)
-                    .child(self.file_diff_rows(files, &self.git_branch_open_ixs, DiffPanel::Branch, cx))
-                    .into_any_element()
+        let body: gpui::AnyElement = if self.git_branch_diff_loading {
+            Self::muted("Loading branch diff…").into_any_element()
+        } else {
+            match &self.git_branch_diff {
+                None => Self::muted("Could not diff this branch against main.").into_any_element(),
+                Some(files) if files.is_empty() => {
+                    Self::muted("No changes relative to main.").into_any_element()
+                }
+                Some(files) => {
+                    let added: usize = files.iter().map(|f| f.added).sum();
+                    let removed: usize = files.iter().map(|f| f.removed).sum();
+                    let n = files.len();
+                    let stats = h_flex()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(theme::text_muted())
+                                .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
+                        )
+                        .child(div().text_color(gpui::rgb(ADD_COLOR)).child(format!("+{added}")))
+                        .child(div().text_color(gpui::rgb(DEL_COLOR)).child(format!("−{removed}")));
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(stats)
+                        .child(self.file_diff_rows(files, &self.git_branch_open_ixs, DiffPanel::Branch, cx))
+                        .into_any_element()
+                }
             }
         };
 
@@ -724,8 +782,10 @@ impl super::Chamber {
                     .items_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_branch_diff_seq = this.git_branch_diff_seq.wrapping_add(1);
                         this.git_selected_branch = None;
                         this.git_branch_diff = None;
+                        this.git_branch_diff_loading = false;
                         cx.notify();
                     }))
                     .child(
@@ -747,20 +807,48 @@ impl super::Chamber {
             .child(body)
     }
 
-    /// Compute (or toggle off) the patch diff of a commit. Clicking the
-    /// already-selected commit clears the panel.
-    pub(crate) fn select_commit(&mut self, hash: String) {
+    /// Compute (or toggle off) the patch diff of a commit off the UI thread.
+    /// Clicking the already-selected commit clears the panel.
+    pub(crate) fn select_commit(&mut self, hash: String, cx: &mut Context<Self>) {
+        self.git_commit_diff_seq = self.git_commit_diff_seq.wrapping_add(1);
         let previous = self.git_selected_commit.take();
         let toggled_off = previous.as_deref() == Some(hash.as_str());
         if toggled_off {
             self.git_commit_diff = None;
             self.git_commit_message = None;
+            self.git_commit_diff_loading = false;
         } else {
+            let seq = self.git_commit_diff_seq;
             let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-            self.git_commit_diff = crate::vcs::commit_diff(&root, &hash);
-            self.git_commit_message = crate::vcs::commit_message(&root, &hash);
+            let hash_bg = hash.clone();
+            let hash_ui = hash.clone();
+            self.git_commit_diff = None;
+            self.git_commit_message = None;
+            self.git_commit_diff_loading = true;
             self.git_commit_open_ixs.clear();
             self.git_selected_commit = Some(hash.clone());
+            cx.spawn(async move |this, cx| {
+                let (diff, message) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let diff = crate::vcs::commit_diff(&root, &hash_bg);
+                        let message = crate::vcs::commit_message(&root, &hash_bg);
+                        (diff, message)
+                    })
+                    .await;
+                let _ = this.update(cx, |chamber, cx| {
+                    if chamber.git_commit_diff_seq == seq
+                        && chamber.git_selected_commit.as_deref() == Some(hash_ui.as_str())
+                    {
+                        chamber.git_commit_diff = diff;
+                        chamber.git_commit_message = message;
+                        chamber.git_commit_diff_loading = false;
+                        chamber.invalidate_graph_row(&hash_ui);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         // Both the row that just closed and the one that just opened changed height.
         let changed: Vec<&str> = previous
@@ -870,32 +958,36 @@ impl super::Chamber {
     /// The changed-files panel for the selected commit: a `N files  +A −R` header over
     /// the shared collapsible file-diff list.
     fn commit_diff_panel(&self, commit_hash: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: gpui::AnyElement = match &self.git_commit_diff {
-            None => Self::muted("Could not load diff for this commit.").into_any_element(),
-            Some(files) if files.is_empty() => {
-                Self::muted("No changes in this commit.").into_any_element()
-            }
-            Some(files) => {
-                let added: usize = files.iter().map(|f| f.added).sum();
-                let removed: usize = files.iter().map(|f| f.removed).sum();
-                let n = files.len();
-                let stats = h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(theme::text_muted())
-                            .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
-                    )
-                    .child(div().text_color(gpui::rgb(ADD_COLOR)).child(format!("+{added}")))
-                    .child(div().text_color(gpui::rgb(DEL_COLOR)).child(format!("−{removed}")));
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(stats)
-                    .child(self.file_diff_rows(files, &self.git_commit_open_ixs, DiffPanel::Commit, cx))
-                    .into_any_element()
+        let body: gpui::AnyElement = if self.git_commit_diff_loading {
+            Self::muted("Loading commit diff…").into_any_element()
+        } else {
+            match &self.git_commit_diff {
+                None => Self::muted("Could not load diff for this commit.").into_any_element(),
+                Some(files) if files.is_empty() => {
+                    Self::muted("No changes in this commit.").into_any_element()
+                }
+                Some(files) => {
+                    let added: usize = files.iter().map(|f| f.added).sum();
+                    let removed: usize = files.iter().map(|f| f.removed).sum();
+                    let n = files.len();
+                    let stats = h_flex()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(theme::text_muted())
+                                .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
+                        )
+                        .child(div().text_color(gpui::rgb(ADD_COLOR)).child(format!("+{added}")))
+                        .child(div().text_color(gpui::rgb(DEL_COLOR)).child(format!("−{removed}")));
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(stats)
+                        .child(self.file_diff_rows(files, &self.git_commit_open_ixs, DiffPanel::Commit, cx))
+                        .into_any_element()
+                }
             }
         };
 
@@ -920,9 +1012,11 @@ impl super::Chamber {
                     .items_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_commit_diff_seq = this.git_commit_diff_seq.wrapping_add(1);
                         this.git_selected_commit = None;
                         this.git_commit_diff = None;
                         this.git_commit_message = None;
+                        this.git_commit_diff_loading = false;
                         cx.notify();
                     }))
                     .child(
@@ -1092,7 +1186,7 @@ impl super::Chamber {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     window.focus(&this.git_focus, cx);
                                     this.git_cursor_worktree = Some(ix);
-                                    this.select_branch(name.clone());
+                                    this.select_branch(name.clone(), cx);
                                     cx.notify();
                                 }))
                         })
@@ -1367,7 +1461,7 @@ impl super::Chamber {
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.git_focus, cx);
                 this.git_cursor_graph = Some(ix);
-                this.select_commit(click_hash.clone());
+                this.select_commit(click_hash.clone(), cx);
                 cx.notify();
             }));
 

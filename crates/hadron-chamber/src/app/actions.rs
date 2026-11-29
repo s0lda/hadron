@@ -3254,7 +3254,7 @@ impl Chamber {
                         .get(ix)
                         .map(|branch| branch.name.clone())
                     {
-                        self.select_branch(name);
+                        self.select_branch(name, cx);
                         cx.notify();
                     }
                 }
@@ -3263,7 +3263,7 @@ impl Chamber {
                 if let Some(ix) = self.git_cursor_worktree {
                     if let Some(wt) = self.git_worktrees.as_ref().and_then(|w| w.get(ix)) {
                         if let Some(name) = Self::worktree_selects_branch(wt) {
-                            self.select_branch(name);
+                            self.select_branch(name, cx);
                             cx.notify();
                         }
                     }
@@ -3274,7 +3274,7 @@ impl Chamber {
                     if let Some(row) = self.git_graph_rows.get(ix) {
                         if let Some(hash) = &row.hash {
                             let full_hash = row.full_hash.clone().unwrap_or_else(|| hash.clone());
-                            self.select_commit(full_hash);
+                            self.select_commit(full_hash, cx);
                             cx.notify();
                         }
                     }

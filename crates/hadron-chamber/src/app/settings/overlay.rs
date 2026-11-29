@@ -1,17 +1,20 @@
 use super::*;
 
+#[cfg(test)]
 struct CachedScheduleRegistry {
     path: std::path::PathBuf,
     mtime_nanos: u128,
     registry: hadron_lattice::ScheduleRegistry,
 }
 
+#[cfg(test)]
 thread_local! {
     static SCHEDULE_REGISTRY_CACHE: std::cell::RefCell<Option<CachedScheduleRegistry>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 pub(in crate::app) fn cached_schedule_registry(repo_root: &std::path::Path) -> hadron_lattice::ScheduleRegistry {
-    let schedules_path = repo_root.join(".hadron/schedules.json");
+    let schedules_path = hadron_lattice::ScheduleRegistry::schedules_file(repo_root);
     let mtime_nanos = std::fs::metadata(&schedules_path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -36,6 +39,7 @@ pub(in crate::app) fn cached_schedule_registry(repo_root: &std::path::Path) -> h
     })
 }
 
+#[cfg(test)]
 pub(in crate::app) fn invalidate_schedule_registry_cache() {
     SCHEDULE_REGISTRY_CACHE.with(|cache| {
         *cache.borrow_mut() = None;
@@ -1350,8 +1354,7 @@ impl super::Chamber {
     /// missed-window policy, last run, inline Run/Enable/Disable/Edit/Remove actions, and Add Schedule form.
     pub(super) fn schedules_settings_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-        let registry = cached_schedule_registry(&repo_root);
-        let now = chrono::Utc::now();
+        let registry = &self.cached_schedule_registry;
 
         let mut jobs_list = v_flex().gap_2().w_full();
         if registry.jobs.is_empty() {
@@ -1371,7 +1374,11 @@ impl super::Chamber {
                 let target_str = job.target.clone();
                 let enabled = job.enabled;
                 let policy = job.missed_policy;
-                let due_status = hadron_lattice::ScheduleRegistry::evaluate_job(job, &repo_root, now, 3600);
+                let due_status = self
+                    .cached_schedule_due_statuses
+                    .get(&job.id)
+                    .cloned()
+                    .unwrap_or(hadron_lattice::DueStatus::NotDue);
 
                 let (status_label, status_color) = if !enabled {
                     ("Disabled", theme::text_muted())
@@ -1481,14 +1488,28 @@ impl super::Chamber {
                                                 if enabled { "Disable" } else { "Enable" },
                                             )
                                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                                if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root_for_toggle) {
-                                                    if let Some(j) = reg.get_mut(&id_for_toggle) {
-                                                        j.enabled = !j.enabled;
-                                                        let _ = reg.save(&root_for_toggle);
-                                                        invalidate_schedule_registry_cache();
-                                                    }
-                                                }
+                                                let root = root_for_toggle.clone();
+                                                let id = id_for_toggle.clone();
                                                 this.settings_schedule_status_msg = None;
+                                                cx.spawn(async move |this, cx| {
+                                                    let snap = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
+                                                                if let Some(j) = reg.get_mut(&id) {
+                                                                    j.enabled = !j.enabled;
+                                                                    let _ = reg.save(&root);
+                                                                }
+                                                            }
+                                                            super::super::reload::gather_schedule_snapshot(&root)
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |chamber, cx| {
+                                                        chamber.apply_schedule_snapshot(snap);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
                                                 cx.notify();
                                             })),
                                         )
@@ -1497,18 +1518,32 @@ impl super::Chamber {
                                                 SharedString::from(format!("edit-schedule-{idx}")),
                                                 "Edit Prompt",
                                             )
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                if let Ok(path) = hadron_lattice::ScheduleRegistry::task_markdown_path(&root_for_edit, &task_for_edit) {
-                                                    if !path.is_file() {
-                                                        let _ = hadron_lattice::ScheduleRegistry::save_task_markdown(
-                                                            &root_for_edit,
-                                                            &task_for_edit,
-                                                            &format!("# Scheduled Task: {task_for_edit}\n\nDescribe the recurring instructions here.\n"),
-                                                        );
+                                            .on_click(cx.listener(move |_, _, _window, cx| {
+                                                let root = root_for_edit.clone();
+                                                let task = task_for_edit.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let path = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            let path = hadron_lattice::ScheduleRegistry::task_markdown_path(&root, &task).ok()?;
+                                                            if !path.is_file() {
+                                                                let _ = hadron_lattice::ScheduleRegistry::save_task_markdown(
+                                                                    &root,
+                                                                    &task,
+                                                                    &format!("# Scheduled Task: {task}\n\nDescribe the recurring instructions here.\n"),
+                                                                );
+                                                            }
+                                                            Some(path)
+                                                        })
+                                                        .await;
+                                                    if let Some(path) = path {
+                                                        let _ = this.update(cx, |chamber, cx| {
+                                                            chamber.open_in_editor(&path, None);
+                                                            cx.notify();
+                                                        });
                                                     }
-                                                    this.open_in_editor(&path, None);
-                                                }
-                                                cx.notify();
+                                                })
+                                                .detach();
                                             })),
                                         )
                                         .child(
@@ -1516,17 +1551,35 @@ impl super::Chamber {
                                                 SharedString::from(format!("del-schedule-{idx}")),
                                                 "Remove",
                                             )
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root_for_del) {
-                                                    reg.remove_job(&id_for_del);
-                                                    let _ = reg.save(&root_for_del);
-                                                    invalidate_schedule_registry_cache();
-                                                    this.settings_schedule_status_msg = Some((
-                                                        true,
-                                                        format!("Removed scheduled task '{id_for_del}'."),
-                                                    ));
-                                                }
-                                                cx.notify();
+                                            .on_click(cx.listener(move |_, _, _window, cx| {
+                                                let root = root_for_del.clone();
+                                                let id_bg = id_for_del.clone();
+                                                let id_ui = id_for_del.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let (removed, snap) = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            let mut removed = false;
+                                                            if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
+                                                                reg.remove_job(&id_bg);
+                                                                let _ = reg.save(&root);
+                                                                removed = true;
+                                                            }
+                                                            (removed, super::super::reload::gather_schedule_snapshot(&root))
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |chamber, cx| {
+                                                        chamber.apply_schedule_snapshot(snap);
+                                                        if removed {
+                                                            chamber.settings_schedule_status_msg = Some((
+                                                                true,
+                                                                format!("Removed scheduled task '{id_ui}'."),
+                                                            ));
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
                                             })),
                                         ),
                                 ),
@@ -1570,13 +1623,27 @@ impl super::Chamber {
                                         .hover(|s| s.border_color(theme::accent()).text_color(theme::text()))
                                         .child(format!("Missed: {} (click to cycle)", policy.label()))
                                         .on_click(cx.listener(move |_, _, _window, cx| {
-                                            if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root_for_policy) {
-                                                if let Some(j) = reg.get_mut(&id_for_policy) {
-                                                    j.missed_policy = j.missed_policy.next();
-                                                    let _ = reg.save(&root_for_policy);
-                                                }
-                                            }
-                                            cx.notify();
+                                            let root = root_for_policy.clone();
+                                            let id = id_for_policy.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let snap = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
+                                                            if let Some(j) = reg.get_mut(&id) {
+                                                                j.missed_policy = j.missed_policy.next();
+                                                                let _ = reg.save(&root);
+                                                            }
+                                                        }
+                                                        super::super::reload::gather_schedule_snapshot(&root)
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |chamber, cx| {
+                                                    chamber.apply_schedule_snapshot(snap);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
                                         })),
                                 )
                                 .child(
@@ -1761,40 +1828,53 @@ impl super::Chamber {
                             raw_prompt
                         };
 
-                        if let Err(e) = hadron_lattice::ScheduleRegistry::save_task_markdown(&root_for_add, &raw_id, &prompt_body) {
-                            this.settings_schedule_status_msg = Some((false, format!("Failed to write TASK.md: {e}")));
-                            cx.notify();
-                            return;
-                        }
-
-                        let mut reg = hadron_lattice::ScheduleRegistry::load(&root_for_add).unwrap_or_default();
-                        let mut job = hadron_lattice::ScheduledJob::new(&raw_id, &raw_id, &raw_id, &raw_cron);
-                        job.target = if raw_target.is_empty() {
+                        let root = root_for_add.clone();
+                        let missed_policy = this.settings_schedule_missed_policy;
+                        let target = if raw_target.is_empty() {
                             "@orchestrator".to_string()
                         } else if raw_target.starts_with('@') {
                             raw_target
                         } else {
                             format!("@{raw_target}")
                         };
-                        job.missed_policy = this.settings_schedule_missed_policy;
-                        reg.upsert_job(job);
-
-                        match reg.save(&root_for_add) {
-                            Ok(()) => {
-                                this.settings_schedule_id.update(cx, |s, cx| s.set_value("", window, cx));
-                                this.settings_schedule_prompt.update(cx, |s, cx| s.set_value("", window, cx));
-                                this.settings_schedule_status_msg = Some((
-                                    true,
-                                    format!("Saved scheduled task '{raw_id}' ({raw_cron})."),
-                                ));
-                            }
-                            Err(e) => {
-                                this.settings_schedule_status_msg = Some((
-                                    false,
-                                    format!("Failed to save schedules.json: {e}"),
-                                ));
-                            }
-                        }
+                        this.settings_schedule_id.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_schedule_prompt.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_schedule_status_msg = Some((
+                            true,
+                            format!("Saving scheduled task '{raw_id}'…"),
+                        ));
+                        cx.spawn(async move |this, cx| {
+                            let (outcome, snap) = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    if let Err(e) = hadron_lattice::ScheduleRegistry::save_task_markdown(&root, &raw_id, &prompt_body) {
+                                        return (
+                                            Err(format!("Failed to write TASK.md: {e}")),
+                                            super::super::reload::gather_schedule_snapshot(&root),
+                                        );
+                                    }
+                                    let mut reg = hadron_lattice::ScheduleRegistry::load(&root).unwrap_or_default();
+                                    let mut job = hadron_lattice::ScheduledJob::new(&raw_id, &raw_id, &raw_id, &raw_cron);
+                                    job.target = target;
+                                    job.missed_policy = missed_policy;
+                                    reg.upsert_job(job);
+                                    let res = reg
+                                        .save(&root)
+                                        .map(|()| format!("Saved scheduled task '{raw_id}' ({raw_cron})."))
+                                        .map_err(|e| format!("Failed to save schedules.json: {e}"));
+                                    (res, super::super::reload::gather_schedule_snapshot(&root))
+                                })
+                                .await;
+                            let _ = this.update(cx, |chamber, cx| {
+                                chamber.apply_schedule_snapshot(snap);
+                                chamber.settings_schedule_status_msg = Some(match outcome {
+                                    Ok(msg) => (true, msg),
+                                    Err(err) => (false, err),
+                                });
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     })),
             );

@@ -1,12 +1,11 @@
 use super::*;
 use gpui_component::{ActiveTheme, StyledExt};
-use hadron_lattice::artifacts::{list_artifacts, ArtifactMeta};
+use hadron_lattice::artifacts::ArtifactMeta;
 
 impl Chamber {
-    /// Renders the Artifact Bus drawer in the Chamber UI.
+    /// Renders the Artifact Bus drawer in the Chamber UI from background-cached metadata.
     pub(super) fn render_artifacts_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let repo_root = crate::vcs::repo_root_of(&self.path);
-        let artifacts = list_artifacts(repo_root).unwrap_or_default();
+        let artifacts = &self.cached_artifacts;
 
         v_flex()
             .size_full()
@@ -48,7 +47,7 @@ impl Chamber {
                 } else {
                     v_flex()
                         .gap_2()
-                        .children(artifacts.into_iter().map(|a| self.render_artifact_card(&a, cx)))
+                        .children(artifacts.iter().map(|a| self.render_artifact_card(a, cx)))
                 },
             )
     }

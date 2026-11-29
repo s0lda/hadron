@@ -1770,10 +1770,9 @@ impl super::Chamber {
                             .into_any_element()
                     }
                     MissionSubtab::Tasks => {
-                        let now = chrono::Utc::now();
-                        let render_now = now;
+                        let render_now = chrono::Utc::now();
                         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                        let schedule_reg = super::super::settings::overlay::cached_schedule_registry(&repo_root);
+                        let schedule_reg = &self.cached_schedule_registry;
                         let enabled_schedules = schedule_reg.jobs.iter().filter(|j| j.enabled).count();
                         let total_schedules = schedule_reg.jobs.len();
 
@@ -1851,7 +1850,11 @@ impl super::Chamber {
                                 let cron_str = job.cron.clone();
                                 let target_str = job.target.clone();
                                 let enabled = job.enabled;
-                                let due = hadron_lattice::ScheduleRegistry::evaluate_job(job, &repo_root, now, 3600);
+                                let due = self
+                                    .cached_schedule_due_statuses
+                                    .get(&job.id)
+                                    .cloned()
+                                    .unwrap_or(hadron_lattice::DueStatus::NotDue);
                                 let (status_text, status_color) = if !enabled {
                                     ("Disabled", theme::text_muted())
                                 } else {
@@ -1932,6 +1935,7 @@ impl super::Chamber {
                                                                 .child("Run Now")
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.run_scheduled_job(&run_id, &run_root, cx);
+                                                                    this.refresh_schedules_in_background(cx);
                                                                     cx.notify();
                                                                 })),
                                                         )
@@ -1949,13 +1953,27 @@ impl super::Chamber {
                                                                 .cursor_pointer()
                                                                 .child(if enabled { "Disable" } else { "Enable" })
                                                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                                                    if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&tog_root) {
-                                                                        if let Some(j) = reg.get_mut(&tog_id) {
-                                                                            j.enabled = !j.enabled;
-                                                                            let _ = reg.save(&tog_root);
-                                                                        }
-                                                                    }
-                                                                    cx.notify();
+                                                                    let root = tog_root.clone();
+                                                                    let id = tog_id.clone();
+                                                                    cx.spawn(async move |this, cx| {
+                                                                        let snap = cx
+                                                                            .background_executor()
+                                                                            .spawn(async move {
+                                                                                if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
+                                                                                    if let Some(j) = reg.get_mut(&id) {
+                                                                                        j.enabled = !j.enabled;
+                                                                                        let _ = reg.save(&root);
+                                                                                    }
+                                                                                }
+                                                                                super::super::reload::gather_schedule_snapshot(&root)
+                                                                            })
+                                                                            .await;
+                                                                        let _ = this.update(cx, |chamber, cx| {
+                                                                            chamber.apply_schedule_snapshot(snap);
+                                                                            cx.notify();
+                                                                        });
+                                                                    })
+                                                                    .detach();
                                                                 })),
                                                         ),
                                                 ),

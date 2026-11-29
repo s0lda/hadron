@@ -550,6 +550,31 @@ fn test_schedule_registry_caching() {
 }
 
 #[test]
+fn test_schedule_registry_cache_invalidates_without_manual_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    super::overlay::invalidate_schedule_registry_cache();
+
+    let reg1 = super::overlay::cached_schedule_registry(root);
+    assert!(reg1.jobs.is_empty());
+
+    // Writing to `.hadron/schedules/schedules.json` must change the watched mtime
+    // so the cache reloads without requiring `invalidate_schedule_registry_cache()`.
+    let mut reg_new = hadron_lattice::ScheduleRegistry::default();
+    reg_new.upsert_job(hadron_lattice::ScheduledJob::new(
+        "auto-reload",
+        "Auto Reload",
+        "auto-reload",
+        "0 * * * *",
+    ));
+    reg_new.save(root).unwrap();
+
+    let reg2 = super::overlay::cached_schedule_registry(root);
+    assert_eq!(reg2.jobs.len(), 1);
+    assert_eq!(reg2.jobs[0].id, "auto-reload");
+}
+
+#[test]
 fn effort_options_hidden_for_cli_agy_gemini_and_effort_baked_models() {
     use super::{effort_options_for_seat, seat_allows_persisted_effort};
     use hadron_lattice::{Flavor, QuarkId, Seat};

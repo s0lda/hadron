@@ -353,11 +353,16 @@ struct Chamber {
     /// its cached diff and per-file open set (like `changes_open_ixs`).
     git_selected_branch: Option<String>,
     git_branch_diff: Option<Vec<crate::vcs::FileDiff>>,
+    git_branch_diff_seq: u64,
+    git_branch_diff_loading: bool,
     git_branch_open_ixs: std::collections::HashSet<usize>,
     pub git_selected_commit: Option<String>,
     pub git_commit_message: Option<String>,
     pub git_commit_diff: Option<Vec<crate::vcs::FileDiff>>,
+    git_commit_diff_seq: u64,
+    git_commit_diff_loading: bool,
     pub git_commit_open_ixs: std::collections::HashSet<usize>,
+    git_initializing: bool,
     pub git_show_snapshots: bool,
     /// The Graph subtab's rows, already parsed, snapshot-filtered and connector-collapsed,
     /// plus the lane count their rail gutter is sized from. Derived state, rebuilt by
@@ -743,6 +748,12 @@ struct Chamber {
     pub(super) git_ready: bool,
     pub(super) git_ready_verified: bool,
     pub(super) overdue_schedule_jobs: Vec<(String, String, String, String)>,
+    pub(super) cached_schedule_registry: hadron_lattice::ScheduleRegistry,
+    pub(super) cached_schedule_due_statuses:
+        std::collections::HashMap<String, hadron_lattice::DueStatus>,
+    pub(super) cached_artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
+    pub(super) cached_research_titles: std::collections::HashMap<String, Option<String>>,
+    pub(super) pending_research_title_paths: std::collections::HashSet<String>,
     pub(super) visualizer_last_tick: Option<std::time::Instant>,
     pub(super) visualizer_hit_nodes: std::rc::Rc<std::cell::RefCell<Vec<(String, f32, f32)>>>,
 }
@@ -1804,10 +1815,18 @@ impl Chamber {
                 true,
             )
         };
-        let overdue_schedule_jobs = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+        let schedule_snapshot = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            reload::ScheduleSnapshot::default()
+        } else {
+            reload::gather_schedule_snapshot(&repo_root)
+        };
+        let overdue_schedule_jobs = schedule_snapshot.overdue_jobs;
+        let cached_schedule_registry = schedule_snapshot.registry;
+        let cached_schedule_due_statuses = schedule_snapshot.due_statuses;
+        let cached_artifacts = if workspace_mode == WorkspaceMode::Selector || is_wsl {
             Vec::new()
         } else {
-            reload::gather_overdue_schedule_jobs(&repo_root)
+            hadron_lattice::artifacts::list_artifacts(&repo_root).unwrap_or_default()
         };
 
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
@@ -1893,11 +1912,16 @@ impl Chamber {
             git_cursor_graph: None,
             git_selected_branch: None,
             git_branch_diff: None,
+            git_branch_diff_seq: 0,
+            git_branch_diff_loading: false,
             git_branch_open_ixs: Default::default(),
             git_selected_commit: None,
             git_commit_message: None,
             git_commit_diff: None,
+            git_commit_diff_seq: 0,
+            git_commit_diff_loading: false,
             git_commit_open_ixs: std::collections::HashSet::new(),
+            git_initializing: false,
             git_show_snapshots: false,
             git_graph_rows: Vec::new(),
             git_graph_max_lanes: 1,
@@ -2126,11 +2150,17 @@ impl Chamber {
             git_ready,
             git_ready_verified,
             overdue_schedule_jobs,
+            cached_schedule_registry,
+            cached_schedule_due_statuses,
+            cached_artifacts,
+            cached_research_titles: std::collections::HashMap::new(),
+            pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,
             visualizer_hit_nodes: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         };
         if workspace_mode != WorkspaceMode::Selector && !is_wsl {
             chamber.update_active_plan();
+            chamber.fetch_missing_research_titles(cx);
         }
         if workspace_mode != WorkspaceMode::Selector
             && chamber.right_rail_tab == RightRailTab::Visualizer

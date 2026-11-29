@@ -502,6 +502,12 @@ impl Chamber {
                 self.start_agy_bridge_provision(&id.clone(), cx);
                 self.start_http_model_probe(&id.clone(), cx);
             }
+            SettingsTarget::Schedules => {
+                self.acp_model_probe = None;
+                self.agy_bridge_probe = None;
+                self.http_model_probe = None;
+                self.refresh_schedules_in_background(cx);
+            }
             _ => {
                 self.acp_model_probe = None;
                 self.agy_bridge_probe = None;
