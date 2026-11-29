@@ -5,6 +5,27 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.57] - 2026-11-29
+
+### Added
+- **Structured `Event.receipt` Metadata & Hoverable Chat `receipt` Badge (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added additive schema-v1 optional `Event.receipt` (`Event::with_receipt`) and SSOT `split_legacy_engine_receipt` in `hadron-lattice`, keeping `Kind::Message.body` clean on disk while preserving full backward compatibility with legacy footer lines (`crates/hadron-lattice/src/event/mod.rs`).
+  - Wired `hadron-gluon` to attach worker-to-orchestrator verification receipts via `Event::with_receipt` and project them into `# Your task` and `# Recent field` (mirrored in `prompt::measure`) via SSOT `append_structured_receipt` (`crates/hadron-gluon/src/engine/turn.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`).
+  - Rendered a compact gate-status-tinted hoverable `receipt` badge next to `thought for NNm NNs` in Chamber chat message headers with a full multi-line GPUI tooltip on hover (`crates/hadron-chamber/src/model/mod.rs`, `crates/hadron-chamber/src/app/render/chat.rs`).
+- **Daemon Version/SHA Prompt Stamp & State-I/O Field Warnings (`hadron-gluon`)**:
+  - Added `crates/hadron-gluon/build.rs` emitting `HADRON_GLUON_BUILD_SHA` (resilient to worktrees and non-git tarballs) and stamped `hadron-gluon v<ver> @ <sha>` into `# Who you are` (`crates/hadron-gluon/build.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`).
+  - Surfaced `.hadron/{gates,state,evidence}` persistence I/O failures as non-waking `Actor::Gluon` `Severity::Warning` field events instead of daemon-console-only warnings (`crates/hadron-gluon/src/engine/merge.rs`, `crates/hadron-gluon/src/engine/turn.rs`, `crates/hadron-gluon/src/engine/reboot.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+
+### Changed
+- **Prompt Deduplication, Historical Gate-Dump Compaction & Broadcast Orchestrator Deferral (`hadron-gluon`)**:
+  - Collapsed historical `Actor::Gluon` merge-gate failure logs in `# Recent field` (retaining the latest 2 messages verbatim and mirroring exact cost in `prompt::measure`), deduplicated `# Response Format`, unified nucleus `index.md` guidance to Standard Model Rule 9, aligned `# Your authority` to read-only and omitted the 29-skill catalog on slim read-only broadcasts, and filtered transient `"building context…"` / `"provisioning worktree…"` sibling noise from `# Live Activity` (`crates/hadron-gluon/src/adapter/prompt/mod.rs`, `crates/hadron-gluon/src/engine/routing.rs`).
+  - Deferred waking `@orchestrator` on non-conversational `@team` broadcasts while enabled workers are pending or active, eliminating mid-wave orchestrator interrupts (`crates/hadron-gluon/src/engine/run.rs`).
+
+### Fixed
+- **Honest WSL ACP `hadron-forge-mcp` Attachment & Hub-and-Spoke Skill Cleanup (`hadron-gluon`)**:
+  - Required a real in-distro Linux `hadron-forge-mcp` binary (`wsl_forge.is_some()`) and ACP `mcpCapabilities` stdio support (`acp_supports_stdio_mcp`) before attaching or advertising Forge tools on WSL ACP sessions (`crates/hadron-gluon/src/adapter/acp/session.rs`).
+  - Omitted peer-delegation `## Who can take the next step` hints for Hub-and-Spoke workers (`report_via_orchestrator == true`, keeping `plan_author` separation-of-duties) and returned `None` from `skills::select_for_turn` on casual `@team` brainstorm broadcasts so `debate`'s ADR write mandate is not injected unintentionally (`crates/hadron-gluon/src/skills/select.rs`).
+
 ## [0.33.56] - 2026-11-28
 
 ### Added

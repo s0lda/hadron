@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.57",
+        date: Some("2026-11-29"),
+        added: &[
+            "Structured Event.receipt Metadata & Hoverable Chat receipt Badge (hadron-lattice, hadron-gluon, hadron-chamber): Moved machine-verified Engine Receipts onto additive schema-v1 Event.receipt (with legacy footer splitting), projected receipts into orchestrator prompts via append_structured_receipt, and rendered a compact gate-tinted hoverable receipt badge with full GPUI tooltip next to thought duration in chat",
+            "Daemon Version/SHA Prompt Stamp & State-I/O Field Warnings (hadron-gluon): Added build.rs HADRON_GLUON_BUILD_SHA stamped into # Who you are and surfaced .hadron/{gates,state,evidence} persistence I/O failures as non-waking Actor::Gluon Severity::Warning field events",
+        ],
+        changed: &[
+            "Prompt Deduplication, Historical Gate-Dump Compaction & Broadcast Orchestrator Deferral (hadron-gluon): Collapsed old merge-gate failure logs in # Recent field, deduplicated # Response Format and Rule-9 index guidance, omitted the 29-skill catalog and aligned read-only authority on slim broadcasts, filtered building context sibling noise from # Live Activity, and deferred @orchestrator wakeups on @team broadcasts until workers settle",
+        ],
+        fixed: &[
+            "Honest WSL ACP hadron-forge-mcp Attachment & Hub-and-Spoke Skill Cleanup (hadron-gluon): Required an in-distro Linux hadron-forge-mcp binary and ACP stdio MCP capability before advertising Forge tools in WSL, omitted peer-handoff hints for Hub-and-Spoke workers, and prevented casual @team broadcasts from activating the debate ADR skill",
+        ],
+    },
+    Release {
         version: "0.33.56",
         date: Some("2026-11-28"),
         added: &[
