@@ -432,8 +432,9 @@ struct Chamber {
     log_kind_filter: model::LogKindFilter,
     /// Scroll position for the Stats tab.
     stats_scroll: ScrollHandle,
-    /// Cache of parsed Markdown to HTML, keyed by message index, storing (raw_body, resolved_content)
-    parsed_markdown: std::cell::RefCell<std::collections::HashMap<usize, (String, String)>>,
+    /// Cache of parsed Markdown to HTML, keyed by message index and invalidated
+    /// automatically when roster/human display names or file-link colors change.
+    parsed_markdown: std::cell::RefCell<render::chat::ParsedMarkdownCache>,
     /// Memoized turn summary (thought duration, tool count) keyed by message index.
     turn_summaries: std::cell::RefCell<std::collections::HashMap<usize, Option<(i64, usize)>>>,
     /// Cached aggregated statistics and spend timeline per time window.
@@ -1623,19 +1624,23 @@ impl Chamber {
             if this
                 .update(cx, |chamber, cx| {
                     let mut gate_changed = false;
+                    let mut fresh_gate_output_quarks = Vec::new();
                     for out in gate_outputs {
                         let stream_str = match out.stream {
                             hadron_lattice::wire::GateStream::Stdout => "stdout",
                             hadron_lattice::wire::GateStream::Stderr => "stderr",
                         };
                         chamber.ingest_gate_output_line(&out.quark, stream_str, &out.line);
+                        if !fresh_gate_output_quarks.iter().any(|q| q == &out.quark) {
+                            fresh_gate_output_quarks.push(out.quark);
+                        }
                         gate_changed = true;
                     }
                     for (quark, passed) in gate_updates {
                         chamber.mark_gate_finished(&quark, passed);
                         gate_changed = true;
                     }
-                    chamber.reload_if_changed(poll, cx);
+                    chamber.reload_if_changed(poll, &fresh_gate_output_quarks, cx);
                     if gate_changed {
                         cx.notify();
                     }
@@ -1976,7 +1981,7 @@ impl Chamber {
             log_search_query: String::new(),
             log_kind_filter: model::LogKindFilter::All,
             stats_scroll,
-            parsed_markdown: std::cell::RefCell::new(std::collections::HashMap::new()),
+            parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
             turn_summaries: std::cell::RefCell::new(std::collections::HashMap::new()),
             cached_stats: std::cell::RefCell::new(std::collections::HashMap::new()),
             stats_computing: std::cell::RefCell::new(std::collections::HashSet::new()),

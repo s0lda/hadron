@@ -18,6 +18,7 @@ pub const CARGO_INSTALL_ARGV: &[&str] = &[
 pub enum UpdateState {
     Idle,
     Checking,
+    PendingBuild { version: String },
     Available { version: String, commit: Option<String> },
     Installing { version: String },
     Installed { version: String },
@@ -84,7 +85,7 @@ where
     // Check from newest release version to oldest.
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut has_pending_unbuilt_tag = false;
+    let mut pending_unbuilt_version: Option<String> = None;
     for (_key, version, sha) in candidates {
         if is_ready(&version) {
             return (
@@ -92,13 +93,19 @@ where
                     version,
                     commit: Some(sha),
                 },
-                has_pending_unbuilt_tag,
+                pending_unbuilt_version.is_some(),
             );
         }
-        has_pending_unbuilt_tag = true;
+        if pending_unbuilt_version.is_none() {
+            pending_unbuilt_version = Some(version);
+        }
     }
 
-    (UpdateState::UpToDate, has_pending_unbuilt_tag)
+    if let Some(version) = pending_unbuilt_version {
+        (UpdateState::PendingBuild { version }, true)
+    } else {
+        (UpdateState::UpToDate, false)
+    }
 }
 
 #[cfg(test)]
@@ -1038,6 +1045,7 @@ mod tests {
         for state in [
             UpdateState::Idle,
             UpdateState::Checking,
+            UpdateState::PendingBuild { version: "0.1.2".into() },
             UpdateState::UpToDate,
             UpdateState::Available { version: "0.1.2".into(), commit: None },
             UpdateState::Installing { version: "0.1.2".into() },
@@ -1135,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn unbuilt_release_tag_is_held_back_until_github_actions_finishes() {
+    fn unbuilt_release_tag_reports_pending_build_until_github_actions_finishes() {
         let out = "111111111111\trefs/tags/v0.33.13\n\
                    222222222222\trefs/tags/v0.33.14\n\
                    333333333333\trefs/tags/v0.33.14^{}";
@@ -1144,13 +1152,33 @@ mod tests {
             probed.push(ver.to_string());
             false // GitHub Actions build-release is still running for v0.33.14
         });
-        assert_eq!(state, UpdateState::UpToDate);
+        assert_eq!(
+            state,
+            UpdateState::PendingBuild {
+                version: "0.33.14".into(),
+            }
+        );
         assert!(pending, "must flag pending unbuilt tag so chamber re-polls");
         assert_eq!(
             probed,
             vec!["0.33.14".to_string()],
             "must probe each newer version once and never probe <= current_version"
         );
+    }
+
+    #[test]
+    fn multiple_unbuilt_release_tags_surface_newest_pending_build_version() {
+        let out = "111111111111\trefs/tags/v0.33.13\n\
+                   222222222222\trefs/tags/v0.33.14\n\
+                   333333333333\trefs/tags/v0.33.15";
+        let (state, pending) = parse_remote_update_info_with_readiness(out, "0.33.13", |_| false);
+        assert_eq!(
+            state,
+            UpdateState::PendingBuild {
+                version: "0.33.15".into(),
+            }
+        );
+        assert!(pending);
     }
 
     #[test]
@@ -1207,13 +1235,21 @@ mod tests {
             version: "0.33.58".into(),
         };
 
+        let pending = UpdateState::PendingBuild {
+            version: "0.33.58".into(),
+        };
+
         assert!(should_apply_poll_state(&failed, &up_to_date, false));
+        assert!(should_apply_poll_state(&failed, &pending, false));
         assert!(should_apply_poll_state(&failed, &avail_new, false));
+        assert!(should_apply_poll_state(&pending, &avail_new, false));
+        assert!(!should_apply_poll_state(&pending, &failed, false));
         assert!(should_apply_poll_state(&avail_old, &avail_new, false));
         assert!(!should_apply_poll_state(&up_to_date, &failed, false));
         assert!(!should_apply_poll_state(&avail_old, &failed, false));
         assert!(should_apply_poll_state(&up_to_date, &failed, true));
         assert!(!should_apply_poll_state(&installing, &up_to_date, true));
+        assert!(!should_apply_poll_state(&installing, &pending, true));
     }
 
     #[test]

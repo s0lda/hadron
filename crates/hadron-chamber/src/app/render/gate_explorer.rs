@@ -147,10 +147,116 @@ impl QuarkGateStream {
     }
 
     /// Mark the active merge-gate run as finished with an optional pass/fail verdict.
+    ///
+    /// When `passed` is `None` (e.g. inferred from a cleared heartbeat file or a daemon
+    /// watcher event without an explicit verdict) and the stream was already marked
+    /// finished with a verdict, preserve the explicit verdict instead of overwriting a
+    /// compile/setup failure (`failed_count == 0`) with `Some(true)`.
     pub(super) fn mark_finished(&mut self, passed: Option<bool>) {
+        let was_active = self.active;
         self.active = false;
-        self.last_verdict = passed.or_else(|| Some(self.failed_count == 0));
+        self.last_verdict = match (passed, was_active, self.last_verdict) {
+            (Some(v), _, _) => Some(v),
+            (None, false, Some(existing)) => Some(existing),
+            (None, _, _) => Some(self.failed_count == 0),
+        };
     }
+}
+
+pub(in crate::app) fn ingest_gate_output_line_into(
+    gate_streams: &mut std::collections::BTreeMap<String, QuarkGateStream>,
+    selected_gate_quark: &mut Option<String>,
+    quark: &str,
+    stream: &str,
+    line: &str,
+) {
+    let entry = gate_streams
+        .entry(quark.to_string())
+        .or_insert_with(|| QuarkGateStream::new(quark));
+    entry.ingest_line(stream, line);
+
+    let should_select = match selected_gate_quark.as_deref() {
+        None => true,
+        Some(sel) => gate_streams
+            .get(sel)
+            .map(|s| !s.active && sel != quark)
+            .unwrap_or(true),
+    };
+    if should_select {
+        *selected_gate_quark = Some(quark.to_string());
+    }
+}
+
+/// Reconcile `Mission > Gate` `gate_streams` with the latest polled `live/gates/` heartbeats.
+///
+/// Ingests any newly observed gate heartbeat detail lines and transitions active `gate_streams`
+/// entries to `active = false` whenever their heartbeat disappears (or is absent on a subsequent
+/// poll without fresh RPC `GateOutput` on this tick), ensuring streams never stick on `"Running"`
+/// if `RpcPushEvent::GateUpdated` was missed or not emitted (e.g. fast-path/cached gates).
+pub(in crate::app) fn reconcile_gate_activities(
+    gate_streams: &mut std::collections::BTreeMap<String, QuarkGateStream>,
+    selected_gate_quark: &mut Option<String>,
+    last_gate_activities: &mut Vec<hadron_lattice::live::Activity>,
+    poll_gate_activities: Vec<hadron_lattice::live::Activity>,
+    fresh_output_quarks: &[String],
+) -> bool {
+    let mut changed = false;
+
+    if poll_gate_activities != *last_gate_activities {
+        for gate_act in &poll_gate_activities {
+            let detail = if gate_act.detail.is_empty() {
+                format!("gating {}", gate_act.quark.as_str())
+            } else {
+                gate_act.detail.clone()
+            };
+            let prev_same_detail = last_gate_activities.iter().any(|prev| {
+                prev.quark == gate_act.quark
+                    && (if prev.detail.is_empty() {
+                        format!("gating {}", prev.quark.as_str())
+                    } else {
+                        prev.detail.clone()
+                    }) == detail
+            });
+            if !prev_same_detail {
+                ingest_gate_output_line_into(
+                    gate_streams,
+                    selected_gate_quark,
+                    gate_act.quark.as_str(),
+                    "stdout",
+                    &detail,
+                );
+            }
+        }
+        changed = true;
+    }
+
+    for (quark_id, stream) in gate_streams.iter_mut() {
+        if !stream.active {
+            continue;
+        }
+        let still_polled = poll_gate_activities
+            .iter()
+            .any(|act| act.quark.as_str() == quark_id.as_str());
+        if still_polled {
+            continue;
+        }
+        let was_polled = last_gate_activities
+            .iter()
+            .any(|prev| prev.quark.as_str() == quark_id.as_str());
+        let received_output_this_tick = fresh_output_quarks
+            .iter()
+            .any(|q| q.as_str() == quark_id.as_str());
+        if was_polled || !received_output_this_tick {
+            stream.mark_finished(None);
+            changed = true;
+        }
+    }
+
+    if poll_gate_activities != *last_gate_activities {
+        *last_gate_activities = poll_gate_activities;
+    }
+
+    changed
 }
 
 pub(super) fn gate_test_fix_message(quark: &str, test_name: &str) -> String {
@@ -162,23 +268,13 @@ pub(super) fn gate_test_fix_message(quark: &str, test_name: &str) -> String {
 impl Chamber {
     /// Buffer one live gate output line for `quark` and auto-select active stream.
     pub(in crate::app) fn ingest_gate_output_line(&mut self, quark: &str, stream: &str, line: &str) {
-        let entry = self
-            .gate_streams
-            .entry(quark.to_string())
-            .or_insert_with(|| QuarkGateStream::new(quark));
-        entry.ingest_line(stream, line);
-
-        let should_select = match self.selected_gate_quark.as_deref() {
-            None => true,
-            Some(sel) => self
-                .gate_streams
-                .get(sel)
-                .map(|s| !s.active && sel != quark)
-                .unwrap_or(true),
-        };
-        if should_select {
-            self.selected_gate_quark = Some(quark.to_string());
-        }
+        ingest_gate_output_line_into(
+            &mut self.gate_streams,
+            &mut self.selected_gate_quark,
+            quark,
+            stream,
+            line,
+        );
     }
 
     /// Mark `quark`'s merge-gate stream finished with `passed` verdict.
@@ -618,5 +714,98 @@ mod tests {
         let msg = gate_test_fix_message("cli-agy-2", "liveness::tests::flags_unwired");
         assert!(msg.starts_with("@cli-agy-2 "));
         assert!(msg.contains("`liveness::tests::flags_unwired`"));
+    }
+
+    #[test]
+    fn test_reconcile_gate_activities_marks_vanished_heartbeat_finished_and_preserves_verdict() {
+        let mut streams = std::collections::BTreeMap::new();
+        let mut selected = None;
+        let mut last = Vec::new();
+        let now = chrono::Utc::now();
+
+        let act_a = hadron_lattice::Activity::gating(
+            hadron_lattice::QuarkId::new("cli-agy"),
+            "running test suite · quark/cli-agy/1",
+            now,
+        );
+        let act_b = hadron_lattice::Activity::gating(
+            hadron_lattice::QuarkId::new("acp-agy"),
+            "running test suite · quark/acp-agy/1",
+            now,
+        );
+
+        assert!(reconcile_gate_activities(
+            &mut streams,
+            &mut selected,
+            &mut last,
+            vec![act_a.clone(), act_b.clone()],
+            &[],
+        ));
+        assert!(streams["cli-agy"].active);
+        assert!(streams["acp-agy"].active);
+
+        // Simulate a failing test line on acp-agy and an explicit compile-error failure
+        // (failed_count == 0, last_verdict == Some(false)) already recorded on cli-agy.
+        streams
+            .get_mut("acp-agy")
+            .unwrap()
+            .ingest_line("stdout", "test foo::bar ... FAILED");
+        streams.get_mut("cli-agy").unwrap().mark_finished(Some(false));
+
+        // Now both gate heartbeats disappear (missed GateUpdated for acp-agy).
+        assert!(reconcile_gate_activities(
+            &mut streams,
+            &mut selected,
+            &mut last,
+            Vec::new(),
+            &[],
+        ));
+        assert!(last.is_empty());
+        assert!(!streams["acp-agy"].active, "vanished heartbeat must transition active=false");
+        assert_eq!(streams["acp-agy"].last_verdict, Some(false));
+        assert!(!streams["cli-agy"].active);
+        assert_eq!(
+            streams["cli-agy"].last_verdict,
+            Some(false),
+            "reconciliation must preserve an explicit prior verdict when already finished"
+        );
+    }
+
+    #[test]
+    fn test_reconcile_gate_activities_defers_finishing_fresh_rpc_output_until_next_poll() {
+        let mut streams = std::collections::BTreeMap::new();
+        let mut selected = None;
+        let mut last = Vec::new();
+
+        // GateOutput arrived via RPC before FieldPoll saw the heartbeat file.
+        ingest_gate_output_line_into(
+            &mut streams,
+            &mut selected,
+            "cli-agy",
+            "stdout",
+            "test a::b ... ok",
+        );
+        assert!(streams["cli-agy"].active);
+
+        // Same tick: fresh_output_quarks contains "cli-agy", so empty poll must NOT finish it yet.
+        assert!(!reconcile_gate_activities(
+            &mut streams,
+            &mut selected,
+            &mut last,
+            Vec::new(),
+            &["cli-agy".to_string()],
+        ));
+        assert!(streams["cli-agy"].active);
+
+        // Next tick: still no heartbeat and no fresh RPC output -> cleanly marks finished.
+        assert!(reconcile_gate_activities(
+            &mut streams,
+            &mut selected,
+            &mut last,
+            Vec::new(),
+            &[],
+        ));
+        assert!(!streams["cli-agy"].active);
+        assert_eq!(streams["cli-agy"].last_verdict, Some(true));
     }
 }

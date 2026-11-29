@@ -806,6 +806,7 @@ impl super::Chamber {
     pub(super) fn reload_if_changed(
         &mut self,
         poll: FieldPoll,
+        fresh_gate_output_quarks: &[String],
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -1026,28 +1027,16 @@ impl super::Chamber {
             }
 
             // Gate heartbeats live outside the roster loop above (keyed by branch, not
-            // quark id — `live::gates_dir`), so the Tasks tab needs its own change
-            // detection to repaint when a gate starts, keeps running, or finishes.
-            if poll.gate_activities != self.last_gate_activities {
-                for gate_act in &poll.gate_activities {
-                    let detail = if gate_act.detail.is_empty() {
-                        format!("gating {}", gate_act.quark.as_str())
-                    } else {
-                        gate_act.detail.clone()
-                    };
-                    let prev_same_detail = self.last_gate_activities.iter().any(|prev| {
-                        prev.quark == gate_act.quark
-                            && (if prev.detail.is_empty() {
-                                format!("gating {}", prev.quark.as_str())
-                            } else {
-                                prev.detail.clone()
-                            }) == detail
-                    });
-                    if !prev_same_detail {
-                        self.ingest_gate_output_line(gate_act.quark.as_str(), "stdout", &detail);
-                    }
-                }
-                self.last_gate_activities = poll.gate_activities;
+            // quark id — `live::gates_dir`), so the Tasks and Gate tabs need change
+            // detection and vanished-heartbeat reconciliation to repaint when a gate
+            // starts, keeps running, or finishes (even if an RPC `GateUpdated` push was missed).
+            if super::render::gate_explorer::reconcile_gate_activities(
+                &mut self.gate_streams,
+                &mut self.selected_gate_quark,
+                &mut self.last_gate_activities,
+                poll.gate_activities,
+                fresh_gate_output_quarks,
+            ) {
                 changed = true;
             }
             if poll.latest_prompt_cost != self.last_prompt_cost {

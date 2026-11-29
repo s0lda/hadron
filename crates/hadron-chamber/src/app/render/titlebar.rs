@@ -187,67 +187,7 @@ impl super::Chamber {
     }
 
     pub(super) fn update_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (label, tip, bg_color, text_color, icon) = match &self.update_state {
-            UpdateState::Available { version, .. } => (
-                format!("v{} Available", version),
-                format!("Hadron v{} is available. Click to install update.", version),
-                theme::bg_surface_raised(),
-                theme::accent(),
-                IconName::ArrowUp,
-            ),
-            UpdateState::Installing { version } => (
-                format!("Installing v{}...", version),
-                // A cold build of the workspace is minutes long, and a pill that says
-                // only "in background" for that long reads as hung — it was killed and
-                // retried four times on 2026-07-30. Naming the log gives it somewhere
-                // to be watched from.
-                match crate::app::update::update_log_path() {
-                    Some(p) => format!(
-                        "Installing Hadron v{} in background (a few minutes). Log: {}",
-                        version,
-                        p.display()
-                    ),
-                    None => format!("Installing Hadron v{} in background...", version),
-                },
-                theme::accent_soft(),
-                theme::text(),
-                IconName::ArrowUp,
-            ),
-            UpdateState::Installed { version } => (
-                format!("v{} installed — restarting…", version),
-                format!(
-                    "Hadron v{} is installed. The chamber is stopping the daemon and \
-                     relaunching itself on the new build — this window will reappear in \
-                     a moment.",
-                    version
-                ),
-                theme::accent_soft(),
-                theme::accent(),
-                IconName::CircleCheck,
-            ),
-            UpdateState::Checking => (
-                "Checking...".to_string(),
-                "Checking for updates...".to_string(),
-                theme::bg_surface_raised(),
-                theme::text_muted(),
-                IconName::ArrowUp,
-            ),
-            UpdateState::UpToDate => (
-                format!("v{} (Up to date)", env!("CARGO_PKG_VERSION")),
-                format!("Hadron v{} is up to date.", env!("CARGO_PKG_VERSION")),
-                theme::bg_surface_raised(),
-                theme::text_muted(),
-                IconName::CircleCheck,
-            ),
-            UpdateState::Failed(msg) => (
-                "Update Failed".to_string(),
-                format!("Could not update: {}", msg),
-                theme::bg_surface_raised(),
-                theme::error(),
-                IconName::Info,
-            ),
-            UpdateState::Idle => return None,
-        };
+        let (label, tip, bg_color, text_color, icon) = update_pill_spec(&self.update_state)?;
 
         Some(
             div()
@@ -463,5 +403,99 @@ impl super::Chamber {
                 .child(label)
                 .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx)),
         )
+    }
+}
+
+fn update_pill_spec(
+    state: &UpdateState,
+) -> Option<(String, String, gpui::Rgba, gpui::Rgba, IconName)> {
+    Some(match state {
+        UpdateState::Available { version, .. } => (
+            format!("v{} Available", version),
+            format!("Hadron v{} is available. Click to install update.", version),
+            theme::bg_surface_raised(),
+            theme::accent(),
+            IconName::ArrowUp,
+        ),
+        UpdateState::PendingBuild { version } => (
+            format!("Building v{}…", version),
+            format!(
+                "Hadron v{} has been tagged and CI is building release binaries. \
+                 Checking again automatically every 60s — click to check now.",
+                version
+            ),
+            theme::bg_surface_raised(),
+            theme::info(),
+            IconName::ArrowUp,
+        ),
+        UpdateState::Installing { version } => (
+            format!("Installing v{}...", version),
+            // A cold build of the workspace is minutes long, and a pill that says
+            // only "in background" for that long reads as hung — it was killed and
+            // retried four times on 2026-07-30. Naming the log gives it somewhere
+            // to be watched from.
+            match crate::app::update::update_log_path() {
+                Some(p) => format!(
+                    "Installing Hadron v{} in background (a few minutes). Log: {}",
+                    version,
+                    p.display()
+                ),
+                None => format!("Installing Hadron v{} in background...", version),
+            },
+            theme::accent_soft(),
+            theme::text(),
+            IconName::ArrowUp,
+        ),
+        UpdateState::Installed { version } => (
+            format!("v{} installed — restarting…", version),
+            format!(
+                "Hadron v{} is installed. The chamber is stopping the daemon and \
+                 relaunching itself on the new build — this window will reappear in \
+                 a moment.",
+                version
+            ),
+            theme::accent_soft(),
+            theme::accent(),
+            IconName::CircleCheck,
+        ),
+        UpdateState::Checking => (
+            "Checking...".to_string(),
+            "Checking for updates...".to_string(),
+            theme::bg_surface_raised(),
+            theme::text_muted(),
+            IconName::ArrowUp,
+        ),
+        UpdateState::UpToDate => (
+            format!("v{} (Up to date)", env!("CARGO_PKG_VERSION")),
+            format!("Hadron v{} is up to date.", env!("CARGO_PKG_VERSION")),
+            theme::bg_surface_raised(),
+            theme::text_muted(),
+            IconName::CircleCheck,
+        ),
+        UpdateState::Failed(msg) => (
+            "Update Failed".to_string(),
+            format!("Could not update: {}", msg),
+            theme::bg_surface_raised(),
+            theme::error(),
+            IconName::Info,
+        ),
+        UpdateState::Idle => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_pill_spec_renders_pending_build_clearly_instead_of_up_to_date() {
+        let (label, tip, _, _, _) = update_pill_spec(&UpdateState::PendingBuild {
+            version: "0.33.59".into(),
+        })
+        .expect("PendingBuild must render a titlebar pill");
+        assert_eq!(label, "Building v0.33.59…");
+        assert!(tip.contains("0.33.59"));
+        assert!(tip.contains("building"));
+        assert!(update_pill_spec(&UpdateState::Idle).is_none());
     }
 }
