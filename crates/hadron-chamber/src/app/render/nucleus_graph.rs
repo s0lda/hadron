@@ -270,6 +270,108 @@ pub fn create_stub_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::R
     index_orphan_note(nucleus_dir, slug)
 }
 
+/// Sequence counter guarding background Nucleus remediation/health-check tasks so
+/// out-of-order completions never overwrite a newer graph/health snapshot.
+static NUCLEUS_REMEDIATION_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Typed remediation actions triggered from the Nucleus Graph banner and note inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NucleusRemediationOp {
+    IndexOrphans(Vec<String>),
+    DeleteOrphans(Vec<String>),
+    UnlinkDeadLinks(Vec<(String, String)>),
+    CreateStub(String),
+}
+
+impl NucleusRemediationOp {
+    pub fn action_label(&self) -> &'static str {
+        match self {
+            Self::IndexOrphans(_) => "Index orphan note(s)",
+            Self::DeleteOrphans(_) => "Delete orphan note(s)",
+            Self::UnlinkDeadLinks(_) => "Unlink dead link(s)",
+            Self::CreateStub(_) => "Create stub note",
+        }
+    }
+
+    pub fn clears_selected_note(&self) -> bool {
+        matches!(self, Self::DeleteOrphans(_))
+    }
+}
+
+/// Structured result of running a background Nucleus remediation batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NucleusRemediationOutcome {
+    pub succeeded: usize,
+    pub errors: Vec<String>,
+}
+
+impl NucleusRemediationOutcome {
+    /// Returns an error toast payload when one or more disk mutations failed.
+    pub fn error_toast(&self, action: &str) -> Option<(crate::app::toasts::ToastKind, String)> {
+        if self.errors.is_empty() {
+            return None;
+        }
+        let preview = self.errors.iter().take(2).cloned().collect::<Vec<_>>().join("; ");
+        let extra = self.errors.len().saturating_sub(2);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        Some((
+            crate::app::toasts::ToastKind::Error,
+            format!(
+                "{action} failed ({} error(s), {} succeeded): {preview}{suffix}",
+                self.errors.len(),
+                self.succeeded
+            ),
+        ))
+    }
+}
+
+/// Execute a Nucleus Graph remediation operation off the UI thread, capturing every I/O error
+/// instead of discarding failures silently.
+pub fn run_nucleus_remediation(
+    repo_root: &std::path::Path,
+    op: &NucleusRemediationOp,
+) -> NucleusRemediationOutcome {
+    let nucleus_dir = repo_root.join(".hadron/nucleus");
+    let mut succeeded = 0usize;
+    let mut errors = Vec::new();
+    match op {
+        NucleusRemediationOp::IndexOrphans(slugs) => {
+            for slug in slugs {
+                match index_orphan_note(&nucleus_dir, slug) {
+                    Ok(()) => succeeded += 1,
+                    Err(e) => errors.push(format!("{slug}: {e}")),
+                }
+            }
+        }
+        NucleusRemediationOp::DeleteOrphans(slugs) => {
+            for slug in slugs {
+                match delete_orphan_note(&nucleus_dir, slug) {
+                    Ok(()) => succeeded += 1,
+                    Err(e) => errors.push(format!("{slug}: {e}")),
+                }
+            }
+        }
+        NucleusRemediationOp::UnlinkDeadLinks(pairs) => {
+            for (src, tgt) in pairs {
+                match remove_dead_link_from_note(&nucleus_dir, src, tgt) {
+                    Ok(()) => succeeded += 1,
+                    Err(e) => errors.push(format!("{src} -> {tgt}: {e}")),
+                }
+            }
+        }
+        NucleusRemediationOp::CreateStub(slug) => match create_stub_note(&nucleus_dir, slug) {
+            Ok(()) => succeeded += 1,
+            Err(e) => errors.push(format!("{slug}: {e}")),
+        },
+    }
+    NucleusRemediationOutcome { succeeded, errors }
+}
+
 impl CachedNucleusGraph {
     pub fn build_and_save(repo_root: &std::path::Path) -> Self {
         let built = Self::build(repo_root);
@@ -473,6 +575,53 @@ pub(crate) fn compute_nucleus_sphere_layout(
 }
 
 impl super::Chamber {
+    /// Offload a Nucleus Graph remediation action plus graph/fingerprint/health rebuild onto
+    /// GPUI's background executor so WSL 9P / disk I/O never blocks the UI thread, surfacing
+    /// any mutation errors via toast instead of discarding them.
+    pub(super) fn spawn_nucleus_remediation(
+        &mut self,
+        repo_root: std::path::PathBuf,
+        op: NucleusRemediationOp,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = NUCLEUS_REMEDIATION_SEQ
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.cached_nucleus_graph_loading.set(true);
+        if op.clears_selected_note() {
+            self.visualizer_selected_note = None;
+        }
+        cx.notify();
+
+        let label = op.action_label();
+        cx.spawn(async move |this, cx| {
+            let (outcome, graph, fp, health) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = run_nucleus_remediation(&repo_root, &op);
+                    let graph = CachedNucleusGraph::build_and_save(&repo_root);
+                    let fp = super::visualizer::compute_nucleus_graph_fingerprint(&repo_root);
+                    let health = hadron_gatekeeper::RepoMonitor::check_repo(&repo_root);
+                    (outcome, graph, fp, health)
+                })
+                .await;
+
+            let _ = this.update(cx, |chamber, cx| {
+                if NUCLEUS_REMEDIATION_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq {
+                    *chamber.cached_nucleus_graph.borrow_mut() = Some(graph);
+                    chamber.cached_nucleus_fingerprint = fp;
+                    chamber.repo_health_report = Some(health);
+                    chamber.cached_nucleus_graph_loading.set(false);
+                }
+                if let Some((kind, msg)) = outcome.error_toast(label) {
+                    chamber.show_toast(kind, msg, Some(6), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn nucleus_graph_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
 
@@ -648,6 +797,9 @@ impl super::Chamber {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_nucleus_graph(cx);
+                        let seq = NUCLEUS_REMEDIATION_SEQ
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
                         let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
                         cx.spawn(async move |this, cx| {
                             let report = cx
@@ -657,8 +809,13 @@ impl super::Chamber {
                                 })
                                 .await;
                             let _ = this.update(cx, |chamber, cx| {
-                                chamber.repo_health_report = Some(report);
-                                cx.notify();
+                                if NUCLEUS_REMEDIATION_SEQ
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    == seq
+                                {
+                                    chamber.repo_health_report = Some(report);
+                                    cx.notify();
+                                }
                             });
                         })
                         .detach();
@@ -1368,14 +1525,11 @@ impl super::Chamber {
                                 .text_color(theme::accent())
                                 .child("+ Index All Orphans")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let nucleus_dir = repo_root_for_orphans.join(".hadron/nucleus");
-                                    for slug in &orphans_to_index {
-                                        let _ = index_orphan_note(&nucleus_dir, slug);
-                                    }
-                                    *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_root_for_orphans));
-                                    this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_root_for_orphans);
-                                    this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_root_for_orphans));
-                                    cx.notify();
+                                    this.spawn_nucleus_remediation(
+                                        repo_root_for_orphans.clone(),
+                                        NucleusRemediationOp::IndexOrphans(orphans_to_index.clone()),
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
@@ -1392,15 +1546,11 @@ impl super::Chamber {
                                 .text_color(theme::error())
                                 .child("Delete All Orphans")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let nucleus_dir = repo_root_for_delete_orphans.join(".hadron/nucleus");
-                                    for slug in &orphans_to_delete {
-                                        let _ = delete_orphan_note(&nucleus_dir, slug);
-                                    }
-                                    this.visualizer_selected_note = None;
-                                    *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_root_for_delete_orphans));
-                                    this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_root_for_delete_orphans);
-                                    this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_root_for_delete_orphans));
-                                    cx.notify();
+                                    this.spawn_nucleus_remediation(
+                                        repo_root_for_delete_orphans.clone(),
+                                        NucleusRemediationOp::DeleteOrphans(orphans_to_delete.clone()),
+                                        cx,
+                                    );
                                 })),
                         ),
                 )
@@ -1420,14 +1570,11 @@ impl super::Chamber {
                         .text_color(theme::error())
                         .child("Unlink All Dead Links")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let nucleus_dir = repo_root_for_dead.join(".hadron/nucleus");
-                            for (src, tgt) in &dead_links_for_bulk {
-                                let _ = remove_dead_link_from_note(&nucleus_dir, src, tgt);
-                            }
-                            *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_root_for_dead));
-                            this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_root_for_dead);
-                            this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_root_for_dead));
-                            cx.notify();
+                            this.spawn_nucleus_remediation(
+                                repo_root_for_dead.clone(),
+                                NucleusRemediationOp::UnlinkDeadLinks(dead_links_for_bulk.clone()),
+                                cx,
+                            );
                         })),
                 )
             });
@@ -1663,12 +1810,13 @@ impl super::Chamber {
                                             .text_color(theme::accent())
                                             .child("+ Add to Index")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let nucleus_dir = repo_for_index.join(".hadron/nucleus");
-                                                let _ = index_orphan_note(&nucleus_dir, &slug_for_index);
-                                                *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_for_index));
-                                                this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_for_index);
-                                                this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_for_index));
-                                                cx.notify();
+                                                this.spawn_nucleus_remediation(
+                                                    repo_for_index.clone(),
+                                                    NucleusRemediationOp::IndexOrphans(vec![
+                                                        slug_for_index.clone(),
+                                                    ]),
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -1683,13 +1831,13 @@ impl super::Chamber {
                                             .text_color(theme::error())
                                             .child("Delete Orphan")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let nucleus_dir = repo_for_delete.join(".hadron/nucleus");
-                                                let _ = delete_orphan_note(&nucleus_dir, &slug_for_delete);
-                                                this.visualizer_selected_note = None;
-                                                *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_for_delete));
-                                                this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_for_delete);
-                                                this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_for_delete));
-                                                cx.notify();
+                                                this.spawn_nucleus_remediation(
+                                                    repo_for_delete.clone(),
+                                                    NucleusRemediationOp::DeleteOrphans(vec![
+                                                        slug_for_delete.clone(),
+                                                    ]),
+                                                    cx,
+                                                );
                                             })),
                                     ),
                             ),
@@ -1750,12 +1898,14 @@ impl super::Chamber {
                                             .text_color(theme::error())
                                             .child("Unlink")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let nucleus_dir = repo_unlink.join(".hadron/nucleus");
-                                                let _ = remove_dead_link_from_note(&nucleus_dir, &src_for_unlink, &tgt_for_unlink);
-                                                *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_unlink));
-                                                this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_unlink);
-                                                this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_unlink));
-                                                cx.notify();
+                                                this.spawn_nucleus_remediation(
+                                                    repo_unlink.clone(),
+                                                    NucleusRemediationOp::UnlinkDeadLinks(vec![(
+                                                        src_for_unlink.clone(),
+                                                        tgt_for_unlink.clone(),
+                                                    )]),
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -1770,12 +1920,13 @@ impl super::Chamber {
                                             .text_color(theme::accent())
                                             .child("+ Create Stub")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let nucleus_dir = repo_stub.join(".hadron/nucleus");
-                                                let _ = create_stub_note(&nucleus_dir, &tgt_for_stub);
-                                                *this.cached_nucleus_graph.borrow_mut() = Some(CachedNucleusGraph::build_and_save(&repo_stub));
-                                                this.cached_nucleus_fingerprint = super::visualizer::compute_nucleus_graph_fingerprint(&repo_stub);
-                                                this.repo_health_report = Some(hadron_gatekeeper::RepoMonitor::check_repo(&repo_stub));
-                                                cx.notify();
+                                                this.spawn_nucleus_remediation(
+                                                    repo_stub.clone(),
+                                                    NucleusRemediationOp::CreateStub(
+                                                        tgt_for_stub.clone(),
+                                                    ),
+                                                    cx,
+                                                );
                                             })),
                                     )
                             })),
@@ -2045,5 +2196,59 @@ mod tests {
         let (yaw, pitch) = focus_angles_for_spherical(theta, phi);
         assert!(yaw >= 0.0 && yaw <= 2.0 * PI);
         assert_eq!(pitch, theta);
+    }
+
+    #[test]
+    fn test_run_nucleus_remediation_reports_success_and_surfaces_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nucleus_dir = tmp.path().join(".hadron/nucleus");
+        let notes_dir = nucleus_dir.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(nucleus_dir.join("index.md"), "# Index\n").unwrap();
+        std::fs::write(
+            notes_dir.join("orphan-x.md"),
+            "---\nname: orphan-x\ndescription: Orphan X\n---\nLinks to [[dead-y]].\n",
+        )
+        .unwrap();
+
+        let ok_index = run_nucleus_remediation(
+            tmp.path(),
+            &NucleusRemediationOp::IndexOrphans(vec!["orphan-x".into()]),
+        );
+        assert_eq!(ok_index.succeeded, 1);
+        assert!(ok_index.errors.is_empty());
+        assert!(ok_index.error_toast("Index").is_none());
+
+        let ok_unlink = run_nucleus_remediation(
+            tmp.path(),
+            &NucleusRemediationOp::UnlinkDeadLinks(vec![("orphan-x".into(), "dead-y".into())]),
+        );
+        assert_eq!(ok_unlink.succeeded, 1);
+        assert!(ok_unlink.errors.is_empty());
+
+        // Attempting to unlink a non-existent note must surface an error rather than swallowing it.
+        let err_unlink = run_nucleus_remediation(
+            tmp.path(),
+            &NucleusRemediationOp::UnlinkDeadLinks(vec![("no-such-note".into(), "dead-y".into())]),
+        );
+        assert_eq!(err_unlink.succeeded, 0);
+        assert_eq!(err_unlink.errors.len(), 1);
+        let (kind, msg) = err_unlink
+            .error_toast(NucleusRemediationOp::UnlinkDeadLinks(vec![]).action_label())
+            .expect("error toast expected");
+        assert_eq!(kind, crate::app::toasts::ToastKind::Error);
+        assert!(msg.contains("no-such-note -> dead-y"));
+        assert!(msg.contains("1 error(s)"));
+
+        // Attempting to write into a blocked index.md path (directory instead of file) surfaces error.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(blocked.path().join(".hadron/nucleus/index.md")).unwrap();
+        let err_stub = run_nucleus_remediation(
+            blocked.path(),
+            &NucleusRemediationOp::CreateStub("stub-z".into()),
+        );
+        assert_eq!(err_stub.succeeded, 0);
+        assert_eq!(err_stub.errors.len(), 1);
+        assert!(err_stub.error_toast("Create stub note").is_some());
     }
 }

@@ -1462,13 +1462,15 @@ impl Chamber {
                     .unwrap_or(std::path::Path::new(".hadron"))
                     .join("nucleus")
                     .join("vocabulary.md");
-                let body = match std::fs::read_to_string(&path) {
-                    Ok(text) => text,
-                    // Say which file is missing. "no vocabulary" with no path is
-                    // indistinguishable from a broken command.
-                    Err(e) => format!("No vocabulary at `{}` — {e}", path.display()),
-                };
-                self.post_chat_message(Actor::Gluon, body, cx);
+                self.spawn_background_command_notice(
+                    move || match std::fs::read_to_string(&path) {
+                        Ok(text) => text,
+                        // Say which file is missing. "no vocabulary" with no path is
+                        // indistinguishable from a broken command.
+                        Err(e) => format!("No vocabulary at `{}` — {e}", path.display()),
+                    },
+                    cx,
+                );
                 true
             }
             "skills" => {
@@ -1498,32 +1500,20 @@ impl Chamber {
                     );
                 } else {
                     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-                    let slug = crate::text::slugify(verdict);
-                    let filename = format!("{today}-{slug}.md");
+                    let verdict_owned = verdict.to_string();
                     let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                    let adr_dir = repo_root.join(".hadron").join("docs").join("adr");
-                    let _ = std::fs::create_dir_all(&adr_dir);
-                    let filepath = adr_dir.join(&filename);
-                    let adr_content = format!(
-                        "# Architectural Decision Record: {verdict}\n\n\
-                         - **Date:** {today}\n\
-                         - **Status:** Accepted\n\
-                         - **Decided by:** Human Consensus\n\n\
-                         ## Context & Problem Statement\n\
-                         Debate concluded.\n\n\
-                         ## Decision Outcome\n\
-                         {verdict}\n\n\
-                         ## Consequences\n\
-                         - Architectural alignment established across participating quarks.\n\
-                         - Ready for spec authoring via `/brainstorm` or implementation planning via `/writing-plans`.\n"
-                    );
-                    let _ = std::fs::write(&filepath, adr_content);
-                    let msg = format!(
-                        "⚖️ **Debate Settled**: {verdict}\n\n\
-                         Architectural Decision Record saved to `.hadron/docs/adr/{filename}`.\n\
-                         Proceed with `/brainstorm` or `/writing-plans` when ready to plan implementation."
-                    );
-                    self.post_chat_message(Actor::Human, msg, cx);
+                    cx.spawn(async move |this, cx| {
+                        let (actor, msg) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                write_settle_adr(&repo_root, &today, &verdict_owned)
+                            })
+                            .await;
+                        let _ = this.update(cx, |chamber, cx| {
+                            chamber.post_chat_message(actor, msg, cx);
+                        });
+                    })
+                    .detach();
                 }
                 true
             }
@@ -5685,5 +5675,73 @@ mod tests {
         assert_eq!(cards[0].flavor, hadron_lattice::Flavor::Orchestrator);
         assert_eq!(cards[0].deny_skills, vec!["release".to_string()]);
     }
+
+    #[test]
+    fn write_settle_adr_writes_file_on_success_and_reports_error_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (actor, msg) = write_settle_adr(tmp.path(), "2026-11-29", "Adopt SQLite for metadata");
+        assert_eq!(actor, Actor::Human);
+        assert!(msg.contains("Debate Settled"));
+        assert!(msg.contains(".hadron/docs/adr/2026-11-29-adopt-sqlite-for-metadata.md"));
+        let written = std::fs::read_to_string(
+            tmp.path().join(".hadron/docs/adr/2026-11-29-adopt-sqlite-for-metadata.md"),
+        )
+        .expect("ADR file should be created");
+        assert!(written.contains("Adopt SQLite for metadata"));
+
+        // Block `.hadron/docs/adr` with a regular file so directory creation fails.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(blocked.path().join(".hadron/docs")).unwrap();
+        std::fs::write(blocked.path().join(".hadron/docs/adr"), "not a dir").unwrap();
+        let (err_actor, err_msg) = write_settle_adr(blocked.path(), "2026-11-29", "Blocked Verdict");
+        assert_eq!(err_actor, Actor::Gluon);
+        assert!(err_msg.contains("Failed to save Architectural Decision Record"));
+        assert!(!err_msg.contains("Debate Settled"));
+    }
+}
+
+/// Write an Architectural Decision Record to `<repo_root>/.hadron/docs/adr/<today>-<slug>.md`.
+///
+/// Returns `(Actor::Human, settled_message)` only when directory creation and file writing
+/// succeed; otherwise returns `(Actor::Gluon, error_message)` so I/O failures are surfaced
+/// rather than discarded (Standard Model Rule 8).
+pub(super) fn write_settle_adr(
+    repo_root: &std::path::Path,
+    today: &str,
+    verdict: &str,
+) -> (Actor, String) {
+    let slug = crate::text::slugify(verdict);
+    let filename = format!("{today}-{slug}.md");
+    let adr_dir = repo_root.join(".hadron").join("docs").join("adr");
+    let filepath = adr_dir.join(&filename);
+    let adr_content = format!(
+        "# Architectural Decision Record: {verdict}\n\n\
+         - **Date:** {today}\n\
+         - **Status:** Accepted\n\
+         - **Decided by:** Human Consensus\n\n\
+         ## Context & Problem Statement\n\
+         Debate concluded.\n\n\
+         ## Decision Outcome\n\
+         {verdict}\n\n\
+         ## Consequences\n\
+         - Architectural alignment established across participating quarks.\n\
+         - Ready for spec authoring via `/brainstorm` or implementation planning via `/writing-plans`.\n"
+    );
+    if let Err(e) = std::fs::create_dir_all(&adr_dir).and_then(|()| std::fs::write(&filepath, adr_content)) {
+        return (
+            Actor::Gluon,
+            format!(
+                "Failed to save Architectural Decision Record to `.hadron/docs/adr/{filename}`: {e}"
+            ),
+        );
+    }
+    (
+        Actor::Human,
+        format!(
+            "⚖️ **Debate Settled**: {verdict}\n\n\
+             Architectural Decision Record saved to `.hadron/docs/adr/{filename}`.\n\
+             Proceed with `/brainstorm` or `/writing-plans` when ready to plan implementation."
+        ),
+    )
 }
 
