@@ -5,6 +5,34 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.58] - 2026-11-29
+
+### Added
+- **Typed `Event.skill`, Dedicated Read-Only `team-brainstorm` & `grill-me` Skills & Prompt Contradiction Suite (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added additive schema-v1 optional `Event.skill` (`Event::with_skill`) in `hadron-lattice`, stamped it from Chamber slash commands (`post_skill_command_message`), and routed both `routing.rs` and `run.rs` through `select_for_turn_with_explicit` so explicit slash commands always bind cleanly before prose heuristics (`crates/hadron-lattice/src/event/mod.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-gluon/src/skills/select.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+  - Added dedicated built-in read-only `team-brainstorm` and `grill-me` skills (31 bundled skills total) and added a Prompt Archetype Snapshot & Contradiction Linter suite covering all 6 turn archetypes, cache-stable static prefix invariance, bounded directive repetition, and static built-in skill linting (`crates/hadron-gluon/invariants/skills/team-brainstorm.md`, `crates/hadron-gluon/invariants/skills/grill-me.md`, `crates/hadron-gluon/src/skills.rs`, `crates/hadron-gluon/src/adapter/prompt/tests.rs`).
+- **Pure-Rust Hybrid BM25 + Vector Semantic Index & Nucleus Scoring (`hadron-lattice`, `hadron-forge-mcp`, `hadron-gluon`)**:
+  - Upgraded `SemanticGraphIndex` to pure-Rust hybrid BM25 + 128-d L2-normalized dense vector embeddings (`embed_text`, `cosine_similarity`, stems + char trigrams + Hadron concept clusters) with `SEMANTIC_INDEX_SCHEMA_VERSION = 1` atomic JSON persistence via `json_store` (`crates/hadron-lattice/src/semantic.rs`).
+  - Wired incremental workspace + nucleus indexing (`hadron_forge_semantic_search`), WSL UNC host-ledger cache routing, and `hadron_forge_semantic_index_status` into `hadron-forge-mcp`, and blended cached note embeddings into `nucleus::rank_lessons` with `NUCLEUS_SEMANTIC_COSINE_FLOOR = 0.30` (`crates/hadron-forge-mcp/src/tools/semantic.rs`, `crates/hadron-gluon/src/engine/nucleus.rs`).
+- **Deterministic Trajectory Eval Harness (`hadron-gluon`)**:
+  - Added `evaluate_field_events`, `evaluate_field_file`, `TrajectoryEvalReport`, and `EvalDelta::diff` (turn/broadcast counts, double-wake detection, skill histogram & misfire/prevention metrics, provider cache hit ratio, gate pass rate, JSON & Markdown output) wired to `hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>] [--team <team.json>]` (`crates/hadron-gluon/src/eval.rs`, `crates/hadron-gluon/src/cli.rs`, `crates/hadron-gluon/src/lib.rs`).
+- **Periodic Background Update Polling & Fail-Closed SHA-256 Installer Verification (`hadron-chamber`, `install.sh`, `install.ps1`)**:
+  - Added generation-guarded continuous background update polling (`PERIODIC_UPDATE_POLL = 15m`, `PENDING_RELEASE_BUILD_POLL = 60s`), 5-min focus-gated silent re-checks (`observe_window_activation` / `should_recheck_on_focus`), tag-pinned `v{clean}` installer fetches with logged 404 fallback, and `verify_sha256_manifest` (`crates/hadron-chamber/src/app/update.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+  - Hardened `install.sh` and `install.ps1` to fail closed on missing/invalid SHA-256 manifests or missing hash tools, with explicit `HADRON_SKIP_CHECKSUM=1` / `-SkipChecksum` opt-outs (`install.sh`, `install.ps1`).
+- **AST-Backed Rule 1 Liveness Audit (`hadron-gatekeeper`, `hadron-gluon`, `hadron-forge`)**:
+  - Upgraded `audit_diff_liveness` to accept an optional `ReferenceFinder` wired in `merge_gate_body` to `hadron_forge::ast_symbols::find_callers_in_source` so symbols mentioned only in strings or comments are flagged as unwired (`crates/hadron-gatekeeper/src/liveness.rs`, `crates/hadron-gluon/src/engine/merge.rs`).
+
+### Changed
+- **Prompt Deduplication, Static Prefix Cache Stability & Skill Text Hygiene (`hadron-gluon`, `hadron-chamber`)**:
+  - Moved `# Your authority this turn` from the static cached prefix into the per-turn dynamic suffix so provider prompt prefixes stay identical across tasks/modes/diffs, deduplicated worker Hub-and-Spoke directives (3× → 1×), tightened single-word skill triggers (`release`, `debug`, `migration`, `benchmark`, dropped `"think about"`), fixed contradictions across built-in skill files, hid alias commands (`/commands`, `/simplify`, `/triage`), and tightened `skill_command_body` visibility to `pub(crate)` (`crates/hadron-gluon/src/adapter/prompt/mod.rs`, `crates/hadron-gluon/invariants/skills/*.md`, `crates/hadron-chamber/src/text.rs`).
+
+### Fixed
+- **Broadcast Fan-In Single-Wake, Orchestrator Human-Message Coalescing & Escalation Interrupts (`hadron-gluon`)**:
+  - Eliminated double-waking `@orchestrator` on parent `@team` broadcasts once fan-in replies are answered (`answered_broadcast_via_fan_in`) and suppressed coding-skill misfires on orchestrator fan-in synthesis (`crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+  - Merged unanswered `to: None` human messages chronologically alongside queued `to: orchestrator` worker replies in `Engine::driver_for` (`unanswered_human_messages_for`) and ensured human messages and no-commit worker questions/escalations (`is_worker_escalation_or_question`) interrupt/wake the orchestrator immediately without starving behind slow sibling workers (`crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/engine/tests.rs`).
+- **AST Qualified-Path Caller Detection (`hadron-forge`)**:
+  - Fixed `ast_symbols::walk_callers` dropping qualified Rust references (`a::b::f()`, `a::T`, `T { .. }`, macro arguments) (`crates/hadron-forge/src/ast_symbols.rs`).
+
 ## [0.33.57] - 2026-11-29
 
 ### Added

@@ -20,6 +20,24 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.58",
+        date: Some("2026-11-29"),
+        added: &[
+            "Typed Event.skill, team-brainstorm & grill-me Skills & Prompt Contradiction Suite (hadron-lattice, hadron-gluon, hadron-chamber): Stamped Event.skill from Chamber slash commands, added dedicated read-only team-brainstorm and grill-me skills (31 bundled), routed select_for_turn_with_explicit before prose heuristics, and added Prompt Archetype Snapshot & Contradiction Linter tests",
+            "Pure-Rust Hybrid BM25 + Vector Semantic Index & Nucleus Scoring (hadron-lattice, hadron-forge-mcp, hadron-gluon): Added 128-d hybrid BM25+vector SemanticGraphIndex with atomic schema-v1 persistence, hadron_forge_semantic_index_status MCP tool, and hybrid semantic blending in nucleus::rank_lessons",
+            "Deterministic Trajectory Eval Harness (hadron-gluon): Added hadron-gluon eval <field.jsonl> [--json] [--baseline] [--team] computing double-wakes, skill misfires, cache hit ratio, and gate pass rate with EvalDelta::diff",
+            "Periodic Background Update Polling & Fail-Closed SHA-256 Verification (hadron-chamber, install.sh, install.ps1): Added generation-guarded 15m/60s background update polling, 5m focus-gated silent re-checks, tag-pinned v{clean} installer fetches, and fail-closed SHA-256 checksum verification with HADRON_SKIP_CHECKSUM=1 / -SkipChecksum opt-out",
+            "AST-Backed Rule 1 Liveness Audit (hadron-gatekeeper, hadron-gluon, hadron-forge): Wired audit_diff_liveness in the merge gate to ast_symbols::find_callers_in_source so comment/string mentions no longer mask unwired pub symbols",
+        ],
+        changed: &[
+            "Prompt Deduplication, Static Prefix Cache Stability & Skill Hygiene (hadron-gluon, hadron-chamber): Moved Your authority to the dynamic suffix for stable provider prefix caching, collapsed 3x repeated worker directives to 1x, tightened hair-trigger skill keywords, cleaned skill contradictions, and hid alias commands (/commands, /simplify, /triage)",
+        ],
+        fixed: &[
+            "Broadcast Fan-In Single-Wake, Orchestrator Human-Message Coalescing & Escalation Interrupts (hadron-gluon): Stopped double-waking @orchestrator on @team broadcasts, coalesced unaddressed human messages with queued worker replies, and ensured human messages and worker questions/escalations interrupt immediately without starving behind slow siblings",
+            "AST Qualified-Path Caller Detection (hadron-forge): Fixed ast_symbols::walk_callers missing qualified paths (a::b::f(), a::T, T { .. }) and macro arguments",
+        ],
+    },
+    Release {
         version: "0.33.57",
         date: Some("2026-11-29"),
         added: &[
