@@ -557,11 +557,13 @@ impl super::Engine {
                                 // since dispatch (`message_arrived_since`) is.
                                 let since = dispatched_at_len.get(&key).copied().unwrap_or(0);
                                 // Fan-in guard: do not interrupt an in-flight orchestrator on an
-                                // intermediate worker reply while sibling workers are still active
-                                // in `in_flight` or `in_gate`. Human messages ALWAYS interrupt.
+                                // intermediate worker completion while sibling workers are still active
+                                // in `in_flight` or `in_gate`. Human messages and worker questions /
+                                // escalations (no commits / waiting on a decision) ALWAYS interrupt.
                                 let defer_interrupt = self.is_orchestrator(&target)
                                     && has_active_sibling_workers(&in_flight, &in_gate, &target)
-                                    && !self.human_message_arrived_since(&events, &target, since);
+                                    && !self.human_message_arrived_since(&events, &target, since)
+                                    && !self.worker_escalation_arrived_since(&events, &target, since);
                                 let slot = self.cancel_slots.get(&key).cloned();
                                 if !defer_interrupt {
                                 if let Some(slot) = slot {
@@ -1854,19 +1856,81 @@ pub(super) fn should_defer_orchestrator_on_broadcast(
     let Some(d) = driver else {
         return false;
     };
-    if !crate::router::is_broadcast_turn(&d.task)
-        || hadron_lattice::is_conversational_human_turn(&d.task)
-    {
+    let Some(driving_ev) = events.iter().find(|e| e.id == d.assignment) else {
+        return false;
+    };
+    if driving_ev.from != Actor::Human {
         return false;
     }
-    let from_human = events
-        .iter()
-        .any(|e| e.id == d.assignment && e.from == Actor::Human);
-    if !from_human {
+    let driving_body = match &driving_ev.kind {
+        Kind::Message { body } => body.as_str(),
+        _ => d.task.as_str(),
+    };
+    if !crate::router::is_broadcast_turn(driving_body)
+        || hadron_lattice::is_conversational_human_turn(driving_body)
+    {
         return false;
     }
     let has_pending_worker = pending_enabled_workers.iter().any(|w| w != orchestrator);
     has_pending_worker || has_active_sibling_workers(in_flight, in_gate, orchestrator)
+}
+
+/// True when `event` is a worker `Kind::Message` that is asking a question or escalating
+/// for a decision (with no landed/committed files) rather than reporting completed work.
+///
+/// Shared between `defer_interrupt` and [`should_defer_orchestrator_fan_in`] so worker
+/// escalations are never starved behind slow sibling workers (Rule 3).
+pub(super) fn is_worker_escalation_or_question(event: &Event, orchestrator: &QuarkId) -> bool {
+    let Actor::Quark(sender) = &event.from else {
+        return false;
+    };
+    if sender == orchestrator {
+        return false;
+    }
+    let Kind::Message { body } = &event.kind else {
+        return false;
+    };
+    if let Some(receipt) = event.receipt.as_deref() {
+        let has_work_or_passed = receipt.contains("files (")
+            || receipt.contains("gate: `passed`")
+            || receipt.contains("gate: `already on base`");
+        if has_work_or_passed {
+            return false;
+        }
+    }
+    let clean = crate::router::strip_markdown_code(body);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("**done**:") {
+        return false;
+    }
+    if clean.contains('?') {
+        return true;
+    }
+    const ESCALATION_PHRASES: &[&str] = &[
+        "please decide",
+        "please assist",
+        "need a decision",
+        "needs a decision",
+        "waiting on a decision",
+        "waiting for a decision",
+        "need guidance",
+        "needs guidance",
+        "need clarification",
+        "blocked on",
+        "i am blocked",
+        "i'm blocked",
+        "cannot proceed",
+        "can't proceed",
+        "cannot run",
+        "escalat",
+        "which option",
+        "- [1]",
+    ];
+    ESCALATION_PHRASES.iter().any(|p| lower.contains(p))
 }
 
 /// True when at least one non-orchestrator worker is currently executing a turn or
@@ -1882,9 +1946,9 @@ pub(super) fn has_active_sibling_workers(
         .any(|(id, _)| id != orchestrator)
 }
 
-/// True when the orchestrator should defer waking on an intermediate worker reply
+/// True when the orchestrator should defer waking on an intermediate worker completion
 /// because sibling workers are still executing in `in_flight` or `in_gate`.
-/// Human prompts and Gluon system messages NEVER defer.
+/// Human prompts, Gluon system messages, and worker questions/escalations NEVER defer.
 pub(super) fn should_defer_orchestrator_fan_in(
     is_orchestrator: bool,
     orchestrator: &QuarkId,
@@ -1899,9 +1963,18 @@ pub(super) fn should_defer_orchestrator_fan_in(
     let Some(d) = driver else {
         return false;
     };
+    let has_unanswered_escalation = events.iter().enumerate().any(|(idx, e)| {
+        e.to.as_ref() == Some(orchestrator)
+            && is_worker_escalation_or_question(e, orchestrator)
+            && !crate::router::is_request_answered(&events[idx + 1..], e, orchestrator)
+    });
+    if has_unanswered_escalation {
+        return false;
+    }
     events.iter().any(|e| {
         e.id == d.assignment
             && matches!(&e.from, Actor::Quark(sender) if sender != orchestrator)
+            && !is_worker_escalation_or_question(e, orchestrator)
     })
 }
 
@@ -2251,5 +2324,80 @@ mod tests {
         );
         assert!(engine.unaddressed_message_targets(&events).iter().any(|(q, _)| q == &orch));
         let _ = broadcast;
+    }
+
+    #[test]
+    fn worker_escalation_never_defers_behind_slow_sibling_while_completion_does() {
+        let orch = QuarkId::new("agy");
+        let w1 = QuarkId::new("antigravity");
+        let w2 = QuarkId::new("opus");
+
+        let escalation_ev = Event::new(
+            Actor::Quark(w1.clone()),
+            Some(orch.clone()),
+            Kind::Message {
+                body: "@orchestrator For Track A, how should silent polls behave?\n- [1] Option A".into(),
+            },
+        )
+        .with_receipt("branch: `quark/antigravity/01` | head: `2a1d0409` | changes: `none` | gate: `no commits`".into());
+
+        let completion_ev = Event::new(
+            Actor::Quark(w1.clone()),
+            Some(orch.clone()),
+            Kind::Message {
+                body: "@orchestrator\n**Done**: Task 1 complete (commit bf9de705)".into(),
+            },
+        )
+        .with_receipt("branch: `quark/antigravity/02` | head: `bf9de705` | files (2): `a.rs`, `b.rs` | gate: `passed`".into());
+
+        assert!(is_worker_escalation_or_question(&escalation_ev, &orch));
+        assert!(!is_worker_escalation_or_question(&completion_ev, &orch));
+
+        let mut in_flight: HashSet<(QuarkId, Lane)> = HashSet::new();
+        in_flight.insert((w2.clone(), Lane::Work));
+        let in_gate: HashSet<(QuarkId, Lane)> = HashSet::new();
+
+        // Worker escalation must NOT defer behind active sibling w2.
+        let esc_events = vec![escalation_ev.clone()];
+        let esc_driver = Driver {
+            assignment: escalation_ev.id,
+            task: "escalation".into(),
+            invariants: vec![],
+        };
+        assert!(!should_defer_orchestrator_fan_in(
+            true,
+            &orch,
+            &esc_events,
+            Some(&esc_driver),
+            &in_flight,
+            &in_gate,
+        ));
+
+        // Even if a normal completion arrived after an unanswered escalation, do not defer.
+        let mixed_events = vec![escalation_ev.clone(), completion_ev.clone()];
+        let comp_driver = Driver {
+            assignment: completion_ev.id,
+            task: "completion".into(),
+            invariants: vec![],
+        };
+        assert!(!should_defer_orchestrator_fan_in(
+            true,
+            &orch,
+            &mixed_events,
+            Some(&comp_driver),
+            &in_flight,
+            &in_gate,
+        ));
+
+        // Normal completion alone with active sibling w2 still defers for fan-in.
+        let comp_only_events = vec![completion_ev];
+        assert!(should_defer_orchestrator_fan_in(
+            true,
+            &orch,
+            &comp_only_events,
+            Some(&comp_driver),
+            &in_flight,
+            &in_gate,
+        ));
     }
 }

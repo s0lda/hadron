@@ -1311,7 +1311,7 @@ pub fn line_start_mentions(text: &str) -> Vec<&str> {
 /// An empty `task` is allowed (`a56a6d0f`): a bare `/team-brainstorm` posts
 /// `"@team Let's brainstorm together"`. Every word of the body is attributed to the
 /// human on screen, so it stays the trigger plus whatever they typed — nothing more.
-pub fn skill_command_body(trigger: &str, target: &str, task: &str) -> String {
+pub(crate) fn skill_command_body(trigger: &str, target: &str, task: &str) -> String {
     let task = task.trim();
     if task.is_empty() {
         format!("@{target} Let's {trigger}")
