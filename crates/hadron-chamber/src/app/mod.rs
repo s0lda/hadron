@@ -539,6 +539,7 @@ struct Chamber {
     /// Keep the input subscriptions alive for the window's lifetime. The last
     /// two repaint the Settings overlay so its live preview tracks typing.
     _input_sub: Subscription,
+    _window_activation_sub: Subscription,
     _settings_subs: Vec<Subscription>,
     providers: Vec<ConfiguredQuark>,
     wizard_state: WizardState,
@@ -658,6 +659,8 @@ struct Chamber {
     git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
     completion_files: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
     pub(super) update_state: UpdateState,
+    pub(super) update_poll_generation: u64,
+    pub(super) last_update_check_at: Option<std::time::Instant>,
     file_tree_open: Option<(String, String)>,
     file_tree_expanded: std::collections::HashSet<String>,
     pub(super) file_tree_clipboard: Option<FileTreeClipboard>,
@@ -1807,6 +1810,12 @@ impl Chamber {
             reload::gather_overdue_schedule_jobs(&repo_root)
         };
 
+        let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.recheck_updates_on_focus(cx);
+            }
+        });
+
         let mut chamber = Chamber {
             view,
             prefs,
@@ -1976,6 +1985,7 @@ impl Chamber {
             color_picker,
             pending_image_pick: None,
             _input_sub,
+            _window_activation_sub,
             _settings_subs,
             providers,
             wizard_state: WizardState::None,
@@ -2099,6 +2109,8 @@ impl Chamber {
             },
             gluon_stopped_notice: false,
             update_state: UpdateState::default(),
+            update_poll_generation: 0,
+            last_update_check_at: None,
             audio_manager,
             workspace_mode,
             selector_search,

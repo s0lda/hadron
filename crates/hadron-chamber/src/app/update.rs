@@ -177,10 +177,18 @@ fn install_command(tag: &str) -> Command {
 /// a log we could not write must not turn a successful install into a failed one, so
 /// every error here is deliberately discarded and the caller is told by the `Option`.
 fn write_install_log(command: &str, out: &Output) -> Option<PathBuf> {
+    write_install_log_with_notes(None, command, out)
+}
+
+fn write_install_log_with_notes(notes: Option<&str>, command: &str, out: &Output) -> Option<PathBuf> {
     let path = update_log_path()?;
     std::fs::create_dir_all(path.parent()?).ok()?;
+    let header = notes
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| format!("{n}\n"))
+        .unwrap_or_default();
     let body = format!(
-        "$ {}\n{}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
+        "{header}$ {}\n{}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
         command,
         out.status,
         String::from_utf8_lossy(&out.stdout),
@@ -474,6 +482,80 @@ pub fn is_release_build_ready(version: &str) -> bool {
 /// whose GitHub Actions release build has not finished publishing yet.
 const PENDING_RELEASE_BUILD_POLL: Duration = Duration::from_secs(60);
 
+/// Periodic background release check interval when no release build is currently pending.
+const PERIODIC_UPDATE_POLL: Duration = Duration::from_secs(15 * 60);
+
+/// Minimum elapsed time between silent window-focus update checks.
+const FOCUS_REPOLL_MIN_GAP: Duration = Duration::from_secs(5 * 60);
+
+/// Returns the next background poll delay (`60s` while a release build is pending, else `15m`).
+pub fn next_poll_delay(has_pending_unbuilt_tag: bool) -> Duration {
+    if has_pending_unbuilt_tag {
+        PENDING_RELEASE_BUILD_POLL
+    } else {
+        PERIODIC_UPDATE_POLL
+    }
+}
+
+/// Returns `true` when enough time has passed since `last_check` to trigger a silent focus re-check.
+pub fn should_recheck_on_focus(
+    last_check: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last_check.is_none_or(|prev| now.saturating_duration_since(prev) >= FOCUS_REPOLL_MIN_GAP)
+}
+
+/// Decides whether an incoming poll result should replace `current` state.
+///
+/// Never clobbers an active install or completed install awaiting restart, and never
+/// overwrites a healthy state with a transient error during a silent background poll.
+/// Silent recovery from `Failed` -> `UpToDate`/`Available` and upgrading `Available`
+/// to a newer version are both permitted.
+fn should_apply_poll_state(
+    current: &UpdateState,
+    incoming: &UpdateState,
+    show_checking: bool,
+) -> bool {
+    if matches!(
+        current,
+        UpdateState::Installing { .. } | UpdateState::Installed { .. }
+    ) {
+        return false;
+    }
+    show_checking || !matches!(incoming, UpdateState::Failed(_))
+}
+
+/// Builds `(tag_pinned_url, main_fallback_url)` for fetching `install.sh` / `install.ps1`.
+pub fn installer_script_urls(clean_version: &str, script_filename: &str) -> (String, String) {
+    let clean = clean_version.trim_start_matches('v');
+    (
+        format!("https://raw.githubusercontent.com/s0lda/hadron/v{clean}/{script_filename}"),
+        format!("https://raw.githubusercontent.com/s0lda/hadron/main/{script_filename}"),
+    )
+}
+
+/// Verifies `archive_bytes` against a `.sha256` / `SHA256SUMS` manifest (fail-closed).
+pub fn verify_sha256_manifest(archive_bytes: &[u8], sha256_text: &str) -> Result<(), String> {
+    let expected = sha256_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .find_map(|line| {
+            let token = line.split_whitespace().next()?;
+            (token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| token.to_ascii_lowercase())
+        })
+        .ok_or_else(|| "Invalid or empty SHA-256 manifest".to_string())?;
+
+    let actual = hadron_gluon::SemanticCas::hash_bytes(archive_bytes);
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 checksum mismatch: expected {expected}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
 /// Dispatches self-update based on the detected install method.
 pub fn perform_update(target_version: &str) -> UpdateState {
     let exe = match std::env::current_exe() {
@@ -487,6 +569,35 @@ pub fn perform_update(target_version: &str) -> UpdateState {
         ),
         InstallMethod::Binary => perform_binary_install(target_version, &exe),
     }
+}
+
+fn fetch_installer_script(url: &str, script_path: &Path) -> std::io::Result<(String, Output)> {
+    let mut curl_cmd = Command::new("curl");
+    curl_cmd
+        .args([
+            "-fsSL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "-w",
+            "%{http_code}",
+            url,
+            "-o",
+        ])
+        .arg(script_path);
+    hide_console_window(&mut curl_cmd);
+    let shown = format!("{curl_cmd:?}");
+    let out = curl_cmd.output()?;
+    Ok((shown, out))
+}
+
+fn is_curl_404(out: &Output) -> bool {
+    let code = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    code.trim() == "404" || stderr.contains("404")
 }
 
 /// Performs in-place binary self-update using install.sh or install.ps1.
@@ -517,26 +628,39 @@ pub fn perform_binary_install(target_version: &str, exe_path: &Path) -> UpdateSt
     let script_filename = if is_windows { "install.ps1" } else { "install.sh" };
     let script_path = update_dir.join(script_filename);
 
-    let mut curl_cmd = Command::new("curl");
-    curl_cmd
-        .args([
-            "-fsSL",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            &format!("https://raw.githubusercontent.com/s0lda/hadron/main/{script_filename}"),
-            "-o",
-        ])
-        .arg(&script_path);
-    hide_console_window(&mut curl_cmd);
-    let curl_shown = format!("{curl_cmd:?}");
-    let curl_out = curl_cmd.output();
+    let (tagged_url, fallback_url) = installer_script_urls(clean, script_filename);
+    let mut fallback_note: Option<String> = None;
 
-    match curl_out {
-        Ok(o) if !o.status.success() => {
+    match fetch_installer_script(&tagged_url, &script_path) {
+        Ok((_, ref o)) if o.status.success() => {}
+        Ok((curl_shown, o)) if is_curl_404(&o) => {
+            let note = format!(
+                "Note: tag-pinned installer {tagged_url} returned 404; falling back to {fallback_url}"
+            );
+            eprintln!("hadron-chamber: {note}");
+            fallback_note = Some(note);
+            match fetch_installer_script(&fallback_url, &script_path) {
+                Ok((_, ref fb_out)) if fb_out.status.success() => {}
+                Ok((fb_shown, fb_out)) => {
+                    let log = write_install_log_with_notes(
+                        fallback_note.as_deref(),
+                        &fb_shown,
+                        &fb_out,
+                    );
+                    let msg = failure_message(
+                        &fb_out.status.to_string(),
+                        &String::from_utf8_lossy(&fb_out.stderr),
+                        log.as_deref(),
+                    );
+                    return UpdateState::Failed(format!(
+                        "Failed to download installer script: {msg}"
+                    ));
+                }
+                Err(e) => return UpdateState::Failed(format!("Failed to invoke curl: {e}")),
+            }
+            let _ = curl_shown;
+        }
+        Ok((curl_shown, o)) => {
             let log = write_install_log(&curl_shown, &o);
             let msg = failure_message(
                 &o.status.to_string(),
@@ -546,7 +670,6 @@ pub fn perform_binary_install(target_version: &str, exe_path: &Path) -> UpdateSt
             return UpdateState::Failed(format!("Failed to download installer script: {msg}"));
         }
         Err(e) => return UpdateState::Failed(format!("Failed to invoke curl: {e}")),
-        Ok(_) => {}
     }
 
     #[cfg(windows)]
@@ -587,13 +710,13 @@ pub fn perform_binary_install(target_version: &str, exe_path: &Path) -> UpdateSt
 
     match out {
         Ok(o) if o.status.success() => {
-            write_install_log(&shown, &o);
+            write_install_log_with_notes(fallback_note.as_deref(), &shown, &o);
             UpdateState::Installed {
                 version: target_version.to_string(),
             }
         }
         Ok(o) => {
-            let log = write_install_log(&shown, &o);
+            let log = write_install_log_with_notes(fallback_note.as_deref(), &shown, &o);
             let msg = failure_message(
                 &o.status.to_string(),
                 &String::from_utf8_lossy(&o.stderr),
@@ -610,6 +733,12 @@ impl Chamber {
         self.poll_for_updates(true, cx);
     }
 
+    pub(super) fn recheck_updates_on_focus(&mut self, cx: &mut Context<Self>) {
+        if should_recheck_on_focus(self.last_update_check_at, std::time::Instant::now()) {
+            self.poll_for_updates(false, cx);
+        }
+    }
+
     fn poll_for_updates(&mut self, show_checking: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_state,
@@ -617,6 +746,10 @@ impl Chamber {
         ) {
             return;
         }
+        self.update_poll_generation = self.update_poll_generation.wrapping_add(1);
+        let my_gen = self.update_poll_generation;
+        self.last_update_check_at = Some(std::time::Instant::now());
+
         if show_checking {
             self.update_state = UpdateState::Checking;
             cx.notify();
@@ -655,30 +788,37 @@ impl Chamber {
                 })
                 .await;
 
-            let _ = this.update(cx, |chamber, cx| {
-                if !matches!(
-                    chamber.update_state,
-                    UpdateState::Installing { .. } | UpdateState::Installed { .. }
-                ) {
-                    // Do not clobber a healthy state with a transient error during a silent
-                    // background re-poll.
-                    if show_checking || !matches!(state, UpdateState::Failed(_)) {
+            let keep_polling = this
+                .update(cx, |chamber, cx| {
+                    if chamber.update_poll_generation != my_gen {
+                        return false;
+                    }
+                    chamber.last_update_check_at = Some(std::time::Instant::now());
+                    if should_apply_poll_state(&chamber.update_state, &state, show_checking) {
                         if chamber.update_state != state {
                             chamber.update_state = state;
                             cx.notify();
                         }
                     }
+                    !matches!(
+                        chamber.update_state,
+                        UpdateState::Installing { .. } | UpdateState::Installed { .. }
+                    )
+                })
+                .unwrap_or(false);
+
+            if !keep_polling {
+                return;
+            }
+
+            cx.background_executor()
+                .timer(next_poll_delay(has_pending_unbuilt_tag))
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.update_poll_generation == my_gen {
+                    chamber.poll_for_updates(false, cx);
                 }
             });
-
-            if has_pending_unbuilt_tag {
-                cx.background_executor()
-                    .timer(PENDING_RELEASE_BUILD_POLL)
-                    .await;
-                let _ = this.update(cx, |chamber, cx| {
-                    chamber.poll_for_updates(false, cx);
-                });
-            }
         })
         .detach();
     }
@@ -1029,6 +1169,79 @@ mod tests {
             }
         );
         assert!(pending, "must continue polling for 0.33.14 build completion");
+    }
+
+    #[test]
+    fn next_poll_delay_uses_60s_when_pending_and_15m_otherwise() {
+        assert_eq!(next_poll_delay(true), Duration::from_secs(60));
+        assert_eq!(next_poll_delay(false), Duration::from_secs(15 * 60));
+    }
+
+    #[test]
+    fn should_recheck_on_focus_enforces_5_min_gap() {
+        let now = std::time::Instant::now();
+        assert!(should_recheck_on_focus(None, now));
+        assert!(should_recheck_on_focus(
+            Some(now - Duration::from_secs(5 * 60)),
+            now
+        ));
+        assert!(!should_recheck_on_focus(
+            Some(now - Duration::from_secs(5 * 60 - 1)),
+            now
+        ));
+    }
+
+    #[test]
+    fn should_apply_poll_state_recovers_from_failed_and_upgrades_available() {
+        let up_to_date = UpdateState::UpToDate;
+        let failed = UpdateState::Failed("offline".into());
+        let avail_old = UpdateState::Available {
+            version: "0.33.57".into(),
+            commit: None,
+        };
+        let avail_new = UpdateState::Available {
+            version: "0.33.58".into(),
+            commit: None,
+        };
+        let installing = UpdateState::Installing {
+            version: "0.33.58".into(),
+        };
+
+        assert!(should_apply_poll_state(&failed, &up_to_date, false));
+        assert!(should_apply_poll_state(&failed, &avail_new, false));
+        assert!(should_apply_poll_state(&avail_old, &avail_new, false));
+        assert!(!should_apply_poll_state(&up_to_date, &failed, false));
+        assert!(!should_apply_poll_state(&avail_old, &failed, false));
+        assert!(should_apply_poll_state(&up_to_date, &failed, true));
+        assert!(!should_apply_poll_state(&installing, &up_to_date, true));
+    }
+
+    #[test]
+    fn installer_script_urls_pin_release_tag_with_main_fallback() {
+        let (tagged, fallback) = installer_script_urls("v0.33.57", "install.sh");
+        assert_eq!(
+            tagged,
+            "https://raw.githubusercontent.com/s0lda/hadron/v0.33.57/install.sh"
+        );
+        assert_eq!(
+            fallback,
+            "https://raw.githubusercontent.com/s0lda/hadron/main/install.sh"
+        );
+    }
+
+    #[test]
+    fn verify_sha256_manifest_accepts_valid_and_rejects_mismatch_or_malformed() {
+        let payload = b"hadron-release-archive-bytes";
+        let digest = hadron_gluon::SemanticCas::hash_bytes(payload);
+        let manifest = format!("{digest}  hadron-v0.33.57-x86_64-unknown-linux-gnu.tar.gz\n");
+        assert!(verify_sha256_manifest(payload, &manifest).is_ok());
+
+        let upper_manifest = format!("{}\n", digest.to_ascii_uppercase());
+        assert!(verify_sha256_manifest(payload, &upper_manifest).is_ok());
+
+        assert!(verify_sha256_manifest(b"tampered", &manifest).is_err());
+        assert!(verify_sha256_manifest(payload, "").is_err());
+        assert!(verify_sha256_manifest(payload, "404: Not Found\n").is_err());
     }
 }
 

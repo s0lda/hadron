@@ -169,18 +169,18 @@ download_file() {
 
 verify_sha256() {
     _file="$1"
-    _expected_hash="$2"
+    _expected_hash=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
     _computed_hash=""
 
     if command -v sha256sum >/dev/null 2>&1; then
-        _computed_hash=$(sha256sum "$_file" | awk '{print $1}')
+        _computed_hash=$(sha256sum "$_file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
     elif command -v shasum >/dev/null 2>&1; then
-        _computed_hash=$(shasum -a 256 "$_file" | awk '{print $1}')
+        _computed_hash=$(shasum -a 256 "$_file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
     elif command -v openssl >/dev/null 2>&1; then
-        _computed_hash=$(openssl dgst -sha256 "$_file" | awk '{print $NF}')
+        _computed_hash=$(openssl dgst -sha256 "$_file" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')
     else
-        echo "Warning: No sha256 tool found (sha256sum, shasum, openssl). Skipping checksum verification." >&2
-        return 0
+        echo "Error: No sha256 tool found (sha256sum, shasum, openssl) to verify archive integrity. Set HADRON_SKIP_CHECKSUM=1 to override." >&2
+        return 1
     fi
 
     if [ "$_computed_hash" != "$_expected_hash" ]; then
@@ -202,24 +202,28 @@ trap cleanup EXIT INT TERM
 echo "==> Downloading Hadron v${VERSION} for ${TARGET}..."
 download_file "$DOWNLOAD_URL" "$TMP_DIR/$TARBALL"
 
-echo "==> Downloading SHA256 checksums..."
-if download_file "$CHECKSUMS_URL" "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
-    EXPECTED_SHA=$(grep "$TARBALL" "$TMP_DIR/SHA256SUMS" | awk '{print $1}' || true)
-    if [ -z "$EXPECTED_SHA" ] && [ -z "${HADRON_CHECKSUMS_URL:-}" ]; then
-        EXPECTED_SHA=$(awk '/^[a-fA-F0-9]{64}([[:space:]]|$)/ {print $1; exit}' "$TMP_DIR/SHA256SUMS")
+if [ "${HADRON_SKIP_CHECKSUM:-0}" = "1" ]; then
+    echo "==> Skipping SHA256 checksum verification (HADRON_SKIP_CHECKSUM=1)."
+else
+    echo "==> Downloading SHA256 checksums..."
+    EXPECTED_SHA=""
+    if download_file "$CHECKSUMS_URL" "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
+        EXPECTED_SHA=$(grep "$TARBALL" "$TMP_DIR/SHA256SUMS" | awk '{print $1}' || true)
+        if [ -z "$EXPECTED_SHA" ] && [ -z "${HADRON_CHECKSUMS_URL:-}" ]; then
+            EXPECTED_SHA=$(awk '/^[a-fA-F0-9]{64}([[:space:]]|$)/ {print $1; exit}' "$TMP_DIR/SHA256SUMS")
+        fi
+    elif [ -z "${HADRON_CHECKSUMS_URL:-}" ] && download_file "https://github.com/${REPO}/releases/download/v${VERSION}/SHA256SUMS" "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
+        EXPECTED_SHA=$(grep "$TARBALL" "$TMP_DIR/SHA256SUMS" | awk '{print $1}' || true)
     fi
-    if [ -n "$EXPECTED_SHA" ]; then
-        echo "==> Verifying SHA256 checksum..."
-        verify_sha256 "$TMP_DIR/$TARBALL" "$EXPECTED_SHA"
-        echo "==> Checksum verified successfully."
+
+    if [ -z "$EXPECTED_SHA" ] || ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[a-fA-F0-9]{64}$'; then
+        echo "Error: SHA256 checksum manifest unavailable or invalid (${CHECKSUMS_URL}). Refusing unverified install (set HADRON_SKIP_CHECKSUM=1 to override)." >&2
+        exit 1
     fi
-elif [ -z "${HADRON_CHECKSUMS_URL:-}" ] && download_file "https://github.com/${REPO}/releases/download/v${VERSION}/SHA256SUMS" "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
-    EXPECTED_SHA=$(grep "$TARBALL" "$TMP_DIR/SHA256SUMS" | awk '{print $1}' || true)
-    if [ -n "$EXPECTED_SHA" ]; then
-        echo "==> Verifying SHA256 checksum..."
-        verify_sha256 "$TMP_DIR/$TARBALL" "$EXPECTED_SHA"
-        echo "==> Checksum verified successfully."
-    fi
+
+    echo "==> Verifying SHA256 checksum..."
+    verify_sha256 "$TMP_DIR/$TARBALL" "$EXPECTED_SHA"
+    echo "==> Checksum verified successfully."
 fi
 
 echo "==> Unpacking binaries..."

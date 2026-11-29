@@ -20,6 +20,8 @@ param(
 
     [switch]$DesktopShortcut,
 
+    [switch]$SkipChecksum,
+
     [Alias("h")]
     [switch]$Help
 )
@@ -212,47 +214,53 @@ try {
     $ArchiveLocal = Join-Path $StageDir $ArchiveName
     Get-RemoteFile -Url $DownloadUrl -Destination $ArchiveLocal
 
-    Write-Host "==> Downloading SHA256 checksums..."
-    $ChecksumsLocal = Join-Path $StageDir "SHA256SUMS"
-    $expectedSha = $null
+    $skipChecksumVerify = $SkipChecksum.IsPresent -or ($env:HADRON_SKIP_CHECKSUM -eq "1")
+    if ($skipChecksumVerify) {
+        Write-Host "==> Skipping SHA256 checksum verification (HADRON_SKIP_CHECKSUM=1)."
+    } else {
+        Write-Host "==> Downloading SHA256 checksums..."
+        $ChecksumsLocal = Join-Path $StageDir "SHA256SUMS"
+        $expectedSha = $null
 
-    $checksumCandidates = @($ChecksumsUrl)
-    $legacySumsUrl = "https://github.com/$Repo/releases/download/v${Version}/SHA256SUMS"
-    if ($ChecksumsUrl -ne $legacySumsUrl -and [string]::IsNullOrWhiteSpace($env:HADRON_CHECKSUMS_URL)) {
-        $checksumCandidates += $legacySumsUrl
-    }
+        $checksumCandidates = @($ChecksumsUrl)
+        $legacySumsUrl = "https://github.com/$Repo/releases/download/v${Version}/SHA256SUMS"
+        if ($ChecksumsUrl -ne $legacySumsUrl -and [string]::IsNullOrWhiteSpace($env:HADRON_CHECKSUMS_URL)) {
+            $checksumCandidates += $legacySumsUrl
+        }
 
-    foreach ($candidateUrl in $checksumCandidates) {
-        try {
-            Get-RemoteFile -Url $candidateUrl -Destination $ChecksumsLocal -Quiet
-            if (Test-Path $ChecksumsLocal) {
-                $lines = Get-Content -Path $ChecksumsLocal
-                foreach ($line in $lines) {
-                    if ($line -match "^([a-fA-F0-9]{64})\s+[\*]?(.*?)$") {
-                        $hash = $matches[1]
-                        $filename = [System.IO.Path]::GetFileName($matches[2].Trim())
-                        if ($filename -eq $ArchiveName -or $filename -eq $TarballName) {
-                            $expectedSha = $hash
+        foreach ($candidateUrl in $checksumCandidates) {
+            try {
+                Get-RemoteFile -Url $candidateUrl -Destination $ChecksumsLocal -Quiet
+                if (Test-Path $ChecksumsLocal) {
+                    $lines = Get-Content -Path $ChecksumsLocal
+                    foreach ($line in $lines) {
+                        if ($line -match "^([a-fA-F0-9]{64})\s+[\*]?(.*?)$") {
+                            $hash = $matches[1]
+                            $filename = [System.IO.Path]::GetFileName($matches[2].Trim())
+                            if ($filename -eq $ArchiveName -or $filename -eq $TarballName) {
+                                $expectedSha = $hash
+                                break
+                            }
+                        } elseif ($line.Trim() -match "^([a-fA-F0-9]{64})$" -and [string]::IsNullOrWhiteSpace($env:HADRON_CHECKSUMS_URL)) {
+                            $expectedSha = $matches[1]
                             break
                         }
-                    } elseif ($line.Trim() -match "^([a-fA-F0-9]{64})$" -and [string]::IsNullOrWhiteSpace($env:HADRON_CHECKSUMS_URL)) {
-                        $expectedSha = $matches[1]
+                    }
+                    if ($expectedSha) {
                         break
                     }
                 }
-                if ($expectedSha) {
-                    break
-                }
-            }
-        } catch {}
-    }
+            } catch {}
+        }
 
-    if ($expectedSha) {
-        Write-Host "==> Verifying SHA256 checksum..."
-        Assert-Sha256Checksum -FilePath $ArchiveLocal -ExpectedHash $expectedSha
-        Write-Host "==> Checksum verified successfully ($expectedSha)."
-    } else {
-        Write-Host "==> Warning: SHA256 checksum file not found; proceeding with downloaded archive."
+        if ($expectedSha) {
+            Write-Host "==> Verifying SHA256 checksum..."
+            Assert-Sha256Checksum -FilePath $ArchiveLocal -ExpectedHash $expectedSha
+            Write-Host "==> Checksum verified successfully ($expectedSha)."
+        } else {
+            Write-Error "Error: SHA256 checksum file not found or invalid ($ChecksumsUrl). Refusing unverified install (set HADRON_SKIP_CHECKSUM=1 to override)."
+            exit 1
+        }
     }
 
     Write-Host "==> Unpacking binaries..."
