@@ -1031,12 +1031,30 @@ impl super::Engine {
         }
 
         let advisory_diff_range = format!("{}...{}", t.base, t.wt.branch);
-        let liveness_report = crate::snapshot::git(&t.wt.path, &["diff", &advisory_diff_range])
-            .ok()
-            .filter(|d| !d.is_empty())
-            .map(|diff_str| {
-                hadron_gatekeeper::audit_diff_liveness(&t.wt.path, &diff_str, Some(&ast_reference_lines))
-            });
+        let wt_path = t.wt.path.clone();
+        let liveness_report = match tokio::task::spawn_blocking(move || {
+            crate::snapshot::git(&wt_path, &["diff", &advisory_diff_range])
+                .ok()
+                .filter(|d| !d.is_empty())
+                .map(|diff_str| {
+                    hadron_gatekeeper::audit_diff_liveness(
+                        &wt_path,
+                        &diff_str,
+                        Some(&ast_reference_lines),
+                    )
+                })
+        })
+        .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                self.warn_state_io_failure(&format!(
+                    "Rule 1 liveness audit task failed (non-fatal): {e}"
+                ))
+                .await;
+                None
+            }
+        };
         let claim_report = events
             .iter()
             .rev()

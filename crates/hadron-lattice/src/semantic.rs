@@ -79,6 +79,8 @@ struct PersistedSemanticIndex {
     #[serde(default)]
     source_hashes: HashMap<String, u64>,
     #[serde(default)]
+    source_stats: HashMap<String, (u64, u64)>,
+    #[serde(default)]
     chunks: Vec<PersistedSemanticChunk>,
 }
 
@@ -93,6 +95,8 @@ pub struct SemanticGraphIndex {
     inverted_index: HashMap<String, HashSet<usize>>,
     /// Content hash per logical source path for incremental re-indexing.
     source_hashes: HashMap<String, u64>,
+    /// Cached `(mtime_secs, len)` per logical source path to skip full-file reads.
+    source_stats: HashMap<String, (u64, u64)>,
 }
 
 impl SemanticGraphIndex {
@@ -109,6 +113,21 @@ impl SemanticGraphIndex {
     /// Returns true if `path` is already tracked with the exact same `hash`.
     pub fn is_source_current(&self, path: &str, hash: u64) -> bool {
         self.source_hashes.get(path).copied() == Some(hash)
+    }
+
+    /// Returns true if `path` has matching `(mtime_secs, len)` metadata (with a non-zero
+    /// `mtime_secs`) and a recorded content hash, allowing callers to skip reading the file.
+    pub fn is_source_stat_current(&self, path: &str, mtime_secs: u64, len: u64) -> bool {
+        mtime_secs > 0
+            && self.source_hashes.contains_key(path)
+            && self.source_stats.get(path).copied() == Some((mtime_secs, len))
+    }
+
+    /// Records `(mtime_secs, len)` metadata for an already-tracked `path`.
+    pub fn set_source_stat(&mut self, path: &str, mtime_secs: u64, len: u64) {
+        if mtime_secs > 0 {
+            self.source_stats.insert(path.to_string(), (mtime_secs, len));
+        }
     }
 
     /// Indexes a single code chunk (defaults to [`SemanticChunkSource::Code`]).
@@ -176,8 +195,10 @@ impl SemanticGraphIndex {
     pub fn retain_paths(&mut self, live_paths: &HashSet<String>) -> bool {
         let before_chunks = self.chunks.len();
         let before_hashes = self.source_hashes.len();
+        let before_stats = self.source_stats.len();
 
         self.source_hashes.retain(|path, _| live_paths.contains(path));
+        self.source_stats.retain(|path, _| live_paths.contains(path));
 
         if self.chunks.iter().any(|c| !live_paths.contains(&c.path)) {
             let mut kept_chunks = Vec::with_capacity(self.chunks.len());
@@ -193,7 +214,9 @@ impl SemanticGraphIndex {
             self.rebuild_lexical_structures();
         }
 
-        self.chunks.len() != before_chunks || self.source_hashes.len() != before_hashes
+        self.chunks.len() != before_chunks
+            || self.source_hashes.len() != before_hashes
+            || self.source_stats.len() != before_stats
     }
 
     /// Searches for the top `limit` relevant chunks matching `query` using hybrid
@@ -327,6 +350,7 @@ impl SemanticGraphIndex {
             schema_version: SEMANTIC_INDEX_SCHEMA_VERSION,
             embedding_dim: EMBED_DIM,
             source_hashes: self.source_hashes.clone(),
+            source_stats: self.source_stats.clone(),
             chunks,
         };
 
@@ -352,6 +376,7 @@ impl SemanticGraphIndex {
             doc_lengths: Vec::with_capacity(persisted.chunks.len()),
             inverted_index: HashMap::new(),
             source_hashes: persisted.source_hashes,
+            source_stats: persisted.source_stats,
         };
 
         let reuse_embeddings = persisted.embedding_dim == EMBED_DIM;
@@ -810,9 +835,14 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].chunk.symbol, "fn beta");
 
-        // Retaining only nucleus path prunes removed code file.
+        // Retaining only nucleus path prunes removed code file and its cached stat.
+        loaded.set_source_stat("src/a.rs", 1_700_000_000, 128);
+        assert!(loaded.is_source_stat_current("src/a.rs", 1_700_000_000, 128));
+        assert!(!loaded.is_source_stat_current("src/a.rs", 1_700_000_001, 128));
+        assert!(!loaded.is_source_stat_current("src/a.rs", 1_700_000_000, 256));
         let live: HashSet<String> = ["nucleus:tip".to_string()].into_iter().collect();
         assert!(loaded.retain_paths(&live));
+        assert!(!loaded.is_source_stat_current("src/a.rs", 1_700_000_000, 128));
         assert_eq!(loaded.stats().code_chunks, 0);
         assert_eq!(loaded.stats().nucleus_chunks, 1);
     }

@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use hadron_forge::ast_symbols::extract_source_symbols;
 use hadron_forge::lang::{lang_for_path, Lang};
@@ -15,7 +16,8 @@ use serde::Deserialize;
 use super::{ForgeMcpServer, ToolResponse};
 
 const MAX_WALK_DEPTH: usize = 8;
-const MAX_INDEXED_FILES: usize = 400;
+const MAX_INDEXED_FILES: usize = 2000;
+const MAX_DISCOVERED_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 128 * 1024;
 const MAX_SYMBOLS_PER_FILE: usize = 40;
 const FALLBACK_DOC_CHARS: usize = 1000;
@@ -70,12 +72,58 @@ fn is_indexable_doc(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_workspace_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+#[derive(Debug, Clone)]
+struct WorkspaceFileCandidate {
+    abs_path: PathBuf,
+    rel_key: String,
+    tier: u8,
+    mtime_secs: u64,
+    len: u64,
+}
+
+fn is_test_path(rel_key: &str) -> bool {
+    let lower = rel_key.to_ascii_lowercase();
+    let mut parts = lower.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        let is_file = parts.peek().is_none();
+        if !is_file
+            && matches!(
+                seg,
+                "tests" | "test" | "__tests__" | "spec" | "specs" | "benches" | "examples" | "fixtures"
+            )
+        {
+            return true;
+        }
+        if is_file
+            && (seg == "tests.rs"
+                || seg.starts_with("test_")
+                || seg.contains("_test.")
+                || seg.contains("_tests.")
+                || seg.contains(".test.")
+                || seg.contains(".spec."))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_priority_tier(rel_key: &str, is_code: bool) -> u8 {
+    if !is_code {
+        2
+    } else if is_test_path(rel_key) {
+        1
+    } else {
+        0
+    }
+}
+
+fn collect_workspace_files(root: &Path) -> Vec<WorkspaceFileCandidate> {
+    let mut candidates = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if files.len() >= MAX_INDEXED_FILES {
+        if candidates.len() >= MAX_DISCOVERED_FILES {
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -84,7 +132,7 @@ fn collect_workspace_files(root: &Path) -> Vec<PathBuf> {
         let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         children.sort();
         for path in children {
-            if files.len() >= MAX_INDEXED_FILES {
+            if candidates.len() >= MAX_DISCOVERED_FILES {
                 break;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -101,14 +149,34 @@ fn collect_workspace_files(root: &Path) -> Vec<PathBuf> {
                     stack.push((path, depth + 1));
                 }
             } else if meta.is_file() && meta.len() <= MAX_FILE_BYTES {
-                let path_str = path.to_string_lossy();
-                if lang_for_path(&path_str) != Lang::Opaque || is_indexable_doc(&path) {
-                    files.push(path);
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_key = rel.to_string_lossy().replace('\\', "/");
+                let is_code = lang_for_path(&rel_key) != Lang::Opaque;
+                if is_code || is_indexable_doc(&path) {
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let tier = file_priority_tier(&rel_key, is_code);
+                    candidates.push(WorkspaceFileCandidate {
+                        abs_path: path,
+                        rel_key,
+                        tier,
+                        mtime_secs,
+                        len: meta.len(),
+                    });
                 }
             }
         }
     }
-    files
+
+    candidates.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| a.rel_key.cmp(&b.rel_key)));
+    candidates.truncate(MAX_INDEXED_FILES);
+    candidates
 }
 
 fn context_snippet(lines: &[&str], one_based_line: usize) -> String {
@@ -170,20 +238,27 @@ impl ForgeMcpServer {
 
         // 2. Sync workspace source files & docs
         let root_path = self.root.path();
-        for abs_path in collect_workspace_files(root_path) {
-            let Ok(rel) = abs_path.strip_prefix(root_path) else {
+        let mut updated_meta = false;
+        for candidate in collect_workspace_files(root_path) {
+            let rel_key = candidate.rel_key;
+            live_paths.insert(rel_key.clone());
+
+            if index.is_source_stat_current(&rel_key, candidate.mtime_secs, candidate.len) {
                 continue;
-            };
-            let rel_key = rel.to_string_lossy().replace('\\', "/");
-            let Ok(bytes) = std::fs::read(&abs_path) else {
+            }
+
+            let Ok(bytes) = std::fs::read(&candidate.abs_path) else {
                 continue;
             };
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            live_paths.insert(rel_key.clone());
             let hash = SemanticGraphIndex::content_hash(&bytes);
             if index.is_source_current(&rel_key, hash) {
+                if candidate.mtime_secs > 0 {
+                    index.set_source_stat(&rel_key, candidate.mtime_secs, candidate.len);
+                    updated_meta = true;
+                }
                 continue;
             }
 
@@ -205,11 +280,12 @@ impl ForgeMcpServer {
             }
 
             index.replace_path_chunks(&rel_key, hash, SemanticChunkSource::Code, items);
+            index.set_source_stat(&rel_key, candidate.mtime_secs, candidate.len);
             updated_sources += 1;
         }
 
         let pruned = index.retain_paths(&live_paths);
-        if updated_sources > 0 || pruned || !cache_path.exists() {
+        if updated_sources > 0 || updated_meta || pruned || !cache_path.exists() {
             let _ = index.save_to_path(&cache_path);
         }
 
@@ -232,8 +308,19 @@ impl ForgeMcpServer {
             Err(msg) => return Json(ToolResponse::error(msg)),
         };
 
-        let (index, _, _) = self.sync_semantic_index();
-        match index.search_filtered(&args.query, args.limit, source_filter) {
+        let server = self.clone();
+        let query = args.query;
+        let limit = args.limit;
+        let search_res = match tokio::task::spawn_blocking(move || {
+            let (index, _, _) = server.sync_semantic_index();
+            index.search_filtered(&query, limit, source_filter)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => return Json(ToolResponse::error(format!("semantic search task failed: {e}"))),
+        };
+        match search_res {
             Ok(results) => {
                 if results.is_empty() {
                     return Json(ToolResponse::success(Some(
@@ -275,7 +362,16 @@ impl ForgeMcpServer {
         &self,
         Parameters(_args): Parameters<SemanticIndexStatusArgs>,
     ) -> Json<ToolResponse> {
-        let (index, cache_path, updated_sources) = self.sync_semantic_index();
+        let server = self.clone();
+        let (index, cache_path, updated_sources) =
+            match tokio::task::spawn_blocking(move || server.sync_semantic_index()).await {
+                Ok(res) => res,
+                Err(e) => {
+                    return Json(ToolResponse::error(format!(
+                        "semantic index status task failed: {e}"
+                    )))
+                }
+            };
         let stats = index.stats();
         let payload = serde_json::json!({
             "schema_version": stats.schema_version,
@@ -404,5 +500,60 @@ mod tests {
             !hadron_lattice::wsl::is_wsl_unc_path(&resolved),
             "resolved cache path must not remain on WSL UNC"
         );
+    }
+
+    #[test]
+    fn collect_workspace_files_prioritizes_source_before_tests_and_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        std::fs::write(root.join("docs").join("aaa.md"), "# doc").unwrap();
+        std::fs::write(root.join("tests").join("bbb.rs"), "fn test_b() {}").unwrap();
+        std::fs::write(root.join("src").join("zzz.rs"), "pub fn prod() {}").unwrap();
+        std::fs::write(root.join("src").join("zzz_test.rs"), "fn unit() {}").unwrap();
+
+        let collected = collect_workspace_files(root);
+        let keys: Vec<&str> = collected.iter().map(|c| c.rel_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["src/zzz.rs", "src/zzz_test.rs", "tests/bbb.rs", "docs/aaa.md"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mtime_and_len_skip_avoids_reindexing_unchanged_and_detects_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nucleus = root.join(".hadron/nucleus");
+        std::fs::create_dir_all(&nucleus).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        let src_file = root.join("src").join("lib.rs");
+        std::fs::write(&src_file, "pub fn initial_alpha() {}\n").unwrap();
+
+        let server = ForgeMcpServer::with_nucleus(root, &nucleus);
+        let s1 = server
+            .semantic_index_status(Parameters(SemanticIndexStatusArgs {}))
+            .await;
+        let p1: serde_json::Value = serde_json::from_str(s1.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(p1["updated_sources"], 1);
+
+        // Unchanged file with same (mtime_secs, len) triggers zero updates and loads cached stat.
+        let s2 = server
+            .semantic_index_status(Parameters(SemanticIndexStatusArgs {}))
+            .await;
+        let p2: serde_json::Value = serde_json::from_str(s2.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(p2["updated_sources"], 0);
+
+        // Editing the file changes len (and/or mtime), triggering incremental re-index.
+        std::fs::write(&src_file, "pub fn initial_alpha() {}\npub fn added_beta_fn() {}\n").unwrap();
+        let s3 = server
+            .semantic_index_status(Parameters(SemanticIndexStatusArgs {}))
+            .await;
+        let p3: serde_json::Value = serde_json::from_str(s3.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(p3["updated_sources"], 1);
     }
 }

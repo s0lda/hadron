@@ -333,6 +333,14 @@ fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> 
             serde_json::from_str(&baseline_text).map_err(|e| {
                 anyhow::anyhow!("parsing baseline JSON {}: {e}", baseline_path.display())
             })?;
+        if baseline_report.schema_version > crate::eval::EVAL_SCHEMA_VERSION {
+            anyhow::bail!(
+                "{} has schema_version {}; this build supports up to {}",
+                baseline_path.display(),
+                baseline_report.schema_version,
+                crate::eval::EVAL_SCHEMA_VERSION
+            );
+        }
         Some(crate::eval::EvalDelta::diff(&baseline_report, &report))
     } else {
         None
@@ -753,6 +761,7 @@ pub async fn run() {
         last_seen_global: Option<String>,
         last_schedule_check: std::time::Instant,
         last_dream_check: std::time::Instant,
+        dream_advisory_limiter: crate::dream_daemon::DreamAdvisoryLimiter,
         repo_root: PathBuf,
         live_dir: PathBuf,
         secret_store: crate::secrets::KeyringStore,
@@ -921,6 +930,12 @@ pub async fn run() {
                                     ),
                                 );
                             }
+                            crate::dream_daemon::maybe_emit_dream_advisory(
+                                engine,
+                                &summary,
+                                &mut self.dream_advisory_limiter,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             term::warn(Source::Gluon, &format!("dream cycle task failed: {e}"));
@@ -943,6 +958,7 @@ pub async fn run() {
         last_seen_global,
         last_schedule_check,
         last_dream_check,
+        dream_advisory_limiter: crate::dream_daemon::DreamAdvisoryLimiter::default(),
         repo_root,
         live_dir,
         secret_store,
@@ -1262,5 +1278,20 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(code, 0);
+
+        // Future baseline schema_version > EVAL_SCHEMA_VERSION must be rejected.
+        let mut future_baseline: serde_json::Value =
+            serde_json::from_str(&report.to_json_pretty().unwrap()).unwrap();
+        future_baseline["schema_version"] = serde_json::json!(crate::eval::EVAL_SCHEMA_VERSION + 1);
+        let future_path = dir.path().join("future_baseline.json");
+        std::fs::write(&future_path, future_baseline.to_string()).unwrap();
+        let err = run_eval_cli([
+            "eval".to_string(),
+            field.to_string_lossy().to_string(),
+            "--baseline".to_string(),
+            future_path.to_string_lossy().to_string(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("schema_version"));
     }
 }

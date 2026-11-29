@@ -444,6 +444,7 @@ fn walk_callers(
             | "function_declaration"
             | "method_definition"
             | "method_declaration"
+            | "constructor_declaration"
             | "method"
     );
 
@@ -464,9 +465,32 @@ fn walk_callers(
         let node_text = &source[node.byte_range()];
         if node_text == target {
             // These nodes carry a `name` field that is a *reference*, not a declaration:
-            // `a::b::target()`, `a::Target`, `Target { .. }`.
-            const REFERENCE_PARENTS: [&str; 3] =
-                ["scoped_identifier", "scoped_type_identifier", "struct_expression"];
+            // - Rust: `a::b::target()`, `a::Target`, `Target { .. }`
+            // - TypeScript/JS: `Foo<T>`, `Ns.Foo`, `import { Foo }`, `export { Foo }`, `<Foo />`
+            // - Python: `from m import foo`, `import foo`, `fn(foo=1)`
+            // - Java: `obj.foo()`, `@MyAttr`
+            // - C#: `obj.Foo`, `obj?.Foo`, `Ns.Type`, `global::Foo`, `[MyAttr]`
+            const REFERENCE_PARENTS: [&str; 19] = [
+                "scoped_identifier",
+                "scoped_type_identifier",
+                "struct_expression",
+                "generic_type",
+                "nested_type_identifier",
+                "import_specifier",
+                "export_specifier",
+                "jsx_opening_element",
+                "jsx_self_closing_element",
+                "import_from_statement",
+                "import_statement",
+                "keyword_argument",
+                "method_invocation",
+                "annotation",
+                "marker_annotation",
+                "member_access_expression",
+                "member_binding_expression",
+                "qualified_name",
+                "alias_qualified_name",
+            ];
             let parent = node.parent();
             let is_declaration_name = parent.map_or(false, |p| {
                 !REFERENCE_PARENTS.contains(&p.kind())
@@ -827,5 +851,101 @@ fn run() {
         assert_eq!(identifier_at(src, 2, 99), None, "past end of line");
         assert_eq!(identifier_at(src, 99, 1), None, "past end of file");
         assert_eq!(identifier_at(src, 0, 1), None, "lines are 1-indexed");
+    }
+
+    #[test]
+    fn ast_symbols_finds_non_rust_member_and_constructor_references() {
+        // TypeScript: generic type ref, namespace type ref, constructor `new`, import/export
+        let ts_src = r#"
+import { UserService } from "./user";
+function run(svc: Ns.UserService): UserService<string> {
+    return new UserService();
+}
+"#;
+        let ts_lines: Vec<usize> =
+            find_callers_in_source(Lang::TypeScript, "app.ts", ts_src, "UserService")
+                .iter()
+                .map(|c| c.line)
+                .collect();
+        assert_eq!(ts_lines, vec![2, 3, 3, 4]);
+
+        // JavaScript: member call + `new` constructor
+        let js_src = r#"
+class Helper {}
+function boot(obj) {
+    const h = new Helper();
+    return obj.buildHelper();
+}
+"#;
+        let js_ctor: Vec<usize> =
+            find_callers_in_source(Lang::JavaScript, "app.js", js_src, "Helper")
+                .iter()
+                .map(|c| c.line)
+                .collect();
+        assert_eq!(js_ctor, vec![4]);
+        let js_mem: Vec<usize> =
+            find_callers_in_source(Lang::JavaScript, "app.js", js_src, "buildHelper")
+                .iter()
+                .map(|c| c.line)
+                .collect();
+        assert_eq!(js_mem, vec![5]);
+
+        // Python: member call, constructor call, keyword arg
+        let py_src = r#"
+def run(client):
+    svc = OrderService()
+    return client.dispatch(OrderService=svc)
+"#;
+        let py_sites: Vec<usize> =
+            find_callers_in_source(Lang::Python, "app.py", py_src, "OrderService")
+                .iter()
+                .map(|c| c.line)
+                .collect();
+        assert_eq!(py_sites, vec![3, 4]);
+
+        // Java: method_invocation, object_creation_expression, annotation
+        let java_src = r#"
+class App {
+    @Audit
+    void handle(Repo repo) {
+        repo.saveRecord();
+        new Audit();
+    }
+}
+"#;
+        let java_save: Vec<_> =
+            find_callers_in_source(Lang::Java, "App.java", java_src, "saveRecord");
+        assert_eq!(java_save.len(), 1);
+        assert_eq!(java_save[0].line, 5);
+        assert_eq!(java_save[0].caller_symbol.as_deref(), Some("handle"));
+        let java_audit: Vec<usize> =
+            find_callers_in_source(Lang::Java, "App.java", java_src, "Audit")
+                .iter()
+                .map(|c| c.line)
+                .collect();
+        assert_eq!(java_audit, vec![3, 6]);
+
+        // C#: member_access_expression, member_binding_expression, qualified_name, object_creation
+        let cs_src = r#"
+class Runner {
+    void Execute(Ns.Worker? w) {
+        w?.RunTask();
+        w.RunTask();
+        var next = new Worker();
+    }
+}
+"#;
+        let cs_run: Vec<_> =
+            find_callers_in_source(Lang::CSharp, "Runner.cs", cs_src, "RunTask");
+        assert_eq!(cs_run.len(), 2);
+        assert_eq!(cs_run[0].line, 4);
+        assert_eq!(cs_run[1].line, 5);
+        assert_eq!(cs_run[0].caller_symbol.as_deref(), Some("Execute"));
+        let cs_worker: Vec<usize> =
+            find_callers_in_source(Lang::CSharp, "Runner.cs", cs_src, "Worker")
+                .iter()
+                .map(|c| c.line)
+                .collect();
+        assert_eq!(cs_worker, vec![3, 6]);
     }
 }

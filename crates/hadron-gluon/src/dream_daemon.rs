@@ -10,8 +10,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use hadron_lattice::dream::{DreamSummary, DREAM_SUMMARY_SCHEMA_VERSION};
+use hadron_lattice::{Actor, Event, Kind, Severity};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 
 /// Default age threshold (in days) after which an unopened note is reported as cold.
 pub const DEFAULT_COLD_NOTE_DAYS: u64 = 30;
@@ -19,20 +20,118 @@ pub const DEFAULT_COLD_NOTE_DAYS: u64 = 30;
 /// Minimum interval (in seconds) between automatic idle `DreamDaemon` safe-point cycles.
 pub const DREAM_IDLE_INTERVAL_SECS: u64 = 3600;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DreamSummary {
-    pub notes_scanned: usize,
-    pub notes_cleaned: usize,
-    pub stale_worktrees_found: usize,
-    #[serde(default)]
-    pub orphan_notes: Vec<String>,
-    #[serde(default)]
-    pub dead_index_links: Vec<String>,
-    #[serde(default)]
-    pub duplicate_index_slugs: Vec<String>,
-    #[serde(default)]
-    pub cold_notes: Vec<String>,
-    pub timestamp: u64,
+/// Minimum cooldown (in seconds) before re-emitting an identical `DreamDaemon` field advisory.
+pub const DREAM_ADVISORY_MIN_INTERVAL_SECS: u64 = 6 * 3600;
+
+const MAX_ADVISORY_PREVIEW_ITEMS: usize = 6;
+
+/// Tracks the last emitted `DreamDaemon` advisory so repeated idle cycles do not
+/// spam `field.jsonl` with identical warnings.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DreamAdvisoryLimiter {
+    last_advisory: Option<(String, u64)>,
+}
+
+impl DreamAdvisoryLimiter {
+    /// Returns `true` and records `(advisory, now_epoch_secs)` if this advisory
+    /// differs from the previous one or at least [`DREAM_ADVISORY_MIN_INTERVAL_SECS`]
+    /// have elapsed since the previous identical emission.
+    pub fn should_emit(&mut self, advisory: &str, now_epoch_secs: u64) -> bool {
+        if let Some((prev, prev_ts)) = &self.last_advisory {
+            if prev == advisory
+                && now_epoch_secs.saturating_sub(*prev_ts) < DREAM_ADVISORY_MIN_INTERVAL_SECS
+            {
+                return false;
+            }
+        }
+        self.last_advisory = Some((advisory.to_string(), now_epoch_secs));
+        true
+    }
+}
+
+/// Formats a non-waking `Actor::Gluon` field advisory when [`DreamSummary`] reports
+/// actionable integrity issues (`dead_index_links`, `duplicate_index_slugs`, or
+/// `stale_worktrees_found`). Returns `None` when none are present.
+pub fn format_dream_advisory(summary: &DreamSummary) -> Option<String> {
+    if !summary.has_actionable_issues() {
+        return None;
+    }
+    let preview = |label: &str, items: &[String]| -> Option<String> {
+        if items.is_empty() {
+            return None;
+        }
+        let shown: Vec<&str> = items
+            .iter()
+            .take(MAX_ADVISORY_PREVIEW_ITEMS)
+            .map(String::as_str)
+            .collect();
+        let extra = if items.len() > MAX_ADVISORY_PREVIEW_ITEMS {
+            format!(" (+{} more)", items.len() - MAX_ADVISORY_PREVIEW_ITEMS)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "- {label} ({}): `{}`{extra}",
+            items.len(),
+            shown.join("`, `")
+        ))
+    };
+
+    let mut lines = vec!["DreamDaemon health advisory:".to_string()];
+    if let Some(line) = preview("Dead index links", &summary.dead_index_links) {
+        lines.push(line);
+    }
+    if let Some(line) = preview("Duplicate index slugs", &summary.duplicate_index_slugs) {
+        lines.push(line);
+    }
+    if summary.stale_worktrees_found > 0 {
+        lines.push(format!(
+            "- Stale worktrees without .git: {}",
+            summary.stale_worktrees_found
+        ));
+    }
+    lines.push("Run `/dream` for full details or reconcile `.hadron/nucleus/index.md`.".to_string());
+    Some(lines.join("\n"))
+}
+
+/// Emits a rate-limited, non-waking `Actor::Gluon` advisory event when `summary`
+/// contains actionable findings. Returns `true` if an event was appended.
+pub(crate) async fn maybe_emit_dream_advisory(
+    engine: &crate::engine::Engine,
+    summary: &DreamSummary,
+    limiter: &mut DreamAdvisoryLimiter,
+) -> bool {
+    let Some(advisory) = format_dream_advisory(summary) else {
+        return false;
+    };
+    if !limiter.should_emit(&advisory, summary.timestamp) {
+        return false;
+    }
+    if let Ok(events) = hadron_lattice::io::read_events(engine.field_path()) {
+        let recently_emitted = events.iter().rev().take(50).any(|ev| {
+            ev.from == Actor::Gluon
+                && ev.to.is_none()
+                && matches!(&ev.kind, Kind::Message { body } if body == &advisory)
+                && summary
+                    .timestamp
+                    .saturating_sub(ev.ts.timestamp().max(0) as u64)
+                    < DREAM_ADVISORY_MIN_INTERVAL_SECS
+        });
+        if recently_emitted {
+            return false;
+        }
+    }
+
+    let event = Event::new(Actor::Gluon, None, Kind::Message { body: advisory })
+        .with_severity(Severity::Warning);
+    if let Err(e) = engine.append(event).await {
+        hadron_lattice::term::warn(
+            hadron_lattice::term::Source::Gluon,
+            &format!("emitting dream advisory failed: {e:#}"),
+        );
+        return false;
+    }
+    true
 }
 
 pub struct DreamDaemon;
@@ -149,7 +248,8 @@ impl DreamDaemon {
             }
         }
 
-        DreamSummary {
+        let summary = DreamSummary {
+            schema_version: DREAM_SUMMARY_SCHEMA_VERSION,
             notes_scanned,
             notes_cleaned,
             stale_worktrees_found,
@@ -158,7 +258,14 @@ impl DreamDaemon {
             duplicate_index_slugs,
             cold_notes,
             timestamp: now_epoch_secs,
+        };
+        if let Err(e) = hadron_lattice::dream::save_dream_summary(&nucleus_root, &summary) {
+            hadron_lattice::term::warn(
+                hadron_lattice::term::Source::Gluon,
+                &format!("saving dream_summary.json failed: {e}"),
+            );
         }
+        summary
     }
 }
 
@@ -275,5 +382,86 @@ mod tests {
         .unwrap();
         let guarded = DreamDaemon::run_cycle_at(root, future_now, DEFAULT_COLD_NOTE_DAYS);
         assert!(guarded.cold_notes.is_empty());
+
+        let persisted = hadron_lattice::dream::load_dream_summary(&nucleus)
+            .unwrap()
+            .expect("dream_summary.json must be persisted");
+        assert_eq!(persisted, guarded);
+    }
+
+    #[test]
+    fn test_dream_summary_persistence_preserves_future_schema_and_emits_rate_limited_advisory() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron/nucleus");
+        let notes = nucleus.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(
+            nucleus.join("index.md"),
+            "- [missing](notes/missing.md) — dead\n",
+        )
+        .unwrap();
+
+        let summary = DreamDaemon::run_cycle_at(root, 1_700_000_000, DEFAULT_COLD_NOTE_DAYS);
+        assert_eq!(summary.dead_index_links, vec!["missing".to_string()]);
+        let loaded = hadron_lattice::dream::load_dream_summary(&nucleus)
+            .unwrap()
+            .expect("dream_summary.json must exist");
+        assert_eq!(loaded, summary);
+
+        let advisory = format_dream_advisory(&summary).expect("actionable dead link advisory");
+        assert!(advisory.contains("Dead index links (1): `missing`"));
+        assert!(!advisory.contains('@'), "non-waking advisory must not contain @");
+
+        let mut limiter = DreamAdvisoryLimiter::default();
+        assert!(limiter.should_emit(&advisory, 1_700_000_000));
+        assert!(!limiter.should_emit(&advisory, 1_700_000_000 + 3600));
+        assert!(limiter.should_emit(
+            &advisory,
+            1_700_000_000 + DREAM_ADVISORY_MIN_INTERVAL_SECS
+        ));
+
+        // Forward schema_version > 1 must never be clobbered by run_cycle.
+        let summary_path = hadron_lattice::dream::dream_summary_path(&nucleus);
+        fs::write(
+            &summary_path,
+            r#"{"schema_version":99,"notes_scanned":0,"notes_cleaned":0,"stale_worktrees_found":0,"timestamp":1}"#,
+        )
+        .unwrap();
+        let _ = DreamDaemon::run_cycle_at(root, 1_700_050_000, DEFAULT_COLD_NOTE_DAYS);
+        assert!(fs::read_to_string(&summary_path)
+            .unwrap()
+            .contains("\"schema_version\":99"));
+    }
+
+    #[tokio::test]
+    async fn test_maybe_emit_dream_advisory_appends_non_waking_and_dedups_across_field() {
+        let tmp = tempdir().unwrap();
+        let field_path = tmp.path().join("field.jsonl");
+        let engine = crate::engine::Engine::new(field_path.clone(), vec![], 8);
+        let summary = DreamSummary {
+            schema_version: DREAM_SUMMARY_SCHEMA_VERSION,
+            notes_scanned: 1,
+            notes_cleaned: 0,
+            stale_worktrees_found: 1,
+            orphan_notes: vec![],
+            dead_index_links: vec!["broken-link".into()],
+            duplicate_index_slugs: vec![],
+            cold_notes: vec![],
+            timestamp: chrono::Utc::now().timestamp().max(0) as u64,
+        };
+        let mut limiter = DreamAdvisoryLimiter::default();
+        assert!(maybe_emit_dream_advisory(&engine, &summary, &mut limiter).await);
+        assert!(!maybe_emit_dream_advisory(&engine, &summary, &mut limiter).await);
+
+        // Fresh limiter simulating daemon restart also respects recent field.jsonl emission.
+        let mut restarted_limiter = DreamAdvisoryLimiter::default();
+        assert!(!maybe_emit_dream_advisory(&engine, &summary, &mut restarted_limiter).await);
+
+        let events = hadron_lattice::io::read_events(&field_path).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].from, Actor::Gluon);
+        assert!(events[0].to.is_none());
+        assert_eq!(events[0].severity, Some(Severity::Warning));
     }
 }
