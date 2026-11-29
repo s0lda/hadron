@@ -72,20 +72,24 @@ impl ShadowGate {
     }
 
     pub fn record_speculative_result(&mut self, branch: &str, head_sha: &str, passed: bool, tail: &str) {
-        let result = SpeculativeTestResult {
-            branch: branch.to_string(),
-            head_sha: head_sha.to_string(),
-            passed,
-            tail: tail.to_string(),
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        };
-        self.speculative_cache.insert((branch.to_string(), head_sha.to_string()), result);
+        let key = (branch.to_string(), head_sha.to_string());
         if passed {
+            let result = SpeculativeTestResult {
+                branch: branch.to_string(),
+                head_sha: head_sha.to_string(),
+                passed: true,
+                tail: tail.to_string(),
+                timestamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            };
+            self.speculative_cache.insert(key, result);
             self.mark_ready(branch);
         } else {
+            // Never cache failed speculative results: retries must re-run the test suite
+            // instead of replaying a stale red gate on transient/environment failures.
+            self.speculative_cache.remove(&key);
             self.states.insert(branch.to_string(), ShadowState::Failed);
         }
     }
@@ -133,9 +137,14 @@ mod tests {
         assert!(res1.passed);
         assert_eq!(res1.tail, "tests passed 10/10");
 
-        let res2 = gate.get_speculative_result("quark/feat-2", "sha2").unwrap();
-        assert!(!res2.passed);
-        assert_eq!(res2.tail, "tests failed at test_x");
+        // Failed runs must NOT be cached, and a subsequent failure on a previously
+        // cached (branch, sha) must evict the stale green entry.
+        assert!(gate.get_speculative_result("quark/feat-2", "sha2").is_none());
+        assert!(!gate.is_eligible_for_fast_forward("quark/feat-2"));
+
+        gate.record_speculative_result("quark/feat-1", "sha1", false, "flaky fail");
+        assert!(gate.get_speculative_result("quark/feat-1", "sha1").is_none());
+        assert!(!gate.is_eligible_for_fast_forward("quark/feat-1"));
 
         // Miss on different sha
         assert!(gate.get_speculative_result("quark/feat-1", "sha_other").is_none());

@@ -118,6 +118,23 @@ impl RedTeamReport {
 #[derive(Debug, Clone, Default)]
 pub struct RedTeamAuditor;
 
+const REDACTED_SECRET_SNIPPET: &str = "[REDACTED potential secret]";
+
+fn is_exempt_from_code_heuristics(file: &str) -> bool {
+    let norm = file.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower.ends_with(".md") {
+        return true;
+    }
+    if norm.starts_with("tests/") || norm.contains("/tests/") {
+        return true;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    file_name == "tests.rs"
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+}
+
 impl RedTeamAuditor {
     pub fn new() -> Self {
         Self
@@ -146,11 +163,12 @@ impl RedTeamAuditor {
             }
 
             if line.starts_with("@@ ") {
-                // Parse line number from @@ -a,b +c,d @@
+                // Parse line number from @@ -a,b +c,d @@ (1-based start of the hunk;
+                // decrement by 1 so the first `+` or context line increments to `c`).
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
                     let num_str = num_part.split([',', ' ']).next().unwrap_or("0");
-                    current_line = num_str.parse::<usize>().unwrap_or(0);
+                    current_line = num_str.parse::<usize>().unwrap_or(0).saturating_sub(1);
                 }
                 continue;
             }
@@ -226,14 +244,15 @@ impl RedTeamAuditor {
                 category: FindingCategory::SecretLeak,
                 file: file.to_string(),
                 line_number: Some(line_no),
-                snippet: trimmed.to_string(),
+                snippet: REDACTED_SECRET_SNIPPET.to_string(),
                 description: "Potential hardcoded secret or API credential detected in code.".to_string(),
                 remediation: "Extract secrets to environment variables or the KeyringStore.".to_string(),
             });
         }
 
-        // Non-code documentation files (e.g. CHANGELOG.md, docs/*.md) only undergo secret scanning
-        if file.ends_with(".md") {
+        // Documentation (.md) and test paths (tests/, *_test.rs, *_tests.rs, tests.rs)
+        // undergo secret scanning only; non-secret Rust code heuristics apply to production code.
+        if is_exempt_from_code_heuristics(file) {
             return;
         }
 
@@ -410,5 +429,39 @@ mod tests {
         assert!(report.passed);
         assert_eq!(report.verdict, AuditVerdict::Approved);
         assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn test_red_team_exempts_test_paths_from_code_heuristics_but_still_scans_secrets() {
+        let exempt_paths = [
+            "tests/integration.rs",
+            "crates/hadron-gluon/tests/gate_suite.rs",
+            "crates/hadron-gluon/src/foo_test.rs",
+            "crates/hadron-gluon/src/foo_tests.rs",
+            "crates/hadron-gluon/src/tests.rs",
+            "docs/NOTES.md",
+        ];
+        for path in exempt_paths {
+            let diff = format!(
+                "+++ b/{path}\n@@ -1,0 +1,4 @@\n+let _ = Command::new(\"sh\").arg(\"-c\").arg(format!(\"echo {{}}\", x));\n+let _ = mutex.lock().unwrap();\n+let p = base.join(\"..\");\n+let _ = Box::leak(Box::new(1));\n"
+            );
+            let report = RedTeamAuditor::new().audit_diff(&diff);
+            assert!(report.passed, "expected {path} to pass non-secret heuristics: {report:?}");
+            assert!(report.findings.is_empty(), "expected zero findings for {path}: {report:?}");
+        }
+
+        // SecretLeak must still trigger on test files and markdown docs, and redact snippets.
+        let fake_secret = concat!("sk-", "ant-secretvalue1234567890abcdef");
+        for path in ["tests/integration.rs", "crates/foo/src/bar_tests.rs", "README.md"] {
+            let diff = format!(
+                "+++ b/{path}\n@@ -1,0 +1,1 @@\n+let key = \"{fake_secret}\";\n"
+            );
+            let report = RedTeamAuditor::new().audit_diff(&diff);
+            assert!(!report.passed, "SecretLeak must reject {path}");
+            assert_eq!(report.findings.len(), 1);
+            assert_eq!(report.findings[0].category, FindingCategory::SecretLeak);
+            assert_eq!(report.findings[0].snippet, REDACTED_SECRET_SNIPPET);
+            assert!(!report.to_markdown().contains("secretvalue1234567890abcdef"));
+        }
     }
 }

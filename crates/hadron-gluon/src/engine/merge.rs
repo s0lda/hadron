@@ -92,6 +92,23 @@ pub struct StructuredDiagnostics {
     pub synthesized_invariant: Option<hadron_gatekeeper::SynthesizedInvariant>,
 }
 
+fn is_cargo_summary_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.contains("could not compile") {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix("error:") else {
+        return false;
+    };
+    let rest = rest.trim();
+    rest.starts_with("test failed")
+        || rest.starts_with("doctest failed")
+        || rest.starts_with("bench failed")
+        || rest.contains("target failed")
+        || rest.contains("targets failed")
+        || rest.starts_with("process didn't exit successfully")
+}
+
 /// Parse unstructured compiler, test, or rebase error logs into structured actionable diagnostics.
 pub fn extract_structured_diagnostics(output: &str) -> StructuredDiagnostics {
     let mut items = Vec::new();
@@ -103,8 +120,8 @@ pub fn extract_structured_diagnostics(output: &str) -> StructuredDiagnostics {
     while i < lines.len() {
         let line = lines[i];
 
-        // 1. Rustc compiler error
-        if (line.contains("error[E") || line.starts_with("error:")) && !line.contains("could not compile") {
+        // 1. Rustc compiler error (excluding cargo runner summary lines such as `error: test failed`)
+        if (line.contains("error[E") || line.starts_with("error:")) && !is_cargo_summary_error_line(line) {
             primary_kind = DiagnosticErrorKind::CompilerError;
             let msg = line.trim().to_string();
             let mut location = None;
@@ -777,7 +794,8 @@ impl super::Engine {
             gate.get_speculative_result(&t.wt.branch, &head_sha).cloned()
         };
 
-        let (passed, tail) = if let Some(spec) = cached_result {
+        // Defence in depth (Rule 4): only short-circuit on cached green results (`spec.passed`).
+        let (passed, tail) = if let Some(spec) = cached_result.filter(|s| s.passed) {
             heartbeat.set_stage("using cached speculative test result");
             (spec.passed, spec.tail)
         } else if fast_path_docs_only
@@ -1973,6 +1991,125 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
         assert!(msg.contains("(re-exported only)"));
         assert!(msg.contains("Evidence Claim Advisory"));
         assert!(msg.contains("gate FAILED"));
+    }
+
+    #[test]
+    fn extract_structured_diagnostics_does_not_classify_cargo_summary_as_compiler_error() {
+        let test_output = "\
+running 1 test
+test worktree::tests::some_test ... FAILED
+
+failures:
+
+---- worktree::tests::some_test stdout ----
+thread 'worktree::tests::some_test' panicked at crates/hadron-gluon/src/worktree.rs:2418:9:
+assertion `left == right` failed
+  left: 1
+ right: 2
+
+failures:
+    worktree::tests::some_test
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+
+error: test failed, to rerun pass `-p hadron-gluon --lib`
+error: 1 target failed:
+error: doctest failed, to rerun pass `-p hadron-gluon --doc`
+";
+        let diag = extract_structured_diagnostics(test_output);
+        assert_eq!(diag.primary_kind, DiagnosticErrorKind::TestFailure);
+        assert!(
+            diag.suggested_remediation.contains("cargo test"),
+            "expected test remediation, got: {}",
+            diag.suggested_remediation
+        );
+        assert!(
+            !diag.items.iter().any(|it| it.kind == DiagnosticErrorKind::CompilerError),
+            "cargo summary lines must not produce CompilerError items: {:?}",
+            diag.items
+        );
+    }
+
+    struct CountingRunner {
+        calls: std::sync::atomic::AtomicUsize,
+        pass_on_call: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::merge::MergeRunner for CountingRunner {
+        async fn tests(&self, _wt: &crate::worktree::Worktree) -> anyhow::Result<(bool, String)> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n >= self.pass_on_call {
+                Ok((true, "test result: ok. 1 passed; 0 failed".into()))
+            } else {
+                Ok((false, "test result: FAILED. 0 passed; 1 failed".into()))
+            }
+        }
+        fn land(
+            &self,
+            _repo_root: &std::path::Path,
+            _wt: &crate::worktree::Worktree,
+            _base: &str,
+        ) -> anyhow::Result<crate::merge::Landed> {
+            Ok(crate::merge::Landed::FastForward)
+        }
+    }
+
+    #[tokio::test]
+    async fn run_pre_gate_ignores_failed_cache_and_retries_fresh() {
+        let repo = crate::worktree::tests::git_repo();
+        let q = QuarkId::new("opus");
+        let wt = crate::worktree::ensure(repo.path(), &q, "01SHAD").unwrap();
+        std::fs::write(wt.path.join("work.txt"), "v1\n").unwrap();
+        let sha = crate::worktree::commit_turn(&wt, "opus: work").unwrap().unwrap();
+
+        let tree = TurnTree {
+            wt: wt.clone(),
+            base: "main".to_string(),
+            head_before: None,
+            assignment: ulid::Ulid::new(),
+        };
+        let runner = Arc::new(CountingRunner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            pass_on_call: 2,
+        });
+        let shadow = tokio::sync::Mutex::new(crate::engine::shadow_gate::ShadowGate::new("main"));
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let hb_dir = repo.path().join(".hadron").join("live").join("gates");
+        std::fs::create_dir_all(&hb_dir).unwrap();
+        let hb = GateHeartbeat {
+            dir: hb_dir,
+            branch: wt.branch.clone(),
+            quark: q.clone(),
+            started: chrono::Utc::now(),
+            stage: Arc::new(std::sync::Mutex::new(String::new())),
+            handle: tokio::spawn(async {}),
+        };
+
+        // 1st run fails: must NOT poison ShadowGate cache for (branch, sha).
+        let out1 = Engine::run_pre_gate(runner.clone(), &tree, &hb, &shadow, &sem, false, None)
+            .await
+            .unwrap();
+        assert!(matches!(out1, PreGateOutcome::Ready { passed: false, .. }));
+        drop(out1);
+        assert!(shadow.lock().await.get_speculative_result(&wt.branch, &sha).is_none());
+
+        // Defence in depth: even if a failed entry is injected into ShadowGate,
+        // `run_pre_gate` must ignore it and invoke the test runner.
+        let out2 = Engine::run_pre_gate(runner.clone(), &tree, &hb, &shadow, &sem, false, None)
+            .await
+            .unwrap();
+        assert!(matches!(out2, PreGateOutcome::Ready { passed: true, .. }));
+        drop(out2);
+        assert_eq!(runner.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 3rd run hits the green cache without re-running tests.
+        let out3 = Engine::run_pre_gate(runner.clone(), &tree, &hb, &shadow, &sem, false, None)
+            .await
+            .unwrap();
+        assert!(matches!(out3, PreGateOutcome::Ready { passed: true, .. }));
+        drop(out3);
+        assert_eq!(runner.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
 

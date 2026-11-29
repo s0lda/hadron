@@ -234,27 +234,184 @@ impl MergeRunner for CargoMergeRunner {
 /// How many bytes of test output to carry back to the human. The tail, not the
 /// head: a failure's cause is at the end.
 const TAIL_BYTES: usize = 4000;
+const MAX_TAIL_LINE_BYTES: usize = 512;
 
 fn tail(s: &str) -> String {
     tail_str(s, TAIL_BYTES).to_string()
 }
 
-fn tail_str(s: &str, max_bytes: usize) -> &str {
-    let mut start = s.len().saturating_sub(max_bytes);
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
     }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    let mut idx = min_bytes.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn tail_str(s: &str, max_bytes: usize) -> &str {
+    let start = ceil_char_boundary(s, s.len().saturating_sub(max_bytes));
     &s[start..]
 }
 
-fn combine_output_tails(stdout: &str, stderr: &str) -> String {
-    let stdout_budget = if stderr.len() < TAIL_BYTES / 2 {
-        TAIL_BYTES.saturating_sub(stderr.len())
+fn compact_overlong_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.len() <= MAX_TAIL_LINE_BYTES {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let head_end = floor_char_boundary(line, 200);
+    let tail_start = ceil_char_boundary(line, line.len().saturating_sub(120));
+    let omitted = tail_start.saturating_sub(head_end);
+    std::borrow::Cow::Owned(format!(
+        "{} ... [truncated {omitted} bytes] ... {}",
+        &line[..head_end],
+        &line[tail_start..],
+    ))
+}
+
+fn compact_long_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(TAIL_BYTES * 2));
+    for (idx, line) in s.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&compact_overlong_line(line));
+    }
+    if s.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn extract_failure_sections(s: &str) -> Vec<String> {
+    let lines: Vec<&str> = s.lines().collect();
+    let mut sections = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 25 {
+                let next = lines[end].trim();
+                if (next.starts_with("---- ") && next.ends_with(" stdout ----"))
+                    || next == "failures:"
+                    || next.starts_with("test result:")
+                    || next.starts_with("note: run with `RUST_BACKTRACE")
+                {
+                    break;
+                }
+                end += 1;
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if trimmed == "failures:" {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 40 {
+                let raw_next = lines[end];
+                let next = raw_next.trim();
+                if next.is_empty()
+                    || raw_next.starts_with(' ')
+                    || raw_next.starts_with('\t')
+                    || next.starts_with("test result:")
+                {
+                    end += 1;
+                    if next.starts_with("test result:") {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if line.contains("panicked at") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 6 {
+                let next = lines[end].trim();
+                if next.is_empty()
+                    || next.starts_with("test ")
+                    || next == "failures:"
+                    || next.starts_with("---- ")
+                    || next.starts_with("note: run with `RUST_BACKTRACE")
+                {
+                    break;
+                }
+                end += 1;
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if line.contains("error[E") || trimmed.starts_with("error:") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 12 {
+                let next = lines[end].trim();
+                if next.starts_with("--> ")
+                    || next.starts_with('|')
+                    || next.starts_with(":::")
+                    || next.starts_with("= ")
+                    || next.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        && next.contains('|')
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if trimmed.starts_with("Caused by:") {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 6 {
+                let raw_next = lines[end];
+                if raw_next.starts_with(' ') || raw_next.starts_with('\t') {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
+        if trimmed.starts_with("test result: FAILED") {
+            sections.push(line.to_string());
+        }
+
+        i += 1;
+    }
+
+    sections
+}
+
+fn combine_raw_tails(stdout: &str, stderr: &str, max_bytes: usize) -> String {
+    let stdout_budget = if stderr.len() < max_bytes / 2 {
+        max_bytes.saturating_sub(stderr.len())
     } else {
-        TAIL_BYTES / 2
+        max_bytes / 2
     };
     let stdout_tail = tail_str(stdout, stdout_budget);
-    let stderr_budget = TAIL_BYTES.saturating_sub(stdout_tail.len());
+    let stderr_budget = max_bytes.saturating_sub(stdout_tail.len());
     let stderr_tail = tail_str(stderr, stderr_budget);
     let mut text = String::with_capacity(stdout_tail.len() + stderr_tail.len() + 1);
     text.push_str(stdout_tail);
@@ -262,7 +419,59 @@ fn combine_output_tails(stdout: &str, stderr: &str) -> String {
         text.push('\n');
     }
     text.push_str(stderr_tail);
-    tail(&text)
+    tail_str(&text, max_bytes).to_string()
+}
+
+fn combine_output_tails(stdout: &str, stderr: &str) -> String {
+    let stdout_c = compact_long_lines(stdout);
+    let stderr_c = compact_long_lines(stderr);
+
+    let sep_len = usize::from(!stdout_c.is_empty() && !stderr_c.is_empty() && !stdout_c.ends_with('\n'));
+    if stdout_c.len() + stderr_c.len() + sep_len <= TAIL_BYTES {
+        let mut combined = String::with_capacity(stdout_c.len() + stderr_c.len() + sep_len);
+        combined.push_str(&stdout_c);
+        if sep_len > 0 {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_c);
+        return combined;
+    }
+
+    let mut sections = extract_failure_sections(&stdout_c);
+    sections.extend(extract_failure_sections(&stderr_c));
+
+    if sections.is_empty() {
+        return combine_raw_tails(&stdout_c, &stderr_c, TAIL_BYTES);
+    }
+
+    let mut preserved = String::new();
+    for sec in sections {
+        let sep = if preserved.is_empty() { "" } else { "\n" };
+        if preserved.len() + sep.len() + sec.len() <= TAIL_BYTES {
+            preserved.push_str(sep);
+            preserved.push_str(&sec);
+        } else {
+            let room = TAIL_BYTES.saturating_sub(preserved.len() + sep.len());
+            if room > 32 {
+                preserved.push_str(sep);
+                let cut = floor_char_boundary(&sec, room);
+                preserved.push_str(&sec[..cut]);
+            }
+            break;
+        }
+    }
+
+    let remaining = TAIL_BYTES.saturating_sub(preserved.len());
+    if remaining > 64 {
+        let tail_sep = "\n";
+        let raw_tail = combine_raw_tails(&stdout_c, &stderr_c, remaining - tail_sep.len());
+        if !raw_tail.is_empty() && !preserved.contains(&raw_tail) {
+            preserved.push_str(tail_sep);
+            preserved.push_str(&raw_tail);
+        }
+    }
+
+    tail(&preserved)
 }
 
 /// How long the gate will wait for a project's test suite before cutting it off.
@@ -515,6 +724,49 @@ pub async fn run_tests_within_streaming(
 pub(crate) use hadron_lattice::sys::kill_process_group;
 
 
+/// Shared pre-landing diff audit across all [`MergeStrategy`] paths:
+/// runs [`hadron_gatekeeper::RedTeamAuditor`] (Rule 7) and
+/// [`hadron_gatekeeper::lint_candidate_diff`] (Rules 2 & 3), surfacing
+/// structured, secret-redacted findings on rejection.
+fn audit_pre_land_diff(wt: &Worktree, base: &str) -> Option<Landed> {
+    let diff_bytes = git(&wt.path, &["diff", &format!("{base}...{}", wt.branch)]).ok()?;
+    if diff_bytes.is_empty() {
+        return None;
+    }
+
+    let auditor = hadron_gatekeeper::RedTeamAuditor::new();
+    let report = auditor.audit_diff(&diff_bytes);
+    if let hadron_gatekeeper::AuditVerdict::Rejected {
+        critical_count,
+        high_count,
+    } = report.verdict
+    {
+        return Some(Landed::Conflicted(format!(
+            "Merge gate rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
+            report.to_markdown().trim()
+        )));
+    }
+
+    let violations = hadron_gatekeeper::lint_candidate_diff(&diff_bytes);
+    if !violations.is_empty() {
+        let details = violations
+            .iter()
+            .map(|v| {
+                format!(
+                    "- Invariant `{}` violated in `{}:{}`: {}",
+                    v.rule_name, v.file_path, v.line_number, v.snippet
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(Landed::Conflicted(format!(
+            "Merge gate rejected by InvariantLinter:\n{details}"
+        )));
+    }
+
+    None
+}
+
 /// Land `wt.branch` on `base` in the parent repo.
 ///
 /// **`--ff-only`, never a merge commit.** The gate's whole value is that the
@@ -533,29 +785,8 @@ pub fn land(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Lande
         return Ok(Landed::AlreadyLanded);
     }
 
-    // Pre-merge security audit via RedTeamAuditor (Standard Model Rule 7)
-    if let Ok(diff_bytes) = git(&wt.path, &["diff", &format!("{base}...{}", wt.branch)]) {
-        let auditor = hadron_gatekeeper::RedTeamAuditor::new();
-        let report = auditor.audit_diff(&diff_bytes);
-        if let hadron_gatekeeper::AuditVerdict::Rejected { critical_count, high_count } = report.verdict {
-            return Ok(Landed::Conflicted(format!(
-                "Merge gate rejected by RedTeamAuditor: {} critical, {} high security vulnerability(ies) found",
-                critical_count, high_count
-            )));
-        }
-
-        // Pre-merge invariant linting via InvariantLinter (Standard Model Rule 2 & 3)
-        let violations = hadron_gatekeeper::lint_candidate_diff(&diff_bytes);
-        if !violations.is_empty() {
-            let details = violations
-                .iter()
-                .map(|v| format!("- Invariant `{}` violated in `{}`: {}", v.rule_name, v.file_path, v.snippet))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Ok(Landed::Conflicted(format!(
-                "Merge gate rejected by InvariantLinter:\n{details}"
-            )));
-        }
+    if let Some(rejected) = audit_pre_land_diff(wt, base) {
+        return Ok(rejected);
     }
 
     if let Ok(()) = ff_only(repo_root, &wt.branch) {
@@ -594,6 +825,9 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
     if git(repo_root, &["merge-base", "--is-ancestor", &wt.branch, base]).is_ok() {
         return Ok(Landed::AlreadyLanded);
     }
+    if let Some(rejected) = audit_pre_land_diff(wt, base) {
+        return Ok(rejected);
+    }
     if let Err(e) = git(&wt.path, &["rebase", base]) {
         if !matches!(ast_healer::heal_rebase_conflicts(&wt.path), Ok(true)) {
             let _ = git(&wt.path, &["rebase", "--abort"]);
@@ -606,7 +840,10 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
     Ok(Landed::SquashAndMerge)
 }
 
-fn land_github_pr(_repo_root: &Path, wt: &Worktree, _base: &str) -> anyhow::Result<Landed> {
+fn land_github_pr(_repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
+    if let Some(rejected) = audit_pre_land_diff(wt, base) {
+        return Ok(rejected);
+    }
     if !has_remote(&wt.path) {
         return Ok(Landed::GitHubPrOpened(format!("No remote origin configured for branch {}", wt.branch)));
     }
@@ -1563,6 +1800,93 @@ mod tests {
         let (prog2, args2) = detect_affected_runner(&wt.path, &base);
         assert_eq!(prog2, "cargo");
         assert_eq!(args2, vec!["test", "--workspace"]);
+    }
+
+    #[test]
+    fn land_with_strategy_enforces_red_team_and_invariant_audits_across_all_strategies() {
+        let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
+        for strategy in [
+            MergeStrategy::FastForward,
+            MergeStrategy::Squash,
+            MergeStrategy::GitHubPr,
+        ] {
+            let repo = git_repo();
+            let wt = worktree::ensure(repo.path(), &q("opus"), "01AUD").unwrap();
+            std::fs::create_dir_all(wt.path.join("src")).unwrap();
+            std::fs::write(
+                wt.path.join("src/lib.rs"),
+                format!("pub fn key() -> &'static str {{ \"{fake_secret}\" }}\n"),
+            )
+            .unwrap();
+            worktree::commit_turn(&wt, "opus: secret").unwrap();
+
+            let landed = land_with_strategy(repo.path(), &wt, "main", strategy).unwrap();
+            match landed {
+                Landed::Conflicted(msg) => {
+                    assert!(msg.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {msg}");
+                    assert!(msg.contains("src/lib.rs:1"), "expected file:line in {msg}");
+                    assert!(msg.contains("SecretLeak"), "expected category in {msg}");
+                    assert!(msg.contains("KeyringStore"), "expected remediation in {msg}");
+                    assert!(
+                        !msg.contains("neverleak9876543210abcdef"),
+                        "raw secret must never leak into rejection message: {msg}"
+                    );
+                }
+                other => panic!("expected rejection for {strategy:?}, got {other:?}"),
+            }
+
+            // Also verify InvariantLinter enforcement on a fresh branch for each strategy.
+            let wt2 = worktree::ensure(repo.path(), &q("opus2"), "01INV").unwrap();
+            std::fs::create_dir_all(wt2.path.join("crates/hadron-chamber/src")).unwrap();
+            std::fs::write(
+                wt2.path.join("crates/hadron-chamber/src/ui.rs"),
+                "pub fn f() { let font_family = \"Inter, sans-serif\"; }\n",
+            )
+            .unwrap();
+            worktree::commit_turn(&wt2, "opus2: font stack").unwrap();
+
+            let landed2 = land_with_strategy(repo.path(), &wt2, "main", strategy).unwrap();
+            match landed2 {
+                Landed::Conflicted(msg) => {
+                    assert!(msg.starts_with("Merge gate rejected by InvariantLinter"), "got: {msg}");
+                    assert!(msg.contains("One Font Family"), "got: {msg}");
+                }
+                other => panic!("expected invariant rejection for {strategy:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn combine_output_tails_preserves_failure_sections_ahead_of_giant_rustdoc_and_ok_tail() {
+        let stdout = format!(
+            "running 301 tests\n\
+             ---- my_mod::failing_test stdout ----\n\
+             thread 'my_mod::failing_test' panicked at crates/x/src/lib.rs:12:5:\n\
+             assertion `left == right` failed\n\
+               left: 1\n\
+              right: 2\n\
+             {}\n\
+             failures:\n\
+                 my_mod::failing_test\n\
+             test result: FAILED. 300 passed; 1 failed\n",
+            "test ok_case ... ok\n".repeat(300)
+        );
+        let giant_rustdoc = format!(
+            "  process didn't exit successfully: `rustdoc --edition=2021 {}` (exit status: 101)\n",
+            "--extern dep=/target/debug/deps/libdep.rlib ".repeat(140)
+        );
+        let stderr = format!(
+            "{}Caused by:\n{giant_rustdoc}error: doctest failed, to rerun pass `-p x --doc`\n",
+            "   Compiling x v0.1.0\n".repeat(40)
+        );
+
+        let combined = combine_output_tails(&stdout, &stderr);
+        assert!(combined.len() <= TAIL_BYTES, "len {} exceeded {TAIL_BYTES}", combined.len());
+        assert!(combined.contains("---- my_mod::failing_test stdout ----"), "{combined}");
+        assert!(combined.contains("panicked at crates/x/src/lib.rs:12:5"), "{combined}");
+        assert!(combined.contains("Caused by:"), "{combined}");
+        assert!(combined.contains("[truncated"), "expected giant rustdoc line to be truncated: {combined}");
+        assert!(combined.contains("error: doctest failed"), "{combined}");
     }
 }
 
