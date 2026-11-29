@@ -479,7 +479,16 @@ pub(crate) struct ParsedNote {
     pub description: String,
     pub pinned: bool,
     pub body: String,
+    pub embedding: [f32; hadron_lattice::semantic::EMBED_DIM],
 }
+
+/// Cap note body bytes sampled into the dense semantic vector so huge (1MB+) notes
+/// stay fast while capturing title, description, and core guidance.
+const NOTE_EMBED_BODY_CHARS: usize = 2048;
+
+/// Minimum cosine similarity required for hybrid dense vector similarity to boost
+/// a non-pinned nucleus lesson (prevents false positives on negative-control queries).
+const NUCLEUS_SEMANTIC_COSINE_FLOOR: f32 = 0.30;
 
 struct CachedNote {
     mtime: Option<std::time::SystemTime>,
@@ -528,10 +537,14 @@ fn parse_note_content(content: &str) -> ParsedNote {
             .to_string();
     }
 
+    let body_sample: String = body.chars().take(NOTE_EMBED_BODY_CHARS).collect();
+    let embedding = hadron_lattice::semantic::embed_text(&format!("{description}\n{body_sample}"));
+
     ParsedNote {
         description,
         pinned,
         body: body.to_string(),
+        embedding,
     }
 }
 
@@ -553,6 +566,7 @@ fn read_and_parse_note(path: &std::path::Path) -> ParsedNote {
             description: String::new(),
             pinned: false,
             body: String::new(),
+            embedding: [0.0f32; hadron_lattice::semantic::EMBED_DIM],
         }
     };
 
@@ -682,7 +696,14 @@ pub(crate) fn rank_lessons(
         sections.push(sec);
     }
 
-    // Score lessons
+    // Score lessons (lexical + concept aliases + hybrid dense vector cosine similarity)
+    let query_vec = if query_terms.is_empty() {
+        [0.0f32; hadron_lattice::semantic::EMBED_DIM]
+    } else {
+        hadron_lattice::semantic::embed_text(query)
+    };
+    let query_has_vec = query_vec.iter().any(|&v| v != 0.0);
+
     for sec in &mut sections {
         for lesson in &mut sec.lines {
             if lesson.is_pinned {
@@ -708,6 +729,22 @@ pub(crate) fn rank_lessons(
                     + hook_matches * 2.0
                     + body_matches * 1.0) * weight;
             }
+
+            if query_has_vec {
+                let note_vec = if note_data.embedding.iter().any(|&v| v != 0.0) {
+                    note_data.embedding
+                } else {
+                    hadron_lattice::semantic::embed_text(&format!(
+                        "{} {}",
+                        lesson.slug, lesson.line_text
+                    ))
+                };
+                let cos = hadron_lattice::semantic::cosine_similarity(&query_vec, &note_vec);
+                if cos >= NUCLEUS_SEMANTIC_COSINE_FLOOR {
+                    score += (cos as f64) * 4.0;
+                }
+            }
+
             lesson.score = score;
         }
     }
@@ -1457,6 +1494,40 @@ mod tests {
         assert!(!scoped.contains("**Chamber GUI**"));
         assert!(scoped.contains("1 other feature row(s) omitted"));
         assert!(scoped.contains("## Component Logic & Details"));
+    }
+
+    #[test]
+    fn rank_lessons_hybrid_vector_recalls_zero_overlap_domain_note() {
+        let temp = TempDir::new().unwrap();
+        let notes_dir = temp.path().join("notes");
+        fs::create_dir_all(&notes_dir).unwrap();
+
+        fs::write(
+            notes_dir.join("release-integrity.md"),
+            "---\ndescription: Verify installer sha256 checksum for release tags\n---\nFail closed before restarting binary.",
+        )
+        .unwrap();
+
+        let index_text = r#"# Memory index
+
+## Updates
+
+- [release-integrity](notes/release-integrity.md) — Verify installer sha256 checksum for release tags
+"#;
+
+        // Zero exact words overlap and none are in expand_concept_aliases; hybrid vector embedding bridges them.
+        let hit = rank_lessons(index_text, &notes_dir, "periodic update polling", 100_000);
+        assert!(
+            hit.contains("release-integrity"),
+            "hybrid vector similarity should retrieve zero-overlap update note, got:\n{hit}"
+        );
+
+        // Negative control must still exclude unrelated queries.
+        let miss = rank_lessons(index_text, &notes_dir, "xyzabc_unrelated_query", 100_000);
+        assert!(
+            !miss.contains("release-integrity"),
+            "negative-control query must not leak unrelated note, got:\n{miss}"
+        );
     }
 }
 
