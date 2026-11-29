@@ -578,12 +578,13 @@ pub fn gate_status_body(
     out
 }
 
-/// Longest line `skills_body` will emit. The chat column is narrow, and the
-/// first version of `/skills` printed every trigger of every skill: **4,687
-/// characters, a 339-character line, and nine lines over 200** for the real
-/// 15-skill corpus — measured, not guessed. A reference that has to be scrolled
-/// sideways answers nothing.
+/// Longest line `skills_body` will emit. The chat column is narrow, and a
+/// reference line that has to be scrolled sideways answers nothing.
 const SKILL_LINE_MAX: usize = 110;
+
+/// Minimum character budget required before appending a clipped description to
+/// a `/skills` row; avoids emitting noisy `" — …"` stubs on long id+trigger rows.
+const SKILL_DESC_MIN_ROOM: usize = 8;
 
 /// Clip to `max` CHARACTERS (not bytes) and mark the cut.
 ///
@@ -599,32 +600,49 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
+/// Format a single `/skills` row bounded to [`SKILL_LINE_MAX`] characters when
+/// the skill `id` itself fits.
+fn format_skill_row(id: &str, description: Option<&str>, trigger: Option<&str>) -> String {
+    let base = format!("- **{id}**");
+    let prefix = match trigger.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            // ` — ` (3) + two backticks (2) = 5 framing chars around the trigger.
+            let trig_room = SKILL_LINE_MAX.saturating_sub(base.chars().count() + 5);
+            if trig_room >= 4 {
+                format!("{base} — `{}`", clip(t, trig_room))
+            } else {
+                base
+            }
+        }
+        None => base,
+    };
+    match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let room = SKILL_LINE_MAX.saturating_sub(prefix.chars().count() + 3);
+            if room >= SKILL_DESC_MIN_ROOM {
+                format!("{prefix} — {}\n", clip(d, room))
+            } else {
+                format!("{prefix}\n")
+            }
+        }
+        None => format!("{prefix}\n"),
+    }
+}
+
 /// The markdown `/skills` prints: one compact line per skill — its id, the
 /// phrase that selects it, and a short gloss.
 ///
-/// Only the **canonical** trigger is shown, not all of them. A skill has up to
-/// fourteen triggers and they are alternatives, so listing them all is a wall of
-/// synonyms; one phrase answers the question the reader actually has, which is
-/// "what do I type to get this".
+/// Only the **canonical** trigger is shown, not all of them, and each row is
+/// clipped to [`SKILL_LINE_MAX`] characters. There is no total-output ceiling
+/// so adding built-in or local custom skills never drops rows or trips an
+/// arbitrary character cap.
 ///
 /// Pure, so the line-length property is testable against the real corpus rather
 /// than eyeballed — see `the_skills_list_fits_the_chat_column`.
 pub fn skills_body(rows: &[(&str, Option<&str>, Option<&str>)]) -> String {
     let mut out = format!("**Skills** — {} loaded\n\n", rows.len());
     for (id, description, trigger) in rows {
-        // Budget the gloss with what the id and trigger have already spent, so a
-        // long id cannot push the line over on its own.
-        let prefix = match trigger {
-            Some(t) => format!("- **{id}** — `{t}`"),
-            None => format!("- **{id}**"),
-        };
-        match description {
-            Some(d) if !d.is_empty() => {
-                let room = SKILL_LINE_MAX.saturating_sub(prefix.chars().count() + 3);
-                out.push_str(&format!("{prefix} — {}\n", clip(d, room)));
-            }
-            _ => out.push_str(&format!("{prefix}\n")),
-        }
+        out.push_str(&format_skill_row(id, *description, *trigger));
     }
     out.push_str("\nThe engine picks the skill from your task text — the phrase above selects it.\n");
     out
@@ -2424,10 +2442,9 @@ mod tests {
         assert!(labels.contains(&"@acp-claude"));
     }
 
-    /// The regression this fixes was measured, so the guard is measured too: run
-    /// it against the **real** built-in corpus, not a fixture, or it guards a
-    /// shape nobody ships. Before the cap: 4,687 chars, longest line 339, nine
-    /// lines over 200.
+    /// Every `/skills` line fits the narrow chat column without horizontal
+    /// scrolling, and there is no artificial total-output character ceiling
+    /// blocking additional built-in or local skills.
     #[test]
     fn the_skills_list_fits_the_chat_column() {
         let corpus = hadron_gluon::skills::builtins();
@@ -2451,11 +2468,6 @@ mod tests {
                 line.chars().count()
             );
         }
-        assert!(
-            body.chars().count() < 3_500,
-            "/skills is a wall again: {} chars",
-            body.chars().count()
-        );
         // Every skill still appears — capping must not silently drop rows.
         for s in &corpus {
             assert!(body.contains(&s.id), "{} vanished from /skills", s.id);
@@ -2463,6 +2475,50 @@ mod tests {
         // And it still cannot route (same rule as `/help` — the Gluon channel).
         for line in body.lines() {
             assert!(!line.trim_start().starts_with('@'), "would route: {line:?}");
+        }
+    }
+
+    #[test]
+    fn skills_body_scales_past_legacy_3500_char_cap_and_bounds_long_rows() {
+        let extras: Vec<(String, String, String)> = (0..45)
+            .map(|i| {
+                (
+                    format!("custom-skill-{i:02}"),
+                    format!("Detailed workflow description — step {i} with em dash and extra prose to test clipping"),
+                    format!("run custom workflow {i} with a very long canonical trigger phrase that exceeds normal width"),
+                )
+            })
+            .collect();
+        let mut rows: Vec<(&str, Option<&str>, Option<&str>)> = extras
+            .iter()
+            .map(|(id, desc, trig)| (id.as_str(), Some(desc.as_str()), Some(trig.as_str())))
+            .collect();
+        // Long id + trigger leaving zero room for a description stub must not emit " — …".
+        rows.push((
+            "very-long-custom-skill-identifier-that-fills-almost-the-entire-row",
+            Some("Should be omitted cleanly when room is below SKILL_DESC_MIN_ROOM"),
+            Some("trigger-phrase-taking-remaining-space"),
+        ));
+
+        let body = skills_body(&rows);
+        assert!(
+            body.chars().count() > 3_500,
+            "expected >3,500 chars with 46 skills, got {}",
+            body.chars().count()
+        );
+        for (id, _, _) in &rows {
+            assert!(body.contains(id), "{id} vanished from /skills");
+        }
+        for line in body.lines() {
+            assert!(
+                line.chars().count() <= SKILL_LINE_MAX,
+                "line exceeded {SKILL_LINE_MAX} chars ({}): {line:?}",
+                line.chars().count()
+            );
+            assert!(
+                !line.ends_with(" — …"),
+                "zero-room description stub leaked: {line:?}"
+            );
         }
     }
 
