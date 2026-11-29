@@ -983,6 +983,7 @@ mod tests {
             "unabandon",
             "theme",
             "stats",
+            "eval",
             "team",
             "git-init",
             "git-status",

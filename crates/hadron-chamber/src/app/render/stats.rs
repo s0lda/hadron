@@ -725,6 +725,7 @@ impl super::Chamber {
     /// The chat column's Stats tab: team-wide telemetry over the selected window.
     pub(super) fn stats_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_stats_computed(cx);
+        self.ensure_eval_computed(cx);
 
         let window = self.stats_window;
         let cached = self.cached_stats.borrow().get(&window).cloned();
@@ -876,6 +877,8 @@ impl super::Chamber {
                         .child(format!("Snapshots: {}", stats.total_snapshots)),
                 ),
         );
+
+        col = col.child(self.swarm_eval_health_card(cx));
 
         // Combined spend chart: cumulative fresh spend over turns, one translucent area
         // per quark (its colour) with the team total as a stroke-only line on top — being
@@ -1037,6 +1040,345 @@ impl super::Chamber {
 
         col
     }
+
+    /// Ensure the live field's [`hadron_gluon::eval::TrajectoryEvalReport`] is cached,
+    /// computing it strictly off-thread via `cx.background_executor()` so the GPUI render
+    /// thread never loads skills from disk or runs trajectory evaluation synchronously.
+    pub(super) fn ensure_eval_computed(&self, cx: &mut Context<Self>) {
+        let events_fp = eval_events_fingerprint(&self.events);
+        let resolved_team = resolve_team(&self.team, &self.global);
+        let roster_fp = eval_roster_fingerprint(&resolved_team);
+
+        let is_cached = self.cached_eval_report.borrow().as_ref().is_some_and(|c| {
+            c.events_fingerprint == events_fp && c.roster_fingerprint == roster_fp
+        });
+        if is_cached || self.eval_computing.get() {
+            return;
+        }
+
+        self.eval_computing.set(true);
+        let events = self.events.clone();
+        let field_path = self.path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    let skills = super::actions::resolve_skill_corpus_for_field(&field_path);
+                    let roster = super::actions::roster_cards_from_team(&resolved_team);
+                    hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills)
+                })
+                .await;
+
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.eval_computing.set(false);
+                *chamber.cached_eval_report.borrow_mut() = Some(super::CachedEvalReport {
+                    events_fingerprint: events_fp,
+                    roster_fingerprint: roster_fp,
+                    report,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Compact **Swarm Eval & Health** card in `ChatTab::Stats` reading strictly from
+    /// in-memory `cached_eval_report` and `cached_dream_summary`.
+    fn swarm_eval_health_card(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let eval_report = self
+            .cached_eval_report
+            .borrow()
+            .as_ref()
+            .map(|c| c.report.clone());
+        let dream_summary = self.cached_dream_summary.as_ref();
+        let (badge_text, badge_level) = eval_health_badge(eval_report.as_ref(), dream_summary);
+        let badge_color = match badge_level {
+            EvalHealthLevel::Evaluating => theme::text_muted().into(),
+            EvalHealthLevel::Healthy => theme::success(),
+            EvalHealthLevel::Warning => theme::warning(),
+            EvalHealthLevel::Alert => theme::danger(),
+        };
+
+        let mut card = session_card().gap_3().child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::text())
+                        .child("Swarm Eval & Health"),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(badge_color.opacity(0.14))
+                        .border_1()
+                        .border_color(badge_color.opacity(0.45))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(badge_color)
+                        .child(badge_text),
+                ),
+        );
+
+        if let Some(ref report) = eval_report {
+            let dw_count = report.double_wake_incidents.len();
+            let misfire_count = report.skill_misfires.len();
+            let gate_label = eval_gate_pass_rate_label(&report.gate);
+            let cache_label = eval_cache_hit_label(report.cache_hit_ratio);
+
+            card = card
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(stat_tile(
+                            "Double-Wakes",
+                            dw_count.to_string(),
+                            if dw_count == 0 {
+                                theme::success()
+                            } else {
+                                theme::danger()
+                            },
+                        ))
+                        .child(stat_tile_with_note(
+                            "Skill Misfires",
+                            misfire_count.to_string(),
+                            if misfire_count == 0 {
+                                theme::success()
+                            } else {
+                                theme::warning()
+                            },
+                            Some(&format!("{} prevented", report.legacy_misfires_prevented)),
+                            Some("Legacy broadcast skill misfires prevented by the current router/selector."),
+                        ))
+                        .child(stat_tile(
+                            "Gate Pass Rate",
+                            gate_label,
+                            if report.gate.blocked == 0 {
+                                theme::accent()
+                            } else {
+                                theme::warning()
+                            },
+                        ))
+                        .child(stat_tile(
+                            "Eval Cache Hit",
+                            cache_label,
+                            theme::accent_secondary(),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "{} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s) · {} legacy misfire(s) prevented",
+                            report.total_turns,
+                            report.total_events,
+                            report.human_messages,
+                            report.broadcast_count,
+                            report.legacy_misfires_prevented,
+                        )),
+                );
+
+            for inc in report.double_wake_incidents.iter().take(2) {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::danger())
+                        .child(format!("• Double-wake ({}): {}", inc.actor.as_str(), inc.reason)),
+                );
+            }
+            for mis in report.skill_misfires.iter().take(2) {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::warning())
+                        .child(format!(
+                            "• Skill misfire ({} / {}): {}",
+                            mis.actor.as_str(),
+                            mis.skill_id,
+                            mis.reason
+                        )),
+                );
+            }
+        } else {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Evaluating live field trajectory off-thread…"),
+            );
+        }
+
+        let dream_display = dream_health_advisories(dream_summary);
+        let mut dream_box = v_flex()
+            .p_2p5()
+            .gap_1()
+            .rounded_md()
+            .bg(theme::term_bg())
+            .border_1()
+            .border_color(theme::glass_highlight())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::text_secondary())
+                    .child(dream_display.header),
+            );
+        for (is_actionable, line) in dream_display.lines {
+            let line_color = if is_actionable {
+                theme::warning()
+            } else {
+                theme::text_muted().into()
+            };
+            dream_box = dream_box.child(div().text_xs().text_color(line_color).child(line));
+        }
+
+        card.child(dream_box)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalHealthLevel {
+    Evaluating,
+    Healthy,
+    Warning,
+    Alert,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DreamHealthDisplay {
+    header: String,
+    lines: Vec<(bool, String)>,
+}
+
+fn eval_events_fingerprint(events: &[hadron_lattice::Event]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    events.len().hash(&mut hasher);
+    if let Some(first) = events.first() {
+        first.id.0.hash(&mut hasher);
+    }
+    if let Some(last) = events.last() {
+        last.id.0.hash(&mut hasher);
+        last.ts.timestamp_nanos_opt().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn eval_roster_fingerprint(team: &hadron_lattice::Team) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    team.quarks.len().hash(&mut hasher);
+    for seat in &team.quarks {
+        seat.id.as_str().hash(&mut hasher);
+        seat.display_name.hash(&mut hasher);
+        matches!(seat.flavor, hadron_lattice::Flavor::Orchestrator).hash(&mut hasher);
+        seat.deny_skills.hash(&mut hasher);
+        seat.model.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn eval_gate_pass_rate_label(gate: &hadron_gluon::eval::GateSummary) -> String {
+    let total = gate.passed + gate.blocked;
+    match gate.pass_rate {
+        Some(rate) => format!("{:.0}% ({}/{})", rate * 100.0, gate.passed, total),
+        None => format!("n/a ({}/{})", gate.passed, total),
+    }
+}
+
+fn eval_cache_hit_label(ratio: Option<f64>) -> String {
+    ratio
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+fn eval_health_badge(
+    report: Option<&hadron_gluon::eval::TrajectoryEvalReport>,
+    dream: Option<&hadron_lattice::dream::DreamSummary>,
+) -> (String, EvalHealthLevel) {
+    let Some(report) = report else {
+        return ("Evaluating…".to_string(), EvalHealthLevel::Evaluating);
+    };
+    let eval_alerts = report.double_wake_incidents.len() + report.skill_misfires.len();
+    let dream_issues = dream.map_or(0, |d| {
+        d.dead_index_links.len() + d.duplicate_index_slugs.len() + d.stale_worktrees_found
+    });
+    let total_alerts = eval_alerts + dream_issues;
+    if total_alerts == 0 {
+        ("Healthy".to_string(), EvalHealthLevel::Healthy)
+    } else if !report.double_wake_incidents.is_empty() {
+        (format!("{total_alerts} alert(s)"), EvalHealthLevel::Alert)
+    } else {
+        (format!("{total_alerts} advisory"), EvalHealthLevel::Warning)
+    }
+}
+
+fn dream_health_advisories(dream: Option<&hadron_lattice::dream::DreamSummary>) -> DreamHealthDisplay {
+    let Some(d) = dream else {
+        return DreamHealthDisplay {
+            header: "DreamDaemon: No maintenance summary yet".to_string(),
+            lines: vec![(
+                false,
+                "Run /dream or wait for the hourly idle cycle to populate .hadron/nucleus/dream_summary.json."
+                    .to_string(),
+            )],
+        };
+    };
+
+    let ts_label = chrono::DateTime::from_timestamp(d.timestamp as i64, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "recent".to_string());
+    let header = format!(
+        "DreamDaemon ({ts_label}) · {} notes scanned · {} cleaned",
+        d.notes_scanned, d.notes_cleaned
+    );
+
+    let preview_items = |label: &str, items: &[String]| -> String {
+        let shown: Vec<&str> = items.iter().take(3).map(String::as_str).collect();
+        let extra = if items.len() > 3 {
+            format!(" (+{} more)", items.len() - 3)
+        } else {
+            String::new()
+        };
+        format!("• {label} ({}): {}{extra}", items.len(), shown.join(", "))
+    };
+
+    let mut lines = Vec::new();
+    if !d.dead_index_links.is_empty() {
+        lines.push((true, preview_items("Dead index links", &d.dead_index_links)));
+    }
+    if !d.duplicate_index_slugs.is_empty() {
+        lines.push((
+            true,
+            preview_items("Duplicate index slugs", &d.duplicate_index_slugs),
+        ));
+    }
+    if d.stale_worktrees_found > 0 {
+        lines.push((
+            true,
+            format!("• Stale worktrees found: {}", d.stale_worktrees_found),
+        ));
+    }
+    if !d.orphan_notes.is_empty() {
+        lines.push((false, preview_items("Orphan notes", &d.orphan_notes)));
+    }
+    if !d.cold_notes.is_empty() {
+        lines.push((false, format!("• Cold notes (>=30d, 0 opens): {}", d.cold_notes.len())));
+    }
+    if lines.is_empty() {
+        lines.push((false, "✓ Nucleus index and worktrees healthy".to_string()));
+    }
+
+    DreamHealthDisplay { header, lines }
 }
 
 /// The most recent context reading published by `qid`: the last message that actually
@@ -1326,5 +1668,123 @@ mod tests {
         let (fallback, shared) = quota_with_fallback(&msgs, same_vendor, "acp-claude-2", now);
         assert!(fallback.is_empty());
         assert!(!shared);
+    }
+
+    #[test]
+    fn eval_card_formatting_and_health_badge_helpers() {
+        use super::{
+            dream_health_advisories, eval_cache_hit_label, eval_events_fingerprint,
+            eval_gate_pass_rate_label, eval_health_badge, eval_roster_fingerprint,
+            EvalHealthLevel,
+        };
+        use hadron_gluon::eval::{GateSummary, SpendTotals, TrajectoryEvalReport, EVAL_SCHEMA_VERSION};
+        use hadron_lattice::{dream::DreamSummary, Actor, Event, Flavor, Kind, QuarkId, Seat, Team};
+
+        assert_eq!(
+            eval_gate_pass_rate_label(&GateSummary {
+                passed: 0,
+                blocked: 0,
+                pass_rate: None,
+            }),
+            "n/a (0/0)"
+        );
+        assert_eq!(
+            eval_gate_pass_rate_label(&GateSummary {
+                passed: 3,
+                blocked: 1,
+                pass_rate: Some(0.75),
+            }),
+            "75% (3/4)"
+        );
+        assert_eq!(eval_cache_hit_label(None), "n/a");
+        assert_eq!(eval_cache_hit_label(Some(0.625)), "62.5%");
+
+        let mut report = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 5,
+            total_turns: 2,
+            human_messages: 1,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            legacy_misfires_prevented: 1,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: Some(0.5),
+            gate: GateSummary::default(),
+        };
+
+        assert_eq!(
+            eval_health_badge(None, None),
+            ("Evaluating…".to_string(), EvalHealthLevel::Evaluating)
+        );
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("Healthy".to_string(), EvalHealthLevel::Healthy)
+        );
+
+        let missing_dream = dream_health_advisories(None);
+        assert!(missing_dream.header.contains("No maintenance summary"));
+        assert!(!missing_dream.lines.is_empty());
+        assert!(!missing_dream.lines[0].0);
+
+        let clean_dream = DreamSummary {
+            schema_version: hadron_lattice::dream::DREAM_SUMMARY_SCHEMA_VERSION,
+            notes_scanned: 10,
+            notes_cleaned: 0,
+            stale_worktrees_found: 0,
+            orphan_notes: vec![],
+            dead_index_links: vec![],
+            duplicate_index_slugs: vec![],
+            cold_notes: vec![],
+            timestamp: 1_700_000_000,
+        };
+        let clean_display = dream_health_advisories(Some(&clean_dream));
+        assert!(clean_display.header.contains("10 notes scanned"));
+        assert_eq!(clean_display.lines.len(), 1);
+        assert!(!clean_display.lines[0].0);
+
+        let dirty_dream = DreamSummary {
+            stale_worktrees_found: 2,
+            dead_index_links: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            duplicate_index_slugs: vec!["dup".into()],
+            orphan_notes: vec!["orph".into()],
+            cold_notes: vec!["cold".into()],
+            ..clean_dream
+        };
+        let dirty_display = dream_health_advisories(Some(&dirty_dream));
+        assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("(+1 more)")));
+        assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Stale worktrees found: 2")));
+        assert_eq!(
+            eval_health_badge(Some(&report), Some(&dirty_dream)),
+            ("7 advisory".to_string(), EvalHealthLevel::Warning)
+        );
+
+        report.double_wake_incidents.push(hadron_gluon::eval::DoubleWakeIncident {
+            actor: QuarkId::new("acp-agy"),
+            root_event_id: Event::new(Actor::Human, None, Kind::Message { body: "hi".into() }).id,
+            reason: "dup".into(),
+            wake_event_ids: vec![],
+        });
+        assert_eq!(
+            eval_health_badge(Some(&report), Some(&dirty_dream)),
+            ("8 alert(s)".to_string(), EvalHealthLevel::Alert)
+        );
+
+        let e1 = Event::new(Actor::Human, None, Kind::Message { body: "hi".into() });
+        let e2 = Event::new(Actor::Human, None, Kind::Message { body: "there".into() });
+        assert_ne!(eval_events_fingerprint(&[e1.clone()]), eval_events_fingerprint(&[e1, e2]));
+
+        let mut t1 = Team::default();
+        t1.quarks.push(Seat::cli(
+            QuarkId::new("acp-agy"),
+            "antigravity",
+            "gemini-4-hydrogen",
+            Flavor::Worker,
+        ));
+        let mut t2 = t1.clone();
+        t2.quarks[0].flavor = Flavor::Orchestrator;
+        assert_ne!(eval_roster_fingerprint(&t1), eval_roster_fingerprint(&t2));
     }
 }

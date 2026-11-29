@@ -204,6 +204,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "preview-rebase", detail: "Dry-run rebase inspection of a quark branch onto main to preview incoming conflicts", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "theme", detail: "Switch color theme preset (e.g. /theme oled, /theme tokyo, /theme obsidian, /theme midnight)", arity: Arity::Line, arg: ArgSource::Theme, listed: true },
     Command { name: "stats", detail: "Switch to telemetry and token spend statistics tab", arity: Arity::None, arg: ArgSource::None, listed: true },
+    Command { name: "eval", detail: "Run offline trajectory evaluation over the current field", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "team", detail: "Display active swarm roster, models, and seats, or broadcast a prompt to @team", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "team-review", detail: "Multi-quark peer review board across security, architecture, and simplicity", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "bakeoff", detail: "Spawn speculative tournament bake-off across competing solutions", arity: Arity::Body, arg: ArgSource::None, listed: true },
@@ -3616,6 +3617,17 @@ mod tests {
         assert_eq!(find_query("/fin"), None);
         assert_eq!(find_query("hello /find x"), None);
         assert_eq!(find_query(""), None);
+    }
+
+    #[test]
+    fn eval_command_is_listed_with_no_args() {
+        let eval_cmd = command("eval").expect("/eval in COMMANDS");
+        assert!(eval_cmd.listed);
+        assert_eq!(eval_cmd.arity, Arity::None);
+        assert_eq!(eval_cmd.arg, ArgSource::None);
+
+        let comp = completion_candidates("/ev", 3, &[], &[], &[]).expect("completion for /ev");
+        assert!(comp.candidates.iter().any(|c| c.label == "/eval"));
     }
 }
 

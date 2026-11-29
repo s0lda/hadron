@@ -56,6 +56,13 @@ pub struct CachedStats {
     pub timeline: crate::model::SpendTimeline,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedEvalReport {
+    pub events_fingerprint: u64,
+    pub roster_fingerprint: u64,
+    pub report: hadron_gluon::eval::TrajectoryEvalReport,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceMode {
     Chamber,
@@ -433,6 +440,12 @@ struct Chamber {
     cached_stats: std::cell::RefCell<std::collections::HashMap<StatsWindow, CachedStats>>,
     /// Which stats windows are currently computing in the background.
     stats_computing: std::cell::RefCell<std::collections::HashSet<StatsWindow>>,
+    /// Cached offline trajectory evaluation report, computed off-thread.
+    cached_eval_report: std::cell::RefCell<Option<CachedEvalReport>>,
+    /// Whether an off-thread `evaluate_field_events` computation is in flight.
+    eval_computing: std::cell::Cell<bool>,
+    /// Latest `DreamDaemon` summary loaded off-thread from `.hadron/nucleus/dream_summary.json`.
+    cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     /// A debounced window-bounds save is already in flight, so a drag (which
     /// re-renders every frame) coalesces into one write instead of one per frame.
     bounds_save_pending: bool,
@@ -1828,6 +1841,11 @@ impl Chamber {
         } else {
             hadron_lattice::artifacts::list_artifacts(&repo_root).unwrap_or_default()
         };
+        let cached_dream_summary = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            None
+        } else {
+            reload::gather_dream_summary(&repo_root)
+        };
 
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -1962,6 +1980,8 @@ impl Chamber {
             turn_summaries: std::cell::RefCell::new(std::collections::HashMap::new()),
             cached_stats: std::cell::RefCell::new(std::collections::HashMap::new()),
             stats_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
+            cached_eval_report: std::cell::RefCell::new(None),
+            eval_computing: std::cell::Cell::new(false),
             bounds_save_pending: false,
             process_manager_open: false,
             settings_open: false,
@@ -2153,6 +2173,7 @@ impl Chamber {
             cached_schedule_registry,
             cached_schedule_due_statuses,
             cached_artifacts,
+            cached_dream_summary,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,

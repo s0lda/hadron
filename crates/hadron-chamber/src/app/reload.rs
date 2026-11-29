@@ -29,6 +29,7 @@ pub(super) struct WorkspaceScan {
     pub(super) plan_landed_commits: std::collections::HashSet<String>,
     pub(super) nucleus_docs: (Option<String>, Option<String>, Option<String>),
     pub(super) nucleus_fingerprint: u64,
+    pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
 }
 
 /// Resolve which commit hashes referenced by an active plan have landed in `main`.
@@ -48,6 +49,15 @@ pub(super) fn collect_plan_landed_commits(
         .into_iter()
         .filter(|hash| crate::vcs::is_commit_merged(repo_root, hash, "main"))
         .collect()
+}
+
+pub(super) fn gather_dream_summary(
+    repo_root: &Path,
+) -> Option<hadron_lattice::dream::DreamSummary> {
+    let nucleus_dir = repo_root.join(".hadron").join("nucleus");
+    hadron_lattice::dream::load_dream_summary(&nucleus_dir)
+        .ok()
+        .flatten()
 }
 
 pub(super) fn gather_schedule_snapshot(repo_root: &std::path::Path) -> ScheduleSnapshot {
@@ -179,6 +189,7 @@ impl WorkspaceScan {
         );
         let nucleus_fingerprint =
             crate::app::render::visualizer::compute_nucleus_graph_fingerprint(repo_root);
+        let dream_summary = gather_dream_summary(repo_root);
         Some(Self {
             files,
             git_ready,
@@ -199,6 +210,7 @@ impl WorkspaceScan {
             plan_landed_commits,
             nucleus_docs,
             nucleus_fingerprint,
+            dream_summary,
         })
     }
 }
@@ -852,10 +864,12 @@ impl super::Chamber {
                 // message-count change, so `sync_view` degenerates to a zero-delta splice.
                 let local = self.events.clone();
                 self.sync_view(&local);
+                *self.cached_eval_report.borrow_mut() = None;
             }
         } else if team_changed {
             let local = self.events.clone();
             self.sync_view(&local);
+            *self.cached_eval_report.borrow_mut() = None;
         }
 
         if !self.pending_research_title_paths.is_empty() {
@@ -922,6 +936,11 @@ impl super::Chamber {
 
                 if scan.artifacts != self.cached_artifacts {
                     self.cached_artifacts = scan.artifacts;
+                    changed = true;
+                }
+
+                if scan.dream_summary != self.cached_dream_summary {
+                    self.cached_dream_summary = scan.dream_summary;
                     changed = true;
                 }
 
@@ -2103,5 +2122,28 @@ mod tests {
         q.bump_epoch();
         assert!(!q.is_poll_fresh(Some(0)));
         assert!(q.is_poll_fresh(Some(1)));
+    }
+
+    #[test]
+    fn gather_dream_summary_reads_persisted_summary_off_thread_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(gather_dream_summary(root), None);
+
+        let nucleus_dir = root.join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus_dir).unwrap();
+        let summary = hadron_lattice::dream::DreamSummary {
+            schema_version: hadron_lattice::dream::DREAM_SUMMARY_SCHEMA_VERSION,
+            notes_scanned: 14,
+            notes_cleaned: 2,
+            stale_worktrees_found: 1,
+            orphan_notes: vec!["orphan-note".to_string()],
+            dead_index_links: vec!["dead-link".to_string()],
+            duplicate_index_slugs: vec![],
+            cold_notes: vec!["cold-note".to_string()],
+            timestamp: 1_700_000_000,
+        };
+        hadron_lattice::dream::save_dream_summary(&nucleus_dir, &summary).unwrap();
+        assert_eq!(gather_dream_summary(root), Some(summary));
     }
 }
