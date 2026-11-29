@@ -61,14 +61,11 @@ impl Engine {
         let field_path = self.field_path().to_path_buf();
         let hadron_dir = hadron_lattice::hadron_dir_of(self.field_path());
         let bus = crate::actor::bus::ActorBus::new(64);
-        let mut _bus_rxs = Vec::new();
         for card in self.roster() {
-            if let Ok((_mailbox, rx)) = bus.register_quark(card.id.as_str()).await {
-                _bus_rxs.push(rx);
-            }
+            let _ = bus.register_quark(card.id.as_str()).await;
         }
         let dispatcher = std::sync::Arc::new(
-            crate::rpc_server::RpcDispatcher::new(bus)
+            crate::rpc_server::RpcDispatcher::new(bus.clone())
                 .with_field_and_wake(self.field_path().to_path_buf(), change_tx.clone())
                 .with_wake_notify(self.wake_notifier()),
         );
@@ -264,6 +261,25 @@ impl Engine {
             // Safe point maintenance hook
             if let Err(e) = hook.on_safe_point(self).await {
                 term::warn(Source::Gluon, &format!("daemon safe-point maintenance error: {e:#}"));
+            }
+
+            // Keep RPC roster in sync with live team.json reloads.
+            let roster_ids: std::collections::HashSet<String> = self
+                .roster()
+                .iter()
+                .map(|c| c.id.as_str().to_string())
+                .collect();
+            for existing in bus.active_quarks().await {
+                if !roster_ids.contains(&existing) {
+                    bus.unregister_quark(&existing).await;
+                }
+            }
+            let active: std::collections::HashSet<String> =
+                bus.active_quarks().await.into_iter().collect();
+            for id in &roster_ids {
+                if !active.contains(id) {
+                    let _ = bus.register_quark(id).await;
+                }
             }
 
             tokio::select! {
@@ -490,6 +506,89 @@ mod tests {
             hadron_lattice::wire::RpcPushEvent::FieldAppended { next_offset, count }
                 if next_offset > 0 && count >= 1
         ));
+
+        drop(buf_reader);
+        drop(stream);
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_swarm_turn_dispatch_appends_field_event_and_wakes_engine_from_idle() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempdir().unwrap();
+        let field = dir.path().join("field.jsonl");
+        let mut engine = engine_with_quark(&field, "agy", "dispatched-pong");
+        let (tx, rx) = watch::channel(false);
+        // Use a 60s safety poll so only wake_tx / wake_notify can wake the idle loop promptly.
+        let handle = tokio::spawn(async move {
+            let mut hook = NoopDaemonHook;
+            engine
+                .serve_with_hooks(rx, Duration::from_secs(60), &mut hook)
+                .await
+        });
+
+        let hadron_dir = hadron_lattice::hadron_dir_of(&field);
+        let mut rpc_meta = None;
+        for _ in 0..30 {
+            if let Some(m) = hadron_lattice::wire::read_rpc_metadata(&hadron_dir) {
+                rpc_meta = Some(m);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let meta = rpc_meta.expect("daemon should publish gluon.rpc");
+
+        let mut stream = tokio::net::TcpStream::connect(&meta.addr).await.unwrap();
+        let (reader, mut writer) = stream.split();
+        let mut buf_reader = BufReader::new(reader);
+
+        let req = hadron_lattice::wire::JsonRpcRequest::new(
+            "swarm/turn/dispatch",
+            serde_json::json!({
+                "quark": "agy",
+                "prompt": "run rpc dispatch task",
+            }),
+        );
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let mut resp_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), buf_reader.read_line(&mut resp_line))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp: hadron_lattice::wire::JsonRpcResponse =
+            serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let result = resp.result.expect("dispatch result");
+        assert_eq!(result["dispatched"], true);
+        assert_eq!(result["quark"], "agy");
+        let assignment_id = result["assignment_id"].as_str().unwrap().to_string();
+
+        assert!(
+            wait_for_message(&field, "dispatched-pong").await,
+            "daemon should wake immediately and execute the dispatched turn"
+        );
+
+        let events = read_events(&field).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.id.to_string() == assignment_id
+                    && e.from == Actor::Human
+                    && e.to == Some(QuarkId::new("agy"))
+                    && matches!(&e.kind, Kind::Message { body } if body == "run rpc dispatch task")
+            }),
+            "field.jsonl must contain the validated Kind::Message dispatch event: {events:?}"
+        );
 
         drop(buf_reader);
         drop(stream);

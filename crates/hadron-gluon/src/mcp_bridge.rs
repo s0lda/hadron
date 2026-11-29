@@ -325,6 +325,13 @@ async fn handle_tools_call(field_dir: &Path, req_id: Value, params: &Value) -> V
                     "Invalid params: 'prompt' must be a string",
                 );
             };
+            if prompt.trim().is_empty() {
+                return json_rpc_error(
+                    req_id,
+                    -32602,
+                    "Invalid params: 'prompt' must be a non-empty string",
+                );
+            }
             (
                 "swarm/turn/dispatch",
                 json!({
@@ -601,14 +608,35 @@ mod tests {
         assert_eq!(wake_resp["result"]["isError"], false);
         assert!(wake_rx.try_recv().is_ok());
 
-        // 5. hadron_swarm_dispatch (even if mailbox receiver dropped, daemon returns structured error -> isError: true)
+        // 5. hadron_swarm_dispatch appends Kind::Message to field.jsonl and wakes daemon
         let dispatch_resp = handle_mcp_message(
             dir.path(),
             r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"hadron_swarm_dispatch","arguments":{"quark":"orchestrator","prompt":"run check"}}}"#,
         )
         .await
         .unwrap();
-        assert!(dispatch_resp["result"]["content"][0]["text"].is_string());
+        assert_eq!(dispatch_resp["result"]["isError"], false);
+        let dispatch_payload: Value =
+            serde_json::from_str(dispatch_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dispatch_payload["dispatched"], true);
+        assert_eq!(dispatch_payload["quark"], "orchestrator");
+        let dispatch_id = dispatch_payload["assignment_id"].as_str().unwrap();
+        assert!(wake_rx.try_recv().is_ok());
+
+        let events = hadron_lattice::io::read_events(&dir.path().join("field.jsonl")).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].id.to_string(), dispatch_id);
+        assert_eq!(
+            events[1].to,
+            Some(hadron_lattice::QuarkId::new("orchestrator"))
+        );
+        assert_eq!(
+            events[1].kind,
+            hadron_lattice::Kind::Message {
+                body: "run check".to_string()
+            }
+        );
 
         shutdown_tx.send(true).unwrap();
         let _ = handle.await;
@@ -633,6 +661,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(missing_quark["error"]["code"], -32602);
+
+        let empty_prompt = handle_mcp_message(
+            dir.path(),
+            r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"hadron_swarm_dispatch","arguments":{"quark":"orchestrator","prompt":"   "}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_prompt["error"]["code"], -32602);
 
         let bad_offset = handle_mcp_message(
             dir.path(),

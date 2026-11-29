@@ -103,19 +103,59 @@ impl RpcDispatcher {
                 )
             }
             "swarm/turn/dispatch" => {
-                let quark = request.params.get("quark").and_then(|q| q.as_str()).unwrap_or("");
-                let prompt = request.params.get("prompt").and_then(|p| p.as_str()).unwrap_or("");
-                if quark.is_empty() {
-                    return JsonRpcResponse::error(&request.id, -32602, "Missing 'quark' param", None);
+                let quark = request
+                    .params
+                    .get("quark")
+                    .and_then(|q| q.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if quark.is_empty() || quark.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return JsonRpcResponse::error(
+                        &request.id,
+                        -32602,
+                        "Invalid 'quark' param: expected non-empty quark id without whitespace",
+                        None,
+                    );
                 }
-                let assignment_id = ulid::Ulid::new().to_string();
-                let send_res = self.actor_bus.send_to_quark(
-                    quark,
-                    crate::actor::QuarkMessage::TurnRequest {
-                        assignment_id: assignment_id.clone(),
-                        prompt: prompt.to_string(),
+                let Some(prompt) = request.params.get("prompt").and_then(|p| p.as_str()) else {
+                    return JsonRpcResponse::error(&request.id, -32602, "Missing 'prompt' param", None);
+                };
+                if prompt.trim().is_empty() {
+                    return JsonRpcResponse::error(&request.id, -32602, "Empty 'prompt' param", None);
+                }
+                if !self.actor_bus.has_quark(quark).await {
+                    return JsonRpcResponse::error(
+                        &request.id,
+                        -32602,
+                        format!("Unknown or unseated quark '{quark}'"),
+                        None,
+                    );
+                }
+                let Some(field) = &self.field_path else {
+                    return JsonRpcResponse::error(
+                        &request.id,
+                        -32000,
+                        "No field_path configured on dispatcher",
+                        None,
+                    );
+                };
+
+                let event = hadron_lattice::Event::new(
+                    hadron_lattice::Actor::Human,
+                    Some(hadron_lattice::QuarkId::new(quark)),
+                    hadron_lattice::Kind::Message {
+                        body: prompt.to_string(),
                     },
-                ).await;
+                );
+                let assignment_id = event.id.to_string();
+                if let Err(e) = hadron_lattice::io::append_event(field, &event) {
+                    return JsonRpcResponse::error(
+                        &request.id,
+                        -32000,
+                        format!("Failed to append dispatch event to field: {e}"),
+                        None,
+                    );
+                }
 
                 if let Some(ref tx) = self.wake_tx {
                     let _ = tx.try_send(());
@@ -124,16 +164,15 @@ impl RpcDispatcher {
                     notify.notify_one();
                 }
 
-                match send_res {
-                    Ok(_) => JsonRpcResponse::success(
-                        &request.id,
-                        serde_json::json!({
-                            "dispatched": true,
-                            "assignment_id": assignment_id,
-                        }),
-                    ),
-                    Err(e) => JsonRpcResponse::error(&request.id, -32000, e.to_string(), None),
-                }
+                JsonRpcResponse::success(
+                    &request.id,
+                    serde_json::json!({
+                        "dispatched": true,
+                        "assignment_id": assignment_id,
+                        "event_id": assignment_id,
+                        "quark": quark,
+                    }),
+                )
             }
             "field/poll" => {
                 let field = match &self.field_path {

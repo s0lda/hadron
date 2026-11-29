@@ -10,6 +10,20 @@ use std::process::Command;
 pub use hadron_lattice::SandboxMode;
 
 
+/// Shared `<repo_root>/.hadron/` subdirectories mounted/allowed read-write inside
+/// sandboxed quark worktrees while keeping the rest of `<repo_root>/.hadron` read-only.
+pub const SANDBOX_RW_HADRON_SUBDIRS: &[&str] = &[
+    "nucleus",
+    "docs",
+    "skills",
+    "preons",
+    "live",
+    "evidence",
+    "clipboard",
+    "cache",
+    "screenshots",
+];
+
 pub fn is_bwrap_available() -> bool {
     use std::sync::OnceLock;
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -140,7 +154,7 @@ pub fn build_bwrap_args(
             "--bind-try".to_string(), git_dir.clone(), git_dir,
             "--ro-bind-try".to_string(), hadron_dir.clone(), hadron_dir,
         ]);
-        for sub in ["nucleus", "docs", "skills", "preons", "live"] {
+        for sub in SANDBOX_RW_HADRON_SUBDIRS {
             let sub_path = host_repo_root.join(".hadron").join(sub);
             if host_repo_root.join(".hadron").is_dir() {
                 let _ = std::fs::create_dir_all(&sub_path);
@@ -179,9 +193,12 @@ pub fn build_macos_sandbox_profile(
     let work_dir_str = work_dir.display().to_string();
     let repo_subpaths = if let Some(repo_root) = infer_repo_root_from_worktree(work_dir) {
         let root_str = repo_root.display();
-        format!(
-            "\n    (subpath \"{root_str}/.git\")\n    (subpath \"{root_str}/.hadron/nucleus\")\n    (subpath \"{root_str}/.hadron/docs\")\n    (subpath \"{root_str}/.hadron/skills\")\n    (subpath \"{root_str}/.hadron/preons\")\n    (subpath \"{root_str}/.hadron/live\")\n    (subpath \"{root_str}/target\")"
-        )
+        let mut out = format!("\n    (subpath \"{root_str}/.git\")");
+        for sub in SANDBOX_RW_HADRON_SUBDIRS {
+            out.push_str(&format!("\n    (subpath \"{root_str}/.hadron/{sub}\")"));
+        }
+        out.push_str(&format!("\n    (subpath \"{root_str}/target\")"));
+        out
     } else {
         String::new()
     };
@@ -804,19 +821,25 @@ mod tests {
         let run_idx = bwrap_args.iter().position(|a| a == "/run").expect("/run mounted");
         let etc_idx = bwrap_args.iter().position(|a| a == "/etc").expect("/etc mounted");
         assert!(run_idx < etc_idx, "/run must be mounted before /etc");
-        // Must bind user toolchains/auth and parent git/nucleus/docs/skills/preons/target
+        // Must bind user toolchains/auth and parent git/target plus all 9 shared RW .hadron subdirs
         assert!(bwrap_args.contains(&"/home/user/.local".to_string()));
         assert!(bwrap_args.contains(&"/home/user/.gemini".to_string()));
         assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/.git".to_string()));
-        assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/.hadron/nucleus".to_string()));
-        assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/.hadron/docs".to_string()));
-        assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/.hadron/skills".to_string()));
-        assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/.hadron/preons".to_string()));
         assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/target".to_string()));
 
         let macos_profile = build_macos_sandbox_profile(wt, SandboxMode::WorktreeOnly, false);
-        assert!(macos_profile.contains("/home/user/dev/my-cloud/.hadron/skills"));
-        assert!(macos_profile.contains("/home/user/dev/my-cloud/.hadron/preons"));
+        assert_eq!(SANDBOX_RW_HADRON_SUBDIRS.len(), 9);
+        for sub in SANDBOX_RW_HADRON_SUBDIRS {
+            let expected_path = format!("/home/user/dev/my-cloud/.hadron/{sub}");
+            assert!(
+                bwrap_args.contains(&expected_path),
+                "bwrap_args missing RW bind for {expected_path}"
+            );
+            assert!(
+                macos_profile.contains(&format!("(subpath \"{expected_path}\")")),
+                "macos_profile missing RW subpath for {expected_path}"
+            );
+        }
 
         // WSL UNC path must NEVER select WindowsHarness / powershell.exe
         let platform = detect_sandbox_platform_for_path(unc_wt);
@@ -830,6 +853,30 @@ mod tests {
         );
         assert_ne!(prog, "powershell.exe");
         assert!(!args.iter().any(|a| a.contains("powershell")));
+    }
+
+    #[test]
+    fn test_bwrap_precreates_all_rw_hadron_subdirs_on_existing_repo() {
+        let tmp = tempdir().unwrap();
+        let repo_root = tmp.path();
+        std::fs::create_dir_all(repo_root.join(".hadron/trees/acp-agy")).unwrap();
+        let worktree = repo_root.join(".hadron/trees/acp-agy");
+
+        let bwrap_args = build_bwrap_args(
+            &worktree,
+            "cargo",
+            &["test".to_string()],
+            SandboxMode::WorktreeOnly,
+            false,
+        );
+
+        for sub in ["evidence", "clipboard", "cache", "screenshots"] {
+            assert!(SANDBOX_RW_HADRON_SUBDIRS.contains(&sub));
+            let expected = repo_root.join(".hadron").join(sub);
+            assert!(expected.is_dir(), "expected {} to be pre-created", expected.display());
+            let expected_str = expected.to_string_lossy().replace('\\', "/");
+            assert!(bwrap_args.contains(&expected_str));
+        }
     }
 }
 

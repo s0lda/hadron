@@ -71,6 +71,97 @@ async fn test_rpc_dispatcher_wake_and_poll() {
 }
 
 #[tokio::test]
+async fn test_rpc_dispatcher_swarm_turn_dispatch_appends_and_wakes() {
+    let bus = ActorBus::new(16);
+    bus.register_quark("agy").await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let field_path = tmp.path().join("field.jsonl");
+    let (wake_tx, mut wake_rx) = mpsc::channel(4);
+    let wake_notify = Arc::new(tokio::sync::Notify::new());
+    let notified = wake_notify.notified();
+
+    let dispatcher = RpcDispatcher::new(bus)
+        .with_field_and_wake(field_path.clone(), wake_tx)
+        .with_wake_notify(Arc::clone(&wake_notify));
+
+    let req = JsonRpcRequest::new(
+        "swarm/turn/dispatch",
+        serde_json::json!({
+            "quark": "agy",
+            "prompt": "inspect dispatch path",
+        }),
+    );
+    let res = dispatcher.dispatch(req).await;
+    assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+    let result = res.result.unwrap();
+    assert_eq!(result["dispatched"], true);
+    assert_eq!(result["quark"], "agy");
+    let event_id = result["assignment_id"].as_str().unwrap();
+    assert_eq!(result["event_id"].as_str().unwrap(), event_id);
+
+    // Both wake_tx and wake_notify must fire.
+    assert!(wake_rx.try_recv().is_ok());
+    tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+        .await
+        .expect("wake_notify should fire");
+
+    let events = hadron_lattice::io::read_events(&field_path).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id.to_string(), event_id);
+    assert_eq!(events[0].from, hadron_lattice::Actor::Human);
+    assert_eq!(events[0].to, Some(hadron_lattice::QuarkId::new("agy")));
+    assert_eq!(
+        events[0].kind,
+        hadron_lattice::Kind::Message {
+            body: "inspect dispatch path".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_rpc_dispatcher_swarm_turn_dispatch_rejects_invalid_params() {
+    let bus = ActorBus::new(16);
+    bus.register_quark("agy").await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let field_path = tmp.path().join("field.jsonl");
+    let (wake_tx, mut wake_rx) = mpsc::channel(4);
+    let dispatcher = RpcDispatcher::new(bus).with_field_and_wake(field_path.clone(), wake_tx);
+
+    for (label, params, expected_code) in [
+        ("empty quark", serde_json::json!({"quark": "  ", "prompt": "hi"}), -32602),
+        ("whitespace in quark", serde_json::json!({"quark": "a b", "prompt": "hi"}), -32602),
+        ("missing prompt", serde_json::json!({"quark": "agy"}), -32602),
+        ("empty prompt", serde_json::json!({"quark": "agy", "prompt": "   \n"}), -32602),
+        ("unknown quark", serde_json::json!({"quark": "ghost", "prompt": "hi"}), -32602),
+    ] {
+        let req = JsonRpcRequest::new("swarm/turn/dispatch", params);
+        let res = dispatcher.dispatch(req).await;
+        assert_eq!(
+            res.error.as_ref().map(|e| e.code),
+            Some(expected_code),
+            "{label}: got {res:?}"
+        );
+    }
+
+    assert!(wake_rx.try_recv().is_err(), "rejected requests must not wake daemon");
+    assert!(hadron_lattice::io::read_events(&field_path).unwrap().is_empty());
+
+    // Missing field_path returns -32000.
+    let bus2 = ActorBus::new(16);
+    bus2.register_quark("agy").await.unwrap();
+    let no_field_disp = RpcDispatcher::new(bus2);
+    let res = no_field_disp
+        .dispatch(JsonRpcRequest::new(
+            "swarm/turn/dispatch",
+            serde_json::json!({"quark": "agy", "prompt": "hi"}),
+        ))
+        .await;
+    assert_eq!(res.error.as_ref().map(|e| e.code), Some(-32000));
+}
+
+#[tokio::test]
 async fn test_rpc_server_live_tcp_loopback() {
     let bus = ActorBus::new(16);
     bus.register_quark("orchestrator").await.unwrap();

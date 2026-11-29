@@ -48,6 +48,11 @@ impl ActorBus {
         quarks
     }
 
+    pub async fn has_quark(&self, quark_id: &str) -> bool {
+        let map = self.mailboxes.read().await;
+        map.contains_key(quark_id)
+    }
+
     pub async fn send_to_quark(&self, quark_id: &str, msg: QuarkMessage) -> anyhow::Result<()> {
         let sender = {
             let map = self.mailboxes.read().await;
