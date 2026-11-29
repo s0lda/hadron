@@ -158,6 +158,82 @@ pub fn should_rotate_session(usage: &hadron_lattice::Usage) -> bool {
     })
 }
 
+/// Engine auto-retries allowed per `(quark, assignment)`.
+const MAX_TURN_AUTO_RETRIES: usize = 2;
+
+/// A retried attempt that fails again with the SAME normalized reason inside this
+/// window is deterministic, not transient: retrying it again only burns another
+/// session and floods the field. Measured: a CLI seat failed 3 assignments with an
+/// identical stream error, each retried twice ~14s apart, all 9 attempts lost.
+/// Genuine stalls take minutes (silence deadline), so they stay retryable.
+const IDENTICAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Auto-retry bookkeeping for one `(quark, assignment)`.
+#[derive(Debug, Default)]
+struct AutoRetryState {
+    attempts: usize,
+    last_failure: Option<(String, std::time::Instant)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutoRetryDecision {
+    /// Retry; carries the 1-based attempt number.
+    Retry(usize),
+    /// [`MAX_TURN_AUTO_RETRIES`] already spent.
+    Exhausted,
+    /// Same reason as the previous failure, inside [`IDENTICAL_FAILURE_WINDOW`].
+    RapidIdentical,
+}
+
+/// An error's reason with its volatile parts (durations, counts, ids) folded away,
+/// so "silent for 183s" and "silent for 191s" compare equal.
+fn normalize_retry_reason(err: &str) -> String {
+    let mut out = String::with_capacity(err.len().min(256));
+    let mut prev_digit = false;
+    let mut prev_space = false;
+    for ch in err.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+            }
+            prev_digit = true;
+            prev_space = false;
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+            prev_digit = false;
+        } else {
+            out.push(ch);
+            prev_digit = false;
+            prev_space = false;
+        }
+        if out.len() >= 256 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+impl AutoRetryState {
+    fn decide(&mut self, err: &str, now: std::time::Instant) -> AutoRetryDecision {
+        let reason = normalize_retry_reason(err);
+        if self.attempts >= MAX_TURN_AUTO_RETRIES {
+            return AutoRetryDecision::Exhausted;
+        }
+        let rapid_identical = self.last_failure.as_ref().is_some_and(|(prev, at)| {
+            *prev == reason && now.saturating_duration_since(*at) < IDENTICAL_FAILURE_WINDOW
+        });
+        if rapid_identical {
+            return AutoRetryDecision::RapidIdentical;
+        }
+        self.attempts += 1;
+        self.last_failure = Some((reason, now));
+        AutoRetryDecision::Retry(self.attempts)
+    }
+}
+
 /// Whether a quark worktree's superseded branch (`old_assignment`) should be run through
 /// `merge_gate` before cutting the next assignment's branch.
 ///
@@ -326,8 +402,7 @@ impl super::Engine {
         // Tracks engine-level auto-retries per (quark, assignment) when a worktree-backed
         // turn hits a transient stall/silence deadline or stream error, preserving its
         // branch commits and continuing overnight work without stranding the run.
-        const MAX_TURN_AUTO_RETRIES: usize = 2;
-        let mut turn_auto_retries: HashMap<(QuarkId, Option<ulid::Ulid>), usize> = HashMap::new();
+        let mut turn_auto_retries: HashMap<(QuarkId, Option<ulid::Ulid>), AutoRetryState> = HashMap::new();
         // The first turn error wins; siblings still run to completion (and still get
         // their terminal status) so a single failure can't strand the rest as
         // forever-Excited in the field.
@@ -1493,12 +1568,21 @@ impl super::Engine {
                                     .to_lowercase()
                                     .contains("quark stream failed with error steps"))
                         {
-                            let retries = turn_auto_retries
+                            let decision = turn_auto_retries
                                 .entry((target.clone(), assignment))
-                                .or_insert(0);
-                            if *retries < MAX_TURN_AUTO_RETRIES {
-                                *retries += 1;
-                                let attempt_num = *retries;
+                                .or_default()
+                                .decide(&err_str, std::time::Instant::now());
+                            if decision == AutoRetryDecision::RapidIdentical {
+                                term::warn(
+                                    Source::Gluon,
+                                    &format!(
+                                        "not auto-retrying {}: identical failure within {}s of the last attempt — deterministic, not transient",
+                                        target.as_str(),
+                                        IDENTICAL_FAILURE_WINDOW.as_secs()
+                                    ),
+                                );
+                            }
+                            if let AutoRetryDecision::Retry(attempt_num) = decision {
                                 exchanges = exchanges.saturating_sub(1);
                                 if let Some(t) = tree.as_ref() {
                                     let _ = crate::worktree::checkpoint_atomic_step(
@@ -1981,6 +2065,37 @@ pub(super) fn should_defer_orchestrator_fan_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_retry_aborts_a_rapid_identical_failure() {
+        let t0 = std::time::Instant::now();
+        let err = "quark stream failed with error steps: quark stream entered error state";
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide(err, t0), AutoRetryDecision::Retry(1));
+        // The retried attempt fails the same way 14s later: deterministic → stop.
+        let t1 = t0 + std::time::Duration::from_secs(14);
+        assert_eq!(s.decide(err, t1), AutoRetryDecision::RapidIdentical);
+    }
+
+    #[test]
+    fn auto_retry_keeps_retrying_distinct_or_slow_failures() {
+        let t0 = std::time::Instant::now();
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide("gRPC EOF from upstream", t0), AutoRetryDecision::Retry(1));
+        // A DIFFERENT reason, fast: still transient-looking → retry.
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        assert_eq!(s.decide("503 service unavailable", t1), AutoRetryDecision::Retry(2));
+        // Budget spent.
+        assert_eq!(s.decide("anything", t1), AutoRetryDecision::Exhausted);
+
+        // Same reason but after a genuine multi-minute stall → retry; volatile numbers
+        // ("183s" vs "191s") normalize to the same reason.
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide("quark went silent for 183s", t0), AutoRetryDecision::Retry(1));
+        let later = t0 + std::time::Duration::from_secs(200);
+        assert_eq!(s.decide("quark went silent for 191s", later), AutoRetryDecision::Retry(2));
+        assert_eq!(normalize_retry_reason("Silent  for 183s"), normalize_retry_reason("silent for 9s"));
+    }
 
     #[tokio::test]
     async fn until_silent_triggers_fast_error_deadline_on_error_activity() {

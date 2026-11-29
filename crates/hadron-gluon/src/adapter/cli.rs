@@ -367,6 +367,54 @@ fn truncate_at_line(s: &mut String, max: usize) {
     s.truncate(cut);
 }
 
+/// Cap on how much of a stream error's cause rides into the field.
+const STREAM_ERROR_DETAIL_CHARS: usize = 400;
+
+/// The human-readable part of one error step line from a streaming CLI: the first
+/// string found at a known message path, else the raw line. Capped in chars (never
+/// bytes — a mid-character cut panics label rendering).
+fn error_step_detail(line: &str) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
+    let found = parsed.as_ref().and_then(|v| {
+        [
+            "/error/message",
+            "/error",
+            "/message",
+            "/error_message/message",
+            "/error_message",
+            "/step_update/error/message",
+            "/step_update/error",
+            "/step_update/message",
+            "/step_update/text",
+            "/step_update/text_delta",
+        ]
+        .iter()
+        .find_map(|p| v.pointer(p).and_then(|s| s.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+    });
+    found.unwrap_or_else(|| line.trim().to_string()).chars().take(STREAM_ERROR_DETAIL_CHARS).collect()
+}
+
+/// Why a streaming turn ended in its error state, best evidence first: the agent's
+/// own transcript error, then the last error step the stream carried, then the
+/// subprocess failure (which carries its stderr tail). Only when all three are
+/// silent does the generic placeholder remain.
+fn stream_error_cause(
+    transcript_error: Option<String>,
+    last_error_step: Option<String>,
+    run_error: Option<&anyhow::Error>,
+) -> String {
+    let nonempty = |s: String| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.chars().take(STREAM_ERROR_DETAIL_CHARS).collect::<String>())
+    };
+    transcript_error
+        .and_then(nonempty)
+        .or_else(|| last_error_step.and_then(nonempty))
+        .or_else(|| run_error.map(|e| format!("{e:#}")).and_then(nonempty))
+        .unwrap_or_else(|| "quark stream entered error state".to_string())
+}
+
 /// Returns true if an error string from a CLI subprocess execution represents
 /// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM, 503).
 pub fn is_retryable_cli_error(msg: &str) -> bool {
@@ -789,8 +837,13 @@ impl<R: CliRunner> CliQuark<R> {
             }
         }
         let _heartbeat_guard = AbortOnDrop(heartbeat_task);
+        let mut last_error_step: Option<String> = None;
         let mut on_line = |line: &str| -> bool {
+            let errors_before = acc.error_step_count();
             let changed = acc.on_line(line);
+            if acc.error_step_count() > errors_before {
+                last_error_step = Some(error_step_detail(line));
+            }
             let status_is_error = acc.status() == "error message" || acc.status() == "error";
             in_error_for_line.store(
                 acc.in_error_state() || status_is_error,
@@ -864,8 +917,7 @@ impl<R: CliRunner> CliQuark<R> {
             anyhow::bail!("{diag}");
         }
         if error_step_exhausted || (in_error && res.message.is_none()) {
-            let err_msg = latest_err_msg
-                .unwrap_or_else(|| "quark stream entered error state".to_string());
+            let err_msg = stream_error_cause(latest_err_msg, last_error_step, run_result.as_ref().err());
             anyhow::bail!("quark stream failed with error steps: {err_msg}");
         }
         run_result?;
@@ -2110,6 +2162,34 @@ mod tests {
             err.to_string().contains("quark stream failed with error steps"),
             "streaming execution must abort immediately when consecutive error steps >= 3, got: {err}"
         );
+        assert!(
+            err.to_string().contains("Error 3"),
+            "the last error step's own message must survive into the error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn stream_error_cause_prefers_real_evidence_over_the_placeholder() {
+        let run_err = anyhow::anyhow!("agy exited with 1: RESOURCE_EXHAUSTED: quota");
+        // Transcript error wins.
+        assert_eq!(
+            stream_error_cause(Some("transcript boom".into()), Some("step boom".into()), Some(&run_err)),
+            "transcript boom"
+        );
+        // Blank transcript → last error step.
+        assert_eq!(stream_error_cause(Some("  ".into()), Some("step boom".into()), Some(&run_err)), "step boom");
+        // No step → subprocess error, which carries stderr.
+        assert!(stream_error_cause(None, None, Some(&run_err)).contains("RESOURCE_EXHAUSTED"));
+        // Nothing at all → the placeholder.
+        assert_eq!(stream_error_cause(None, None, None), "quark stream entered error state");
+        // Error-step parsing: a known path, else the raw line; capped in chars.
+        assert_eq!(
+            error_step_detail(r#"{"event":"error","error":{"message":"model overloaded"}}"#),
+            "model overloaded"
+        );
+        assert_eq!(error_step_detail("plain text failure"), "plain text failure");
+        let long = "é".repeat(STREAM_ERROR_DETAIL_CHARS * 2);
+        assert_eq!(error_step_detail(&long).chars().count(), STREAM_ERROR_DETAIL_CHARS);
     }
 
     #[test]

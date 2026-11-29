@@ -968,6 +968,48 @@ fn tool_call_detail_enriches_the_bare_title() {
     assert_eq!(session::tool_call_detail(&other), "Do a thing");
 }
 
+/// `AcpLoopGuard` fires on the Nth identical tool-call START (distinct ids), exactly
+/// once; a re-sent `ToolCall` with the same id (one in-flight call) never counts,
+/// and a different call in between resets the streak.
+#[test]
+fn acp_loop_guard_fires_once_on_repeated_identical_tool_calls() {
+    let call = |id: &str, cmd: &str| -> agent_client_protocol::schema::v1::ToolCall {
+        serde_json::from_str(&format!(
+            r#"{{"toolCallId":"{id}","title":"Terminal","kind":"execute","rawInput":{{"command":"{cmd}"}}}}"#
+        ))
+        .expect("test ToolCall")
+    };
+    let threshold = crate::watchdog::DEFAULT_LOOP_THRESHOLD;
+
+    // The same in-flight call re-sent many times is ONE operation.
+    let mut guard = session::AcpLoopGuard::default();
+    for _ in 0..threshold * 3 {
+        assert_eq!(guard.observe_tool_call(&call("same", "cargo test")), None);
+    }
+    assert!(guard.diagnostic().is_none());
+
+    // A different call in between resets the streak.
+    let mut guard = session::AcpLoopGuard::default();
+    for i in 0..threshold - 1 {
+        assert_eq!(guard.observe_tool_call(&call(&format!("a{i}"), "cargo test")), None);
+    }
+    assert_eq!(guard.observe_tool_call(&call("b", "ls")), None);
+    assert!(guard.diagnostic().is_none());
+
+    // N identical starts with distinct ids fire, once.
+    let mut guard = session::AcpLoopGuard::default();
+    let mut fired = Vec::new();
+    for i in 0..threshold + 2 {
+        if let Some(d) = guard.observe_tool_call(&call(&format!("c{i}"), "cargo test")) {
+            fired.push((i, d));
+        }
+    }
+    assert_eq!(fired.len(), 1, "must fire exactly once: {fired:?}");
+    assert_eq!(fired[0].0, threshold - 1);
+    assert!(fired[0].1.contains("LoopWatchdog auto-diagnostic"));
+    assert_eq!(guard.diagnostic(), Some(fired[0].1.as_str()));
+}
+
 /// A running tool's own output — a shell command's stdout, a file diff — beats
 /// the static verb published when the call started, so the live card can show
 /// the actual stream instead of a fixed "Running `cmd`" for the whole call.

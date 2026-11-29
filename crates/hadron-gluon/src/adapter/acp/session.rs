@@ -410,6 +410,49 @@ pub(super) fn tool_call_detail(call: &ToolCall) -> String {
     }
 }
 
+/// Per-turn [`crate::watchdog::LoopWatchdog`] for an ACP session — the parity piece
+/// `CliQuark` and `LocalQuark` already had. Fed only `SessionUpdate::ToolCall`
+/// (a tool call *starting*); the `ToolCallUpdate` stream chunks of one in-flight
+/// call are never observed, and a re-sent `ToolCall` for the same id is skipped,
+/// so one long-running call can never read as a loop.
+#[derive(Default)]
+pub(super) struct AcpLoopGuard {
+    watchdog: crate::watchdog::LoopWatchdog,
+    last_call_id: Option<String>,
+    diagnostic: Option<String>,
+}
+
+impl AcpLoopGuard {
+    /// Observe one tool-call start. Returns the diagnostic exactly once — the first
+    /// time the watchdog fires — so the caller sends a single `session/cancel`.
+    pub(super) fn observe_tool_call(&mut self, call: &ToolCall) -> Option<String> {
+        if self.diagnostic.is_some() {
+            return None;
+        }
+        let id = call.tool_call_id.to_string();
+        if self.last_call_id.as_deref() == Some(id.as_str()) {
+            return None;
+        }
+        self.last_call_id = Some(id);
+        let diag = self.watchdog.observe(&tool_call_loop_signature(call))?;
+        self.diagnostic = Some(diag.clone());
+        Some(diag)
+    }
+
+    /// The diagnostic if the watchdog fired this turn.
+    pub(super) fn diagnostic(&self) -> Option<&str> {
+        self.diagnostic.as_deref()
+    }
+}
+
+/// What makes two tool calls "the same operation": kind, title, target paths and
+/// raw input — never the per-call id, which is unique by construction.
+pub(super) fn tool_call_loop_signature(call: &ToolCall) -> String {
+    let paths: Vec<String> = call.locations.iter().map(|l| l.path.display().to_string()).collect();
+    let input = call.raw_input.as_ref().map(|v| v.to_string()).unwrap_or_default();
+    format!("{:?}|{}|{}|{}", call.kind, call.title.trim(), paths.join(","), input)
+}
+
 /// What a tool-call **update** adds beyond its opening title: the actual output
 /// as it streams in (a shell command's stdout, a file diff) beats a static verb
 /// that was already published when the call started. `None` means this update
@@ -573,6 +616,8 @@ pub(super) struct TurnReply {
     /// appending a duplicate). Empty for every non-Claude ACP agent.
     quota: Vec<QuotaBucket>,
     stop: StopReason,
+    /// `Some` when [`AcpLoopGuard`] fired this turn and cancelled it.
+    loop_diagnostic: Option<String>,
 }
 
 /// The live connection: a handle onto the pump thread. Dropping it drops the
@@ -866,6 +911,12 @@ impl super::AcpQuark {
         let pump_transcript = Arc::clone(&transcript);
         let pump_context = Arc::clone(&context);
         let pump_quota = Arc::clone(&quota);
+        // Per-turn loop watchdog: the handler observes tool-call starts and, when it
+        // fires, asks the pump for ACP's own graceful `session/cancel` through the
+        // same channel `request_cancel` uses; the pump reads the diagnostic back.
+        let loop_guard = Arc::new(Mutex::new(AcpLoopGuard::default()));
+        let pump_loop_guard = Arc::clone(&loop_guard);
+        let handler_cancels = cancels_tx.clone();
 
         // One handle for the happy path (moved into the pump, fired once the session
         // opens) and one for the failure path (kept out here, fired if the pump dies
@@ -975,6 +1026,14 @@ impl super::AcpQuark {
                                             }
                                             if let Some(feed) = &live {
                                                 feed.publish(Doing::Working, &tool_call_detail(&call));
+                                            }
+                                            let fired = loop_guard
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .observe_tool_call(&call);
+                                            if let Some(diag) = fired {
+                                                term::warn(Source::Acp, &format!("{}: {diag}", quark.as_str()));
+                                                let _ = handler_cancels.send(());
                                             }
                                         }
                                         // A tool call's own output as it runs — the tail of a
@@ -1266,6 +1325,7 @@ impl super::AcpQuark {
                                     t_lock.1 = false;
                                 }
                                 *pump_context.lock().unwrap() = None;
+                                *pump_loop_guard.lock().unwrap_or_else(|e| e.into_inner()) = AcpLoopGuard::default();
                                 pump_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
 
                                 let mut blocks = vec![ContentBlock::Text(TextContent::new(turn.prompt))];
@@ -1302,6 +1362,11 @@ impl super::AcpQuark {
 
                                 pump_in_turn.store(false, std::sync::atomic::Ordering::Relaxed);
 
+                                let loop_diag = pump_loop_guard
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .diagnostic()
+                                    .map(str::to_string);
                                 let reply = match sent {
                                     Ok(resp) => Ok(TurnReply {
                                         text: pump_transcript.lock().unwrap().0.clone(),
@@ -1309,8 +1374,12 @@ impl super::AcpQuark {
                                         context: *pump_context.lock().unwrap(),
                                         quota: pump_quota.lock().unwrap().clone(),
                                         stop: resp.stop_reason,
+                                        loop_diagnostic: loop_diag,
                                     }),
-                                    Err(e) => Err(anyhow::anyhow!("session/prompt failed: {e}")),
+                                    Err(e) => match loop_diag {
+                                        Some(diag) => Err(anyhow::anyhow!("{diag}")),
+                                        None => Err(anyhow::anyhow!("session/prompt failed: {e}")),
+                                    },
                                 };
                                 // A dropped receiver means the engine gave up on this
                                 // turn. Not fatal — keep the session for the next one.
@@ -1450,6 +1519,13 @@ impl super::AcpQuark {
                 return Err(e);
             }
         };
+        // The watchdog cancelled this turn: report it as the error it is (same
+        // `LoopWatchdog auto-diagnostic` text `CliQuark`/`LocalQuark` bail with).
+        // The session itself is healthy, so it is kept; the engine resets it on
+        // any turn error anyway.
+        if let Some(diag) = reply.loop_diagnostic {
+            anyhow::bail!("{diag}");
+        }
 
         // Per-turn spend, by component, from the cumulative or per-turn counters,
         // falling back to context usage_update when end-turn usage is absent.
