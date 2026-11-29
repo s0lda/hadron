@@ -1,7 +1,8 @@
 //! Rule 1, mechanised: does a newly added `pub` item have a production caller?
 //!
-//! Text search, not name resolution — so it is an **advisory**: a hit with zero
-//! callers is a strong "implemented, unwired" signal, never proof. Items carrying a
+//! Not name resolution — word matching, or a syntax-aware [`ReferenceFinder`] the gate
+//! injects — so it is an **advisory**: a hit with zero callers is a strong
+//! "implemented, unwired" signal, never proof. Items carrying a
 //! non-inert attribute (`#[tool]`, `#[no_mangle]`, …) are skipped because macro or
 //! registry dispatch hides their callers from text search.
 
@@ -149,8 +150,13 @@ fn production_rs_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// 1-based lines of `source` (production Rust) that reference `symbol`. Injected so the
+/// merge gate can supply a syntax-aware finder — strings and comments are not callers —
+/// without this policy crate depending on a parser. `None` falls back to word matching.
+pub type ReferenceFinder<'a> = &'a dyn Fn(&str, &str) -> Vec<usize>;
+
 /// For each candidate: `(real references, use-line mentions)` across production code.
-fn count_references(root: &Path, candidates: &[Candidate]) -> Vec<(usize, usize)> {
+fn count_references(root: &Path, candidates: &[Candidate], finder: Option<ReferenceFinder>) -> Vec<(usize, usize)> {
     let word_res: Vec<Regex> = candidates
         .iter()
         .map(|c| Regex::new(&format!(r"\b{}\b", regex::escape(&c.symbol))).expect("escaped symbol"))
@@ -159,13 +165,22 @@ fn count_references(root: &Path, candidates: &[Candidate]) -> Vec<(usize, usize)
     for path in production_rs_files(root) {
         let Ok(content) = std::fs::read_to_string(&path) else { continue };
         let lines: Vec<&str> = content.lines().collect();
-        for line in &lines[..test_tail_start(&lines)] {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            for (i, re) in word_res.iter().enumerate() {
-                if !re.is_match(t) {
+        let prod = &lines[..test_tail_start(&lines)];
+        let prod_src = finder.map(|_| prod.join("\n"));
+        for (i, re) in word_res.iter().enumerate() {
+            // Word matching is a cheap pre-filter: the finder only parses files that
+            // mention the symbol at all.
+            let hits: Vec<usize> = if let (Some(find), Some(src)) = (finder, prod_src.as_deref()) {
+                if !re.is_match(src) {
+                    continue;
+                }
+                find(src, &candidates[i].symbol)
+            } else {
+                (1..=prod.len()).filter(|&n| re.is_match(prod[n - 1])).collect()
+            };
+            for n in hits {
+                let Some(t) = prod.get(n.wrapping_sub(1)).map(|l| l.trim_start()) else { continue };
+                if t.starts_with("//") {
                     continue;
                 }
                 if def_re().captures(t).is_some_and(|c| c[2] == candidates[i].symbol)
@@ -187,13 +202,14 @@ fn count_references(root: &Path, candidates: &[Candidate]) -> Vec<(usize, usize)
 
 /// Newly added production `pub fn|struct|enum|trait` items in `diff` with no
 /// production reference anywhere under `workspace_root` (tests, `#[cfg(test)]`
-/// tails, comments and `use` lines do not count as callers).
-pub fn audit_diff_liveness(workspace_root: &Path, diff: &str) -> LivenessReport {
+/// tails, comments and `use` lines do not count as callers). `finder` decides what
+/// counts as a reference; see [`ReferenceFinder`].
+pub fn audit_diff_liveness(workspace_root: &Path, diff: &str, finder: Option<ReferenceFinder>) -> LivenessReport {
     let candidates = added_candidates(workspace_root, diff);
     if candidates.is_empty() {
         return LivenessReport::default();
     }
-    let counts = count_references(workspace_root, &candidates);
+    let counts = count_references(workspace_root, &candidates, finder);
     let unwired = candidates
         .iter()
         .zip(counts)
@@ -263,7 +279,7 @@ mod tests {
         write(root, "crates/a/tests/it.rs", "fn t() { a::feature::tested_only(); }\n");
         write(root, "target/debug/gen.rs", "fn x() { unwired_fn(); }\n");
 
-        let report = audit_diff_liveness(root, &diff_adding("crates/a/src/feature.rs", FEATURE));
+        let report = audit_diff_liveness(root, &diff_adding("crates/a/src/feature.rs", FEATURE), None);
         let names: Vec<(&str, bool)> =
             report.unwired.iter().map(|u| (u.symbol.as_str(), u.reexport_only)).collect();
         assert_eq!(
@@ -296,10 +312,33 @@ mod tests {
 @@ -0,0 +1,1 @@
 +pub fn in_markdown() {}
 ";
-        let report = audit_diff_liveness(root, diff);
+        let report = audit_diff_liveness(root, diff, None);
         assert_eq!(report.checked_symbols, 1);
         assert_eq!(report.unwired.len(), 1);
         assert_eq!((report.unwired[0].symbol.as_str(), report.unwired[0].line_number), ("new_one", 2));
-        assert_eq!(audit_diff_liveness(root, ""), LivenessReport::default());
+        assert_eq!(audit_diff_liveness(root, "", None), LivenessReport::default());
+    }
+
+    #[test]
+    fn injected_finder_decides_what_counts_as_a_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let body = "pub fn named_in_a_string() {}\n";
+        write(root, "crates/a/src/x.rs", body);
+        write(root, "crates/a/src/y.rs", "fn f() {\n    let _ = \"named_in_a_string\";\n}\n");
+        let diff = diff_adding("crates/a/src/x.rs", body);
+
+        let text = audit_diff_liveness(root, &diff, None);
+        assert!(text.unwired.is_empty(), "word match counts the string mention: {text:?}");
+
+        // A finder that, like an AST walk, never reports string contents.
+        let no_strings = |src: &str, sym: &str| -> Vec<usize> {
+            (1..=src.lines().count())
+                .filter(|&n| src.lines().nth(n - 1).is_some_and(|l| l.contains(sym) && !l.contains('"')))
+                .collect()
+        };
+        let ast = audit_diff_liveness(root, &diff, Some(&no_strings));
+        assert_eq!(ast.unwired.len(), 1, "{ast:?}");
+        assert_eq!(ast.unwired[0].symbol, "named_in_a_string");
     }
 }

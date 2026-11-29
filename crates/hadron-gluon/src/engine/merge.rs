@@ -1034,7 +1034,9 @@ impl super::Engine {
         let liveness_report = crate::snapshot::git(&t.wt.path, &["diff", &advisory_diff_range])
             .ok()
             .filter(|d| !d.is_empty())
-            .map(|diff_str| hadron_gatekeeper::audit_diff_liveness(&t.wt.path, &diff_str));
+            .map(|diff_str| {
+                hadron_gatekeeper::audit_diff_liveness(&t.wt.path, &diff_str, Some(&ast_reference_lines))
+            });
         let claim_report = events
             .iter()
             .rev()
@@ -1588,6 +1590,15 @@ pub struct BlockConflict {
     pub base_hash: String,
 }
 
+/// The merge gate's Rule 1 [`hadron_gatekeeper::ReferenceFinder`]: Tree-sitter call sites,
+/// so a symbol named only in a string or comment does not pass as wired.
+fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
+    hadron_forge::ast_symbols::find_callers_in_source(hadron_forge::lang::Lang::Rust, "", source, symbol)
+        .into_iter()
+        .map(|site| site.line)
+        .collect()
+}
+
 fn collect_code_files(dir: &std::path::Path, rel: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
     let current = if rel.as_os_str().is_empty() {
         dir.to_path_buf()
@@ -1677,6 +1688,32 @@ pub fn forge_block_conflicts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ast_liveness_flags_symbols_named_only_in_strings_or_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let lib = "pub fn quoted_only() {}\npub fn really_called() {}\n";
+        std::fs::write(root.join("src/lib.rs"), lib).unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    let _ = \"quoted_only\"; // quoted_only\n    crate::lib::really_called();\n}\n",
+        )
+        .unwrap();
+        let diff = format!(
+            "--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1,2 @@\n+{}",
+            lib.lines().collect::<Vec<_>>().join("\n+")
+        );
+
+        let text = hadron_gatekeeper::audit_diff_liveness(root, &diff, None);
+        assert!(text.unwired.is_empty(), "word matching is fooled by the string: {text:?}");
+
+        let ast = hadron_gatekeeper::audit_diff_liveness(root, &diff, Some(&ast_reference_lines));
+        let names: Vec<&str> = ast.unwired.iter().map(|u| u.symbol.as_str()).collect();
+        assert_eq!(names, vec!["quoted_only"], "{ast:?}");
+        assert_eq!(ast.checked_symbols, 2);
+    }
 
     #[test]
     fn forge_block_conflicts_detects_conflicting_edits_to_same_block() {

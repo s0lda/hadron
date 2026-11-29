@@ -463,9 +463,14 @@ fn walk_callers(
     if is_ident {
         let node_text = &source[node.byte_range()];
         if node_text == target {
+            // These nodes carry a `name` field that is a *reference*, not a declaration:
+            // `a::b::target()`, `a::Target`, `Target { .. }`.
+            const REFERENCE_PARENTS: [&str; 3] =
+                ["scoped_identifier", "scoped_type_identifier", "struct_expression"];
             let parent = node.parent();
             let is_declaration_name = parent.map_or(false, |p| {
-                p.child_by_field_name("name").map_or(false, |n| n.id() == node.id())
+                !REFERENCE_PARENTS.contains(&p.kind())
+                    && p.child_by_field_name("name").map_or(false, |n| n.id() == node.id())
             });
 
             if !is_declaration_name {
@@ -752,6 +757,30 @@ fn other() {
         assert_eq!(callers[0].line, 3);
         assert_eq!(callers[1].caller_symbol.as_deref(), Some("other"));
         assert_eq!(callers[1].line, 8);
+    }
+
+    #[test]
+    fn ast_symbols_finds_path_qualified_callers_but_not_strings_or_comments() {
+        let rust_src = r#"
+pub fn wired() {}
+fn run() {
+    a::feature::wired();
+    let _m: a::feature::Wired;
+    let _s = "wired"; // wired
+    let _w = Wired {};
+    println!("{:?}", wired());
+}
+"#;
+        let lines: Vec<usize> = find_callers_in_source(Lang::Rust, "src/main.rs", rust_src, "wired")
+            .iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(lines, vec![4, 8], "definition, string and comment are not callers");
+        let types: Vec<usize> = find_callers_in_source(Lang::Rust, "src/main.rs", rust_src, "Wired")
+            .iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(types, vec![5, 7]);
     }
 
     #[test]
