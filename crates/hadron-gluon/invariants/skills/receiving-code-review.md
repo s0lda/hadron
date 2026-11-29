@@ -37,7 +37,7 @@ If **ANY** item in multi-item feedback is unclear:
 
 ## Source-Specific Rules
 
-### Human Partner Feedback
+### Human Feedback
 - Trusted authority; implement after clear technical understanding.
 - Ask for scope clarification if ambiguous; omit performative pleasantries.
 

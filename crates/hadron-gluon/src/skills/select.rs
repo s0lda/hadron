@@ -108,28 +108,90 @@ pub fn is_implementation_gated_skill(skill_id: &str) -> bool {
     )
 }
 
-/// Pick the skill for `target` within `task`, accounting for turn posture:
-/// - Casual conversational human greetings receive no skill (`None`).
-/// - Broadcast turns (`@team ...`) suppress implementation/spec hard-gate skills
-///   (including `brainstorming`) and return `None` unless an explicit read-only
-///   procedure such as `/debate` or `architectural debate` was requested.
+/// Pick the skill for `target` within `task` from its prose alone — no explicit
+/// skill, not a fan-in. See [`select_for_turn_with_explicit`] for the posture rules.
 pub fn select_for_turn(
     task: &str,
     target: &QuarkId,
     roster: &[QuarkCard],
     skills: &[ResolvedSkill],
-    _named_specifically: bool,
+    named_specifically: bool,
     from_human_directly: bool,
 ) -> Option<Match> {
-    if from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
+    select_for_turn_with_explicit(
+        task,
+        target,
+        roster,
+        skills,
+        named_specifically,
+        TurnPosture { from_human_directly, ..TurnPosture::default() },
+    )
+}
+
+/// The facts about a turn, beyond its text, that decide which skill it may run.
+/// Resolved by the engine from the field (`Engine::turn_posture`), never by the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnPosture<'a> {
+    /// The driving event was written by the human.
+    pub from_human_directly: bool,
+    /// The skill the human explicitly requested (`Event::skill`, stamped by a skill
+    /// slash command). Selected deterministically, ahead of any prose trigger.
+    pub explicit_skill: Option<&'a str>,
+    /// The orchestrator is synthesizing worker replies to a `@team` broadcast: the
+    /// turn inherits the broadcast's think-not-do posture, so the workers' audit
+    /// prose ("brainstorm", "write a plan") cannot select an implementation skill.
+    pub broadcast_fan_in: bool,
+}
+
+/// [`select_for_turn`] with the engine-resolved [`TurnPosture`].
+///
+/// Order of precedence:
+/// 1. `explicit_skill`, when it names a skill in `skills` — the human typed the command.
+/// 2. Casual human greetings receive no skill.
+/// 3. Prose triggers ([`select_for_target`]).
+///
+/// On a broadcast or broadcast fan-in, implementation-gated skills are suppressed
+/// whichever way they were reached — except that `brainstorming` becomes the read-only
+/// `team-brainstorm` procedure when that skill is available, so "@team let's
+/// brainstorm" gets an ideation procedure instead of none.
+pub fn select_for_turn_with_explicit(
+    task: &str,
+    target: &QuarkId,
+    roster: &[QuarkCard],
+    skills: &[ResolvedSkill],
+    _named_specifically: bool,
+    posture: TurnPosture<'_>,
+) -> Option<Match> {
+    let think_not_do = posture.broadcast_fan_in || crate::router::is_broadcast_turn(task);
+    let matched = match posture
+        .explicit_skill
+        .and_then(|id| skills.iter().find(|s| s.id.eq_ignore_ascii_case(id)))
+    {
+        Some(skill) => Match {
+            id: skill.id.clone(),
+            body: skill.body.clone(),
+            trigger: format!("/{}", skill.id),
+            min_mode: skill.min_mode,
+        },
+        None => {
+            if posture.from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
+                return None;
+            }
+            select_for_target(task, target, roster, skills)?
+        }
+    };
+    if !think_not_do || !is_implementation_gated_skill(&matched.id) {
+        return Some(matched);
+    }
+    if matched.id != "brainstorming" {
         return None;
     }
-    let is_broadcast = crate::router::is_broadcast_turn(task);
-    let matched = select_for_target(task, target, roster, skills)?;
-    if is_broadcast && is_implementation_gated_skill(&matched.id) {
-        return None;
-    }
-    Some(matched)
+    skills.iter().find(|s| s.id == "team-brainstorm").map(|s| Match {
+        id: s.id.clone(),
+        body: s.body.clone(),
+        trigger: matched.trigger,
+        min_mode: s.min_mode,
+    })
 }
 
 /// Pick the skill for `target` within `task`: when `task` addresses multiple quarks,

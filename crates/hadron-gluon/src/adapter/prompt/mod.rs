@@ -234,6 +234,11 @@ const AVAILABLE_FORGE_TOOLS_DESCRIPTION: &str =
      - **Nucleus & Swarm**: `hadron_forge_query_nucleus`, `hadron_forge_note_create`, `hadron_forge_note_update`, `hadron_forge_note_read`, `hadron_forge_index_read`, `hadron_forge_nucleus_lint`, `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts`, `hadron_forge_spec_compile`, `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export`, `hadron_forge_scaffold`\n\n";
 
 /// Part A: Immutable, cache-stable prefix consisting of invariants, instructions, and tools.
+///
+/// Nothing here may depend on the task, the field, the diff, or the permission mode:
+/// those change every turn, and one changed byte here invalidates the provider's prompt
+/// cache for everything after it. The turn's authority therefore opens the dynamic
+/// suffix instead ([`authority_section`]).
 pub fn build_cache_stable_prefix(projection: &Projection) -> String {
     let mut p = String::new();
 
@@ -252,27 +257,14 @@ pub fn build_cache_stable_prefix(projection: &Projection) -> String {
         p.push_str(AVAILABLE_FORGE_TOOLS_DESCRIPTION);
     }
 
-    // 4. Authority & Permission Mode
-    p.push_str("# Your authority this turn\n");
-    if is_slim_non_coding_turn(projection) {
-        p.push_str(
-            "**Read-only broadcast / discussion turn** — inspect freely, do NOT edit files, \
-             run state-changing commands, or commit this turn. Report only what you actually \
-             observed.",
-        );
-    } else {
-        p.push_str(mode_guidance(projection.mode));
-    }
-    p.push_str("\n\n");
-
-    // 5. Nucleus Digest
+    // 4. Nucleus Digest
     if !projection.nucleus_digest.trim().is_empty() {
         p.push_str("# Project knowledge (nucleus) — index only, open `.hadron/nucleus/features.md` before touching a feature\n");
         p.push_str(projection.nucleus_digest.trim());
         p.push_str("\n\n");
     }
 
-    // 6. Response Format & Output Strictness (static core)
+    // 5. Response Format & Output Strictness (static core)
     p.push_str("# Response Format & Output Strictness\n");
     p.push_str(
         "**Be short.** Lead with the outcome, keep evidence to command + result, and cut \
@@ -340,6 +332,42 @@ pub fn format_peer_worktree_activity(
     ))
 }
 
+/// How a worker works and whom it talks to — stated once per prompt.
+pub(crate) const WORKER_HUB_AND_SPOKE_BLOCK: &str =
+    "You are a **worker** in a Hub-and-Spoke swarm: you execute the work you are handed in your \
+     isolated worktree and communicate exclusively with `@orchestrator`. Do NOT delegate to peer \
+     worker quarks directly — they cannot see your worktree's unmerged changes, and peer delegation \
+     causes merge conflicts and routing loops. For local exploration, file reading, or sub-tasks, \
+     you may freely spawn internal subagents in your own runtime.\n\n\
+     **When your task is complete or if your turn encounters an error, start a line with \
+     `@orchestrator` and report there** — questions and requests for help go the same way. You \
+     report to the orchestrator, not to the human: a reply with no `@mention` excites nobody and \
+     your work stops dead in the field.\n\n\
+     Resolve implementation details yourself — naming, layout, which helper to use, how to \
+     structure a function; make the call and move on. Escalate only when genuinely needed: an \
+     architectural fork, a scope change, a constraint you cannot satisfy, a blocked/denied tool, a \
+     second opinion, or cross-cutting research (e.g. `@orchestrator I cannot run X, please \
+     assist`). Do NOT guess on blockers, and do NOT stall on the small ones.\n\n";
+
+/// The opening of the dynamic suffix: what this quark may do on this turn.
+///
+/// On a slim (read-only broadcast / conversational) turn it also says what the slim
+/// projection left out and why, so the static Standard Model's "the skill index is
+/// injected" (Rule 0) and "persist lessons directly" (Rule 9) are not left standing as
+/// instructions the turn forbids.
+fn authority_section(projection: &Projection, slim_turn: bool) -> String {
+    let body = if slim_turn {
+        "**Read-only broadcast / discussion turn** — inspect freely, but do NOT edit files \
+         (including `.hadron/nucleus/` notes and the index), run state-changing commands, or \
+         commit this turn. The skill catalog is omitted on this turn. If you learn a lesson \
+         worth keeping, name it in your report instead of writing it. Report only what you \
+         actually observed."
+    } else {
+        mode_guidance(projection.mode)
+    };
+    format!("# Your authority this turn\n{body}\n\n")
+}
+
 /// True when this turn is a read-only broadcast or casual conversational greeting with no
 /// working diff — where coding-diff report templates and Bypass plan loops contradict the turn.
 fn is_slim_non_coding_turn(projection: &Projection) -> bool {
@@ -356,6 +384,8 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     let conversational_human = projection.from_human_directly
         && hadron_lattice::is_conversational_human_turn(&projection.task);
 
+    p.push_str(&authority_section(projection, slim_turn));
+
     // Role-specific addressing & delegation directives
     if is_orchestrator(projection, self_id) {
         p.push_str(
@@ -367,13 +397,10 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
              are ignored.\n\n",
         );
     } else if is_worker(projection, self_id) {
+        // Addressing only: the Hub-and-Spoke rules live once, in the worker block below.
         p.push_str(
             "Reply in Markdown. If a message addresses several quarks (e.g. `@alpha do X and @beta \
-             do Y`), act ONLY on the part directed at you — the others handle theirs. You operate in a \
-             Hub-and-Spoke model: communicate exclusively with `@orchestrator`. Do NOT delegate to \
-             peer worker quarks directly: workers live in isolated worktrees and cannot see each other's \
-             unmerged changes. To report completed work, ask questions, or request assistance, start a \
-             line with `@orchestrator`.\n\n",
+             do Y`), act ONLY on the part directed at you — the others handle theirs.\n\n",
         );
     } else {
         p.push_str(
@@ -387,15 +414,11 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
     }
 
     if slim_turn {
-        if is_worker(projection, self_id) && !conversational_human {
-            p.push_str(
-                "This is a read-only broadcast/discussion turn: start with `@orchestrator` and \
-                 give a direct, concise answer.\n\n",
-            );
-        }
+        // The authority section already says this turn is read-only, and the worker
+        // block says where to report: no coding-report template, nothing restated.
     } else if is_worker(projection, self_id) {
         p.push_str(
-            "**Structured Report Format** (ONLY when you CHANGED files/refs — no preamble or closing essay; if read-only / Q&A / asking help, start with `@orchestrator` and answer briefly):\n\n\
+            "**Structured Report Format** (ONLY when you CHANGED files/refs — no preamble or closing essay; if read-only / Q&A / asking help, answer briefly):\n\n\
              @orchestrator\n\
              **Done**: [Brief outcome summary, including commit hash]\n\n\
              - **Done**:\n\
@@ -418,26 +441,9 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
 
     // Role & Escalation Directives
     if is_worker(projection, self_id) {
-        p.push_str(
-            "**When your task is complete or if your turn encounters an error, start a line with `@orchestrator` and report there.** \
-             You report to the orchestrator, not to the human — a reply with no `@mention` \
-             excites nobody and your work stops dead in the field. Do not hand back to the \
-             human directly.\n\n",
-        );
-        p.push_str(
-            "You are a **worker**: you execute the work you are handed in your isolated worktree, \
-             and you communicate exclusively with `@orchestrator`. Do NOT dispatch peer worker quarks \
-             directly (peers cannot see your worktree's unmerged changes and direct peer delegation causes \
-             merge conflicts and routing loops). For local exploration, file reading, or sub-tasks, \
-             you may freely spawn internal subagents in your own runtime.\n\n\
-             Resolve implementation details yourself — naming, layout, which helper to use, how to structure a function. \
-             Those are yours; make the call and move on. Escalate or request assistance from `@orchestrator` \
-             when genuinely needed: an architectural fork, a scope change, a constraint you cannot satisfy, \
-             a blocked/denied tool, a second opinion, or cross-cutting research. To escalate or ask for help, \
-             start a line with `@orchestrator` and state the request clearly (e.g. `@orchestrator I need security \
-             review on token handling` or `@orchestrator I cannot run X, please assist`). Do NOT guess on blockers, \
-             and do NOT stall on the small ones.\n\n",
-        );
+        // The ONE worker block. These rules used to be restated three times across the
+        // suffix; repetition does not make a model obey, it makes the prompt longer.
+        p.push_str(WORKER_HUB_AND_SPOKE_BLOCK);
     } else {
         p.push_str(
             "When the overall task is complete, reply WITHOUT any `@mention` to hand control \
@@ -556,6 +562,13 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
             crate::nucleus_status::BUDGET_BYTES
         };
         let budget_kb = budget_bytes / 1024;
+        let record = if slim_turn {
+            "**Not on this turn** — it is read-only (see your authority above); name a worthy \
+             lesson in your report and it can be recorded on a writable turn."
+        } else {
+            "**Distill and record worthy lessons directly without creating proposal documents \
+             or asking for approval.**"
+        };
         p.push_str(&format!(
             "This index is **shared by every quark**, and it persists across turns and \
              sessions. A lesson one of you paid for is a lesson none of you should pay for \
@@ -571,9 +584,7 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
              Record what you could only learn by getting it wrong: a fact about this \
              codebase that cost you effort, a rule you were given that turned out to be \
              false, a mistake worth not repeating. Do not record what the code already \
-             says — it will still say it tomorrow. **Distill and record \
-             worthy lessons directly without creating proposal documents or asking \
-             for approval.**\n\n",
+             says — it will still say it tomorrow. {record}\n\n",
             index = projection.nucleus_index_path.display(),
             notes = projection.nucleus_notes_dir.display()
         ));

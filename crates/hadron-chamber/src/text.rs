@@ -91,7 +91,7 @@ pub struct Command {
 /// `every_listed_command_is_handled` in `app::input` is the guard that closes it.
 pub const COMMANDS: &[Command] = &[
     Command { name: "help", detail: "List every chat command", arity: Arity::None, arg: ArgSource::None, listed: true },
-    Command { name: "commands", detail: "List every chat command", arity: Arity::None, arg: ArgSource::None, listed: true },
+    Command { name: "commands", detail: "List every chat command", arity: Arity::None, arg: ArgSource::None, listed: false },
     Command { name: "skills", detail: "List the skills the engine can hand a quark, and their triggers", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "vocabulary", detail: "What each Hadron word means — quark, preon, field, gluon…", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "clear", detail: "Archive and clear the current chat history (supports /clear, /clear --soft, /clear --keep-context)", arity: Arity::Line, arg: ArgSource::None, listed: true },
@@ -147,12 +147,12 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "perf-audit", detail: "Profile CPU/memory allocations, lock contention, and render-loop lag", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "optimize", detail: "Profile CPU/memory allocations, lock contention, and render-loop lag", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "code-simplification", detail: "Prune dead abstractions, unused types/imports, and reduce complexity", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
-    Command { name: "simplify", detail: "Prune dead abstractions, unused types/imports, and reduce complexity", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
+    Command { name: "simplify", detail: "Prune dead abstractions, unused types/imports, and reduce complexity", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "refactor", detail: "Prune dead abstractions, unused types/imports, and reduce complexity", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "api-design", detail: "Design type-safe API contracts, wire protocols, and error schemas", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "contract", detail: "Design type-safe API contracts, wire protocols, and error schemas", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "incident-investigation", detail: "Systematic failure reproduction, log dissection, and post-mortem analysis", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
-    Command { name: "triage", detail: "Systematic failure reproduction, log dissection, and post-mortem analysis", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
+    Command { name: "triage", detail: "Systematic failure reproduction, log dissection, and post-mortem analysis", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "investigate", detail: "Systematic failure reproduction, log dissection, and post-mortem analysis", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "memory-curation", detail: "Distill lessons into notes/, prune index.md, and update features.md", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "curate-memory", detail: "Distill lessons into notes/, prune index.md, and update features.md", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
@@ -1300,46 +1300,24 @@ pub fn line_start_mentions(text: &str) -> Vec<&str> {
     targets
 }
 
-/// The chat message a skill command posts, or `None` when the human gave it no
-/// task of their own.
+/// The chat message a skill command posts.
 ///
 /// `trigger` is the skill's own canonical trigger phrase, taken from
-/// `hadron_gluon::skills` rather than retyped here: the engine selects a skill by
-/// matching that phrase against the task text (`skills::select` is a pure function
-/// of the text), so a copy in the chamber would silently stop selecting the skill
-/// the day someone edited the trigger list.
+/// `hadron_gluon::skills` rather than retyped here, so the posted prose still reads
+/// as the request it is. The engine no longer depends on that prose to pick the
+/// procedure: the caller stamps the skill id on the event (`Event::skill`), and
+/// `skills::select_for_turn_with_explicit` selects it ahead of any trigger match.
 ///
-/// **`None` is the whole point of the signature.** This message is posted as
-/// `Actor::Human` — it has to be, because that is the only actor whose `@mentions`
-/// wake a seat — so every word in it is attributed to the human on screen and is
-/// what the dispatched quark reads as its task. With an empty `task` the old
-/// version composed `"@team Let's brainstorm."`, a sentence the human never wrote:
-/// it hid the `/team-brainstorm` they typed, showed them prose under their own
-/// name, and — because `unaddressed_message_targets` hands each seat its most
-/// recent unserved mention — was the entire task three workers were dispatched on
-/// while the human's real question, typed next and mentioning nobody, reached only
-/// the orchestrator. Returning `None` makes "a skill message carrying no human
-/// words" a state the caller cannot post.
-pub fn skill_command_body(trigger: &str, target: &str, task: &str) -> Option<String> {
+/// An empty `task` is allowed (`a56a6d0f`): a bare `/team-brainstorm` posts
+/// `"@team Let's brainstorm together"`. Every word of the body is attributed to the
+/// human on screen, so it stays the trigger plus whatever they typed — nothing more.
+pub fn skill_command_body(trigger: &str, target: &str, task: &str) -> String {
     let task = task.trim();
     if task.is_empty() {
-        Some(format!("@{target} Let's {trigger}"))
+        format!("@{target} Let's {trigger}")
     } else {
-        Some(format!("@{target} Let's {trigger}: {task}"))
+        format!("@{target} Let's {trigger}: {task}")
     }
-}
-
-/// What the chamber prints when a skill command was typed with no task.
-///
-/// Printed rather than swallowed to stderr: the command visibly does nothing
-/// otherwise, which is exactly how the empty `/team-brainstorm` went unnoticed.
-/// Carries no line beginning with `@`, so it reaches no seat (see the "Printing
-/// Without Waking the Swarm" invariant) — the point is that nobody was woken.
-pub fn skill_command_needs_a_task(cmd: &str) -> String {
-    format!(
-        "`/{cmd}` needs the task itself — try `/{cmd} <what you want looked at>`. \
-         Nothing was posted and no quark was woken."
-    )
 }
 
 /// The trigger character or command argument context.
@@ -2552,16 +2530,13 @@ mod tests {
         );
     }
 
-    /// The message is posted as `Actor::Human`, so every word in it is attributed
-    /// to the human and is what the dispatched quark reads as its task. A skill
-    /// command with no task of its own therefore has no message to post at all —
-    /// the old version composed one ("@team Let's brainstorm."), which is how three
-    /// workers came to be dispatched on a sentence nobody typed.
+    /// A skill command with no task of its own posts only the trigger phrase — no
+    /// composed sentence beyond it (the body is attributed to the human).
     #[test]
     fn a_skill_command_with_no_task_composes_zero_arg_message() {
-        assert_eq!(skill_command_body("brainstorm", "team", ""), Some("@team Let's brainstorm".to_string()));
-        assert_eq!(skill_command_body("brainstorm", "team", "   \n "), Some("@team Let's brainstorm".to_string()));
-        assert_eq!(skill_command_body("write a plan", "Sonnet", ""), Some("@Sonnet Let's write a plan".to_string()));
+        assert_eq!(skill_command_body("brainstorm", "team", ""), "@team Let's brainstorm");
+        assert_eq!(skill_command_body("brainstorm", "team", "   \n "), "@team Let's brainstorm");
+        assert_eq!(skill_command_body("write a plan", "Sonnet", ""), "@Sonnet Let's write a plan");
     }
 
     /// With a task, the body carries the human's own words verbatim after the
@@ -2569,18 +2544,9 @@ mod tests {
     #[test]
     fn a_skill_command_carries_the_humans_own_words() {
         assert_eq!(
-            skill_command_body("brainstorm", "team", "  the session menu  ").as_deref(),
-            Some("@team Let's brainstorm: the session menu"),
+            skill_command_body("brainstorm", "team", "  the session menu  "),
+            "@team Let's brainstorm: the session menu",
         );
-    }
-
-    /// The refusal notice prints from `Actor::Gluon`, so — like `/help` — no line
-    /// in it may begin with `@`, or declining to wake a seat would wake one.
-    #[test]
-    fn the_needs_a_task_notice_addresses_nobody() {
-        let body = skill_command_needs_a_task("team-brainstorm");
-        assert!(body.contains("team-brainstorm"));
-        assert!(!body.lines().any(|l| l.trim_start().starts_with('@')));
     }
 
     /// `/help` is posted by `Actor::Gluon`, which reaches a seat ONLY through an
@@ -2847,13 +2813,15 @@ mod tests {
             "/chaos-testing",
             "/performance-audit",
             "/code-simplification",
-            "/simplify",
             "/api-design",
             "/incident-investigation",
-            "/triage",
             "/memory-curation",
         ] {
             assert!(labels.contains(&expected), "missing command completion {expected}");
+        }
+        // Aliases still run but are unlisted, so the menu offers one way to do it.
+        for alias in ["/simplify", "/triage", "/commands"] {
+            assert!(!labels.contains(&alias), "alias {alias} must not be listed");
         }
     }
 

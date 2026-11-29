@@ -54,7 +54,7 @@ Do NOT skip when under time pressure, when the fix seems "obvious", or when prev
 5. **3-Fix Limit & Architectural Escalation:**
    - If 3 fix attempts fail, **STOP immediately**.
    - Do NOT try fix attempt #4.
-   - Question the architecture: recurring failures indicate flawed design/coupling. Discuss architectural changes with partner.
+   - Question the architecture: recurring failures indicate flawed design/coupling. Raise architectural changes before making them (workers: with `@orchestrator`; the orchestrator: with the human).
 
 ## Debugging Flaky Timing (Condition-Based Waiting)
 
@@ -77,8 +77,8 @@ waitFor(predicate, description, timeoutMs = 5000):
 - Skipping failing test creation.
 - Thinking "quick patch now, investigate later".
 
-## Human Partner Redirection Signals
-If human partner says: *"Is that not happening?"*, *"Will it show us...?"*, *"Stop guessing"*, or *"Ultra-think this"* -> **STOP immediately**. Revert changes and return to Phase 1.
+## Human Redirection Signals
+If the human says: *"Is that not happening?"*, *"Will it show us...?"*, *"Stop guessing"*, or *"Ultra-think this"* -> **STOP immediately**. Revert changes and return to Phase 1.
 
 ## Quick Reference Workflow
 

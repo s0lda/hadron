@@ -1,33 +1,31 @@
 ---
 name: using-superpowers
-description: Use when starting any conversation - establishes how to find and use skills, requiring skill invocation before ANY response including clarifying questions
+description: How skills reach you — the engine picks the first; take the next from the index
 ---
 
 <SUBAGENT-STOP>
 If you were dispatched as a subagent to execute a specific task, ignore this skill.
 </SUBAGENT-STOP>
 
-<EXTREMELY-IMPORTANT>
-If you think there is even a 1% chance a skill might apply to what you are doing, you ABSOLUTELY MUST invoke the skill.
-IF A SKILL APPLIES TO YOUR TASK, YOU DO NOT HAVE A CHOICE. YOU MUST USE IT.
-</EXTREMELY-IMPORTANT>
+## How skills reach you
 
-## Core Rule
-Invoke relevant or requested skills BEFORE any response or action — including asking clarifying questions, exploring the codebase, or inspecting files.
+- **The engine picks the starting skill.** It reads the task (or the skill a slash command stamped on it) and injects that procedure under "Skill for this turn". You do not choose whether to follow it.
+- **You pick up the next one.** When the work crosses into another kind (a bug mid-execution → `systematic-debugging`; work done → `requesting-code-review`), follow that skill from the skill index too.
+- **Wrong skill?** Say so in your report instead of half-following it.
 
-- **Before Plan Mode:** If you have not already brainstormed, invoke `brainstorming` first.
+## Skill selection order
 
-## Skill Selection Order
-Process skills govern approach and take precedence over domain/implementation skills:
-- Feature Creation / Specs → `brainstorming` first.
-- Bug Investigation / Failures → `systematic-debugging` first.
+Process skills govern the approach and take precedence over domain skills:
+- Designing a feature or spec → `brainstorming` (on a `@team` broadcast, `team-brainstorm`, which is read-only).
+- Investigating a bug or failure → `systematic-debugging`.
 
-## Red Flag Rationalizations (STOP Instantly)
-- "This is just a simple question" → Check for applicable skill first.
-- "I need more context / explore first" → Skills define how to gather context.
-- "The skill is overkill" → Follow procedure regardless of perceived complexity.
-- "I know what this skill means without reading" → Read exact skill file every time.
+## Red-flag rationalizations
 
-## Priority Hierarchy
-`Invariants (always.md / Standard Model)` > `Human Chat Instructions` > `Skills` > `Default Behavior`.
-Omit skill workflows ONLY when explicitly instructed by human partner.
+- "This is just a simple question" → check whether a skill applies first.
+- "The skill is overkill" → follow the procedure anyway.
+- "I know what this skill says without reading it" → read the skill text you were given.
+
+## Priority
+
+`Invariants (always.md / Standard Model)` > `Human chat instructions` > `Skills` > `Default behavior`.
+Skip a skill's workflow only when the human explicitly tells you to.

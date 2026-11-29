@@ -509,11 +509,32 @@ fn receipt_round_trips_and_is_omitted_when_absent() {
 }
 
 #[test]
+fn skill_round_trips_and_is_omitted_when_absent() {
+    let bare = Event::new(Actor::Human, None, Kind::Message { body: "@team Let's brainstorm".into() });
+    let json = serde_json::to_string(&bare).unwrap();
+    assert!(!json.contains("\"skill\""), "absent skill must not be written: {json}");
+    let back: Event = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.skill, None);
+
+    let with = bare.with_skill("team-brainstorm");
+    let json = serde_json::to_string(&with).unwrap();
+    let (back, migrated) = Event::from_versioned_json(&json).unwrap();
+    assert!(!migrated);
+    assert_eq!(back, with);
+    assert_eq!(back.skill.as_deref(), Some("team-brainstorm"));
+    assert!(
+        matches!(back.kind, Kind::Message { .. }),
+        "skill must not leak into the kind payload"
+    );
+}
+
+#[test]
 fn a_line_written_before_receipts_loads_with_none() {
     let legacy = r#"{"v":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ts":"2026-07-10T14:00:00Z","from":"human","to":null,"kind":"message","body":"old"}"#;
     let (ev, migrated) = Event::from_versioned_json(legacy).unwrap();
     assert!(!migrated);
     assert_eq!(ev.receipt, None);
+    assert_eq!(ev.skill, None);
 }
 
 #[test]

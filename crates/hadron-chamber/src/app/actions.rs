@@ -501,7 +501,21 @@ impl Chamber {
     /// (via [`Self::sync_view`]) is also the one place that keeps
     /// `chat_message_ixs`/`chat_list_state` in step with it.
     pub(super) fn post_chat_message(&mut self, from: Actor, body: String, cx: &mut Context<Self>) {
-        self.append_and_reload(Event::new(from, None, Kind::Message { body }), cx);
+        self.post_chat_event(Event::new(from, None, Kind::Message { body }), cx);
+    }
+
+    /// A human message posted by a skill slash command, carrying the skill id as data
+    /// (`Event::skill`) so the engine runs the procedure the human chose rather than
+    /// whichever trigger word it finds first in the prose.
+    pub(super) fn post_skill_command_message(&mut self, skill: &str, body: String, cx: &mut Context<Self>) {
+        self.post_chat_event(
+            Event::new(Actor::Human, None, Kind::Message { body }).with_skill(skill),
+            cx,
+        );
+    }
+
+    fn post_chat_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        self.append_and_reload(event, cx);
         self.chat_list_state
             .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
         self.log_list_state
@@ -906,9 +920,9 @@ impl Chamber {
                     );
                 } else {
                     let msg = format!(
-                        "@orchestrator /grill-me /brainstorming Topic: {trimmed}\n\nInitiate interactive requirement alignment interview for `{trimmed}`. Ask 2-4 clarifying questions covering invariants, trade-offs, and non-obvious constraints before synthesizing specification."
+                        "@orchestrator /grill-me Topic: {trimmed}\n\nInitiate interactive requirement alignment interview for `{trimmed}`. Ask 2-4 clarifying questions covering invariants, trade-offs, and non-obvious constraints before synthesizing specification."
                     );
-                    self.post_chat_message(Actor::Human, msg, cx);
+                    self.post_skill_command_message("grill-me", msg, cx);
                 }
                 true
             }
@@ -1287,7 +1301,7 @@ impl Chamber {
                 ) =>
             {
                 let skill_id = match cmd {
-                    "team-brainstorm" | "brainstorm" => "brainstorming",
+                    "brainstorm" => "brainstorming",
                     "team-debate" | "debate" => "debate",
                     "security" => "security-review",
                     "arch" => "architecture-audit",
@@ -1316,19 +1330,10 @@ impl Chamber {
                     let (named, task) = crate::text::split_target(args);
                     (named.unwrap_or(hadron_gluon::router::ORCHESTRATOR_ALIAS), task)
                 };
-                match crate::text::skill_command_body(&trigger, target, task) {
-                    // The human's own words, carrying the trigger the engine matches.
-                    Some(body) => self.post_chat_message(Actor::Human, body, cx),
-                    // No task: there is nothing of the human's to post, and posting
-                    // a sentence composed here would put it under their name AND be
-                    // the task every mentioned seat is dispatched on. Say so from
-                    // `Actor::Gluon` instead, which wakes nobody.
-                    None => self.post_chat_message(
-                        Actor::Gluon,
-                        crate::text::skill_command_needs_a_task(cmd),
-                        cx,
-                    ),
-                }
+                // The human's own words after the skill's trigger, with the skill id
+                // stamped as data so the engine selects it deterministically.
+                let body = crate::text::skill_command_body(&trigger, target, task);
+                self.post_skill_command_message(skill_id, body, cx);
                 true
             }
             // Renders the nucleus file verbatim rather than a table built here.

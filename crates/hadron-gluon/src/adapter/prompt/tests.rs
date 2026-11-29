@@ -1193,8 +1193,10 @@ fn slim_broadcast_omits_bypass_loop_and_coding_report_template() {
     });
     let prefix = build_cache_stable_prefix(&proj);
     let suffix = build_dynamic_suffix(&proj, &QuarkId::new("orch"));
-    assert!(prefix.contains("Read-only broadcast / discussion turn"));
-    assert!(!prefix.contains("Bypass — full tool access"));
+    // Authority lives in the dynamic suffix so the prefix never varies with the task.
+    assert!(!prefix.contains("# Your authority this turn"));
+    assert!(suffix.contains("Read-only broadcast / discussion turn"));
+    assert!(!suffix.contains("Bypass — full tool access"));
     assert!(!suffix.contains("Autonomous Bypass Execution Loop"));
     assert!(!suffix.contains("Structured Report Format"));
     assert!(!suffix.contains("# Response Format\n"), "must not duplicate Response Format heading");
@@ -1357,3 +1359,223 @@ fn structured_event_receipt_renders_in_recent_field_and_is_measured() {
 
 
 
+
+// --- Prompt archetype snapshot & contradiction linter ------------------------
+//
+// Each prompt section is written by a different hand at a different time, so the
+// failure mode is not a wrong sentence but two right sentences that disagree ("do
+// NOT edit files" + "persist lessons directly"), or one rule restated until it
+// drowns the rest. These render the six turn shapes the engine actually produces
+// and lint the WHOLE prompt, not one section.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptRole {
+    Orchestrator,
+    Worker,
+}
+
+/// Every contradiction or over-repetition found in a rendered prompt; empty = clean.
+fn audit_prompt_contradictions(prompt: &str, role: PromptRole, slim: bool) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut forbid = |needle: &str, why: &str| {
+        if prompt.contains(needle) {
+            found.push(format!("contains {needle:?}: {why}"));
+        }
+    };
+    forbid("Commit design doc to git", ".hadron/ docs are untracked");
+    forbid("Spec written and committed", ".hadron/ docs are untracked");
+    forbid("human partner", "the human, or @orchestrator for a worker");
+    if slim {
+        forbid("Autonomous Bypass Execution Loop", "a read-only turn cannot run the plan loop");
+        forbid("Structured Report Format", "a read-only turn changed nothing to report");
+        forbid("Bypass — full tool access", "contradicts the read-only authority");
+        forbid("Distill and record worthy lessons directly", "nucleus writes are disabled");
+    }
+    if role == PromptRole::Worker {
+        forbid("reply WITHOUT any `@mention`", "a worker that drops the mention reports to nobody");
+    }
+    let mut at_most = |needle: &str, max: usize| {
+        let n = prompt.matches(needle).count();
+        if n > max {
+            found.push(format!("{needle:?} repeated {n}x (max {max})"));
+        }
+    };
+    at_most("# Your authority this turn", 1);
+    if role == PromptRole::Worker {
+        at_most("Hub-and-Spoke", 1);
+        at_most("peer worker quarks directly", 1);
+        at_most("communicate exclusively with `@orchestrator`", 1);
+        at_most("start a line with `@orchestrator`", 1);
+    }
+    if prompt.matches("# Your authority this turn").count() != 1 {
+        found.push("authority section missing".into());
+    }
+    if prompt.contains("Autonomous Bypass Execution Loop")
+        && prompt.contains("# Skill for this turn: grill-me")
+        && !prompt.contains("overrides any autonomous Bypass instruction")
+    {
+        found.push("grill-me interview under the Bypass loop with no stated precedence".into());
+    }
+    found
+}
+
+fn with_orchestrator(mut proj: Projection) -> Projection {
+    proj.roster.push(QuarkCard {
+        id: QuarkId::new("orch"),
+        display_name: None,
+        flavor: Flavor::Orchestrator,
+        energy: EnergyState::Available,
+        provider: String::new(),
+        model: String::new(),
+        commands: Default::default(),
+        energy_limit: None,
+        deny_skills: vec![],
+        has_forge_tools: false,
+    });
+    proj
+}
+
+/// The skill the engine would hand `seat` for `task` under `posture`, rendered.
+fn engine_skill(
+    proj: &Projection,
+    seat: &str,
+    posture: crate::skills::TurnPosture<'_>,
+) -> Option<String> {
+    let id = QuarkId::new(seat);
+    crate::skills::select_for_turn_with_explicit(
+        &proj.task,
+        &id,
+        &proj.roster,
+        &crate::skills::builtins(),
+        false,
+        posture,
+    )
+    .map(|m| crate::skills::render(&m, &id, &crate::skills::Handoff::default(), true))
+}
+
+/// `(name, role, slim, self id, projection)` for the six turn shapes the engine emits.
+fn archetypes() -> Vec<(&'static str, PromptRole, bool, &'static str, Projection)> {
+    use crate::skills::TurnPosture;
+    use hadron_lattice::Mode;
+    let mut out = Vec::new();
+
+    let mut p = with_orchestrator(projection("implement the update poller"));
+    p.mode = Mode::Bypass;
+    out.push(("orchestrator_bypass", PromptRole::Orchestrator, false, "orch", p));
+
+    let mut p = with_orchestrator(projection("implement the update poller"));
+    p.mode = Mode::Ask;
+    out.push(("orchestrator_ask", PromptRole::Orchestrator, false, "orch", p));
+
+    let mut p = with_orchestrator(projection("@agy implement the update poller"));
+    p.mode = Mode::Bypass;
+    out.push(("worker_bypass", PromptRole::Worker, false, "agy", p));
+
+    let mut p = with_orchestrator(projection("@team Let's brainstorm the update button"));
+    p.mode = Mode::Bypass;
+    p.named_specifically = false;
+    p.from_human_directly = true;
+    p.active_skill = engine_skill(
+        &p,
+        "agy",
+        TurnPosture { from_human_directly: true, ..TurnPosture::default() },
+    );
+    out.push(("worker_slim_broadcast", PromptRole::Worker, true, "agy", p));
+
+    let mut p = with_orchestrator(projection(
+        "@orchestrator I would brainstorm X; someone should write a plan for Y",
+    ));
+    p.mode = Mode::Bypass;
+    p.active_skill = engine_skill(
+        &p,
+        "orch",
+        TurnPosture { broadcast_fan_in: true, ..TurnPosture::default() },
+    );
+    out.push(("orchestrator_broadcast_fan_in", PromptRole::Orchestrator, false, "orch", p));
+
+    let mut p = with_orchestrator(projection("@orchestrator /grill-me Topic: update poller"));
+    p.mode = Mode::Bypass;
+    p.from_human_directly = true;
+    p.active_skill = engine_skill(
+        &p,
+        "orch",
+        TurnPosture { from_human_directly: true, explicit_skill: Some("grill-me"), ..TurnPosture::default() },
+    );
+    out.push(("grill_me_bypass", PromptRole::Orchestrator, false, "orch", p));
+
+    out
+}
+
+#[test]
+fn every_prompt_archetype_is_free_of_contradictions_and_over_repetition() {
+    for (name, role, slim, seat, proj) in archetypes() {
+        let prompt = build(&proj, &QuarkId::new(seat));
+        let findings = audit_prompt_contradictions(&prompt, role, slim);
+        assert!(findings.is_empty(), "{name}: {findings:#?}");
+    }
+}
+
+#[test]
+fn prompt_archetypes_get_the_skill_their_posture_allows() {
+    let by_name: std::collections::HashMap<_, _> =
+        archetypes().into_iter().map(|(n, _, _, _, p)| (n, p)).collect();
+    let skill = |n: &str| by_name[n].active_skill.clone().unwrap_or_default();
+
+    assert!(skill("worker_slim_broadcast").contains("# Skill for this turn: team-brainstorm"));
+    // The worker audit prose says "brainstorm" and "write a plan"; the fan-in must not
+    // turn either into the spec-and-plan hard gate.
+    let fan_in = skill("orchestrator_broadcast_fan_in");
+    assert!(!fan_in.contains("# Skill for this turn: brainstorming"));
+    assert!(!fan_in.contains("# Skill for this turn: writing-plans"));
+    let grill = skill("grill_me_bypass");
+    assert!(grill.contains("# Skill for this turn: grill-me"));
+    assert!(grill.contains("\"/grill-me\""), "an explicit skill quotes the command back");
+}
+
+#[test]
+fn slim_turns_disclose_what_they_omit_and_forbid_nucleus_writes() {
+    let (_, _, _, seat, proj) = archetypes()
+        .into_iter()
+        .find(|(n, ..)| *n == "worker_slim_broadcast")
+        .unwrap();
+    let mut proj = proj;
+    proj.nucleus_index_path = std::path::PathBuf::from("/repo/.hadron/nucleus/index.md");
+    proj.nucleus_notes_dir = std::path::PathBuf::from("/repo/.hadron/nucleus/notes");
+    let prompt = build(&proj, &QuarkId::new(seat));
+    assert!(prompt.contains("The skill catalog is omitted on this turn"));
+    assert!(prompt.contains("including `.hadron/nucleus/` notes"));
+    assert!(prompt.contains("**Not on this turn**"));
+    assert!(!prompt.contains("Distill and record worthy lessons directly"));
+}
+
+#[test]
+fn cache_stable_prefix_is_byte_identical_across_task_field_diff_and_mode() {
+    let base = projection("implement the update poller");
+    let prefix = build_cache_stable_prefix(&base);
+
+    let mut p = base.clone();
+    p.task = "@team Let's brainstorm the update button".into();
+    p.from_human_directly = true;
+    assert_eq!(build_cache_stable_prefix(&p), prefix, "task (incl. a slim broadcast) moved the prefix");
+
+    let mut p = base.clone();
+    p.field_window.push(Event::new(Actor::Human, None, Kind::Message { body: "another".into() }));
+    assert_eq!(build_cache_stable_prefix(&p), prefix, "field window moved the prefix");
+
+    let mut p = base.clone();
+    p.git_diff = "diff --git a/x b/x\n+changed\n".into();
+    assert_eq!(build_cache_stable_prefix(&p), prefix, "git diff moved the prefix");
+
+    let mut p = base;
+    p.mode = hadron_lattice::Mode::Bypass;
+    assert_eq!(build_cache_stable_prefix(&p), prefix, "permission mode moved the prefix");
+}
+
+#[test]
+fn worker_hub_and_spoke_rules_are_stated_exactly_once() {
+    let (_, _, _, seat, proj) =
+        archetypes().into_iter().find(|(n, ..)| *n == "worker_bypass").unwrap();
+    let prompt = build(&proj, &QuarkId::new(seat));
+    assert_eq!(prompt.matches(WORKER_HUB_AND_SPOKE_BLOCK).count(), 1);
+    assert_eq!(prompt.matches("Hub-and-Spoke").count(), 1);
+}

@@ -23,7 +23,7 @@ If code was written before the test: **Delete it completely. Start over.**
 ## When to Use
 
 - **Always:** New features, bug fixes, refactoring, behavior changes.
-- **Exceptions (requires human partner approval):** Throwaway prototypes, generated code, pure config files.
+- **Exceptions (requires the human's approval):** Throwaway prototypes, generated code, pure config files.
 
 ## Red-Green-Refactor Cycle
 

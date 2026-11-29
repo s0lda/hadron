@@ -15,6 +15,25 @@ use super::nucleus::{
     nucleus_notes_dir, read_nucleus_index_with_fallback, FIELD_WINDOW_BUDGET_BYTES,
 };
 
+/// Owned result of [`super::Engine::turn_facts`]; borrow it as a
+/// [`skills::TurnPosture`] with [`TurnFacts::posture`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct TurnFacts {
+    pub(super) from_human_directly: bool,
+    pub(super) explicit_skill: Option<String>,
+    pub(super) broadcast_fan_in: bool,
+}
+
+impl TurnFacts {
+    pub(super) fn posture(&self) -> skills::TurnPosture<'_> {
+        skills::TurnPosture {
+            from_human_directly: self.from_human_directly,
+            explicit_skill: self.explicit_skill.as_deref(),
+            broadcast_fan_in: self.broadcast_fan_in,
+        }
+    }
+}
+
 impl super::Engine {
     /// Whether `id` holds the orchestrator seat — the SSOT this module uses
     /// everywhere a permission-gate call site needs to know (worker clamping,
@@ -122,7 +141,9 @@ impl super::Engine {
                 if !seen.insert(addressee.clone()) {
                     continue;
                 }
-                if !Self::has_answered(&events[idx + 1..], &addressee, msg_id) {
+                if !Self::has_answered(&events[idx + 1..], &addressee, msg_id)
+                    && !self.answered_broadcast_via_fan_in(events, idx, &addressee)
+                {
                     // Mentions decide WHO; the human's latest mention-less message
                     // decides WHAT — but it is APPENDED, never substituted. Only a
                     // human naming message is extended at all: a quark→quark
@@ -203,6 +224,70 @@ impl super::Engine {
     /// already used this reading; sharing it is what keeps the two from disagreeing.
     fn has_answered(after: &[Event], addressee: &QuarkId, msg_id: ulid::Ulid) -> bool {
         crate::router::has_answered(after, addressee, msg_id)
+    }
+
+    /// Has the orchestrator `addressee` already answered the human `@team` broadcast at
+    /// `events[idx]` by synthesizing the workers' replies to it?
+    ///
+    /// Workers report with `to: Some(orchestrator)`, so the orchestrator is woken on those
+    /// replies (`next_pending`) and its reply `answers` a worker's report — never the
+    /// broadcast itself. Read by [`Self::has_answered`] alone, the broadcast then stayed
+    /// unserved for the orchestrator and woke it a second time on the original message
+    /// once the fan-in turn finished. A reply by the orchestrator to any worker message
+    /// that itself answers this broadcast is an answer to the broadcast.
+    fn answered_broadcast_via_fan_in(&self, events: &[Event], idx: usize, addressee: &QuarkId) -> bool {
+        let broadcast = &events[idx];
+        let Kind::Message { body } = &broadcast.kind else { return false };
+        if broadcast.from != Actor::Human
+            || !self.is_orchestrator(addressee)
+            || !crate::router::is_broadcast_turn(body)
+        {
+            return false;
+        }
+        let me = Actor::Quark(addressee.clone());
+        let after = &events[idx + 1..];
+        let worker_replies: HashSet<ulid::Ulid> = after
+            .iter()
+            .filter(|r| {
+                r.answers == Some(broadcast.id)
+                    && matches!(r.kind, Kind::Message { .. })
+                    && matches!(r.from, Actor::Quark(_))
+                    && r.from != me
+            })
+            .map(|r| r.id)
+            .collect();
+        !worker_replies.is_empty()
+            && after.iter().any(|o| {
+                o.from == me
+                    && matches!(o.kind, Kind::Message { .. })
+                    && o.answers.is_some_and(|a| worker_replies.contains(&a))
+            })
+    }
+
+    /// The facts about `target`'s turn, read off the field, that decide which skill it
+    /// may run (see [`skills::TurnPosture`]). Shared by the projection and the dispatch
+    /// gate in `run.rs`, so the skill a quark is shown and the skill its mode/deny
+    /// checks are run against can never be two different answers.
+    pub(super) fn turn_facts(&self, events: &[Event], target: &QuarkId, driver: Option<&Driver>) -> TurnFacts {
+        let driving = driver.and_then(|d| events.iter().find(|e| e.id == d.assignment));
+        let from_human_directly = driving.is_some_and(|e| e.from == Actor::Human);
+        // A worker's reply to a human `@team` broadcast, driving the orchestrator.
+        let parent_broadcast = driving
+            .filter(|_| self.is_orchestrator(target))
+            .filter(|e| matches!(e.from, Actor::Quark(_)))
+            .and_then(|e| e.answers)
+            .and_then(|p| events.iter().find(|e| e.id == p))
+            .filter(|p| {
+                p.from == Actor::Human
+                    && matches!(&p.kind, Kind::Message { body } if crate::router::is_broadcast_turn(body))
+            });
+        TurnFacts {
+            from_human_directly,
+            explicit_skill: driving
+                .and_then(|e| e.skill.clone())
+                .or_else(|| parent_broadcast.and_then(|p| p.skill.clone())),
+            broadcast_fan_in: parent_broadcast.is_some(),
+        }
     }
 
     /// Whether a genuinely new `Message` addressed to or mentioning `target` has
@@ -503,11 +588,8 @@ impl super::Engine {
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspace_root = workspace_root_of(&self.field_path, &base);
 
-        let from_human_directly = driver.is_some_and(|d| {
-            events
-                .iter()
-                .any(|e| e.id == d.assignment && e.from == Actor::Human)
-        });
+        let turn_facts = self.turn_facts(events, target, driver);
+        let from_human_directly = turn_facts.from_human_directly;
         let slim_turn = (from_human_directly
             && hadron_lattice::is_conversational_human_turn(&task_desc))
             || crate::router::is_broadcast_turn(&task_desc);
@@ -564,13 +646,13 @@ impl super::Engine {
         }
 
         let mut active_skill = None;
-        if let Some(m) = skills::select_for_turn(
+        if let Some(m) = skills::select_for_turn_with_explicit(
             &task_desc,
             target,
             &self.roster,
             &allowed_skills,
             named_specifically,
-            from_human_directly,
+            turn_facts.posture(),
         ) {
             let peers = self
                 .roster

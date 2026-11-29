@@ -13,7 +13,7 @@ Execute an implementation plan by leveraging the Hadron Swarm (Quark Dispatch) a
 - **Swarm Priority (Orchestrator):** The Orchestrator is the single swarm dispatcher. If worker Quarks are active and free, Orchestrator delegates tasks via `@<quark-id> <task>` first. Quarks run concurrently across isolated worktrees.
 - **Hub-and-Spoke Communication:** Worker Quarks communicate exclusively with `@orchestrator`. Workers do NOT dispatch peer worker Quarks directly (peers cannot see isolated worktree diffs). Workers report completion or escalate blockers, assistance requests, and research needs to `@orchestrator`.
 - **Subagent Flexibility:** Both Orchestrator and worker Quarks may freely invoke internal subagents within their own runtime to explore codebases, implement sub-components, or run verification in parallel.
-- **Continuous Execution:** Do NOT pause to check in with the human partner between tasks in Bypass mode. Drive all plan tasks to 100% completion autonomously.
+- **Continuous Execution:** Do NOT pause to check in with the human between tasks in Bypass mode. Drive all plan tasks to 100% completion autonomously.
 
 ## Pre-Flight Plan Review
 
@@ -45,14 +45,14 @@ Do NOT paste large specs, diffs, or accumulated history into subagent prompts. P
 - **DONE:** Generate diff package file using recorded `BASE` SHA -> dispatch task reviewer.
 - **DONE_WITH_CONCERNS:** Evaluate concerns. If correctness/scope issue, resolve before review; if minor observation, proceed to review.
 - **NEEDS_CONTEXT:** Provide requested context -> re-dispatch.
-- **BLOCKED:** Assess blocker. Provide context, upgrade model, split task, or escalate to human partner if plan is broken. Never retry blindly.
+- **BLOCKED:** Assess blocker. Provide context, upgrade model, split task, or escalate if the plan is broken (workers: to `@orchestrator`; the orchestrator: to the human). Never retry blindly.
 
 ### 4. Reviewer ⚠️ Items & Pre-Judging Rules
 - Resolve "⚠️ Cannot verify from diff" items yourself against unchanged code before marking task complete.
 - **NO PRE-JUDGING:** Never instruct reviewer to ignore issues, rate at most Minor, or skip checks.
 - Hand reviewer exact Global Constraints verbatim from spec/plan.
 - Dispatch fix subagents for Critical/Important findings. Record Minor findings in progress ledger.
-- For plan-mandated defects: present finding and plan text to human partner to decide.
+- For plan-mandated defects: present finding and plan text to the human to decide (workers: via `@orchestrator`).
 
 ## Prompt Templates
 

@@ -699,22 +699,18 @@ impl super::Engine {
                         let preons = self.loaded_preons();
                         let named_specifically =
                             crate::router::task_names_card_specifically(&task_text, card, &preons);
-                        let from_human_directly = task_driver.as_ref().is_some_and(|d| {
-                            events
-                                .iter()
-                                .any(|e| e.id == d.assignment && e.from == Actor::Human)
-                        });
+                        let turn_facts = self.turn_facts(&events, &target, task_driver.as_ref());
                         let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                         let workspace_root = workspace_root_of(&self.field_path, &base);
                         let repo_skills_dir = workspace_root.join(".hadron").join("skills");
                         let skill_corpus = crate::skills::load_skills(self.global_skills_dir.as_deref(), Some(&repo_skills_dir));
-                        if let Some(m) = crate::skills::select_for_turn(
+                        if let Some(m) = crate::skills::select_for_turn_with_explicit(
                             &task_text,
                             &target,
                             &self.roster,
                             &skill_corpus,
                             named_specifically,
-                            from_human_directly,
+                            turn_facts.posture(),
                         ) {
                             if card.deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&m.id)) {
                                 let msg = format!(
@@ -2142,5 +2138,118 @@ mod tests {
             &in_gate,
             &[],
         ));
+    }
+
+    /// A two-seat swarm (orchestrator `orch`, worker `opus`) and a human `@team`
+    /// broadcast the worker has answered with an `@orchestrator`-addressed report.
+    fn broadcast_fan_in_fixture(skill: Option<&str>) -> (Engine, Vec<Event>, Event, Event) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(
+            dir.path().join("field.jsonl"),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(QuarkId::new("orch"), Flavor::Orchestrator, "ok")),
+                Box::new(crate::mock::MockQuark::repeating(QuarkId::new("opus"), Flavor::Worker, "ok")),
+            ],
+            8,
+        );
+        let mut broadcast = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "@team Let's brainstorm the update button".to_string() },
+        );
+        if let Some(id) = skill {
+            broadcast = broadcast.with_skill(id);
+        }
+        let report = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator I would brainstorm X and write a plan for Y".to_string(),
+            },
+        )
+        .with_answers(broadcast.id);
+        let events = vec![broadcast.clone(), report.clone()];
+        (engine, events, broadcast, report)
+    }
+
+    #[test]
+    fn orchestrator_fan_in_on_a_broadcast_is_think_not_do_and_inherits_its_skill() {
+        let (engine, events, _broadcast, report) = broadcast_fan_in_fixture(Some("team-brainstorm"));
+        let orch = QuarkId::new("orch");
+        let driver = Driver { assignment: report.id, task: "@orchestrator I would brainstorm X".into(), invariants: vec![] };
+
+        let facts = engine.turn_facts(&events, &orch, Some(&driver));
+        assert!(facts.broadcast_fan_in, "a worker reply to a human @team broadcast is a fan-in");
+        assert!(!facts.from_human_directly);
+        assert_eq!(facts.explicit_skill.as_deref(), Some("team-brainstorm"));
+
+        let m = crate::skills::select_for_turn_with_explicit(
+            &driver.task,
+            &orch,
+            &engine.roster,
+            &crate::skills::builtins(),
+            false,
+            facts.posture(),
+        )
+        .expect("the inherited explicit skill is selected");
+        assert_eq!(m.id, "team-brainstorm");
+
+        // Without an explicit skill, the worker's prose must not hand the
+        // orchestrator the spec-and-plan hard gate.
+        let (engine, events, _b, report) = broadcast_fan_in_fixture(None);
+        let task = "@orchestrator write a plan for the poller";
+        let driver = Driver { assignment: report.id, task: task.into(), invariants: vec![] };
+        let facts = engine.turn_facts(&events, &orch, Some(&driver));
+        assert!(facts.broadcast_fan_in);
+        assert_eq!(facts.explicit_skill, None);
+        assert!(crate::skills::select_for_turn_with_explicit(
+            task,
+            &orch,
+            &engine.roster,
+            &crate::skills::builtins(),
+            false,
+            facts.posture(),
+        )
+        .is_none());
+
+        // The worker itself, driven by the broadcast, is not a fan-in.
+        let opus = QuarkId::new("opus");
+        let (engine, events, broadcast, _r) = broadcast_fan_in_fixture(Some("team-brainstorm"));
+        let driver = Driver { assignment: broadcast.id, task: "@team x".into(), invariants: vec![] };
+        let facts = engine.turn_facts(&events, &opus, Some(&driver));
+        assert!(!facts.broadcast_fan_in);
+        assert!(facts.from_human_directly);
+        assert_eq!(facts.explicit_skill.as_deref(), Some("team-brainstorm"));
+    }
+
+    #[test]
+    fn orchestrator_is_not_woken_twice_for_a_broadcast_it_already_synthesized() {
+        let (engine, mut events, broadcast, report) = broadcast_fan_in_fixture(None);
+        let orch = QuarkId::new("orch");
+
+        // Before the orchestrator answers anything, the broadcast is still its to serve.
+        assert!(
+            engine.unaddressed_message_targets(&events).iter().any(|(q, _)| q == &orch),
+            "an unanswered broadcast still wakes the orchestrator"
+        );
+
+        // The orchestrator's fan-in turn answers the worker's report, not the broadcast.
+        events.push(
+            Event::new(Actor::Quark(orch.clone()), None, Kind::Message { body: "Synthesis: ...".into() })
+                .with_answers(report.id),
+        );
+        assert!(
+            !engine.unaddressed_message_targets(&events).iter().any(|(q, _)| q == &orch),
+            "the parent @team broadcast must not wake the orchestrator a second time"
+        );
+
+        // A reply to some unrelated message is not an answer to the broadcast.
+        let (engine, mut events, _b, _r) = broadcast_fan_in_fixture(None);
+        events.push(
+            Event::new(Actor::Quark(orch.clone()), None, Kind::Message { body: "unrelated".into() })
+                .with_answers(ulid::Ulid::new()),
+        );
+        assert!(engine.unaddressed_message_targets(&events).iter().any(|(q, _)| q == &orch));
+        let _ = broadcast;
     }
 }

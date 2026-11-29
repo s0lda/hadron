@@ -790,7 +790,7 @@ fn custom_skill_omitting_triggers_defaults_to_name_and_slash_command() {
 }
 
 #[test]
-fn select_for_turn_suppresses_casual_broadcast_brainstorm_while_honoring_explicit_debate() {
+fn select_for_turn_maps_broadcast_brainstorm_to_team_brainstorm_while_honoring_explicit_debate() {
     use hadron_lattice::{EnergyState, Flavor, QuarkCard};
     let builtins = builtins();
     let roster = vec![
@@ -820,31 +820,31 @@ fn select_for_turn_suppresses_casual_broadcast_brainstorm_while_honoring_explici
         },
     ];
 
-    // `@team brainstorm` must return None (neither `brainstorming` nor `debate`'s ADR hard-gate).
-    assert!(
-        select_for_turn(
+    // `@team brainstorm` never gets `brainstorming`'s spec-and-plan hard gate (nor
+    // `debate`'s ADR gate): it gets the read-only `team-brainstorm` procedure.
+    for seat in ["opus", "agy"] {
+        let m = select_for_turn(
             "@team Let's brainstorm what you need",
-            &QuarkId::new("opus"),
+            &QuarkId::new(seat),
             &roster,
             &builtins,
             false,
             true,
         )
-        .is_none(),
-        "casual broadcast brainstorm for worker must return None"
-    );
-    assert!(
-        select_for_turn(
-            "@team Let's brainstorm what you need",
-            &QuarkId::new("agy"),
-            &roster,
-            &builtins,
-            false,
-            true,
-        )
-        .is_none(),
-        "casual broadcast brainstorm for orchestrator must return None"
-    );
+        .expect("broadcast brainstorm selects the read-only team procedure");
+        assert_eq!(m.id, "team-brainstorm", "seat {seat}");
+        assert_eq!(m.min_mode, hadron_lattice::Mode::Ask);
+    }
+    // Other implementation-gated skills are still suppressed outright on a broadcast.
+    assert!(select_for_turn(
+        "@team write a plan for the poller",
+        &QuarkId::new("opus"),
+        &roster,
+        &builtins,
+        false,
+        true,
+    )
+    .is_none());
 
     // Explicit `/debate` or `team debate` on `@team` still selects `debate`.
     let m_debate = select_for_turn(
@@ -908,3 +908,91 @@ fn select_matches_whole_words_and_ignores_code_and_gate_handbacks() {
     assert_eq!(select("please run release now", &builtins).unwrap().id, "release");
 }
 
+
+#[test]
+fn hair_trigger_words_no_longer_select_a_skill() {
+    let builtins = builtins();
+    for task in [
+        "check the update button: it does not show the new release until restart",
+        "the debug build is slow on WSL",
+        "think about some new AI technology for Hadron",
+        "the database migration ran fine",
+        "the benchmark numbers look good",
+    ] {
+        assert_eq!(select(task, &builtins).map(|m| m.id), None, "{task}");
+    }
+    // The deliberate phrasings still select.
+    for (task, id) in [
+        ("please run the release now", "release"),
+        ("/release v0.34.0", "release"),
+        ("debug this panic in the router", "systematic-debugging"),
+        ("plan the api migration for sessions", "migration-deprecation"),
+        ("run benchmarks on the parser", "benchmarking"),
+    ] {
+        assert_eq!(select(task, &builtins).map(|m| m.id).as_deref(), Some(id), "{task}");
+    }
+}
+
+#[test]
+fn an_explicit_skill_beats_prose_and_quotes_the_command() {
+    let builtins = builtins();
+    let me = QuarkId::new("opus");
+    let posture = TurnPosture {
+        from_human_directly: true,
+        explicit_skill: Some("security-review"),
+        ..TurnPosture::default()
+    };
+    // The prose says "write a plan", which alone selects writing-plans.
+    let m = select_for_turn_with_explicit("write a plan for the login form", &me, &[], &builtins, true, posture)
+        .expect("explicit skill selected");
+    assert_eq!(m.id, "security-review");
+    assert_eq!(m.trigger, "/security-review");
+
+    // Even a message that is otherwise a casual greeting runs the command typed.
+    let m = select_for_turn_with_explicit("thanks", &me, &[], &builtins, true, posture).unwrap();
+    assert_eq!(m.id, "security-review");
+
+    // An unknown explicit id falls back to the prose.
+    let unknown = TurnPosture { explicit_skill: Some("no-such-skill"), ..posture };
+    let m = select_for_turn_with_explicit("write a plan for X", &me, &[], &builtins, true, unknown).unwrap();
+    assert_eq!(m.id, "writing-plans");
+
+    // On a broadcast, an explicit implementation-gated skill is still think-not-do.
+    let gated = TurnPosture { explicit_skill: Some("writing-plans"), ..posture };
+    assert!(select_for_turn_with_explicit("@team the poller", &me, &[], &builtins, false, gated).is_none());
+    let brainstorm = TurnPosture { explicit_skill: Some("brainstorming"), ..posture };
+    let m = select_for_turn_with_explicit("@team the poller", &me, &[], &builtins, false, brainstorm).unwrap();
+    assert_eq!(m.id, "team-brainstorm");
+}
+
+#[test]
+fn team_brainstorm_and_grill_me_are_read_only_built_ins() {
+    let builtins = builtins();
+    for id in ["team-brainstorm", "grill-me"] {
+        let s = builtins.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} is built in"));
+        assert_eq!(s.min_mode, hadron_lattice::Mode::Ask, "{id}");
+        assert!(!is_implementation_gated_skill(id), "{id}");
+        assert!(s.body.contains("<HARD-GATE>"), "{id} states its gate");
+    }
+}
+
+/// Phrases that contradict the Standard Model or the swarm's protocol wherever they
+/// appear in a built-in skill: `.hadron/` is untracked, review bases are recorded
+/// (not `HEAD~1`), skill selection is engine-driven, and the human is "the human".
+#[test]
+fn no_built_in_skill_carries_a_known_contradiction() {
+    const BANNED: &[&str] = &[
+        "Commit design doc to git",
+        "Spec written and committed",
+        "rev-parse HEAD~1",
+        "Before Plan Mode",
+        "human partner",
+        "Human Partner",
+        "Commit skill to git repository",
+    ];
+    for skill in SKILLS {
+        for banned in BANNED {
+            assert!(!skill.body.contains(banned), "skill `{}` contains {banned:?}", skill.id);
+        }
+    }
+}

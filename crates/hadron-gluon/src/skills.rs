@@ -42,7 +42,8 @@ pub use review_board::*;
 pub use grill_me::*;
 pub use select::{
     description, index, is_implementation_gated_skill, plan_author, plan_ref, research_ref, render,
-    select, select_for_target, select_for_turn, Handoff, Match,
+    select, select_for_target, select_for_turn, select_for_turn_with_explicit, Handoff, Match,
+    TurnPosture,
 };
 // `pub`, not `pub(crate)`: `/add-skill` (hadron-chamber) needs to inspect a
 // candidate skill's front-matter (the `tools:` warning, spec §10) before writing
@@ -145,8 +146,25 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "brainstorming",
-        triggers: &["brainstorm", "brainstorming", "explore ideas", "think about", "design feature", "design the feature"],
+        // No bare "think about": it attached the spec-and-plan hard gate to every
+        // turn that merely asked a quark to consider something.
+        triggers: &["brainstorm", "brainstorming", "explore ideas", "design feature", "design the feature"],
         body: include_str!("../invariants/skills/brainstorming.md"),
+        min_mode: Mode::Ask,
+    },
+    Skill {
+        id: "team-brainstorm",
+        // Read-only ideation for a `@team` broadcast. Normally selected explicitly
+        // (`/team-brainstorm` stamps `Event::skill`) or by substitution for
+        // `brainstorming` on a broadcast — see `select_for_turn_with_explicit`.
+        triggers: &["brainstorm together", "team brainstorm", "team-brainstorm"],
+        body: include_str!("../invariants/skills/team-brainstorm.md"),
+        min_mode: Mode::Ask,
+    },
+    Skill {
+        id: "grill-me",
+        triggers: &["grill me", "grill-me"],
+        body: include_str!("../invariants/skills/grill-me.md"),
         min_mode: Mode::Ask,
     },
     Skill {
@@ -181,7 +199,17 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "systematic-debugging",
-        triggers: &["debug", "fix bug", "test failure", "investigate error", "why does it fail", "systematic debugging"],
+        // No bare "debug": it fired on "debug build", "debug logs", `target/debug`.
+        triggers: &[
+            "debug this",
+            "debug the",
+            "systematic debugging",
+            "fix bug",
+            "fix the bug",
+            "test failure",
+            "investigate error",
+            "why does it fail",
+        ],
         body: include_str!("../invariants/skills/systematic-debugging.md"),
         min_mode: Mode::Write,
     },
@@ -217,7 +245,19 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "release",
-        triggers: &["release", "project release", "execute release", "run release", "make release"],
+        // No bare "release": this skill needs Auto mode, so a stray mention ("check the
+        // release button") either ran the release procedure or blocked an Ask-mode turn.
+        triggers: &[
+            "run the release",
+            "run release",
+            "execute release",
+            "execute the release",
+            "make release",
+            "make a release",
+            "cut a release",
+            "project release",
+            "/release",
+        ],
         body: include_str!("../invariants/skills/release.md"),
         min_mode: Mode::Auto,
     },
@@ -372,7 +412,7 @@ pub const SKILLS: &[Skill] = &[
         id: "migration-deprecation",
         triggers: &[
             "deprecate",
-            "migration",
+            "api migration",
             "migrate api",
             "phased cutover",
             "api deprecation",
@@ -384,8 +424,9 @@ pub const SKILLS: &[Skill] = &[
     Skill {
         id: "benchmarking",
         triggers: &[
-            "benchmark",
             "run benchmark",
+            "run benchmarks",
+            "run a benchmark",
             "perf benchmark",
             "measure latency",
             "throughput test",

@@ -146,4 +146,4 @@ Create a tracking todo for each step:
 - [ ] Add explicit counters for any new rationalizations.
 - [ ] Populate Rationalization Table and Red Flags list.
 - [ ] Re-test until bulletproof.
-- [ ] Commit skill to git repository.
+- [ ] Built-in skills (`crates/hadron-gluon/invariants/skills/`, listed in `SKILLS`) are committed with the code; custom skills in `.hadron/skills/` stay untracked on disk — never commit `.hadron/`.

@@ -22,7 +22,7 @@ Dispatch a code reviewer subagent with isolated context to audit completed work 
 
 ### Step 1: Determine Git Revision Range
 ```bash
-BASE_SHA=$(git rev-parse HEAD~1)  # or origin/main
+BASE_SHA=$(git merge-base main HEAD)  # or the base recorded when the assignment started
 HEAD_SHA=$(git rev-parse HEAD)
 ```
 

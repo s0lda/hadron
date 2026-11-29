@@ -14,7 +14,7 @@ Load plan, review critically, execute all tasks, report when complete.
 
 ### Step 1: Load and Review Plan
 1. Load plan, review critically - identify any questions or concerns about the plan before starting.
-2. If concerns exist: raise them with human partner before starting.
+2. If concerns exist: raise them before starting — with `@orchestrator` if you are a worker, otherwise with the human.
 3. If clear: create todo list per task item.
 
 ### Step 2: Task-by-Task Execution (≤15m Atomic Waves & Checkpointing)
