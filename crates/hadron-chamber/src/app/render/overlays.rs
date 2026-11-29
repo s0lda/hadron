@@ -20,6 +20,22 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.59",
+        date: Some("2026-11-29"),
+        added: &[
+            "/eval Command & Swarm Eval + DreamDaemon Health Dashboard (hadron-chamber, hadron-lattice, hadron-gluon): Added schema-v1 DreamSummary (.hadron/nucleus/dream_summary.json) persistence and rate-limited non-waking field advisories in DreamDaemon, registered /eval for off-thread trajectory summaries, and rendered a compact Swarm Eval & Health card in ChatTab::Stats",
+            "UpdateState::PendingBuild Titlebar Status (hadron-chamber): Added PendingBuild { version } so the titlebar pill and menu show Building vX.Y.Z... during the CI release asset build window instead of Up to date",
+        ],
+        changed: &[
+            "Semantic Index Fast-Path, Polyglot AST Callers, Async Liveness Audit & Dead-Code Pruning (hadron-forge-mcp, hadron-forge, hadron-gluon, hadron-lattice): Raised MAX_INDEXED_FILES to 2000 prioritizing source over tests/docs, added (mtime_secs, len) skip before file reads and spawn_blocking sync, extended AST REFERENCE_PARENTS for TS/JS/Python/Java/C#, offloaded audit_diff_liveness via spawn_blocking, added eval baseline schema_version guard, and pruned dead NucleusVectorIndex and GrillInterviewState",
+        ],
+        fixed: &[
+            "Wired swarm/turn/dispatch & Expanded Sandbox RW .hadron/ Subdirs (hadron-gluon, hadron-gatekeeper): Appended validated Kind::Message events to field.jsonl and woke Engine::serve on swarm/turn/dispatch and hadron_swarm_dispatch, and shared SANDBOX_RW_HADRON_SUBDIRS across all 9 RW .hadron subdirs in Linux bwrap and macOS Seatbelt",
+            "Eliminated Remaining Chamber UI/Render-Thread Disk & Git I/O (hadron-chamber): Fixed ScheduleRegistry path, moved schedule and artifact scans into background WorkspaceScan::gather, and offloaded schedule mutations, research-title reads, git branch/commit diffs (with sequence guards), init-git, and nucleus HUD refresh onto background_executor()",
+            "Gate-Stream Vanished-Heartbeat Reconciliation & Markdown Identity Cache Invalidation (hadron-chamber): Reconciled cleared live/gates heartbeats in Mission > Gate so streams transition active=false cleanly after missed GateUpdated pushes, and fingerprinted ParsedMarkdownCache by roster/human display names so renames update immediately in chat",
+        ],
+    },
+    Release {
         version: "0.33.58",
         date: Some("2026-11-29"),
         added: &[

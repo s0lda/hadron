@@ -5,6 +5,29 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.59] - 2026-11-29
+
+### Added
+- **`/eval` Command & Swarm Eval + `DreamDaemon` Health Dashboard (`hadron-chamber`, `hadron-lattice`, `hadron-gluon`)**:
+  - Added schema-v1 `DreamSummary` (`DREAM_SUMMARY_SCHEMA_VERSION = 1`) atomic JSON persistence to `.hadron/nucleus/dream_summary.json` with forward-version guard in `hadron-lattice`, wired `DreamDaemon::run_cycle_at` to persist summaries, and added rate-limited (`6h` + `field.jsonl` tail dedup) non-waking `Actor::Gluon` advisories in `CliSafePointMaintenance` (`crates/hadron-lattice/src/dream.rs`, `crates/hadron-gluon/src/dream_daemon.rs`, `crates/hadron-gluon/src/cli.rs`).
+  - Added `/eval` to `text::COMMANDS` and `actions.rs` running `hadron_gluon::eval::evaluate_field_events` + `load_dream_summary` off-thread to post a non-waking `Actor::Gluon` summary, and rendered a compact **Swarm Eval & Health** card in `ChatTab::Stats` showing double-wakes, skill misfires/prevented, gate pass rate, cache hit ratio, and `DreamDaemon` health advisories (`crates/hadron-chamber/src/text.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/render/stats.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+- **`UpdateState::PendingBuild` Titlebar Status (`hadron-chamber`)**:
+  - Added `UpdateState::PendingBuild { version }` in `update.rs` and rendered `"Building vX.Y.Z…"` in the titlebar pill and menu during the CI release asset build window instead of `"Up to date"` (`crates/hadron-chamber/src/app/update.rs`, `crates/hadron-chamber/src/app/render/titlebar.rs`, `crates/hadron-chamber/src/app/widgets.rs`).
+
+### Changed
+- **Semantic Index Fast-Path, Polyglot AST Callers, Async Liveness Audit & Dead-Code Pruning (`hadron-forge-mcp`, `hadron-forge`, `hadron-gluon`, `hadron-lattice`)**:
+  - Raised `MAX_INDEXED_FILES` (`400` → `2000`) prioritizing source files ahead of tests/docs, added `(mtime_secs, len)` skip before full-file reads, ran `sync_semantic_index` inside `tokio::task::spawn_blocking`, and pruned superseded `nucleus_vec.rs` (`crates/hadron-forge-mcp/src/tools/semantic.rs`, `crates/hadron-lattice/src/semantic.rs`, `crates/hadron-lattice/src/lib.rs`).
+  - Extended `REFERENCE_PARENTS` in `ast_symbols.rs` for TypeScript, JavaScript, Python, Java, and C# member/constructor references, offloaded `audit_diff_liveness` via `spawn_blocking` in `engine/merge.rs`, added `schema_version > EVAL_SCHEMA_VERSION` baseline validation in `run_eval_cli`, and pruned unwired `GrillInterviewState` (`crates/hadron-forge/src/ast_symbols.rs`, `crates/hadron-gluon/src/engine/merge.rs`, `crates/hadron-gluon/src/cli.rs`, `crates/hadron-gluon/src/skills.rs`).
+
+### Fixed
+- **Wired `swarm/turn/dispatch` & Expanded Sandbox RW `.hadron/` Subdirs (`hadron-gluon`, `hadron-gatekeeper`)**:
+  - Fixed `swarm/turn/dispatch` and `hadron_swarm_dispatch` to validate seated quark IDs and append `Kind::Message` events to `field.jsonl` + wake `Engine::serve` (removing dead `_bus_rxs` and syncing `ActorBus` on roster reloads) (`crates/hadron-gluon/src/rpc_server/dispatcher.rs`, `crates/hadron-gluon/src/daemon.rs`, `crates/hadron-gluon/src/mcp_bridge.rs`, `crates/hadron-gluon/src/actor/bus.rs`).
+  - Shared `SANDBOX_RW_HADRON_SUBDIRS` across Linux `bwrap` and macOS Seatbelt so all 9 `.hadron/{nucleus,docs,skills,preons,live,evidence,clipboard,cache,screenshots}` subdirs are mounted read-write without `EROFS` (`crates/hadron-gatekeeper/src/sandbox.rs`).
+- **Eliminated Remaining Chamber UI/Render-Thread Disk & Git I/O (`hadron-chamber`)**:
+  - Fixed `cached_schedule_registry` path (`ScheduleRegistry::schedules_file`), moved `ScheduleSnapshot` and `artifacts` scanning into background `WorkspaceScan::gather`, and offloaded schedule mutations, research-title reads, `select_branch`/`select_commit` diffs (with stale-result sequence guards), `init-git-btn`, and `#nucleus-hud-refresh` onto `cx.background_executor()` (`crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/artifacts.rs`, `crates/hadron-chamber/src/app/render/terminal.rs`, `crates/hadron-chamber/src/app/settings/overlay.rs`, `crates/hadron-chamber/src/app/render/git.rs`, `crates/hadron-chamber/src/app/render/nucleus_graph.rs`).
+- **Gate-Stream Vanished-Heartbeat Reconciliation & Markdown Identity Cache Invalidation (`hadron-chamber`)**:
+  - Added `reconcile_gate_activities` so `Mission > Gate` streams transition `active = false` cleanly when a heartbeat disappears after a missed `GateUpdated` push while preserving explicit verdicts, and wrapped `parsed_markdown` in `ParsedMarkdownCache` keyed by an identity/theme fingerprint so renamed quarks or human update immediately in chat (`crates/hadron-chamber/src/app/render/gate_explorer.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/render/chat.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+
 ## [0.33.58] - 2026-11-29
 
 ### Added
