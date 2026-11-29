@@ -1,0 +1,1145 @@
+//! Deterministic trajectory evaluation harness for `field.jsonl` transcripts.
+//!
+//! Replays recorded field events offline (zero LLM calls) to compute routing,
+//! skill selection, prompt-cache efficiency, and merge-gate metrics, and supports
+//! comparing a candidate transcript against a saved baseline report.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use hadron_lattice::{
+    Actor, EnergyState, Event, Flavor, Kind, QuarkCard, QuarkId, QuarkState, Team,
+};
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
+
+use crate::engine::GATE_HANDBACK_MARKER;
+use crate::router::{
+    human_mentions, is_broadcast_turn, parse_all_addressees, task_names_card_specifically,
+};
+use crate::skills::{
+    is_implementation_gated_skill, load_skills, select, select_for_turn_with_explicit,
+    ResolvedSkill, TurnPosture,
+};
+
+/// Schema version for serialized [`TrajectoryEvalReport`] JSON baselines.
+pub const EVAL_SCHEMA_VERSION: u32 = 1;
+
+/// A detected duplicate wake where the same actor was assigned/woken more than once
+/// for the same underlying human message or `@team` broadcast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoubleWakeIncident {
+    pub actor: QuarkId,
+    pub root_event_id: Ulid,
+    pub reason: String,
+    pub wake_event_ids: Vec<Ulid>,
+}
+
+/// A detected skill selection misfire during transcript replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillMisfire {
+    pub actor: QuarkId,
+    pub event_id: Ulid,
+    pub skill_id: String,
+    pub reason: String,
+}
+
+/// Aggregate token spend totals extracted from `Event.usage` across the transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub turns_with_usage: usize,
+    pub turns_with_cache_telemetry: usize,
+}
+
+/// Aggregate merge-gate verdict counts across the transcript.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateSummary {
+    pub passed: usize,
+    pub blocked: usize,
+    pub pass_rate: Option<f64>,
+}
+
+/// Deterministic evaluation summary for a `field.jsonl` trajectory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryEvalReport {
+    pub schema_version: u32,
+    pub total_events: usize,
+    pub total_turns: usize,
+    pub human_messages: usize,
+    pub broadcast_count: usize,
+    pub double_wake_incidents: Vec<DoubleWakeIncident>,
+    pub skill_histogram: BTreeMap<String, usize>,
+    pub turns_without_skill: usize,
+    pub skill_misfires: Vec<SkillMisfire>,
+    pub legacy_misfires_prevented: usize,
+    pub spend: SpendTotals,
+    pub cache_hit_ratio: Option<f64>,
+    pub gate: GateSummary,
+}
+
+/// Signed metric delta between a baseline [`TrajectoryEvalReport`] and a candidate report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalDelta {
+    pub total_events_delta: isize,
+    pub total_turns_delta: isize,
+    pub human_messages_delta: isize,
+    pub broadcast_count_delta: isize,
+    pub double_wake_delta: isize,
+    pub skill_misfires_delta: isize,
+    pub legacy_misfires_prevented_delta: isize,
+    pub input_tokens_delta: i64,
+    pub output_tokens_delta: i64,
+    pub cache_read_tokens_delta: i64,
+    pub cache_write_tokens_delta: i64,
+    pub cache_hit_ratio_delta: Option<f64>,
+    pub gate_passed_delta: isize,
+    pub gate_blocked_delta: isize,
+    pub gate_pass_rate_delta: Option<f64>,
+    pub skill_histogram_delta: BTreeMap<String, isize>,
+}
+
+/// Combined JSON output when `--baseline` and `--json` are both supplied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalComparisonOutput {
+    pub report: TrajectoryEvalReport,
+    pub delta: EvalDelta,
+}
+
+impl TrajectoryEvalReport {
+    /// Serialize this report to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> anyhow::Result<String> {
+        serde_json::to_string_pretty(self).context("serializing TrajectoryEvalReport")
+    }
+
+    /// Format this report as a concise Markdown summary.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::from("# Trajectory Evaluation Report\n\n");
+        out.push_str("| Metric | Value |\n|---|---|\n");
+        out.push_str(&format!("| Events | {} |\n", self.total_events));
+        out.push_str(&format!("| Turns | {} |\n", self.total_turns));
+        out.push_str(&format!("| Human messages | {} |\n", self.human_messages));
+        out.push_str(&format!("| `@team` broadcasts | {} |\n", self.broadcast_count));
+        out.push_str(&format!("| Double-wake incidents | {} |\n", self.double_wake_incidents.len()));
+        out.push_str(&format!("| Skill misfires | {} |\n", self.skill_misfires.len()));
+        out.push_str(&format!(
+            "| Legacy broadcast misfires prevented | {} |\n",
+            self.legacy_misfires_prevented
+        ));
+        out.push_str(&format!(
+            "| Spend (in / out / cache_read / cache_write) | {} / {} / {} / {} |\n",
+            self.spend.input_tokens,
+            self.spend.output_tokens,
+            self.spend.cache_read_tokens,
+            self.spend.cache_write_tokens,
+        ));
+        let cache_str = self
+            .cache_hit_ratio
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
+        out.push_str(&format!("| Provider cache hit ratio | {cache_str} |\n"));
+        let gate_rate = self
+            .gate
+            .pass_rate
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
+        out.push_str(&format!(
+            "| Merge gate (passed / blocked / rate) | {} / {} / {} |\n",
+            self.gate.passed, self.gate.blocked, gate_rate
+        ));
+
+        out.push_str("\n## Skill Histogram\n\n");
+        if self.skill_histogram.is_empty() {
+            out.push_str("- _None_ (no skills selected)\n");
+        } else {
+            for (skill, count) in &self.skill_histogram {
+                out.push_str(&format!("- `{skill}`: {count}\n"));
+            }
+        }
+        if self.turns_without_skill > 0 {
+            out.push_str(&format!("- _No skill_: {}\n", self.turns_without_skill));
+        }
+
+        if !self.double_wake_incidents.is_empty() {
+            out.push_str("\n## Double-Wake Incidents\n\n");
+            for inc in &self.double_wake_incidents {
+                let ids: Vec<String> = inc.wake_event_ids.iter().map(ToString::to_string).collect();
+                out.push_str(&format!(
+                    "- `{}` on `{}`: {} (wakes: {})\n",
+                    inc.actor.as_str(),
+                    inc.root_event_id,
+                    inc.reason,
+                    ids.join(", ")
+                ));
+            }
+        }
+
+        if !self.skill_misfires.is_empty() {
+            out.push_str("\n## Skill Misfires\n\n");
+            for mis in &self.skill_misfires {
+                out.push_str(&format!(
+                    "- `{}` (`{}`) selected `{}`: {}\n",
+                    mis.actor.as_str(),
+                    mis.event_id,
+                    mis.skill_id,
+                    mis.reason
+                ));
+            }
+        }
+
+        out
+    }
+}
+
+impl EvalDelta {
+    /// Compute the signed delta from `baseline` to `candidate` (`candidate - baseline`).
+    pub fn diff(baseline: &TrajectoryEvalReport, candidate: &TrajectoryEvalReport) -> Self {
+        let mut skill_histogram_delta = BTreeMap::new();
+        let all_skills: HashSet<&str> = baseline
+            .skill_histogram
+            .keys()
+            .chain(candidate.skill_histogram.keys())
+            .map(String::as_str)
+            .collect();
+        for skill in all_skills {
+            let b = baseline.skill_histogram.get(skill).copied().unwrap_or(0) as isize;
+            let c = candidate.skill_histogram.get(skill).copied().unwrap_or(0) as isize;
+            let d = c - b;
+            if d != 0 {
+                skill_histogram_delta.insert(skill.to_string(), d);
+            }
+        }
+
+        Self {
+            total_events_delta: candidate.total_events as isize - baseline.total_events as isize,
+            total_turns_delta: candidate.total_turns as isize - baseline.total_turns as isize,
+            human_messages_delta: candidate.human_messages as isize
+                - baseline.human_messages as isize,
+            broadcast_count_delta: candidate.broadcast_count as isize
+                - baseline.broadcast_count as isize,
+            double_wake_delta: candidate.double_wake_incidents.len() as isize
+                - baseline.double_wake_incidents.len() as isize,
+            skill_misfires_delta: candidate.skill_misfires.len() as isize
+                - baseline.skill_misfires.len() as isize,
+            legacy_misfires_prevented_delta: candidate.legacy_misfires_prevented as isize
+                - baseline.legacy_misfires_prevented as isize,
+            input_tokens_delta: candidate.spend.input_tokens as i64
+                - baseline.spend.input_tokens as i64,
+            output_tokens_delta: candidate.spend.output_tokens as i64
+                - baseline.spend.output_tokens as i64,
+            cache_read_tokens_delta: candidate.spend.cache_read_tokens as i64
+                - baseline.spend.cache_read_tokens as i64,
+            cache_write_tokens_delta: candidate.spend.cache_write_tokens as i64
+                - baseline.spend.cache_write_tokens as i64,
+            cache_hit_ratio_delta: match (baseline.cache_hit_ratio, candidate.cache_hit_ratio) {
+                (Some(b), Some(c)) => Some(c - b),
+                _ => None,
+            },
+            gate_passed_delta: candidate.gate.passed as isize - baseline.gate.passed as isize,
+            gate_blocked_delta: candidate.gate.blocked as isize - baseline.gate.blocked as isize,
+            gate_pass_rate_delta: match (baseline.gate.pass_rate, candidate.gate.pass_rate) {
+                (Some(b), Some(c)) => Some(c - b),
+                _ => None,
+            },
+            skill_histogram_delta,
+        }
+    }
+
+    /// Format this delta as a concise Markdown comparison section.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::from("\n## Baseline Delta\n\n| Metric | Delta |\n|---|---|\n");
+        out.push_str(&format!("| Events | {:+} |\n", self.total_events_delta));
+        out.push_str(&format!("| Turns | {:+} |\n", self.total_turns_delta));
+        out.push_str(&format!("| Double-wake incidents | {:+} |\n", self.double_wake_delta));
+        out.push_str(&format!("| Skill misfires | {:+} |\n", self.skill_misfires_delta));
+        out.push_str(&format!(
+            "| Legacy misfires prevented | {:+} |\n",
+            self.legacy_misfires_prevented_delta
+        ));
+        out.push_str(&format!(
+            "| Input / Output / Cache Read tokens | {:+} / {:+} / {:+} |\n",
+            self.input_tokens_delta, self.output_tokens_delta, self.cache_read_tokens_delta
+        ));
+        if let Some(d) = self.cache_hit_ratio_delta {
+            out.push_str(&format!("| Cache hit ratio | {:+.1} pp |\n", d * 100.0));
+        }
+        out.push_str(&format!(
+            "| Gate passed / blocked | {:+} / {:+} |\n",
+            self.gate_passed_delta, self.gate_blocked_delta
+        ));
+        if let Some(d) = self.gate_pass_rate_delta {
+            out.push_str(&format!("| Gate pass rate | {:+.1} pp |\n", d * 100.0));
+        }
+        if !self.skill_histogram_delta.is_empty() {
+            out.push_str("\n### Skill Histogram Delta\n\n");
+            for (skill, delta) in &self.skill_histogram_delta {
+                out.push_str(&format!("- `{skill}`: {delta:+}\n"));
+            }
+        }
+        out
+    }
+}
+
+/// Replay `events` deterministically against `roster` and `skills` and produce a
+/// [`TrajectoryEvalReport`].
+pub fn evaluate_field_events(
+    events: &[Event],
+    roster: &[QuarkCard],
+    skills: &[ResolvedSkill],
+) -> TrajectoryEvalReport {
+    let by_id: HashMap<Ulid, &Event> = events.iter().map(|e| (e.id, e)).collect();
+    let mut broadcast_ids: HashSet<Ulid> = HashSet::new();
+    let mut human_messages = 0usize;
+    let mut unique_turns: HashSet<Ulid> = HashSet::new();
+    let mut excited_count = 0usize;
+    let mut assign_count = 0usize;
+    let mut quark_message_count = 0usize;
+
+    for e in events {
+        if let Some(turn_id) = e.turn {
+            unique_turns.insert(turn_id);
+        }
+        match &e.kind {
+            Kind::Message { body } => {
+                if e.from == Actor::Human {
+                    human_messages += 1;
+                    if is_broadcast_turn(body) {
+                        broadcast_ids.insert(e.id);
+                    }
+                } else if matches!(e.from, Actor::Quark(_)) {
+                    quark_message_count += 1;
+                }
+            }
+            Kind::Status {
+                state: QuarkState::Excited,
+            } => excited_count += 1,
+            Kind::Assign { .. } => assign_count += 1,
+            _ => {}
+        }
+    }
+
+    let total_turns = if !unique_turns.is_empty() || excited_count > 0 {
+        unique_turns.len().max(excited_count)
+    } else {
+        assign_count.max(quark_message_count)
+    };
+
+    let double_wake_incidents = detect_double_wakes(events, &by_id, &broadcast_ids);
+    let (skill_histogram, turns_without_skill, skill_misfires, legacy_misfires_prevented) =
+        evaluate_skills(events, &by_id, &broadcast_ids, roster, skills);
+    let spend = aggregate_spend(events);
+    let cache_hit_ratio = if spend.turns_with_cache_telemetry > 0 {
+        let denom = spend.input_tokens + spend.cache_read_tokens;
+        (denom > 0).then(|| spend.cache_read_tokens as f64 / denom as f64)
+    } else {
+        None
+    };
+    let gate = evaluate_gate_outcomes(events);
+
+    TrajectoryEvalReport {
+        schema_version: EVAL_SCHEMA_VERSION,
+        total_events: events.len(),
+        total_turns,
+        human_messages,
+        broadcast_count: broadcast_ids.len(),
+        double_wake_incidents,
+        skill_histogram,
+        turns_without_skill,
+        skill_misfires,
+        legacy_misfires_prevented,
+        spend,
+        cache_hit_ratio,
+        gate,
+    }
+}
+
+/// Evaluate a `field.jsonl` file on disk using the resolved team roster and skill corpus.
+pub fn evaluate_field_file(
+    field_path: &Path,
+    explicit_team: Option<&Path>,
+) -> anyhow::Result<TrajectoryEvalReport> {
+    if !field_path.is_file() {
+        anyhow::bail!("field file not found: {}", field_path.display());
+    }
+    let events = crate::field::read_events(field_path)
+        .with_context(|| format!("reading field events from {}", field_path.display()))?;
+    let team_path = explicit_team
+        .map(PathBuf::from)
+        .or_else(|| hadron_lattice::repo_team_for_field(field_path))
+        .or_else(|| {
+            hadron_lattice::team_config_path()
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    hadron_lattice::wsl::wsl_catalogue_path_for_field(field_path)
+                        .filter(|p| p.exists())
+                })
+        });
+    let global_path = hadron_lattice::team_config_path()
+        .filter(|g| Some(g.as_path()) != team_path.as_deref());
+    let repo_team = team_path
+        .as_deref()
+        .map(hadron_lattice::load_team)
+        .unwrap_or_default();
+    let mut global_team = global_path
+        .as_deref()
+        .map(hadron_lattice::load_team)
+        .unwrap_or_default();
+    hadron_lattice::merge_wsl_catalogue(&mut global_team, field_path);
+    let team = hadron_lattice::resolve_team(&repo_team, &global_team);
+    let mut roster = roster_from_team(&team);
+    if roster.is_empty() {
+        roster = infer_roster_from_events(&events);
+    }
+
+    let workspace_root = hadron_lattice::repo_root_of(field_path);
+    let repo_skills_dir = workspace_root.join(".hadron").join("skills");
+    let global_skills_dir = hadron_lattice::user_hadron_dir().map(|d| d.join("skills"));
+    let skills = load_skills(global_skills_dir.as_deref(), Some(&repo_skills_dir));
+
+    Ok(evaluate_field_events(&events, &roster, &skills))
+}
+
+fn roster_from_team(team: &Team) -> Vec<QuarkCard> {
+    team.quarks
+        .iter()
+        .map(|s| QuarkCard {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            flavor: s.flavor.clone(),
+            energy: EnergyState::Available,
+            provider: s.vendor.clone(),
+            model: s.model.clone(),
+            commands: s.commands.clone(),
+            energy_limit: s.energy_limit,
+            deny_skills: s.deny_skills.clone(),
+            has_forge_tools: false,
+        })
+        .collect()
+}
+
+fn infer_roster_from_events(events: &[Event]) -> Vec<QuarkCard> {
+    let mut seen: BTreeMap<String, Flavor> = BTreeMap::new();
+    for e in events {
+        if let Actor::Quark(id) = &e.from {
+            seen.entry(id.as_str().to_string()).or_insert_with(|| {
+                let lower = id.as_str().to_ascii_lowercase();
+                if lower == "orch" || lower.contains("orchestrator") {
+                    Flavor::Orchestrator
+                } else {
+                    Flavor::Worker
+                }
+            });
+        }
+        if let Some(to) = &e.to {
+            let points_to_orch = matches!(
+                &e.kind,
+                Kind::Message { body }
+                    if matches!(e.from, Actor::Quark(_))
+                        && body.trim_start().to_ascii_lowercase().starts_with("@orchestrator")
+            );
+            let entry = seen
+                .entry(to.as_str().to_string())
+                .or_insert(Flavor::Worker);
+            if points_to_orch {
+                *entry = Flavor::Orchestrator;
+            }
+        }
+    }
+    seen.into_iter()
+        .map(|(id, flavor)| QuarkCard {
+            id: QuarkId::new(id),
+            display_name: None,
+            flavor,
+            energy: EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: Vec::new(),
+            has_forge_tools: false,
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct BroadcastWakeTrace {
+    direct_wakes: Vec<Ulid>,
+    fan_in_wakes: Vec<Ulid>,
+}
+
+fn resolve_parent_broadcast(
+    ans: Ulid,
+    by_id: &HashMap<Ulid, &Event>,
+    broadcast_ids: &HashSet<Ulid>,
+) -> Option<(Ulid, bool)> {
+    if broadcast_ids.contains(&ans) {
+        return Some((ans, true));
+    }
+    let trigger = by_id.get(&ans)?;
+    if matches!(trigger.from, Actor::Quark(_)) {
+        if let Some(parent) = trigger.answers {
+            if broadcast_ids.contains(&parent) {
+                return Some((parent, false));
+            }
+        }
+    }
+    None
+}
+
+fn detect_double_wakes(
+    events: &[Event],
+    by_id: &HashMap<Ulid, &Event>,
+    broadcast_ids: &HashSet<Ulid>,
+) -> Vec<DoubleWakeIncident> {
+    let mut assigns_by_target_ans: BTreeMap<(String, Ulid), Vec<Ulid>> = BTreeMap::new();
+    let mut assigned_pairs: HashSet<(String, Ulid)> = HashSet::new();
+    let mut broadcast_wakes: BTreeMap<(String, Ulid), BroadcastWakeTrace> = BTreeMap::new();
+
+    for e in events {
+        if matches!(e.kind, Kind::Assign { .. }) {
+            if let (Some(target), Some(ans)) = (&e.to, e.answers) {
+                let key = (target.as_str().to_string(), ans);
+                assigned_pairs.insert(key.clone());
+                assigns_by_target_ans.entry(key).or_default().push(e.id);
+                if let Some((b_id, is_direct)) = resolve_parent_broadcast(ans, by_id, broadcast_ids)
+                {
+                    let trace = broadcast_wakes
+                        .entry((target.as_str().to_string(), b_id))
+                        .or_default();
+                    if is_direct {
+                        trace.direct_wakes.push(e.id);
+                    } else {
+                        trace.fan_in_wakes.push(e.id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for synthetic or legacy transcripts without `Kind::Assign` records:
+    // inspect `Quark` reply messages whose `(actor, answers)` pair had no `Assign`
+    // and no intervening gate-handback / permission-grant continuation.
+    let mut fallback_replies: BTreeMap<(String, Ulid), Vec<Ulid>> = BTreeMap::new();
+    let mut allowed_continuation: HashSet<(String, Ulid)> = HashSet::new();
+    for e in events {
+        match (&e.from, &e.to, &e.kind) {
+            (Actor::Gluon, Some(target), Kind::PermissionGrant { .. }) => {
+                if let Some(ans) = e.answers {
+                    allowed_continuation.insert((target.as_str().to_string(), ans));
+                }
+            }
+            (Actor::Gluon, Some(target), Kind::Message { body })
+                if body.contains(GATE_HANDBACK_MARKER) =>
+            {
+                if let Some(ans) = e.answers {
+                    allowed_continuation.insert((target.as_str().to_string(), ans));
+                }
+            }
+            (Actor::Quark(actor), _, Kind::Message { .. }) => {
+                if let Some(ans) = e.answers {
+                    let key = (actor.as_str().to_string(), ans);
+                    if assigned_pairs.contains(&key) {
+                        continue;
+                    }
+                    if let Some((b_id, is_direct)) =
+                        resolve_parent_broadcast(ans, by_id, broadcast_ids)
+                    {
+                        let trace = broadcast_wakes
+                            .entry((actor.as_str().to_string(), b_id))
+                            .or_default();
+                        if is_direct {
+                            trace.direct_wakes.push(e.id);
+                        } else {
+                            trace.fan_in_wakes.push(e.id);
+                        }
+                    }
+                    if !allowed_continuation.remove(&key) {
+                        fallback_replies.entry(key).or_default().push(e.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut incidents = Vec::new();
+    for ((actor, ans), ids) in assigns_by_target_ans
+        .into_iter()
+        .chain(fallback_replies.into_iter())
+    {
+        if ids.len() > 1 {
+            incidents.push(DoubleWakeIncident {
+                actor: QuarkId::new(actor),
+                root_event_id: ans,
+                reason: format!("actor woken {} times for the same assignment", ids.len()),
+                wake_event_ids: ids,
+            });
+        }
+    }
+
+    for ((actor, b_id), trace) in broadcast_wakes {
+        if !trace.direct_wakes.is_empty() && !trace.fan_in_wakes.is_empty() {
+            let mut wake_event_ids = trace.fan_in_wakes;
+            wake_event_ids.extend(trace.direct_wakes);
+            incidents.push(DoubleWakeIncident {
+                actor: QuarkId::new(actor),
+                root_event_id: b_id,
+                reason: "orchestrator woken for both fan-in reply and parent @team broadcast"
+                    .to_string(),
+                wake_event_ids,
+            });
+        }
+    }
+
+    incidents
+}
+
+fn is_orchestrator_in_roster(id: &QuarkId, roster: &[QuarkCard]) -> bool {
+    roster
+        .iter()
+        .find(|c| &c.id == id)
+        .map(|c| c.flavor == Flavor::Orchestrator)
+        .unwrap_or_else(|| {
+            let lower = id.as_str().to_ascii_lowercase();
+            lower == "orch" || lower.contains("orchestrator")
+        })
+}
+
+fn evaluate_skills(
+    events: &[Event],
+    by_id: &HashMap<Ulid, &Event>,
+    broadcast_ids: &HashSet<Ulid>,
+    roster: &[QuarkCard],
+    skills: &[ResolvedSkill],
+) -> (BTreeMap<String, usize>, usize, Vec<SkillMisfire>, usize) {
+    let mut histogram: BTreeMap<String, usize> = BTreeMap::new();
+    let mut turns_without_skill = 0usize;
+    let mut misfires = Vec::new();
+    let mut legacy_misfires_prevented = 0usize;
+
+    let mut eval_cases: Vec<(Ulid, QuarkId, String, Option<Ulid>)> = Vec::new();
+    let mut assigned_triggers: HashSet<(String, Ulid)> = HashSet::new();
+
+    for e in events {
+        if let (Some(target), Kind::Assign { task, .. }) = (&e.to, &e.kind) {
+            if let Some(ans) = e.answers {
+                assigned_triggers.insert((target.as_str().to_string(), ans));
+            }
+            eval_cases.push((e.id, target.clone(), task.clone(), e.answers));
+        }
+    }
+
+    if eval_cases.is_empty() {
+        for e in events {
+            if let Kind::Message { body } = &e.kind {
+                match &e.from {
+                    Actor::Human => {
+                        let mut targets = human_mentions(body, roster, &[]);
+                        if targets.is_empty() {
+                            if let Some(orch) =
+                                roster.iter().find(|c| c.flavor == Flavor::Orchestrator)
+                            {
+                                targets.push(orch.id.clone());
+                            }
+                        }
+                        for target in targets {
+                            if !assigned_triggers.contains(&(target.as_str().to_string(), e.id)) {
+                                eval_cases.push((e.id, target, body.clone(), Some(e.id)));
+                            }
+                        }
+                    }
+                    Actor::Quark(sender) => {
+                        let targets = if let Some(to) = &e.to {
+                            vec![to.clone()]
+                        } else {
+                            parse_all_addressees(body, roster, Some(sender), &[])
+                        };
+                        for target in targets {
+                            if !assigned_triggers.contains(&(target.as_str().to_string(), e.id)) {
+                                eval_cases.push((e.id, target, body.clone(), Some(e.id)));
+                            }
+                        }
+                    }
+                    Actor::Gluon => {}
+                }
+            }
+        }
+    }
+
+    for (ev_id, target, task, trigger_id) in eval_cases {
+        let trigger_ev = trigger_id.and_then(|id| by_id.get(&id).copied());
+        let from_human_directly = trigger_ev.is_some_and(|t| t.from == Actor::Human);
+        let parent_broadcast = trigger_ev
+            .filter(|_| is_orchestrator_in_roster(&target, roster))
+            .filter(|t| matches!(t.from, Actor::Quark(_)))
+            .and_then(|t| t.answers)
+            .and_then(|p| by_id.get(&p).copied())
+            .filter(|p| broadcast_ids.contains(&p.id));
+        let explicit_skill = trigger_ev
+            .and_then(|t| t.skill.as_deref())
+            .or_else(|| parent_broadcast.and_then(|p| p.skill.as_deref()));
+        let broadcast_fan_in = parent_broadcast.is_some();
+        let posture = TurnPosture {
+            from_human_directly,
+            explicit_skill,
+            broadcast_fan_in,
+        };
+        let card = roster.iter().find(|c| c.id == target);
+        let named_specifically =
+            card.is_some_and(|c| task_names_card_specifically(&task, c, &[]));
+
+        let think_not_do = broadcast_fan_in || is_broadcast_turn(&task);
+        let selected = select_for_turn_with_explicit(
+            &task,
+            &target,
+            roster,
+            skills,
+            named_specifically,
+            posture,
+        );
+
+        let prevented_legacy = think_not_do
+            && selected
+                .as_ref()
+                .is_none_or(|m| !is_implementation_gated_skill(&m.id))
+            && select(&task, skills).is_some_and(|legacy| is_implementation_gated_skill(&legacy.id));
+        if prevented_legacy {
+            legacy_misfires_prevented += 1;
+        }
+
+        match selected {
+            Some(m) => {
+                *histogram.entry(m.id.clone()).or_insert(0) += 1;
+                if think_not_do && is_implementation_gated_skill(&m.id) {
+                    misfires.push(SkillMisfire {
+                        actor: target.clone(),
+                        event_id: ev_id,
+                        skill_id: m.id.clone(),
+                        reason: "implementation-gated skill selected on broadcast or fan-in"
+                            .to_string(),
+                    });
+                } else if card
+                    .is_some_and(|c| c.deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&m.id)))
+                {
+                    misfires.push(SkillMisfire {
+                        actor: target.clone(),
+                        event_id: ev_id,
+                        skill_id: m.id.clone(),
+                        reason: "selected skill is listed in seat's deny_skills".to_string(),
+                    });
+                }
+            }
+            None => {
+                turns_without_skill += 1;
+            }
+        }
+
+        // Also detect recorded historical skill misfires embedded in task/reply headers
+        // (e.g. `# Skill for this turn: brainstorming` on a broadcast or broadcast fan-in).
+        if think_not_do {
+            if let Some(recorded_id) = extract_recorded_skill_header(&task) {
+                if is_implementation_gated_skill(recorded_id) {
+                    misfires.push(SkillMisfire {
+                        actor: target.clone(),
+                        event_id: ev_id,
+                        skill_id: recorded_id.to_string(),
+                        reason: "recorded broadcast/fan-in trace injected implementation-gated skill"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    (
+        histogram,
+        turns_without_skill,
+        misfires,
+        legacy_misfires_prevented,
+    )
+}
+
+fn extract_recorded_skill_header(text: &str) -> Option<&str> {
+    const PREFIX: &str = "# Skill for this turn:";
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(PREFIX) {
+            let id = rest.trim();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn aggregate_spend(events: &[Event]) -> SpendTotals {
+    let mut totals = SpendTotals::default();
+    let mut seen_turns: HashSet<Ulid> = HashSet::new();
+
+    for e in events {
+        let Some(usage) = &e.usage else { continue };
+        if let Some(turn_id) = e.turn {
+            if !seen_turns.insert(turn_id) {
+                continue;
+            }
+        }
+        if usage.spend.is_empty() {
+            continue;
+        }
+        totals.turns_with_usage += 1;
+        totals.input_tokens += usage.spend.input.unwrap_or(0) as u64;
+        totals.output_tokens += usage.spend.output.unwrap_or(0) as u64;
+        if let Some(cr) = usage.spend.cache_read {
+            totals.turns_with_cache_telemetry += 1;
+            totals.cache_read_tokens += cr as u64;
+        }
+        totals.cache_write_tokens += usage.spend.cache_write.unwrap_or(0) as u64;
+    }
+
+    totals
+}
+
+fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
+    let mut passed = 0usize;
+    let mut blocked = 0usize;
+
+    for e in events {
+        if e.from != Actor::Gluon {
+            continue;
+        }
+        let Kind::Message { body } = &e.kind else {
+            continue;
+        };
+        let trimmed = body.trim_start();
+        if trimmed.starts_with("merged `")
+            || trimmed.starts_with("mirrored `")
+            || trimmed.starts_with("nothing to merge: every commit on `")
+        {
+            passed += 1;
+        } else if body.contains(GATE_HANDBACK_MARKER)
+            || body.contains("still cannot land, so the gate is escalating")
+            || trimmed.starts_with("could not merge `")
+            || (body.contains("merge of `") && body.contains("` blocked:"))
+        {
+            blocked += 1;
+        }
+    }
+
+    let total = passed + blocked;
+    GateSummary {
+        passed,
+        blocked,
+        pass_rate: (total > 0).then(|| passed as f64 / total as f64),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::builtins;
+    use hadron_lattice::{TokenSpend, Usage};
+
+    fn test_roster() -> Vec<QuarkCard> {
+        vec![
+            QuarkCard {
+                id: QuarkId::new("orch"),
+                display_name: Some("Agy".to_string()),
+                flavor: Flavor::Orchestrator,
+                energy: EnergyState::Available,
+                provider: "agy".to_string(),
+                model: "gemini".to_string(),
+                commands: Default::default(),
+                energy_limit: None,
+                deny_skills: vec![],
+                has_forge_tools: false,
+            },
+            QuarkCard {
+                id: QuarkId::new("opus"),
+                display_name: Some("Opus".to_string()),
+                flavor: Flavor::Worker,
+                energy: EnergyState::Available,
+                provider: "claude".to_string(),
+                model: "opus".to_string(),
+                commands: Default::default(),
+                energy_limit: None,
+                deny_skills: vec![],
+                has_forge_tools: false,
+            },
+        ]
+    }
+
+    fn usage_event(
+        from: &str,
+        turn: Ulid,
+        answers: Ulid,
+        input: Option<u32>,
+        output: Option<u32>,
+        cache_read: Option<u32>,
+        cache_write: Option<u32>,
+    ) -> Event {
+        let usage = Usage {
+            spend: TokenSpend {
+                input,
+                output,
+                cache_read,
+                cache_write,
+            },
+            context: None,
+            model: Some("claude-opus".to_string()),
+            quota: vec![],
+        };
+        Event::new(
+            Actor::Quark(QuarkId::new(from)),
+            None,
+            Kind::EnergyReport {
+                used_tokens: usage.spend.fresh().unwrap_or(0),
+            },
+        )
+        .with_usage(usage)
+        .with_turn(turn)
+        .with_answers(answers)
+    }
+
+    #[test]
+    fn replay_clean_broadcast_fan_in_has_zero_misfires_and_zero_double_wakes() {
+        let roster = test_roster();
+        let skills = builtins();
+        let broadcast = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@team Let's brainstorm the update button".to_string(),
+            },
+        )
+        .with_skill("team-brainstorm");
+
+        let t1 = Ulid::new();
+        let assign_opus = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@team Let's brainstorm the update button".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(broadcast.id);
+        let opus_reply = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator We should brainstorm X and write a plan for Y".to_string(),
+            },
+        )
+        .with_turn(t1)
+        .with_answers(broadcast.id);
+        let opus_usage = usage_event("opus", t1, broadcast.id, Some(200), Some(50), Some(800), Some(100));
+
+        let t2 = Ulid::new();
+        let assign_orch = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@orchestrator We should brainstorm X and write a plan for Y".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(opus_reply.id);
+        let orch_reply = Event::new(
+            Actor::Quark(QuarkId::new("orch")),
+            None,
+            Kind::Message {
+                body: "Synthesis complete.".to_string(),
+            },
+        )
+        .with_turn(t2)
+        .with_answers(opus_reply.id);
+        let orch_usage = usage_event("orch", t2, opus_reply.id, Some(300), Some(100), Some(700), None);
+
+        let events = vec![
+            broadcast,
+            assign_opus,
+            opus_reply,
+            opus_usage,
+            assign_orch,
+            orch_reply,
+            orch_usage,
+        ];
+        let report = evaluate_field_events(&events, &roster, &skills);
+
+        assert_eq!(report.total_events, 7);
+        assert_eq!(report.total_turns, 2);
+        assert_eq!(report.human_messages, 1);
+        assert_eq!(report.broadcast_count, 1);
+        assert!(report.double_wake_incidents.is_empty());
+        assert!(report.skill_misfires.is_empty());
+        assert_eq!(report.skill_histogram.get("team-brainstorm"), Some(&2));
+        assert_eq!(report.spend.input_tokens, 500);
+        assert_eq!(report.spend.output_tokens, 150);
+        assert_eq!(report.spend.cache_read_tokens, 1500);
+        assert_eq!(report.spend.cache_write_tokens, 100);
+        let ratio = report.cache_hit_ratio.expect("cache ratio present");
+        assert!((ratio - 0.75).abs() < 1e-9, "1500 / (500 + 1500) = 0.75, got {ratio}");
+    }
+
+    #[test]
+    fn detects_broadcast_fan_in_double_wake_and_legacy_misfire_prevention() {
+        let roster = test_roster();
+        let skills = builtins();
+        let broadcast = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@team audit our prompts".to_string(),
+            },
+        );
+        let assign_opus = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@team audit our prompts".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(broadcast.id);
+        let opus_reply = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator I found bugs in brainstorming and suggest we write a plan".to_string(),
+            },
+        )
+        .with_answers(broadcast.id);
+        let assign_orch_fan_in = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@orchestrator I found bugs in brainstorming and suggest we write a plan".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(opus_reply.id);
+        let assign_orch_double_wake = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@team audit our prompts".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(broadcast.id);
+
+        let events = vec![
+            broadcast.clone(),
+            assign_opus,
+            opus_reply,
+            assign_orch_fan_in,
+            assign_orch_double_wake,
+        ];
+        let report = evaluate_field_events(&events, &roster, &skills);
+
+        assert_eq!(report.double_wake_incidents.len(), 1);
+        assert_eq!(report.double_wake_incidents[0].actor, QuarkId::new("orch"));
+        assert_eq!(report.double_wake_incidents[0].root_event_id, broadcast.id);
+        assert!(report.skill_misfires.is_empty());
+        assert_eq!(
+            report.legacy_misfires_prevented, 1,
+            "fan-in worker prose naming brainstorming/write-a-plan must be counted as prevented"
+        );
+    }
+
+    #[test]
+    fn detects_recorded_skill_misfire_and_gate_outcomes_and_computes_delta() {
+        let roster = test_roster();
+        let skills = builtins();
+        let broadcast = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@team check everything".to_string(),
+            },
+        );
+        let bad_assign = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@team check everything\n\n# Skill for this turn: brainstorming\n".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(broadcast.id);
+        let gate_blocked = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: format!("@opus {GATE_HANDBACK_MARKER} Tests failed."),
+            },
+        );
+        let gate_passed = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: "merged `quark/opus/01K` → `main` (fast-forward).".to_string(),
+            },
+        );
+
+        let baseline = evaluate_field_events(
+            &[broadcast.clone(), bad_assign, gate_blocked, gate_passed.clone()],
+            &roster,
+            &skills,
+        );
+        assert_eq!(baseline.skill_misfires.len(), 1);
+        assert_eq!(baseline.skill_misfires[0].skill_id, "brainstorming");
+        assert_eq!(baseline.gate.passed, 1);
+        assert_eq!(baseline.gate.blocked, 1);
+        assert!((baseline.gate.pass_rate.unwrap() - 0.5).abs() < 1e-9);
+
+        let clean_assign = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@team check everything".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(broadcast.id);
+        let candidate = evaluate_field_events(
+            &[broadcast, clean_assign, gate_passed],
+            &roster,
+            &skills,
+        );
+        assert_eq!(candidate.skill_misfires.len(), 0);
+        assert_eq!(candidate.gate.passed, 1);
+        assert_eq!(candidate.gate.blocked, 0);
+        assert!((candidate.gate.pass_rate.unwrap() - 1.0).abs() < 1e-9);
+
+        let delta = EvalDelta::diff(&baseline, &candidate);
+        assert_eq!(delta.skill_misfires_delta, -1);
+        assert_eq!(delta.gate_blocked_delta, -1);
+        assert!((delta.gate_pass_rate_delta.unwrap() - 0.5).abs() < 1e-9);
+
+        let md = candidate.to_markdown() + &delta.to_markdown();
+        assert!(md.contains("# Trajectory Evaluation Report"));
+        assert!(md.contains("## Baseline Delta"));
+        let json = candidate.to_json_pretty().unwrap();
+        let parsed: TrajectoryEvalReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, candidate);
+    }
+
+    #[test]
+    fn absent_cache_telemetry_reports_none_rather_than_zero() {
+        let roster = test_roster();
+        let skills = builtins();
+        let t1 = Ulid::new();
+        let ev = usage_event("orch", t1, Ulid::new(), Some(400), Some(100), None, None);
+        let report = evaluate_field_events(&[ev], &roster, &skills);
+        assert_eq!(report.spend.input_tokens, 400);
+        assert_eq!(report.spend.output_tokens, 100);
+        assert_eq!(report.spend.turns_with_cache_telemetry, 0);
+        assert_eq!(report.cache_hit_ratio, None);
+    }
+}

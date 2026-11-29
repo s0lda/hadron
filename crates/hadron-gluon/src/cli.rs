@@ -245,6 +245,116 @@ pub(crate) fn is_mcp_invocation<I: IntoIterator<Item = String>>(args: I) -> bool
     args.into_iter().any(|a| a == "--mcp")
 }
 
+pub(crate) fn is_eval_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().next().as_deref() == Some("eval")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvalArgs {
+    field_path: Option<PathBuf>,
+    json: bool,
+    baseline: Option<PathBuf>,
+    team_path: Option<PathBuf>,
+    help: bool,
+}
+
+pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result<EvalArgs, String> {
+    let mut it = args.into_iter();
+    let _subcmd = it.next();
+    let mut field_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut baseline: Option<PathBuf> = None;
+    let mut team_path: Option<PathBuf> = None;
+    let mut help = false;
+
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--baseline" => {
+                let path = it.next().ok_or_else(|| "--baseline requires a file path".to_string())?;
+                baseline = Some(PathBuf::from(path));
+            }
+            "--team" => {
+                let path = it.next().ok_or_else(|| "--team requires a file path".to_string())?;
+                team_path = Some(PathBuf::from(path));
+            }
+            "-h" | "--help" => {
+                help = true;
+            }
+            other if !other.starts_with('-') => {
+                if field_path.is_some() {
+                    return Err(format!("unexpected extra argument: {other}"));
+                }
+                field_path = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("unknown flag for eval: {other}")),
+        }
+    }
+
+    if !help && field_path.is_none() {
+        return Err("missing <field.jsonl> argument".to_string());
+    }
+
+    Ok(EvalArgs {
+        field_path,
+        json,
+        baseline,
+        team_path,
+        help,
+    })
+}
+
+fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> {
+    let parsed = match parse_eval_args(args) {
+        Ok(p) => p,
+        Err(err) => {
+            term::error(Source::Gluon, &format!("eval: {err}"));
+            term::error(
+                Source::Gluon,
+                "usage: hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>] [--team <team.json>]",
+            );
+            return Ok(2);
+        }
+    };
+    if parsed.help {
+        println!(
+            "usage: hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>] [--team <team.json>]"
+        );
+        return Ok(0);
+    }
+
+    let field_path = parsed.field_path.expect("validated non-help args carry field_path");
+    let report = crate::eval::evaluate_field_file(&field_path, parsed.team_path.as_deref())?;
+    let delta = if let Some(baseline_path) = &parsed.baseline {
+        let baseline_text = std::fs::read_to_string(baseline_path).map_err(|e| {
+            anyhow::anyhow!("reading baseline report {}: {e}", baseline_path.display())
+        })?;
+        let baseline_report: crate::eval::TrajectoryEvalReport =
+            serde_json::from_str(&baseline_text).map_err(|e| {
+                anyhow::anyhow!("parsing baseline JSON {}: {e}", baseline_path.display())
+            })?;
+        Some(crate::eval::EvalDelta::diff(&baseline_report, &report))
+    } else {
+        None
+    };
+
+    if parsed.json {
+        if let Some(delta) = delta {
+            let combined = crate::eval::EvalComparisonOutput { report, delta };
+            println!("{}", serde_json::to_string_pretty(&combined)?);
+        } else {
+            println!("{}", report.to_json_pretty()?);
+        }
+    } else {
+        let mut md = report.to_markdown();
+        if let Some(delta) = delta {
+            md.push_str(&delta.to_markdown());
+        }
+        print!("{md}");
+    }
+    Ok(0)
+}
+
 pub(crate) fn parse_mcp_field_path<I: IntoIterator<Item = String>>(
     args: I,
     cwd: &Path,
@@ -288,11 +398,27 @@ pub async fn run() {
         return;
     }
 
+    if is_eval_invocation(std::env::args().skip(1)) {
+        match run_eval_cli(std::env::args().skip(1)) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
+            Err(e) => {
+                term::error(Source::Gluon, &format!("eval error: {e:#}"));
+                std::process::exit(2);
+            }
+        }
+    }
+
     let _shutdown_guard = crate::proc::ShutdownGuard::new();
 
     let Some(args) = parse_args() else {
         term::error(Source::Gluon, "usage: hadron-gluon <field.jsonl> [--interval-ms N] [--team team.json]");
         term::error(Source::Gluon, "       hadron-gluon --mcp [field.jsonl]");
+        term::error(Source::Gluon, "       hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>]");
         term::error(Source::Gluon, "Team resolution: --team, else a team.json next to the field");
         term::error(Source::Gluon, "(e.g. .hadron/team.json), else ~/.hadron/team.json.");
         term::error(Source::Gluon, "With none, the daemon refuses to start — there are no stand-in quarks.");
@@ -1084,5 +1210,57 @@ mod tests {
             ),
             PathBuf::from("/alt/field.jsonl")
         );
+    }
+
+    #[test]
+    fn eval_subcommand_parses_flags_and_runs_end_to_end() {
+        assert!(is_eval_invocation(["eval".to_string(), "f.jsonl".to_string()]));
+        assert!(!is_eval_invocation(["f.jsonl".to_string()]));
+
+        let parsed = parse_eval_args([
+            "eval".to_string(),
+            "/tmp/field.jsonl".to_string(),
+            "--json".to_string(),
+            "--baseline".to_string(),
+            "/tmp/base.json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.field_path, Some(PathBuf::from("/tmp/field.jsonl")));
+        assert!(parsed.json);
+        assert_eq!(parsed.baseline, Some(PathBuf::from("/tmp/base.json")));
+        assert!(!parsed.help);
+
+        let help = parse_eval_args(["eval".to_string(), "--help".to_string()]).unwrap();
+        assert!(help.help);
+
+        assert!(parse_eval_args(["eval".to_string()]).is_err());
+        assert!(parse_eval_args(["eval".to_string(), "f.jsonl".to_string(), "--bogus".to_string()]).is_err());
+
+        let dir = tempdir().unwrap();
+        let field = dir.path().join("field.jsonl");
+        let ev = hadron_lattice::Event::new(
+            hadron_lattice::Actor::Human,
+            None,
+            hadron_lattice::Kind::Message {
+                body: "@team quick status".to_string(),
+            },
+        );
+        hadron_lattice::io::append_event(&field, &ev).unwrap();
+
+        let report = crate::eval::evaluate_field_file(&field, None).unwrap();
+        assert_eq!(report.broadcast_count, 1);
+
+        let baseline_path = dir.path().join("baseline.json");
+        std::fs::write(&baseline_path, report.to_json_pretty().unwrap()).unwrap();
+
+        let code = run_eval_cli([
+            "eval".to_string(),
+            field.to_string_lossy().to_string(),
+            "--json".to_string(),
+            "--baseline".to_string(),
+            baseline_path.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+        assert_eq!(code, 0);
     }
 }

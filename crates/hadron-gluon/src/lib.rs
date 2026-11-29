@@ -56,4 +56,6 @@ pub mod watchdog;
 pub use watchdog::*;
 pub mod schedules;
 pub use schedules::*;
+pub mod eval;
+pub use eval::*;
 pub use hadron_lattice::live;
