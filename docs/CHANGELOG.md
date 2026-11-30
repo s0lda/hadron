@@ -5,6 +5,29 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.60] - 2026-11-30
+
+### Added
+- **Ground-Truth `hadron-gluon eval` Metrics (`hadron-gluon`)**:
+  - Stamped actually injected `Event.skill` onto emitted `Kind::Assign` events on dispatch (`engine/run.rs` via `eval::extract_recorded_skill_header`) and updated `eval::evaluate_skills` to evaluate recorded ground-truth skills (flagging broadcast/fan-in, `deny_skills`, explicit annotation, and selector mismatches) with legacy fallback when absent (`crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/eval.rs`).
+  - Updated `eval::evaluate_gate_outcomes` to score structured `Event.receipt` gate verdicts first without double-counting matching follow-up Gluon prose, falling back to prose only for pre-receipt and orchestrator merges (`crates/hadron-gluon/src/eval.rs`).
+
+### Changed
+- **Dead-Module Pruning & Uncapped `/skills` Scaling (`hadron-gluon`, `hadron-gatekeeper`, `hadron-chamber`)**:
+  - Pruned unwired `hadron_gluon::prompt_distiller` (`PromptDistiller`) and `hadron_gatekeeper::mutation_quark` (`MutationQuarkTracker`) while keeping wired `hadron_forge::prompt_distiller::PromptDistillerForge` intact (`crates/hadron-gluon/src/lib.rs`, `crates/hadron-gatekeeper/src/lib.rs`).
+  - Replaced the legacy 3,500-char `/skills` total-output cap with per-row `format_skill_row` clipping within `SKILL_LINE_MAX` so growing skill libraries render cleanly (`crates/hadron-chamber/src/text.rs`).
+
+### Fixed
+- **Silent Worker-Error Swallowing & Chamber Error Alerts (`hadron-gluon`, `hadron-chamber`)**:
+  - Addressed worker `Actor::Gluon` `Severity::Error` turn-error notices directly to `Some(orch_id)`, skipped orchestrator fan-in deferral when an unanswered Gluon error awaits, and coalesced unaddressed (`to: None`) `Actor::Gluon` `@orchestrator` alerts in `driver_for` (`unanswered_gluon_alerts_for`) so worker errors are never silently dropped behind sibling replies (`crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/tests.rs`).
+  - Updated `Chamber::sync_view` (`newest_new_chat_row` + `classify_chat_alert`) to inspect the newest newly-appended chat row (ignoring trailing `status: error` rows) and surface `Severity::Error` notices with `AudioCue::BlockedOnHuman` and urgent error desktop notifications (`crates/hadron-chamber/src/app/actions.rs`).
+- **Merge Gate Hardening & Red-Gate Diagnostics (`hadron-gatekeeper`, `hadron-gluon`)**:
+  - Stopped `ShadowGate` from caching failed speculative runs (`passed == false`) and enforced pass-only short-circuiting in `run_pre_gate`, unified `audit_pre_land_diff` across `FastForward`, `Squash`, and `GitHubPr`, scoped non-secret `RedTeamAuditor` code heuristics off `.md`/test paths while keeping `SecretLeak` global and wiring redacted `RedTeamReport::to_markdown` details into block messages, prioritized failure sections over >512B command lines in `combine_output_tails`, and excluded cargo summary lines (`is_cargo_summary_error_line`) from compiler-error misclassification (`crates/hadron-gatekeeper/src/red_team.rs`, `crates/hadron-gluon/src/engine/shadow_gate.rs`, `crates/hadron-gluon/src/engine/merge.rs`, `crates/hadron-gluon/src/merge.rs`).
+- **ACP `LoopWatchdog`, CLI Stream Error Preservation & Smart Auto-Retry (`hadron-gluon`)**:
+  - Wired per-turn `AcpLoopGuard` (`LoopWatchdog`) into `AcpQuark` keyed on `SessionUpdate::ToolCall` starts with poison-safe locking, preserved captured CLI stderr/error-step causes in `stream_error_cause`, and aborted rapid (`< 30s`) identical auto-retries via `AutoRetryState` while preserving retries for genuine stalls and distinct errors (`crates/hadron-gluon/src/adapter/acp/session.rs`, `crates/hadron-gluon/src/adapter/acp/tests.rs`, `crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+- **Chamber Nucleus Graph Remediation & `/settle` Background I/O (`hadron-chamber`)**:
+  - Offloaded all 7 Nucleus Graph remediation click handlers (sequence-guarded `spawn_nucleus_remediation` + `ToastKind::Error`) and `/settle` / `/vocabulary` file writes (`write_settle_adr`) onto `cx.background_executor()`, surfacing I/O failures instead of discarding them (`crates/hadron-chamber/src/app/render/nucleus_graph.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+
 ## [0.33.59] - 2026-11-29
 
 ### Added

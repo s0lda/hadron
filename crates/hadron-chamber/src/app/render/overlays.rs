@@ -20,6 +20,22 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.60",
+        date: Some("2026-11-30"),
+        added: &[
+            "Ground-Truth hadron-gluon eval Metrics (hadron-gluon): Stamped injected Event.skill onto Kind::Assign events on dispatch, updated evaluate_skills to score recorded ground-truth skills with legacy fallback, and updated evaluate_gate_outcomes to read structured Event.receipt verdicts without double-counting follow-up Gluon prose",
+        ],
+        changed: &[
+            "Dead-Module Pruning & Uncapped /skills Scaling (hadron-gluon, hadron-gatekeeper, hadron-chamber): Pruned unwired PromptDistiller and MutationQuarkTracker modules and replaced the 3,500-char /skills cap with per-row SKILL_LINE_MAX clipping",
+        ],
+        fixed: &[
+            "Silent Worker-Error Swallowing & Chamber Error Alerts (hadron-gluon, hadron-chamber): Addressed worker turn-error notices directly to @orchestrator, bypassed fan-in deferral on unanswered Gluon errors, coalesced unaddressed Gluon alerts in driver_for, and fixed Chamber sync_view (newest_new_chat_row + classify_chat_alert) to trigger urgent error cues/notifications ignoring trailing status rows",
+            "Merge Gate Hardening & Red-Gate Diagnostics (hadron-gatekeeper, hadron-gluon): Prevented ShadowGate from caching failed test runs, unified audit_pre_land_diff across all 3 MergeStrategy modes, scoped non-secret RedTeamAuditor heuristics off tests/docs with redacted markdown findings, prioritized failure sections in combine_output_tails, and excluded cargo summary lines from compiler-error diagnostics",
+            "ACP LoopWatchdog, CLI Stream Error Preservation & Smart Auto-Retry (hadron-gluon): Wired per-turn AcpLoopGuard into AcpQuark, preserved CLI stderr/error-step causes in stream_error_cause, and stopped blind rapid (<30s) identical auto-retries via AutoRetryState",
+            "Chamber Nucleus Graph Remediation & /settle Background I/O (hadron-chamber): Offloaded all 7 Nucleus Graph remediation click handlers and /settle / /vocabulary disk writes onto background_executor() with sequence guards and explicit error surfacing",
+        ],
+    },
+    Release {
         version: "0.33.59",
         date: Some("2026-11-29"),
         added: &[
