@@ -48,18 +48,21 @@ fn latest_marker_file(dir: &Path) -> PathBuf {
 /// deterministically even when two saves occur within the same filesystem
 /// timestamp tick.
 pub fn save(dir: &Path, quark: &QuarkId, breakdown: &PromptBreakdown) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let final_path = file_for(dir, quark);
-    let tmp = final_path.with_extension("json.tmp");
-    let body = serde_json::to_string(breakdown)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &final_path)?;
+    crate::json_store::write_json_atomic(&file_for(dir, quark), breakdown)
+        .map_err(std::io::Error::other)?;
 
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let marker = latest_marker_file(dir);
-    let marker_tmp = dir.join("latest.tmp");
+    let marker_tmp = dir.join(format!(
+        "latest.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::write(&marker_tmp, quark.as_str())?;
-    std::fs::rename(&marker_tmp, &marker)
+    std::fs::rename(&marker_tmp, &marker).map_err(|e| {
+        let _ = std::fs::remove_file(&marker_tmp);
+        e
+    })
 }
 
 /// The breakdown last persisted for this quark. `None` if it has never run a
@@ -166,6 +169,11 @@ mod tests {
         };
         save(&dir, &id, &breakdown).unwrap();
         assert_eq!(load(&dir, &id), Some(breakdown));
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
+        assert!(!has_tmp, "no .tmp files should remain after atomic save");
     }
 
     /// A file written before `active_skill` existed must still load — the field is
