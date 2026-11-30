@@ -168,6 +168,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "approve", detail: "Approve a pending permission request (e.g. /approve @worker or /approve @worker remember)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "deny", detail: "Deny a pending permission request (e.g. /deny @worker)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "toggle", detail: "Park or unpark a quark — keeps the seat, skips its turns (e.g. /toggle @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "bench", detail: "Temporarily bench a quark for a duration (e.g. /bench @Quark 2d quota limit)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "unbench", detail: "Clear an active cooldown/bench on a quark (e.g. /unbench @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "rename", detail: "Name the current session (e.g. /rename bugfix-router)", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "resume", detail: "Reopen an archived session as the live one (e.g. /resume bugfix-router)", arity: Arity::Line, arg: ArgSource::Session, listed: true },
     Command { name: "limit", detail: "Set custom energy token limit for a seat (e.g. /limit @Quark 1000000)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -331,6 +333,97 @@ pub(crate) fn note_body(
 /// Look a command up by the name typed after the slash.
 pub fn command(name: &str) -> Option<&'static Command> {
     command_in(name, None)
+}
+
+/// Default duration for `/bench <quark>` when omitted.
+pub const DEFAULT_BENCH_DURATION: &str = "24h";
+
+/// Parsed arguments for `/bench <quark> [duration] [reason]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchArgs {
+    pub target: String,
+    pub duration_spec: String,
+    pub reason: String,
+}
+
+/// Parse `/bench <quark> [duration] [reason]` arguments.
+///
+/// If `[duration]` is omitted (or the token after `<quark>` does not start with a digit,
+/// `-`, or `+` — e.g. `/bench @Quark quota exhausted`), defaults to [`DEFAULT_BENCH_DURATION`]
+/// (`"24h"`) and treats the remainder as the bench reason. Numeric/signed tokens (e.g. `2d`,
+/// `48h`, `2026-12-02T00:00:00Z`, or invalid `0h`/`-5m`) are forwarded as `duration_spec` so
+/// [`hadron_lattice::quota::parse_cooldown_duration`] validates them explicitly.
+pub fn parse_bench_args(args: &str) -> Result<BenchArgs, String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Usage: `/bench @Quark [duration] [reason]` (e.g. `/bench @Quark 2d quota limit`; default `24h`)."
+                .to_string(),
+        );
+    }
+    let (target, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        None => (trimmed, ""),
+    };
+    if rest.is_empty() {
+        return Ok(BenchArgs {
+            target: target.to_string(),
+            duration_spec: DEFAULT_BENCH_DURATION.to_string(),
+            reason: String::new(),
+        });
+    }
+    let (second, tail) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    let looks_like_spec = second
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+');
+    if looks_like_spec {
+        Ok(BenchArgs {
+            target: target.to_string(),
+            duration_spec: second.to_string(),
+            reason: tail.to_string(),
+        })
+    } else {
+        Ok(BenchArgs {
+            target: target.to_string(),
+            duration_spec: DEFAULT_BENCH_DURATION.to_string(),
+            reason: rest.to_string(),
+        })
+    }
+}
+
+/// Compact human-readable countdown from `now` until `until` (e.g. `"2d 3h"`, `"5h 12m"`, `"38m"`, `"<1m"`).
+pub fn format_cooldown_remaining(
+    until: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let secs = (until - now).num_seconds().max(0);
+    if secs < 60 {
+        return "<1m".to_string();
+    }
+    let mins = secs / 60;
+    if mins >= 24 * 60 {
+        let days = mins / (24 * 60);
+        let hours = (mins % (24 * 60)) / 60;
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if mins >= 60 {
+        let hours = mins / 60;
+        let rem = mins % 60;
+        if rem > 0 {
+            format!("{hours}h {rem}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
 }
 
 /// The live chat-filter query while the composer holds `/find …` or `/search …`:
@@ -3684,6 +3777,118 @@ mod tests {
 
         let comp = completion_candidates("/ev", 3, &[], &[], &[]).expect("completion for /ev");
         assert!(comp.candidates.iter().any(|c| c.label == "/eval"));
+    }
+
+    #[test]
+    fn bench_and_unbench_commands_are_listed_with_quark_arg() {
+        let bench_cmd = command("bench").expect("/bench in COMMANDS");
+        assert!(bench_cmd.listed);
+        assert_eq!(bench_cmd.arity, Arity::Line);
+        assert_eq!(bench_cmd.arg, ArgSource::Quark);
+
+        let unbench_cmd = command("unbench").expect("/unbench in COMMANDS");
+        assert!(unbench_cmd.listed);
+        assert_eq!(unbench_cmd.arity, Arity::Line);
+        assert_eq!(unbench_cmd.arg, ArgSource::Quark);
+
+        let comp = completion_candidates("/be", 3, &[], &[], &[]).expect("completion for /be");
+        assert!(comp.candidates.iter().any(|c| c.label == "/bench"));
+        let comp_u = completion_candidates("/unb", 4, &[], &[], &[]).expect("completion for /unb");
+        assert!(comp_u.candidates.iter().any(|c| c.label == "/unbench"));
+    }
+
+    #[test]
+    fn parse_bench_args_handles_defaults_durations_timestamps_and_reasons() {
+        assert!(parse_bench_args("").is_err());
+        assert!(parse_bench_args("   ").is_err());
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "24h".to_string(),
+                reason: String::new(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 2d").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "2d".to_string(),
+                reason: String::new(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 2d Opus quota limit").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "2d".to_string(),
+                reason: "Opus quota limit".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("cli-agy-2 2026-12-02T15:00:00Z weekly cap").unwrap(),
+            BenchArgs {
+                target: "cli-agy-2".to_string(),
+                duration_spec: "2026-12-02T15:00:00Z".to_string(),
+                reason: "weekly cap".to_string(),
+            }
+        );
+
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 Opus quota limit").unwrap(),
+            BenchArgs {
+                target: "@cli-agy-2".to_string(),
+                duration_spec: "24h".to_string(),
+                reason: "Opus quota limit".to_string(),
+            }
+        );
+
+        // Invalid numeric specs stay in duration_spec so parse_cooldown_duration rejects them.
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 0h").unwrap().duration_spec,
+            "0h"
+        );
+        assert_eq!(
+            parse_bench_args("@cli-agy-2 -5m").unwrap().duration_spec,
+            "-5m"
+        );
+    }
+
+    #[test]
+    fn format_cooldown_remaining_formats_days_hours_minutes_and_subminute() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::hours(51), now),
+            "2d 3h"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::days(2), now),
+            "2d"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::minutes(134), now),
+            "2h 14m"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::hours(3), now),
+            "3h"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::minutes(38), now),
+            "38m"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now + chrono::Duration::seconds(45), now),
+            "<1m"
+        );
+        assert_eq!(
+            format_cooldown_remaining(now - chrono::Duration::minutes(5), now),
+            "<1m"
+        );
     }
 }
 

@@ -945,6 +945,8 @@ mod tests {
             "verification-before-completion",
             "writing-skills",
             "toggle",
+            "bench",
+            "unbench",
             "rename",
             "resume",
             "reboot",

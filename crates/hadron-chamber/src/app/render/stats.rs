@@ -18,7 +18,7 @@ impl super::Chamber {
     /// human message" truncation), so it reads identically regardless of which stats
     /// window tab is selected rather than going missing on some of them. A bucket whose
     /// `reset_time` has already passed is spent history, not current state, and is
-    /// dropped — see [`quota_is_live`].
+    /// dropped — see [`hadron_lattice::quota::is_bucket_live`].
     fn latest_quota(&self, qid: &str) -> Vec<hadron_lattice::QuotaBucket> {
         latest_quota(&self.view.messages, qid, chrono::Utc::now())
     }
@@ -1401,7 +1401,7 @@ fn latest_context<'a>(
 /// The most recent quota buckets `qid` published: the last message from `qid` that
 /// actually carries `usage.quota`, mirroring [`latest_context`]'s "skip the trailing
 /// status-less rows" search, with any bucket whose `reset_time` has already passed
-/// dropped (see [`quota_is_live`]). Empty when the quark never reported live quota.
+/// dropped (see [`hadron_lattice::quota::is_bucket_live`]). Empty when the quark never reported live quota.
 fn latest_quota(
     messages: &[super::super::MessageRow],
     qid: &str,
@@ -1417,7 +1417,7 @@ fn latest_quota(
         })
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| quota_is_live(b, now))
+        .filter(|b| hadron_lattice::quota::is_bucket_live(b, now))
         .collect()
 }
 
@@ -1447,21 +1447,16 @@ fn quota_with_fallback(
             let quota = &m.usage.as_ref()?.quota;
             (!quota.is_empty()).then(|| quota.clone())
         })
-        .map(|bucket| bucket.into_iter().filter(|b| quota_is_live(b, now)).collect::<Vec<_>>())
+        .map(|bucket| {
+            bucket
+                .into_iter()
+                .filter(|b| hadron_lattice::quota::is_bucket_live(b, now))
+                .collect::<Vec<_>>()
+        })
         .filter(|b| !b.is_empty())
         .unwrap_or_default();
     let shared = !peer_bucket.is_empty();
     (peer_bucket, shared)
-}
-
-/// Whether `bucket` still describes current state at `now`. A bucket with no
-/// `reset_time` (the provider didn't say) is treated as live — there's nothing to
-/// compare against. A bucket whose reset has already passed is spent history: the
-/// window it described is over, so its old percentage would misrepresent a stale
-/// reading as current (the "6% left" fossil from a session-limit error, read the next
-/// day as if it were today's number).
-fn quota_is_live(bucket: &hadron_lattice::QuotaBucket, now: chrono::DateTime<chrono::Utc>) -> bool {
-    bucket.reset_time.is_none_or(|reset| reset > now)
 }
 
 /// The bucket key, tagged `", account"` when this reading is a same-vendor peer's
@@ -1475,8 +1470,8 @@ fn quota_tag(key: &str, shared: bool) -> String {
 }
 
 /// `" (resets in 2h 14m)"`, or empty when the provider gave no `reset_time`. Callers
-/// only ever see live buckets ([`quota_is_live`] already dropped expired ones), so the
-/// countdown here is always non-negative.
+/// only ever see live buckets ([`hadron_lattice::quota::is_bucket_live`] already dropped
+/// expired ones), so the countdown here is always non-negative.
 fn quota_countdown_suffix(bucket: &hadron_lattice::QuotaBucket, now: chrono::DateTime<chrono::Utc>) -> String {
     match bucket.reset_time {
         Some(reset) => format!(" (resets in {})", quota_countdown(reset, now)),
@@ -1589,12 +1584,12 @@ mod tests {
 
     #[test]
     fn quota_is_live_drops_expired_buckets_only() {
-        use super::quota_is_live;
+        use hadron_lattice::quota::is_bucket_live;
         let now = chrono::DateTime::from_timestamp(1000, 0).unwrap();
-        assert!(quota_is_live(&bucket("claude-five_hour", 0.06, Some(now + chrono::Duration::hours(1))), now));
-        assert!(!quota_is_live(&bucket("claude-five_hour", 0.06, Some(now - chrono::Duration::hours(1))), now));
+        assert!(is_bucket_live(&bucket("claude-five_hour", 0.06, Some(now + chrono::Duration::hours(1))), now));
+        assert!(!is_bucket_live(&bucket("claude-five_hour", 0.06, Some(now - chrono::Duration::hours(1))), now));
         // No reset_time at all: the provider didn't say, so there's nothing to have expired.
-        assert!(quota_is_live(&bucket("claude-five_hour", 0.06, None), now));
+        assert!(is_bucket_live(&bucket("claude-five_hour", 0.06, None), now));
     }
 
     #[test]

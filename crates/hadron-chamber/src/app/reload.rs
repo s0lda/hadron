@@ -423,6 +423,8 @@ pub(super) struct FieldPoll {
     pub(super) gate_activities: Vec<hadron_lattice::live::Activity>,
     pub(super) latest_prompt_cost:
         Option<(String, hadron_lattice::prompt_cost::PromptBreakdown)>,
+    pub(super) active_cooldowns:
+        std::collections::BTreeMap<String, hadron_lattice::quota::CooldownEntry>,
     pub(super) gluon_now_running: bool,
     pub(super) gluon_pid: Option<u32>,
     pub(super) hadron_processes: Option<Vec<hadron_lattice::sys::inspect::ProcessInfo>>,
@@ -511,6 +513,8 @@ impl FieldPoll {
         let prompt_cost_dir = hadron_lattice::prompt_cost::prompt_cost_dir(path);
         let latest_prompt_cost =
             hadron_lattice::prompt_cost::load_latest(&prompt_cost_dir, roster_ids);
+        let quota_dir = hadron_lattice::quota::quota_dir(path);
+        let active_cooldowns = hadron_lattice::quota::active_cooldowns_map(&quota_dir, now);
         let gluon_pid = crate::sys::probe_gluon_pid(path);
         let gluon_now_running = gluon_pid.is_some() || super::Chamber::probe_gluon_running(path);
         let hadron_processes = if scan_processes {
@@ -541,6 +545,7 @@ impl FieldPoll {
             live_activities,
             gate_activities,
             latest_prompt_cost,
+            active_cooldowns,
             gluon_now_running,
             gluon_pid,
             hadron_processes,
@@ -1041,6 +1046,10 @@ impl super::Chamber {
             }
             if poll.latest_prompt_cost != self.last_prompt_cost {
                 self.last_prompt_cost = poll.latest_prompt_cost;
+                changed = true;
+            }
+            if poll.active_cooldowns != self.active_cooldowns {
+                self.active_cooldowns = poll.active_cooldowns;
                 changed = true;
             }
 

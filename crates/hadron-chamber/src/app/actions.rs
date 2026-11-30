@@ -1563,6 +1563,117 @@ impl Chamber {
                 cx.notify();
                 true
             }
+            "bench" => {
+                let parsed = match crate::text::parse_bench_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
+                let Some(row) = super::mentions::seat_by_mention(&self.view.roster, &parsed.target) else {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        format!(
+                            "Usage: `/bench @Quark [duration] [reason]` (no roster seat matches `{}`).",
+                            parsed.target
+                        ),
+                        cx,
+                    );
+                    return true;
+                };
+                let now = chrono::Utc::now();
+                let until = match hadron_lattice::quota::parse_cooldown_duration(
+                    &parsed.duration_spec,
+                    now,
+                ) {
+                    Ok(until) => until,
+                    Err(err) => {
+                        self.post_chat_message(
+                            Actor::Gluon,
+                            format!(
+                                "Invalid `/bench` duration `{}`: {err}. Use `<N>m|h|d|w` or a future RFC3339 timestamp.",
+                                parsed.duration_spec
+                            ),
+                            cx,
+                        );
+                        return true;
+                    }
+                };
+                let quota_dir = hadron_lattice::quota::quota_dir(&self.path);
+                let id = row.id.clone();
+                let display_name = row.display_name.clone().unwrap_or_else(|| row.id.clone());
+                let reason = parsed.reason;
+                self.spawn_background_command_notice(
+                    move || {
+                        let qid = QuarkId::new(&id);
+                        match hadron_lattice::quota::set_cooldown(
+                            &quota_dir,
+                            &qid,
+                            until,
+                            reason.clone(),
+                        ) {
+                            Ok(()) => {
+                                let remaining = crate::text::format_cooldown_remaining(
+                                    until,
+                                    chrono::Utc::now(),
+                                );
+                                let until_str = until.format("%Y-%m-%d %H:%M UTC");
+                                if reason.is_empty() {
+                                    format!(
+                                        "Benched **{display_name}** (`{id}`) for {remaining} (until {until_str}). Run `/unbench @{id}` to clear early."
+                                    )
+                                } else {
+                                    format!(
+                                        "Benched **{display_name}** (`{id}`) for {remaining} (until {until_str}) — {reason}. Run `/unbench @{id}` to clear early."
+                                    )
+                                }
+                            }
+                            Err(err) => format!("Failed to bench `{id}`: {err}"),
+                        }
+                    },
+                    cx,
+                );
+                true
+            }
+            "unbench" => {
+                let target = args.trim();
+                if target.is_empty() {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        "Usage: `/unbench @Quark` (clears an active cooldown/bench).".to_string(),
+                        cx,
+                    );
+                    return true;
+                }
+                let Some(row) = super::mentions::seat_by_mention(&self.view.roster, target) else {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        format!("Usage: `/unbench @Quark` (no roster seat matches `{target}`)."),
+                        cx,
+                    );
+                    return true;
+                };
+                let quota_dir = hadron_lattice::quota::quota_dir(&self.path);
+                let id = row.id.clone();
+                let display_name = row.display_name.clone().unwrap_or_else(|| row.id.clone());
+                self.spawn_background_command_notice(
+                    move || {
+                        let qid = QuarkId::new(&id);
+                        match hadron_lattice::quota::clear_cooldown(&quota_dir, &qid) {
+                            Ok(true) => {
+                                format!("Unbenched **{display_name}** (`{id}`); cooldown cleared.")
+                            }
+                            Ok(false) => {
+                                format!("**{display_name}** (`{id}`) had no active cooldown.")
+                            }
+                            Err(err) => format!("Failed to unbench `{id}`: {err}"),
+                        }
+                    },
+                    cx,
+                );
+                true
+            }
             // Name the current (live) session. Appended to the live field, not a
             // sidecar — because `/clear` archives by copying the live field before
             // truncating it, this rides into the archive for free.
@@ -2781,8 +2892,8 @@ impl Chamber {
                         } else {
                             vec!["pr", "create", "--title", title_arg.as_str(), "--fill"]
                         };
-                        let mut cmd = std::process::Command::new("gh");
-                        cmd.args(&pr_args).current_dir(&repo_root);
+                        let mut cmd = hadron_lattice::wsl::wsl_aware_command(&repo_root, "gh");
+                        cmd.args(&pr_args);
                         match cmd.output() {
                             Ok(out) => {
                                 let stdout = String::from_utf8_lossy(&out.stdout);

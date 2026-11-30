@@ -290,10 +290,48 @@ impl super::Chamber {
             .and_then(|wt| self.branch_merged(wt.branch.as_deref()))
             == Some(false);
 
+        let active_cooldown = self
+            .active_cooldowns
+            .get(&r.id)
+            .filter(|entry| entry.until > now);
+
         let header_row = header_row.child(
             h_flex()
                 .items_center()
                 .gap_1()
+                .when_some(active_cooldown, |this, cooldown| {
+                    let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
+                    let badge_label = format!("BENCHED {remaining}");
+                    let tip = if cooldown.reason.trim().is_empty() {
+                        format!(
+                            "Benched until {} ({remaining} left). Run `/unbench @{}` to clear.",
+                            cooldown.until.format("%Y-%m-%d %H:%M UTC"),
+                            r.id
+                        )
+                    } else {
+                        format!(
+                            "Benched ({remaining} left): {} — resets {}. Run `/unbench @{}` to clear.",
+                            cooldown.reason.trim(),
+                            cooldown.until.format("%Y-%m-%d %H:%M UTC"),
+                            r.id
+                        )
+                    };
+                    this.child(
+                        div()
+                            .id(SharedString::from(format!("benched-badge-{}", r.id)))
+                            .text_xs()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::warning().opacity(0.15))
+                            .border_1()
+                            .border_color(theme::warning().opacity(0.45))
+                            .text_color(theme::warning())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(badge_label)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    )
+                })
                 .when(is_gating, |this| {
                     this.child(
                         div()
@@ -396,6 +434,47 @@ impl super::Chamber {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(badge_color)
                             .child("active"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(detail_str),
+                    ),
+            )
+        } else if let Some(cooldown) = active_cooldown {
+            let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
+            let reason = cooldown.reason.trim();
+            let detail_str = if reason.is_empty() {
+                format!(
+                    "resets in {remaining} ({})",
+                    cooldown.until.format("%Y-%m-%d %H:%M UTC")
+                )
+            } else {
+                format!("{reason} · resets in {remaining}")
+            };
+            let badge_color = theme::warning();
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(theme::glass_card())
+                    .border_1()
+                    .border_color(badge_color.opacity(0.28))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(badge_color)
+                            .child("benched"),
                     )
                     .child(
                         div()

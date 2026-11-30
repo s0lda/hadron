@@ -727,6 +727,8 @@ struct Chamber {
     pub(super) last_gate_activities: Vec<hadron_lattice::live::Activity>,
     pub(super) last_prompt_cost:
         Option<(String, hadron_lattice::prompt_cost::PromptBreakdown)>,
+    pub(super) active_cooldowns:
+        std::collections::BTreeMap<String, hadron_lattice::quota::CooldownEntry>,
     /// Last wall-clock second for which a live turn timer repaint was emitted while at
     /// least one quark/task/gate was active (`None` when the swarm is idle).
     pub(super) last_live_timer_sec: Option<i64>,
@@ -1823,6 +1825,12 @@ impl Chamber {
             let cost_dir = hadron_lattice::prompt_cost::prompt_cost_dir(&path);
             hadron_lattice::prompt_cost::load_latest(&cost_dir, &roster_ids)
         };
+        let active_cooldowns = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            std::collections::BTreeMap::new()
+        } else {
+            let quota_dir = hadron_lattice::quota::quota_dir(&path);
+            hadron_lattice::quota::active_cooldowns_map(&quota_dir, chrono::Utc::now())
+        };
         let (git_ready, git_ready_verified) = if workspace_mode == WorkspaceMode::Selector {
             (false, true)
         } else if is_wsl {
@@ -2142,6 +2150,7 @@ impl Chamber {
             last_live_activities: std::collections::HashMap::new(),
             last_gate_activities: Vec::new(),
             last_prompt_cost,
+            active_cooldowns,
             last_live_timer_sec: None,
             last_gluon_running: true,
             last_gluon_pid: None,
