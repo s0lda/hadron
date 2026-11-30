@@ -258,6 +258,9 @@ pub(crate) struct EvalArgs {
     help: bool,
 }
 
+const EVAL_USAGE: &str =
+    "usage: hadron-gluon eval [<field.jsonl> | --field <field.jsonl>] [--json] [--baseline <report.json>] [--team <team.json>]";
+
 pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result<EvalArgs, String> {
     let mut it = args.into_iter();
     let _subcmd = it.next();
@@ -270,6 +273,13 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--field" => {
+                let path = it.next().ok_or_else(|| "--field requires a file path".to_string())?;
+                if field_path.is_some() {
+                    return Err("field path specified more than once".to_string());
+                }
+                field_path = Some(PathBuf::from(path));
+            }
             "--baseline" => {
                 let path = it.next().ok_or_else(|| "--baseline requires a file path".to_string())?;
                 baseline = Some(PathBuf::from(path));
@@ -281,6 +291,16 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
             "-h" | "--help" => {
                 help = true;
             }
+            other if other.starts_with("--field=") => {
+                let path = &other["--field=".len()..];
+                if path.is_empty() {
+                    return Err("--field requires a file path".to_string());
+                }
+                if field_path.is_some() {
+                    return Err("field path specified more than once".to_string());
+                }
+                field_path = Some(PathBuf::from(path));
+            }
             other if !other.starts_with('-') => {
                 if field_path.is_some() {
                     return Err(format!("unexpected extra argument: {other}"));
@@ -289,10 +309,6 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
             }
             other => return Err(format!("unknown flag for eval: {other}")),
         }
-    }
-
-    if !help && field_path.is_none() {
-        return Err("missing <field.jsonl> argument".to_string());
     }
 
     Ok(EvalArgs {
@@ -304,26 +320,38 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
     })
 }
 
+pub(crate) fn resolve_default_eval_field_path(cwd: &std::path::Path) -> PathBuf {
+    let local = cwd.join(".hadron").join("field.jsonl");
+    if local.is_file() {
+        return local;
+    }
+    if let Ok(root) = crate::snapshot::main_repo_root(cwd) {
+        let shared = root.join(".hadron").join("field.jsonl");
+        if shared.is_file() {
+            return shared;
+        }
+    }
+    PathBuf::from(".hadron/field.jsonl")
+}
+
 fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> {
     let parsed = match parse_eval_args(args) {
         Ok(p) => p,
         Err(err) => {
             term::error(Source::Gluon, &format!("eval: {err}"));
-            term::error(
-                Source::Gluon,
-                "usage: hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>] [--team <team.json>]",
-            );
+            term::error(Source::Gluon, EVAL_USAGE);
             return Ok(2);
         }
     };
     if parsed.help {
-        println!(
-            "usage: hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>] [--team <team.json>]"
-        );
+        println!("{EVAL_USAGE}");
         return Ok(0);
     }
 
-    let field_path = parsed.field_path.expect("validated non-help args carry field_path");
+    let field_path = parsed.field_path.unwrap_or_else(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        resolve_default_eval_field_path(&cwd)
+    });
     let report = crate::eval::evaluate_field_file(&field_path, parsed.team_path.as_deref())?;
     let delta = if let Some(baseline_path) = &parsed.baseline {
         let baseline_text = std::fs::read_to_string(baseline_path).map_err(|e| {
@@ -648,6 +676,18 @@ pub async fn run() {
         Err(e) => term::warn(Source::Gluon, &format!("build artifact sweep failed (non-fatal): {e:#}")),
     }
 
+    let configured_gates = team.effective_max_concurrent_gates();
+    let effective_gates =
+        crate::merge::effective_gate_concurrency_for_repo(configured_gates, &repo_root);
+    if effective_gates < configured_gates {
+        term::info(
+            Source::Gluon,
+            &format!(
+                "serializing merge gates to {effective_gates} permit (configured {configured_gates}) on shared Cargo target/ — set HADRON_GATE_CACHE_ISOLATION=1 for parallel Cargo gates"
+            ),
+        );
+    }
+
     let engine = Engine::new(args.field_path.clone(), quarks, max_exchanges)
         .with_git(repo_root.clone())
         .with_merge_gate(std::sync::Arc::new(crate::merge::CargoMergeRunner))
@@ -656,7 +696,7 @@ pub async fn run() {
         .with_git_author(team.git_author_name.clone(), team.git_author_email.clone())
         .with_git_auto_prune_worktrees(team.git_auto_prune_worktrees())
         .with_max_concurrent_turns(team.effective_max_concurrent_turns())
-        .with_max_concurrent_gates(team.effective_max_concurrent_gates())
+        .with_max_concurrent_gates(effective_gates)
         .with_gate_batch_size(team.effective_gate_batch_size())
         .with_fast_path_docs_only(team.effective_fast_path_docs_only())
         .with_nucleus_index_budget_bytes(crate::nucleus_status::resolve_budget_bytes(&team))
@@ -834,7 +874,12 @@ pub async fn run() {
                                 engine.set_git_author(desired.git_author_name.clone(), desired.git_author_email.clone());
                                 engine.set_git_auto_prune_worktrees(desired.git_auto_prune_worktrees());
                                 engine.set_max_concurrent_turns(desired.effective_max_concurrent_turns());
-                                engine.set_max_concurrent_gates(desired.effective_max_concurrent_gates());
+                                engine.set_max_concurrent_gates(
+                                    crate::merge::effective_gate_concurrency_for_repo(
+                                        desired.effective_max_concurrent_gates(),
+                                        &self.repo_root,
+                                    ),
+                                );
                                 engine.set_gate_batch_size(desired.effective_gate_batch_size());
                                 engine.set_fast_path_docs_only(desired.effective_fast_path_docs_only());
                                 engine.set_nucleus_index_budget_bytes(
@@ -1249,8 +1294,53 @@ mod tests {
         let help = parse_eval_args(["eval".to_string(), "--help".to_string()]).unwrap();
         assert!(help.help);
 
-        assert!(parse_eval_args(["eval".to_string()]).is_err());
+        // Omitting <field.jsonl> defaults cleanly (`field_path: None`).
+        let default_args = parse_eval_args(["eval".to_string()]).unwrap();
+        assert_eq!(default_args.field_path, None);
+        assert!(!default_args.json);
+
+        // `--field <path>` and `--field=<path>` both bind `field_path`.
+        let flag_args = parse_eval_args([
+            "eval".to_string(),
+            "--field".to_string(),
+            "/tmp/custom.jsonl".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(flag_args.field_path, Some(PathBuf::from("/tmp/custom.jsonl")));
+        assert!(flag_args.json);
+
+        let eq_args = parse_eval_args([
+            "eval".to_string(),
+            "--field=/tmp/eq.jsonl".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(eq_args.field_path, Some(PathBuf::from("/tmp/eq.jsonl")));
+
+        // Missing value or duplicate field path must still error.
+        assert!(parse_eval_args(["eval".to_string(), "--field".to_string()]).is_err());
+        assert!(parse_eval_args(["eval".to_string(), "--field=".to_string()]).is_err());
+        assert!(parse_eval_args([
+            "eval".to_string(),
+            "--field".to_string(),
+            "a.jsonl".to_string(),
+            "b.jsonl".to_string(),
+        ])
+        .is_err());
         assert!(parse_eval_args(["eval".to_string(), "f.jsonl".to_string(), "--bogus".to_string()]).is_err());
+
+        // Default resolution picks local `.hadron/field.jsonl` when present.
+        let local_root = tempdir().unwrap();
+        std::fs::create_dir_all(local_root.path().join(".hadron")).unwrap();
+        let local_field = local_root.path().join(".hadron").join("field.jsonl");
+        std::fs::write(&local_field, "").unwrap();
+        assert_eq!(resolve_default_eval_field_path(local_root.path()), local_field);
+
+        let empty_dir = tempdir().unwrap();
+        assert_eq!(
+            resolve_default_eval_field_path(empty_dir.path()),
+            PathBuf::from(".hadron/field.jsonl")
+        );
 
         let dir = tempdir().unwrap();
         let field = dir.path().join("field.jsonl");

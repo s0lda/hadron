@@ -279,15 +279,7 @@ pub fn rpc_metadata_path(field_dir: &std::path::Path) -> std::path::PathBuf {
 
 pub fn write_rpc_metadata(field_dir: &std::path::Path, meta: &RpcEndpointMetadata) -> std::io::Result<()> {
     let target = rpc_metadata_path(field_dir);
-    let tmp = field_dir.join(".gluon.rpc.tmp");
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(meta)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &target)?;
-    Ok(())
+    crate::json_store::write_json_atomic(&target, meta).map_err(std::io::Error::other)
 }
 
 pub fn read_rpc_metadata(field_dir: &std::path::Path) -> Option<RpcEndpointMetadata> {

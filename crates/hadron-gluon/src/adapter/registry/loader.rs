@@ -278,14 +278,7 @@ pub fn load_cached_registry() -> Option<AcpRegistryData> {
 /// Save registry data to `~/.hadron/acp_registry.json`.
 pub fn save_cached_registry(data: &AcpRegistryData) -> Result<(), std::io::Error> {
     let cp = cache_path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "No home dir"))?;
-    if let Some(parent) = cp.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(data)?;
-    let tmp = cp.with_extension("tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(tmp, cp)?;
-    Ok(())
+    hadron_lattice::json_store::write_json_atomic(&cp, data).map_err(std::io::Error::other)
 }
 
 /// Fetch latest registry from CDN via `curl` subprocess, cache to `~/.hadron/acp_registry.json`,

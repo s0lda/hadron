@@ -566,14 +566,47 @@ fn is_cargo_program(program: &str) -> bool {
         .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"))
 }
 
+/// Returns `true` when explicit per-worktree Cargo `-C metadata` cache isolation is enabled.
+pub(crate) fn is_gate_cache_isolation_enabled() -> bool {
+    std::env::var("HADRON_GATE_CACHE_ISOLATION")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Resolve the safe merge-gate semaphore permit count.
+///
+/// When multiple Cargo merge gates share the same `CARGO_TARGET_DIR` without per-worktree
+/// `-C metadata` isolation (`HADRON_GATE_CACHE_ISOLATION=1`), concurrent `cargo test` / `rustdoc`
+/// invocations race over `.rlib` files in `target/debug/deps/`. Serialize those runs to `1` permit
+/// while preserving configured concurrency for isolated or non-Cargo repos.
+pub(crate) fn resolve_gate_concurrency(
+    configured: usize,
+    uses_shared_cargo_target: bool,
+    cache_isolation_enabled: bool,
+) -> usize {
+    let configured = configured.max(1);
+    if uses_shared_cargo_target && !cache_isolation_enabled {
+        1
+    } else {
+        configured
+    }
+}
+
+/// Effective merge-gate concurrency for `repo_root`, accounting for shared Cargo `target/`.
+pub(crate) fn effective_gate_concurrency_for_repo(configured: usize, repo_root: &Path) -> usize {
+    let uses_shared_cargo_target = repo_root.join("Cargo.toml").is_file();
+    resolve_gate_concurrency(
+        configured,
+        uses_shared_cargo_target,
+        is_gate_cache_isolation_enabled(),
+    )
+}
+
 fn should_inject_cache_isolation(program: &str, build_env: &[(String, String)]) -> bool {
     if !is_cargo_program(program) {
         return false;
     }
-    let explicit = std::env::var("HADRON_GATE_CACHE_ISOLATION")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    explicit || !build_env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
+    is_gate_cache_isolation_enabled() || !build_env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
 }
 
 /// Refresh mtimes of workspace crate entrypoints (`src/lib.rs`, `src/main.rs`,
@@ -2092,6 +2125,29 @@ mod tests {
             git(&wt.path, &["status", "--porcelain"]).unwrap().trim().is_empty(),
             "touching mtimes must leave git status clean"
         );
+    }
+
+    #[test]
+    fn resolve_gate_concurrency_serializes_shared_cargo_target_unless_isolated() {
+        assert_eq!(resolve_gate_concurrency(2, true, false), 1);
+        assert_eq!(resolve_gate_concurrency(8, true, false), 1);
+        assert_eq!(resolve_gate_concurrency(0, true, false), 1);
+        assert_eq!(resolve_gate_concurrency(2, true, true), 2);
+        assert_eq!(resolve_gate_concurrency(8, true, true), 8);
+        assert_eq!(resolve_gate_concurrency(4, false, false), 4);
+        assert_eq!(resolve_gate_concurrency(0, false, false), 1);
+    }
+
+    #[test]
+    fn effective_gate_concurrency_for_repo_detects_cargo_workspace() {
+        let cargo_dir = tempfile::tempdir().unwrap();
+        std::fs::write(cargo_dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let non_cargo_dir = tempfile::tempdir().unwrap();
+
+        if !is_gate_cache_isolation_enabled() {
+            assert_eq!(effective_gate_concurrency_for_repo(4, cargo_dir.path()), 1);
+        }
+        assert_eq!(effective_gate_concurrency_for_repo(4, non_cargo_dir.path()), 4);
     }
 }
 

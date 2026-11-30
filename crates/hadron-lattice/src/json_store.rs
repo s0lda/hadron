@@ -1,4 +1,4 @@
-//! Small atomic JSON stores shared by `gate_baseline`, `quark_state` and `evidence`.
+//! Small atomic JSON store helpers shared across workspace crates.
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub(crate) fn check_schema_version(path: &Path, found: u32, supported: u32) -> R
 /// Write `value` as JSON via a uniquely named temp file + rename, creating parent
 /// directories. Readers never observe a half-written file, and concurrent writers
 /// never share a temp path.
-pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;

@@ -67,14 +67,8 @@ impl TournamentSpec {
 
     pub fn save_active(&self, hadron_dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         let target = Self::active_path(hadron_dir);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = target.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &target)?;
+        hadron_lattice::json_store::write_json_atomic(&target, self)
+            .map_err(std::io::Error::other)?;
         Ok(target)
     }
 
