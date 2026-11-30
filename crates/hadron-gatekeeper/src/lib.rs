@@ -6,6 +6,7 @@
 //! Intentionally offline and side-effect-free: it does NOT classify commands,
 //! emit events, pause the daemon, or render UI — the engine and chamber do that.
 
+mod cfg_test;
 mod gate;
 mod matrix;
 mod merge;
@@ -22,8 +23,7 @@ pub use matrix::{
     AllowRules, Decision, DenyRules,
 };
 pub use merge::{
-    distill_failure_recovery_lesson, lint_candidate_diff,
-    lint_candidate_invariants, merge_approved, merge_decision, merge_op,
+    distill_failure_recovery_lesson, lint_candidate_diff, merge_approved, merge_decision, merge_op,
     BlockReason, BranchState, MergeVerdict,
 };
 pub use invariant_synthesis::*;

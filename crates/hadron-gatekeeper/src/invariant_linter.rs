@@ -1,3 +1,4 @@
+use crate::cfg_test::{hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
 use regex::Regex;
 
 #[derive(Debug, Clone)]
@@ -25,13 +26,6 @@ fn is_test_or_build_path(path: &str) -> bool {
         || path == "build.rs"
 }
 
-fn is_comment_or_string_line(trimmed: &str) -> bool {
-    trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with('"')
-}
-
 fn is_wsl_command_exempt_path(path: &str) -> bool {
     path.ends_with("/wsl.rs")
         || path == "wsl.rs"
@@ -52,54 +46,6 @@ fn is_chamber_ui_path(path: &str) -> bool {
             || path.contains("crates/hadron-chamber/src/app/settings/")
             || path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
             || path.ends_with("crates/hadron-chamber/src/app/mod.rs"))
-}
-
-fn count_code_braces(line: &str) -> (usize, usize) {
-    let mut opens = 0usize;
-    let mut closes = 0usize;
-    let mut chars = line.chars().peekable();
-    let mut in_string = false;
-
-    while let Some(c) = chars.next() {
-        if in_string {
-            if c == '\\' {
-                let _ = chars.next();
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '/' if chars.peek() == Some(&'/') => break,
-            '"' => in_string = true,
-            '\'' => {
-                // Skip `'{'` / `'}'` char literals without misclassifying `'a` lifetimes.
-                if let Some(&next) = chars.peek() {
-                    if next == '{' || next == '}' {
-                        let mut lookahead = chars.clone();
-                        let _ = lookahead.next();
-                        if lookahead.peek() == Some(&'\'') {
-                            let _ = chars.next();
-                            let _ = chars.next();
-                            continue;
-                        }
-                    }
-                }
-            }
-            '{' => opens += 1,
-            '}' => closes += 1,
-            _ => {}
-        }
-    }
-    (opens, closes)
-}
-
-fn hunk_context_after_at(line: &str) -> &str {
-    // Unified diff hunk header: `@@ -a,b +c,d @@ optional context`
-    line.strip_prefix("@@ ")
-        .and_then(|rest| rest.split_once("@@"))
-        .map(|(_, ctx)| ctx.trim())
-        .unwrap_or("")
 }
 
 fn is_ui_render_signature(text: &str) -> bool {
@@ -134,10 +80,7 @@ impl InvariantLinter {
         let mut violations = Vec::new();
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
-        let mut in_cfg_test = false;
-        let mut cfg_test_pending = false;
-        let mut cfg_test_brace_depth: usize = 0;
-        let mut cfg_test_saw_open_brace = false;
+        let mut cfg_test = CfgTestTracker::new();
         let mut in_ui_render_fn = false;
         let mut in_background_exec = false;
 
@@ -145,10 +88,7 @@ impl InvariantLinter {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
                 current_file = raw_path.trim().to_string();
                 current_line = 0;
-                in_cfg_test = false;
-                cfg_test_pending = false;
-                cfg_test_brace_depth = 0;
-                cfg_test_saw_open_brace = false;
+                cfg_test.reset();
                 in_ui_render_fn = false;
                 in_background_exec = false;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
@@ -169,18 +109,9 @@ impl InvariantLinter {
                     current_line = num_str.parse::<usize>().unwrap_or(0);
                 }
                 let ctx = hunk_context_after_at(line);
-                if ctx.contains("mod tests") || ctx.contains("fn test_") {
-                    in_cfg_test = true;
-                    cfg_test_brace_depth = 1;
-                    cfg_test_saw_open_brace = true;
-                } else {
-                    in_cfg_test = false;
-                    cfg_test_brace_depth = 0;
-                    cfg_test_saw_open_brace = false;
-                }
+                cfg_test.enter_hunk_context(ctx);
                 in_ui_render_fn = is_ui_render_signature(ctx);
                 in_background_exec = ctx.contains("background_executor");
-                cfg_test_pending = false;
                 continue;
             }
 
@@ -195,17 +126,9 @@ impl InvariantLinter {
 
             // Track `#[cfg(test)]` modules/items via brace depth so in-file unit tests
             // never trip production rules without suppressing rules for items below them.
-            let mut brace_scan_text = code_line;
-            if let Some(after_cfg) = trimmed.strip_prefix("#[cfg(test)]") {
-                in_cfg_test = true;
-                cfg_test_pending = true;
-                cfg_test_brace_depth = 0;
-                cfg_test_saw_open_brace = false;
-                let rest = after_cfg.trim();
-                if rest.is_empty() {
-                    continue;
-                }
-                brace_scan_text = rest;
+            let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(code_line);
+            if brace_scan_text.is_empty() && trimmed.starts_with("#[cfg(test)]") {
+                continue;
             }
 
             // Track UI render function vs background_executor context inside Chamber UI files.
@@ -311,31 +234,7 @@ impl InvariantLinter {
                 }
             }
 
-            if in_cfg_test {
-                let scan_trimmed = brace_scan_text.trim();
-                let (opens, closes) = count_code_braces(brace_scan_text);
-                if opens > 0 {
-                    cfg_test_saw_open_brace = true;
-                    cfg_test_pending = false;
-                }
-                cfg_test_brace_depth = cfg_test_brace_depth
-                    .saturating_add(opens)
-                    .saturating_sub(closes);
-
-                if cfg_test_saw_open_brace && cfg_test_brace_depth == 0 {
-                    in_cfg_test = false;
-                    cfg_test_pending = false;
-                    cfg_test_saw_open_brace = false;
-                } else if cfg_test_pending
-                    && !scan_trimmed.is_empty()
-                    && !scan_trimmed.starts_with("#[")
-                    && !is_comment_or_string_line(scan_trimmed)
-                    && scan_trimmed.ends_with(';')
-                {
-                    in_cfg_test = false;
-                    cfg_test_pending = false;
-                }
-            }
+            cfg_test.finish_line(brace_scan_text);
         }
 
         violations

@@ -4,6 +4,7 @@
 //! safety pattern detection, and invariant verification before queuing changes
 //! for the Merge Gate.
 
+use crate::cfg_test::{hunk_context_after_at, CfgTestTracker};
 use serde::{Deserialize, Serialize};
 
 /// Severity level of an audit finding.
@@ -147,6 +148,7 @@ impl RedTeamAuditor {
         let mut lines_audited = 0;
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
+        let mut cfg_test = CfgTestTracker::new();
 
         for line in diff.lines() {
             lines_audited += 1;
@@ -159,6 +161,7 @@ impl RedTeamAuditor {
                     .to_string();
                 files_audited += 1;
                 current_line = 0;
+                cfg_test.reset();
                 continue;
             }
 
@@ -170,15 +173,26 @@ impl RedTeamAuditor {
                     let num_str = num_part.split([',', ' ']).next().unwrap_or("0");
                     current_line = num_str.parse::<usize>().unwrap_or(0).saturating_sub(1);
                 }
+                if current_file.ends_with(".rs") {
+                    cfg_test.enter_hunk_context(hunk_context_after_at(line));
+                } else {
+                    cfg_test.reset();
+                }
                 continue;
             }
 
             if line.starts_with('+') && !line.starts_with("+++") {
                 current_line += 1;
                 let added_text = &line[1..];
-                self.scan_line(&current_file, current_line, added_text, &mut findings);
+                let in_cfg_test = current_file.ends_with(".rs") && cfg_test.step_line(added_text);
+                self.scan_line(&current_file, current_line, added_text, in_cfg_test, &mut findings);
             } else if !line.starts_with('-') {
                 current_line += 1;
+                if current_file.ends_with(".rs") {
+                    if let Some(ctx_line) = line.strip_prefix(' ') {
+                        let _ = cfg_test.step_line(ctx_line);
+                    }
+                }
             }
         }
 
@@ -224,7 +238,14 @@ impl RedTeamAuditor {
         }
     }
 
-    fn scan_line(&self, file: &str, line_no: usize, text: &str, findings: &mut Vec<RedTeamFinding>) {
+    fn scan_line(
+        &self,
+        file: &str,
+        line_no: usize,
+        text: &str,
+        in_cfg_test: bool,
+        findings: &mut Vec<RedTeamFinding>,
+    ) {
         let trimmed = text.trim();
 
         // 1. Secret & Key Leakage
@@ -250,9 +271,10 @@ impl RedTeamAuditor {
             });
         }
 
-        // Documentation (.md) and test paths (tests/, *_test.rs, *_tests.rs, tests.rs)
-        // undergo secret scanning only; non-secret Rust code heuristics apply to production code.
-        if is_exempt_from_code_heuristics(file) {
+        // Documentation (.md), test paths (tests/, *_test.rs, *_tests.rs, tests.rs), and
+        // inline `#[cfg(test)]` items/modules undergo secret scanning only; non-secret Rust
+        // code heuristics apply exclusively to production code.
+        if is_exempt_from_code_heuristics(file) || in_cfg_test {
             return;
         }
 
@@ -463,5 +485,39 @@ mod tests {
             assert_eq!(report.findings[0].snippet, REDACTED_SECRET_SNIPPET);
             assert!(!report.to_markdown().contains("secretvalue1234567890abcdef"));
         }
+    }
+
+    #[test]
+    fn test_red_team_skips_inline_cfg_test_heuristics_but_keeps_secrets_and_prod_below() {
+        let diff = concat!(
+            "+++ b/crates/hadron-gluon/src/engine.rs\n",
+            "@@ -1,0 +1,11 @@\n",
+            "+#[cfg(test)]\n",
+            "+mod tests {\n",
+            "+    fn helper() {\n",
+            "+        let _ = Command::new(\"sh\").arg(\"-c\").arg(format!(\"echo {}\", x));\n",
+            "+        let _ = mutex.lock().unwrap();\n",
+            "+        let _ = Box::leak(Box::new(1));\n",
+            "+    }\n",
+            "+}\n",
+            "+fn prod_after_tests() {\n",
+            "+    let _ = mutex.lock().unwrap();\n",
+            "+}\n",
+        );
+        let report = RedTeamAuditor::new().audit_diff(diff);
+        assert!(!report.passed);
+        assert_eq!(report.findings.len(), 1, "only prod_after_tests should trigger: {report:?}");
+        assert_eq!(report.findings[0].category, FindingCategory::ErrorSuppression);
+        assert_eq!(report.findings[0].line_number, Some(10));
+
+        let fake_secret = concat!("sk-", "ant-inlinecfgtest1234567890abcdef");
+        let secret_diff = format!(
+            "+++ b/crates/hadron-gluon/src/engine.rs\n@@ -1,0 +1,5 @@\n+#[cfg(test)]\n+mod tests {{\n+    fn t() {{ let _k = \"{fake_secret}\"; }}\n+}}\n"
+        );
+        let secret_report = RedTeamAuditor::new().audit_diff(&secret_diff);
+        assert!(!secret_report.passed, "SecretLeak must fire inside inline #[cfg(test)]");
+        assert_eq!(secret_report.findings.len(), 1);
+        assert_eq!(secret_report.findings[0].category, FindingCategory::SecretLeak);
+        assert_eq!(secret_report.findings[0].snippet, REDACTED_SECRET_SNIPPET);
     }
 }

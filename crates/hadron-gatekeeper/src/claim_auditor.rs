@@ -59,14 +59,48 @@ fn evidence_section(body: &str) -> &str {
 
 const TEST_RUNNERS: [&str; 6] = ["cargo test", "cargo nextest", "pytest", "npm test", "go test", "cargo check"];
 
+fn is_compile_only_command(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    tokens.windows(2).any(|w| w == ["cargo", "check"])
+        || tokens.iter().any(|&t| t == "--no-run")
+}
+
+fn is_bin_only_command(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let has_bin = tokens
+        .iter()
+        .any(|&t| t == "--bin" || t == "--bins" || t.starts_with("--bin="));
+    let has_broader_targets = tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "--lib" | "--doc" | "--tests" | "--test" | "--all-targets" | "--workspace"
+        ) || t.starts_with("--test=")
+    });
+    has_bin && !has_broader_targets
+}
+
+fn command_rank(cmd: &str) -> u8 {
+    if is_compile_only_command(cmd) {
+        0
+    } else if is_bin_only_command(cmd) {
+        1
+    } else {
+        2
+    }
+}
+
 fn claimed_command(evidence: &str) -> Option<String> {
-    evidence
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .map(str::trim)
-        .find(|span| TEST_RUNNERS.iter().any(|r| span.contains(r)))
-        .map(str::to_string)
+    let mut best: Option<(&str, u8)> = None;
+    for span in evidence.split('`').skip(1).step_by(2).map(str::trim) {
+        if !TEST_RUNNERS.iter().any(|r| span.contains(r)) {
+            continue;
+        }
+        let rank = command_rank(span);
+        if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+            best = Some((span, rank));
+        }
+    }
+    best.map(|(span, _)| span.to_string())
 }
 
 fn normalize(cmd: &str) -> String {
@@ -100,7 +134,13 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
     };
     if let Some(cmd) = &claimed_command {
         if !gate_command.trim().is_empty() && normalize(cmd) != normalize(gate_command) {
-            detail.push_str(&format!("; report ran `{cmd}`, gate ran `{gate_command}`"));
+            if is_bin_only_command(cmd) && !is_bin_only_command(gate_command) {
+                detail.push_str(&format!(
+                    "; report ran `--bin`-only `{cmd}` (omits lib/doc/integration tests), gate ran `{gate_command}`"
+                ));
+            } else {
+                detail.push_str(&format!("; report ran `{cmd}`, gate ran `{gate_command}`"));
+            }
         }
     }
     ClaimAuditReport { verdict, claimed_command, detail }
@@ -255,5 +295,39 @@ mod tests {
             audit_evidence_claims_with_ledger(&report("[ev-9]"), false, GATE, &ledger).verdict,
             ClaimVerdict::Contradicted
         );
+    }
+
+    #[test]
+    fn claimed_command_prefers_real_test_execution_over_no_run_and_cargo_check() {
+        let body = report(
+            "`cargo check --workspace`, `cargo test --workspace --no-run`, and `cargo test --workspace --no-fail-fast` → test result: ok. 12 passed; 0 failed",
+        );
+        let r = audit_evidence_claims(&body, true, "cargo test --workspace --no-fail-fast");
+        assert_eq!(r.verdict, ClaimVerdict::Verified);
+        assert_eq!(r.claimed_command.as_deref(), Some("cargo test --workspace --no-fail-fast"));
+        assert!(!r.detail.contains("--no-run"), "{}", r.detail);
+
+        let compile_only = report("`cargo test --workspace --no-run` → test result: ok. 0 failed");
+        let r2 = audit_evidence_claims(&compile_only, true, GATE);
+        assert_eq!(r2.claimed_command.as_deref(), Some("cargo test --workspace --no-run"));
+    }
+
+    #[test]
+    fn flags_bin_only_vs_full_crate_mismatch_cleanly() {
+        let body = report("`cargo test -p hadron --bin hadron` → test result: ok. 696 passed; 0 failed");
+        let r = audit_evidence_claims(&body, false, "cargo test -p hadron");
+        assert_eq!(r.verdict, ClaimVerdict::Contradicted);
+        assert_eq!(r.claimed_command.as_deref(), Some("cargo test -p hadron --bin hadron"));
+        assert!(r.detail.contains("`--bin`-only"), "{}", r.detail);
+        assert!(r.detail.contains("omits lib/doc/integration tests"), "{}", r.detail);
+        assert!(r.detail.contains("gate ran `cargo test -p hadron`"), "{}", r.detail);
+
+        // When both --bin and full-crate commands appear in the Evidence bullet, prefer the full-crate run.
+        let both = report(
+            "`cargo test -p hadron --bin hadron` (696 passed) and `cargo test -p hadron` (test result: ok; 0 failed)",
+        );
+        let r_both = audit_evidence_claims(&both, true, "cargo test -p hadron");
+        assert_eq!(r_both.claimed_command.as_deref(), Some("cargo test -p hadron"));
+        assert!(!r_both.detail.contains("`--bin`-only"), "{}", r_both.detail);
     }
 }

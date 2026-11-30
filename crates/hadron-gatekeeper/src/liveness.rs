@@ -6,6 +6,7 @@
 //! non-inert attribute (`#[tool]`, `#[no_mangle]`, …) are skipped because macro or
 //! registry dispatch hides their callers from text search.
 
+use crate::cfg_test::{hunk_context_after_at, CfgTestTracker};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -52,19 +53,14 @@ fn is_test_path(path: &str) -> bool {
     ["/tests/", "/benches/", "/examples/"].iter().any(|d| p.contains(d))
 }
 
-/// Index of the first `#[cfg(test)]` line: everything from there on is test code.
-fn test_tail_start(lines: &[&str]) -> usize {
-    lines.iter().position(|l| l.trim_start().starts_with("#[cfg(test)]")).unwrap_or(lines.len())
-}
-
 /// New `pub` items in the `+` lines of production `.rs` files of a unified diff.
 fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
     let mut file: Option<String> = None;
     let mut file_lines: Vec<String> = Vec::new();
-    let mut tail = usize::MAX;
+    let mut file_cfg_mask: Vec<bool> = Vec::new();
     let mut new_line = 0usize;
-    let mut in_test = false;
+    let mut diff_cfg_test = CfgTestTracker::new();
     for raw in diff.lines() {
         if let Some(path) = raw.strip_prefix("+++ ") {
             let path = path.trim().trim_start_matches("b/");
@@ -75,8 +71,8 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default();
             let refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
-            tail = if refs.is_empty() { usize::MAX } else { test_tail_start(&refs) };
-            in_test = false;
+            file_cfg_mask = if refs.is_empty() { Vec::new() } else { CfgTestTracker::cfg_test_line_mask(&refs) };
+            diff_cfg_test.reset();
             continue;
         }
         if raw.starts_with("--- ") || raw.starts_with("diff ") || raw.starts_with("index ") {
@@ -89,6 +85,7 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
                 .find_map(|t| t.strip_prefix('+'))
                 .and_then(|t| t.split(',').next()?.parse().ok())
                 .unwrap_or(0);
+            diff_cfg_test.enter_hunk_context(hunk_context_after_at(raw));
             continue;
         }
         let Some(f) = file.as_ref() else { continue };
@@ -98,12 +95,15 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
             Some('-') => continue,
             _ => continue,
         };
-        if text.trim_start().starts_with("#[cfg(test)]") {
-            in_test = true;
-        }
+        let in_diff_test = diff_cfg_test.step_line(text);
         let line_number = new_line;
         new_line += 1;
-        if !is_added || in_test || line_number == 0 || line_number > tail {
+        let in_test = if !file_cfg_mask.is_empty() {
+            line_number == 0 || file_cfg_mask.get(line_number - 1).copied().unwrap_or(false)
+        } else {
+            in_diff_test
+        };
+        if !is_added || in_test || line_number == 0 {
             continue;
         }
         let Some(cap) = def_re().captures(text) else { continue };
@@ -165,8 +165,17 @@ fn count_references(root: &Path, candidates: &[Candidate], finder: Option<Refere
     for path in production_rs_files(root) {
         let Ok(content) = std::fs::read_to_string(&path) else { continue };
         let lines: Vec<&str> = content.lines().collect();
-        let prod = &lines[..test_tail_start(&lines)];
-        let prod_src = finder.map(|_| prod.join("\n"));
+        let cfg_mask = CfgTestTracker::cfg_test_line_mask(&lines);
+        // Preserve 1-based line numbers when passing production source to `ReferenceFinder`
+        // by blanking `#[cfg(test)]` lines rather than truncating the file at the first test item.
+        let prod_src = finder.map(|_| {
+            lines
+                .iter()
+                .enumerate()
+                .map(|(idx, line)| if cfg_mask[idx] { "" } else { *line })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
         for (i, re) in word_res.iter().enumerate() {
             // Word matching is a cheap pre-filter: the finder only parses files that
             // mention the symbol at all.
@@ -176,10 +185,15 @@ fn count_references(root: &Path, candidates: &[Candidate], finder: Option<Refere
                 }
                 find(src, &candidates[i].symbol)
             } else {
-                (1..=prod.len()).filter(|&n| re.is_match(prod[n - 1])).collect()
+                (1..=lines.len())
+                    .filter(|&n| !cfg_mask[n - 1] && re.is_match(lines[n - 1]))
+                    .collect()
             };
             for n in hits {
-                let Some(t) = prod.get(n.wrapping_sub(1)).map(|l| l.trim_start()) else { continue };
+                if cfg_mask.get(n.wrapping_sub(1)).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(t) = lines.get(n.wrapping_sub(1)).map(|l| l.trim_start()) else { continue };
                 if t.starts_with("//") {
                     continue;
                 }
@@ -340,5 +354,47 @@ mod tests {
         let ast = audit_diff_liveness(root, &diff, Some(&no_strings));
         assert_eq!(ast.unwired.len(), 1, "{ast:?}");
         assert_eq!(ast.unwired[0].symbol, "named_in_a_string");
+    }
+
+    #[test]
+    fn scans_callers_and_definitions_after_inline_cfg_test_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let text_rs = "\
+#[cfg(test)]
+fn inline_test_before_prod() {}
+pub fn wired_after_inline_test() -> u8 { 1 }
+pub fn unwired_after_inline_test() -> u8 { 2 }
+";
+        let actions_rs = "\
+#[cfg(test)]
+pub(super) fn perform_clear_field(
+    field_path: &str,
+) -> Result<(), ()> {
+    let _ = field_path;
+    let _ = crate::text::unwired_after_inline_test();
+    Ok(())
+}
+
+pub fn run_action() -> u8 {
+    crate::text::wired_after_inline_test()
+}
+";
+        write(root, "crates/a/src/text.rs", text_rs);
+        write(root, "crates/a/src/actions.rs", actions_rs);
+
+        let diff = diff_adding("crates/a/src/text.rs", text_rs);
+        let word_report = audit_diff_liveness(root, &diff, None);
+        assert_eq!(word_report.checked_symbols, 2, "{word_report:?}");
+        assert_eq!(word_report.unwired.len(), 1, "{word_report:?}");
+        assert_eq!(word_report.unwired[0].symbol, "unwired_after_inline_test");
+
+        let line_finder = |src: &str, sym: &str| -> Vec<usize> {
+            (1..=src.lines().count())
+                .filter(|&n| src.lines().nth(n - 1).is_some_and(|l| l.contains(sym)))
+                .collect()
+        };
+        let finder_report = audit_diff_liveness(root, &diff, Some(&line_finder));
+        assert_eq!(finder_report, word_report);
     }
 }
