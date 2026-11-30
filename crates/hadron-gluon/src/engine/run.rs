@@ -1624,10 +1624,11 @@ impl super::Engine {
                                 "WIP checkpoint before turn error",
                             );
                         }
+                        let err_to = self.orchestrator_id().filter(|orch_id| orch_id != &target);
                         let err_msg = self.format_error_message(&target, &err);
                         let _ = self
                             .append(
-                                Event::new(Actor::Gluon, None, Kind::Message { body: err_msg })
+                                Event::new(Actor::Gluon, err_to, Kind::Message { body: err_msg })
                                     .with_severity(hadron_lattice::Severity::Error),
                             )
                             .await;
@@ -2059,6 +2060,15 @@ pub(super) fn should_defer_orchestrator_fan_in(
             && !crate::router::is_request_answered(&events[idx + 1..], e, orchestrator)
     });
     if has_unanswered_escalation {
+        return false;
+    }
+    let has_unanswered_gluon_error = events.iter().enumerate().any(|(idx, e)| {
+        e.from == Actor::Gluon
+            && e.severity == Some(hadron_lattice::Severity::Error)
+            && e.to.as_ref() == Some(orchestrator)
+            && !crate::router::is_request_answered(&events[idx + 1..], e, orchestrator)
+    });
+    if has_unanswered_gluon_error {
         return false;
     }
     events.iter().any(|e| {

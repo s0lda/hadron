@@ -356,11 +356,13 @@ async fn failing_quark_turn_sends_error_message_to_orchestrator() {
         e.from == Actor::Gluon
             && matches!(&e.kind, Kind::Message { body } if body.contains("errored"))
     });
-    assert!(
-        gluon_msg.is_some(),
-        "gluon should emit an error message event"
+    let gluon_ev = gluon_msg.expect("gluon should emit an error message event");
+    assert_eq!(
+        gluon_ev.to,
+        Some(QuarkId::new("opus")),
+        "worker turn error must be directly addressed to orchestrator when one exists"
     );
-    let body = match &gluon_msg.unwrap().kind {
+    let body = match &gluon_ev.kind {
         Kind::Message { body } => body,
         _ => unreachable!(),
     };
@@ -8170,6 +8172,198 @@ async fn worker_escalation_interrupts_in_flight_orchestrator_despite_slow_siblin
     assert!(
         resumed.contains("how should silent polls work?"),
         "resumed task missing worker escalation: {resumed}"
+    );
+}
+
+#[tokio::test]
+async fn worker_error_coalesces_with_deferred_sibling_reply_into_orchestrator_driver() {
+    struct SlowOkWorker;
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for SlowOkWorker {
+        fn id(&self) -> QuarkId {
+            QuarkId::new("w1")
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Worker
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            Ok(TurnOutcome {
+                message: Some("@orchestrator w1 completed its part".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    struct FailingSibling;
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for FailingSibling {
+        fn id(&self) -> QuarkId {
+            QuarkId::new("w2")
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Worker
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Err(anyhow::anyhow!("stream died"))
+        }
+    }
+
+    struct RecordingOrch {
+        tasks: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for RecordingOrch {
+        fn id(&self) -> QuarkId {
+            QuarkId::new("orch")
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Orchestrator
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+            self.tasks.lock().unwrap().push(turn.task);
+            Ok(TurnOutcome {
+                message: Some("handled sibling reply and worker error".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let field = dir.path().join("field.jsonl");
+    let orch = QuarkId::new("orch");
+
+    // Dispatch both workers in parallel via line-start multi-mention handoff.
+    append_event(
+        &field,
+        &Event::new(
+            Actor::Quark(orch.clone()),
+            None,
+            Kind::Message { body: "@w1 do A\n@w2 do B".into() },
+        ),
+    )
+    .unwrap();
+
+    let tasks = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![
+            Box::new(SlowOkWorker),
+            Box::new(FailingSibling),
+            Box::new(RecordingOrch { tasks: tasks.clone() }),
+        ],
+        8,
+    );
+
+    // Pass 1: w1 completes while w2 is still in flight (fan-in defers orchestrator),
+    // then w2 errors, emits `to: Some(orch)` error, and returns `Err` from `run_until_quiesce`.
+    let pass1 = engine.run_until_quiesce().await;
+    assert!(pass1.is_err(), "pass 1 must return w2's error");
+
+    let events_after_pass1 = read_events(&field).unwrap();
+    let gluon_err = events_after_pass1
+        .iter()
+        .find(|e| {
+            e.from == Actor::Gluon
+                && e.severity == Some(hadron_lattice::Severity::Error)
+                && matches!(&e.kind, Kind::Message { body } if body.contains("w2") && body.contains("stream died"))
+        })
+        .expect("gluon must emit Severity::Error message for failed worker w2");
+    assert_eq!(
+        gluon_err.to,
+        Some(orch.clone()),
+        "worker error must be directly addressed to orchestrator"
+    );
+    assert!(
+        tasks.lock().unwrap().is_empty(),
+        "orchestrator must have deferred behind in-flight sibling w2 during pass 1"
+    );
+
+    // Pass 2 (daemon continues after excite error): wakes orchestrator once with both
+    // the deferred sibling reply and the addressed worker error coalesced in # Your task.
+    engine
+        .run_until_quiesce()
+        .await
+        .expect("daemon recovery pass must succeed");
+
+    let events = read_events(&field).unwrap();
+    let recorded = tasks.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "orchestrator should wake once with both outcomes coalesced: {recorded:?}");
+    assert!(
+        recorded[0].contains("w1 completed its part"),
+        "orchestrator task must include sibling w1 reply: {}",
+        recorded[0]
+    );
+    assert!(
+        recorded[0].contains("Quark `w2` turn errored: stream died"),
+        "orchestrator task must include w2 error: {}",
+        recorded[0]
+    );
+    assert!(
+        engine.pending_targets(&events).is_empty(),
+        "both sibling reply and worker error must be answered after orchestrator completes"
+    );
+}
+
+#[test]
+fn unaddressed_gluon_alert_coalesces_with_addressed_worker_reply_in_driver_for() {
+    use crate::mock::MockQuark;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("field.jsonl");
+    let orch = QuarkId::new("orch");
+    let w1 = QuarkId::new("w1");
+
+    let engine = Engine::new(
+        path,
+        vec![
+            Box::new(MockQuark::repeating(orch.clone(), Flavor::Orchestrator, "ok")),
+            Box::new(MockQuark::repeating(w1.clone(), Flavor::Worker, "ok")),
+        ],
+        8,
+    );
+
+    // Worker w1 already sent an addressed reply (`next_pending` picks `orch` with `fallback_task: None`),
+    // AND an unaddressed `Actor::Gluon` alert mentioning `@orchestrator` landed alongside it.
+    let worker_reply = Event::new(
+        Actor::Quark(w1),
+        Some(orch.clone()),
+        Kind::Message { body: "@orchestrator finished task 1".into() },
+    );
+    let gluon_alert = Event::new(
+        Actor::Gluon,
+        None,
+        Kind::Message { body: "@orchestrator Scheduled alert: nightly check failed".into() },
+    )
+    .with_severity(hadron_lattice::Severity::Error);
+    let events = vec![worker_reply.clone(), gluon_alert];
+
+    let pending = engine.pending_targets(&events);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, orch);
+    assert!(pending[0].1.is_none());
+
+    let driver = engine
+        .driver_for(&events, &orch, None)
+        .expect("orchestrator must resolve a Driver");
+    assert_eq!(driver.assignment, worker_reply.id);
+    assert!(
+        driver.task.contains("finished task 1"),
+        "driver task missing addressed worker reply: {}",
+        driver.task
+    );
+    assert!(
+        driver.task.contains("Scheduled alert: nightly check failed"),
+        "driver task must coalesce unaddressed Actor::Gluon alert instead of dropping it: {}",
+        driver.task
     );
 }
 

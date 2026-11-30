@@ -211,34 +211,49 @@ impl Chamber {
                     .splice(old_chat_count..old_chat_count, new_chat_count - old_chat_count);
             }
             // Cue on any new chat row, not on filtered growth: an active `/find`
-            // must not silence a quark asking for approval.
-            let chat_grew = self.view.messages[old_log_count..].iter().any(|m| m.is_chat());
-            if chat_grew {
-                // Notify and play audio cue if from an autonomous quark
-                if let Some(last_msg) = self.view.messages.last() {
-                    let from_quark = last_msg.from != "human";
-                    if from_quark {
-                        let is_ask = self.view.pending_permission.is_some()
-                            || last_msg.kind_label == "gate"
-                            || last_msg.body.contains("waiting for approval")
-                            || last_msg.body.contains("Mode::Ask")
-                            || self.view.roster.iter().find(|r| r.id == last_msg.from).map(|r| r.mode == hadron_lattice::Mode::Ask).unwrap_or(false);
-                        if is_ask {
-                            self.audio_manager.trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
-                            if self.prefs.desktop_notifications && self.prefs.notify_on_blocked {
+            // must not silence a quark asking for approval or an error notice
+            // followed by a trailing `status` row.
+            if let Some(last_chat) = newest_new_chat_row(&self.view.messages, old_log_count) {
+                if let Some(alert) = classify_chat_alert(
+                    last_chat,
+                    self.view.pending_permission.is_some(),
+                    &self.view.roster,
+                ) {
+                    match alert {
+                        ChatAlert::Error { title } => {
+                            self.audio_manager
+                                .trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
+                            if self.prefs.desktop_notifications
+                                && (self.prefs.notify_on_blocked
+                                    || self.prefs.notify_on_turn_finish)
+                            {
                                 crate::sys::send_desktop_notification(
-                                    &format!("{} needs approval", last_msg.from),
-                                    &last_msg.body,
+                                    &title,
+                                    &last_chat.body,
                                     self.prefs.audio.enabled,
                                 );
                             }
-                        } else {
-                            self.audio_manager.trigger_cue(crate::app::audio::AudioCue::MessageReceived);
-                            self.audio_manager.trigger_cue(crate::app::audio::AudioCue::TurnFinish);
+                        }
+                        ChatAlert::Blocked { title } => {
+                            self.audio_manager
+                                .trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
+                            if self.prefs.desktop_notifications && self.prefs.notify_on_blocked {
+                                crate::sys::send_desktop_notification(
+                                    &title,
+                                    &last_chat.body,
+                                    self.prefs.audio.enabled,
+                                );
+                            }
+                        }
+                        ChatAlert::TurnFinish { title } => {
+                            self.audio_manager
+                                .trigger_cue(crate::app::audio::AudioCue::MessageReceived);
+                            self.audio_manager
+                                .trigger_cue(crate::app::audio::AudioCue::TurnFinish);
                             if self.prefs.desktop_notifications && self.prefs.notify_on_turn_finish {
                                 crate::sys::send_desktop_notification(
-                                    &format!("{} finished turn", last_msg.from),
-                                    &last_msg.body,
+                                    &title,
+                                    &last_chat.body,
                                     self.prefs.audio.enabled,
                                 );
                             }
@@ -5697,6 +5712,161 @@ mod tests {
         assert_eq!(err_actor, Actor::Gluon);
         assert!(err_msg.contains("Failed to save Architectural Decision Record"));
         assert!(!err_msg.contains("Debate Settled"));
+    }
+
+    #[test]
+    fn newest_new_chat_row_ignores_trailing_status_row() {
+        let now = chrono::Utc::now();
+        let old_msg = crate::model::MessageRow {
+            from: "human".into(),
+            to: None,
+            body: "do work".into(),
+            kind_label: "message",
+            usage: None,
+            ts: now,
+            legacy_used_tokens: None,
+            turn: None,
+            severity: None,
+            receipt: None,
+        };
+        let gluon_err = crate::model::MessageRow {
+            from: "gluon".into(),
+            to: Some("orch".into()),
+            body: "@orchestrator Quark `w2` turn errored: stream failed".into(),
+            kind_label: "message",
+            usage: None,
+            ts: now,
+            legacy_used_tokens: None,
+            turn: None,
+            severity: Some(hadron_lattice::Severity::Error),
+            receipt: None,
+        };
+        let trailing_status = crate::model::MessageRow {
+            from: "w2".into(),
+            to: None,
+            body: "error".into(),
+            kind_label: "status",
+            usage: None,
+            ts: now,
+            legacy_used_tokens: None,
+            turn: None,
+            severity: Some(hadron_lattice::Severity::Error),
+            receipt: None,
+        };
+        let rows = vec![old_msg, gluon_err.clone(), trailing_status.clone()];
+        let picked = newest_new_chat_row(&rows, 1).expect("must find newly-appended chat row");
+        assert_eq!(picked, &gluon_err);
+
+        let status_only = vec![rows[0].clone(), trailing_status];
+        assert_eq!(newest_new_chat_row(&status_only, 1), None);
+    }
+
+    #[test]
+    fn classify_chat_alert_treats_error_severity_as_urgent_error() {
+        let now = chrono::Utc::now();
+        let base_row = crate::model::MessageRow {
+            from: "gluon".into(),
+            to: Some("orch".into()),
+            body: "@orchestrator Quark `w2` turn errored: boom".into(),
+            kind_label: "message",
+            usage: None,
+            ts: now,
+            legacy_used_tokens: None,
+            turn: None,
+            severity: Some(hadron_lattice::Severity::Error),
+            receipt: None,
+        };
+        assert_eq!(
+            classify_chat_alert(&base_row, false, &[]),
+            Some(ChatAlert::Error {
+                title: "Quark error".to_string()
+            })
+        );
+
+        let mut quark_err = base_row.clone();
+        quark_err.from = "opus".into();
+        assert_eq!(
+            classify_chat_alert(&quark_err, false, &[]),
+            Some(ChatAlert::Error {
+                title: "opus error".to_string()
+            })
+        );
+
+        let mut normal_quark = base_row.clone();
+        normal_quark.from = "opus".into();
+        normal_quark.severity = None;
+        normal_quark.body = "done".into();
+        assert_eq!(
+            classify_chat_alert(&normal_quark, false, &[]),
+            Some(ChatAlert::TurnFinish {
+                title: "opus finished turn".to_string()
+            })
+        );
+        assert_eq!(
+            classify_chat_alert(&normal_quark, true, &[]),
+            Some(ChatAlert::Blocked {
+                title: "opus needs approval".to_string()
+            })
+        );
+
+        let mut human = base_row;
+        human.from = "human".into();
+        human.severity = None;
+        assert_eq!(classify_chat_alert(&human, false, &[]), None);
+    }
+}
+
+/// Notification classification for a newly appended chat row in [`Chamber::sync_view`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatAlert {
+    Error { title: String },
+    Blocked { title: String },
+    TurnFinish { title: String },
+}
+
+/// Return the newest newly-appended chat row (`is_chat()`) after `old_log_count`,
+/// ignoring trailing non-chat rows such as `status: error` emitted milliseconds later.
+fn newest_new_chat_row<'a>(
+    messages: &'a [crate::model::MessageRow],
+    old_log_count: usize,
+) -> Option<&'a crate::model::MessageRow> {
+    messages.get(old_log_count..)?.iter().rfind(|m| m.is_chat())
+}
+
+/// Classify a newly-appended autonomous chat row into an urgent error, approval-blocked,
+/// or normal turn-finish alert.
+fn classify_chat_alert(
+    msg: &crate::model::MessageRow,
+    pending_permission: bool,
+    roster: &[crate::model::RosterRow],
+) -> Option<ChatAlert> {
+    if msg.from == "human" {
+        return None;
+    }
+    if msg.severity == Some(hadron_lattice::Severity::Error) {
+        let title = if msg.from == "gluon" {
+            "Quark error".to_string()
+        } else {
+            format!("{} error", msg.from)
+        };
+        return Some(ChatAlert::Error { title });
+    }
+    let is_ask = pending_permission
+        || msg.kind_label == "gate"
+        || msg.body.contains("waiting for approval")
+        || msg.body.contains("Mode::Ask")
+        || roster
+            .iter()
+            .find(|r| r.id == msg.from)
+            .is_some_and(|r| r.mode == hadron_lattice::Mode::Ask);
+    if is_ask {
+        Some(ChatAlert::Blocked {
+            title: format!("{} needs approval", msg.from),
+        })
+    } else {
+        Some(ChatAlert::TurnFinish {
+            title: format!("{} finished turn", msg.from),
+        })
     }
 }
 
