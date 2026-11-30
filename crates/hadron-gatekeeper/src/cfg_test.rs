@@ -63,17 +63,10 @@ pub(crate) fn count_code_braces(line: &str) -> (usize, usize) {
             }
             '"' => in_string = true,
             '\'' => {
-                // Skip `'{'` / `'}'` char literals without misclassifying `'a` lifetimes.
-                if let Some(&next) = chars.peek() {
-                    if next == '{' || next == '}' {
-                        let mut lookahead = chars.clone();
-                        let _ = lookahead.next();
-                        if lookahead.peek() == Some(&'\'') {
-                            let _ = chars.next();
-                            let _ = chars.next();
-                            continue;
-                        }
-                    }
+                // Skip single-character and escaped char literals (`'"'`, `'{'`, `'\''`, `'\u{7b}'`)
+                // without misclassifying Rust lifetimes (`'a`, `'static`).
+                if consume_char_literal(&mut chars) {
+                    continue;
                 }
             }
             '{' => opens += 1,
@@ -82,6 +75,68 @@ pub(crate) fn count_code_braces(line: &str) -> (usize, usize) {
         }
     }
     (opens, closes)
+}
+
+/// Consume a single-character or escaped Rust char literal after its opening `'`
+/// without misclassifying lifetimes (`'a`, `'static`).
+fn consume_char_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut lookahead = chars.clone();
+    let Some(first) = lookahead.next() else {
+        return false;
+    };
+    if first == '\'' {
+        return false;
+    }
+    if first == '\\' {
+        let Some(esc) = lookahead.next() else {
+            return false;
+        };
+        match esc {
+            'x' => {
+                let d1 = lookahead.next().is_some_and(|c| c.is_ascii_hexdigit());
+                let d2 = lookahead.next().is_some_and(|c| c.is_ascii_hexdigit());
+                if d1 && d2 && lookahead.next() == Some('\'') {
+                    *chars = lookahead;
+                    return true;
+                }
+                return false;
+            }
+            'u' if lookahead.peek() == Some(&'{') => {
+                let _ = lookahead.next();
+                let mut has_hex = false;
+                while let Some(&hc) = lookahead.peek() {
+                    if hc.is_ascii_hexdigit() {
+                        has_hex = true;
+                        let _ = lookahead.next();
+                    } else if hc == '_' {
+                        let _ = lookahead.next();
+                    } else {
+                        break;
+                    }
+                }
+                if has_hex
+                    && lookahead.next() == Some('}')
+                    && lookahead.next() == Some('\'')
+                {
+                    *chars = lookahead;
+                    return true;
+                }
+                return false;
+            }
+            _ => {
+                if lookahead.next() == Some('\'') {
+                    *chars = lookahead;
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    if lookahead.next() == Some('\'') {
+        *chars = lookahead;
+        return true;
+    }
+    false
 }
 
 pub(crate) fn is_comment_or_string_line(trimmed: &str) -> bool {
@@ -206,7 +261,34 @@ mod tests {
         assert_eq!(count_code_braces(r#"let s = "}}"; // }}"#), (0, 0));
         assert_eq!(count_code_braces(r##"let r = r#"foo "{" bar"#; /* { */"##), (0, 0));
         assert_eq!(count_code_braces("let c = '}'; let d = '{';"), (0, 0));
-        assert_eq!(count_code_braces("fn foo<'a>() { bar(); }"), (1, 1));
+        assert_eq!(count_code_braces(r#"if c == '"' { x(); }"#), (1, 1));
+        assert_eq!(
+            count_code_braces(r#"let arr = ['"', '/', '{', '}', '\'', '\\', '\"', '\x7b', '\u{7b}']; { }"#),
+            (1, 1)
+        );
+        assert_eq!(
+            count_code_braces("fn foo<'a, 'b>(s: &'static str) -> &'a str { bar(); }"),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn cfg_test_tracker_handles_double_quote_char_literal_and_escapes() {
+        let lines = [
+            "#[cfg(test)]",
+            "mod tests {",
+            r#"    fn quote_test<'a>(_s: &'static str) {"#,
+            r#"        if c == '"' {"#,
+            r#"            let _ = ['\'', '\\', '\"', '\x7b', '\u{7b}'];"#,
+            "        }",
+            "    }",
+            "}",
+            "pub fn prod_after() {}",
+        ];
+        assert_eq!(
+            CfgTestTracker::cfg_test_line_mask(&lines),
+            vec![true, true, true, true, true, true, true, true, false]
+        );
     }
 
     #[test]

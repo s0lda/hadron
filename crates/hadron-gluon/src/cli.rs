@@ -454,7 +454,13 @@ pub async fn run() {
     let Some(args) = parse_args() else {
         term::error(Source::Gluon, "usage: hadron-gluon <field.jsonl> [--interval-ms N] [--team team.json]");
         term::error(Source::Gluon, "       hadron-gluon --mcp [field.jsonl]");
-        term::error(Source::Gluon, "       hadron-gluon eval <field.jsonl> [--json] [--baseline <report.json>]");
+        term::error(
+            Source::Gluon,
+            &format!(
+                "       {}",
+                EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE)
+            ),
+        );
         term::error(Source::Gluon, "Team resolution: --team, else a team.json next to the field");
         term::error(Source::Gluon, "(e.g. .hadron/team.json), else ~/.hadron/team.json.");
         term::error(Source::Gluon, "With none, the daemon refuses to start — there are no stand-in quarks.");

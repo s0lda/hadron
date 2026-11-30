@@ -1722,26 +1722,36 @@ impl Chamber {
                 let roster = self.view.roster.clone();
                 let target_owned = target.to_string();
                 let archive_id = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+
+                let (done_tx, done_rx) =
+                    std::sync::mpsc::channel::<Result<ResumeOutcome, String>>();
+                let enqueue_field_path = field_path.clone();
+                self.field_write_queue.enqueue(cx, move || {
+                    let result = resume_archived_session(
+                        &enqueue_field_path,
+                        &sessions_dir,
+                        &target_owned,
+                        &roster,
+                        &archive_id,
+                    );
+                    if result.is_ok() {
+                        crate::rpc_client::notify_daemon_wake(&enqueue_field_path);
+                    }
+                    let _ = done_tx.send(result);
+                });
+
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn({
-                            let field_path = field_path.clone();
-                            async move {
-                                resume_archived_session(
-                                    &field_path,
-                                    &sessions_dir,
-                                    &target_owned,
-                                    &roster,
-                                    &archive_id,
-                                )
-                            }
+                        .spawn(async move {
+                            done_rx.recv().unwrap_or_else(|_| {
+                                Err("Failed to resume session: write queue closed".to_string())
+                            })
                         })
                         .await;
                     let _ = this.update(cx, |chamber, cx| match result {
                         Ok(outcome) => {
                             if chamber.path == field_path {
-                                chamber.field_write_queue.bump_epoch();
                                 chamber.sync_view(&outcome.resumed_events);
                                 // `/resume` is a KNOWN wholesale swap — same reasoning as `/clear` above,
                                 // force the unconditional resync rather than trust the append heuristic.
