@@ -8,6 +8,7 @@ use secrets::secret_status;
 // `settings`, so it needs the same reach the type had when it lived directly in
 // settings.rs (`pub(super)` there = visible to `app`).
 pub(super) use secrets::SecretStatus;
+pub(super) use identity::SkillInfo;
 
 pub(super) use model_select::{create_model_delegate, vendor_fallback_models, ModelSelectDelegate};
 pub(super) use providers::{ThemeCategoryTab, ThemeTokenKey};
@@ -31,6 +32,7 @@ impl Chamber {
         self.settings_open = true;
         self.settings_target = SettingsTarget::Appearance;
         self.load_settings_inputs(window, cx);
+        self.refresh_custom_skills_in_background(cx);
         cx.notify();
     }
 
@@ -501,6 +503,13 @@ impl Chamber {
                 self.start_acp_model_probe(&id.clone(), cx);
                 self.start_agy_bridge_provision(&id.clone(), cx);
                 self.start_http_model_probe(&id.clone(), cx);
+                self.refresh_custom_skills_in_background(cx);
+            }
+            SettingsTarget::Skills => {
+                self.acp_model_probe = None;
+                self.agy_bridge_probe = None;
+                self.http_model_probe = None;
+                self.refresh_custom_skills_in_background(cx);
             }
             SettingsTarget::Schedules => {
                 self.acp_model_probe = None;

@@ -1,14 +1,116 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SkillInfo {
+pub(in crate::app) struct SkillInfo {
     pub name: String,
     pub path: std::path::PathBuf,
     pub is_global: bool,
 }
 
-impl super::Chamber {
+/// Validate and normalize a user-entered custom skill name so it stays confined to
+/// a single `<name>.md` file inside the target skills directory.
+pub(super) fn sanitize_skill_name(skill_name: &str) -> Result<String, String> {
+    let clean = skill_name.trim().to_lowercase();
+    if clean.is_empty() {
+        return Err("skill name cannot be empty".to_string());
+    }
+    if clean.starts_with('.')
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+    {
+        return Err("skill name cannot contain path separators or '..'".to_string());
+    }
+    Ok(clean)
+}
 
+/// Blocking directory walk for repo (`.hadron/{skills,preons}`) and global
+/// (`~/.hadron/{skills,preons}`) custom skills. Must only run off the UI thread.
+pub(super) fn scan_custom_skills(
+    field_path: &std::path::Path,
+    user_dir: Option<&std::path::Path>,
+) -> Vec<SkillInfo> {
+    let mut skills = Vec::new();
+
+    let mut scan_dir = |dir: &std::path::Path, is_global: bool| {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+            entries.sort_by_key(|e| e.path());
+            for entry in entries {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let name = stem.to_string();
+                        if !skills.iter().any(|s: &SkillInfo| s.name == name) {
+                            skills.push(SkillInfo {
+                                name,
+                                path,
+                                is_global,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Repo skills (.hadron/skills and fallback .hadron/preons)
+    let hadron_dir = match field_path.parent() {
+        Some(p) => p.to_path_buf(),
+        None => std::path::PathBuf::from(".hadron"),
+    };
+    scan_dir(&hadron_dir.join("skills"), false);
+    scan_dir(&hadron_dir.join("preons"), false);
+
+    // 2. Global skills (~/.hadron/skills and fallback ~/.hadron/preons)
+    if let Some(user_dir) = user_dir {
+        scan_dir(&user_dir.join("skills"), true);
+        scan_dir(&user_dir.join("preons"), true);
+    }
+
+    skills
+}
+
+/// Blocking creation of a new custom skill markdown file. Must only run off the UI thread.
+pub(super) fn write_custom_skill_file(
+    field_path: &std::path::Path,
+    user_dir: Option<&std::path::Path>,
+    skill_name: &str,
+    is_global: bool,
+) -> Result<std::path::PathBuf, String> {
+    let clean = sanitize_skill_name(skill_name)?;
+    let target_dir = if is_global {
+        user_dir
+            .ok_or_else(|| "could not resolve user ~/.hadron directory".to_string())?
+            .join("skills")
+    } else {
+        match field_path.parent() {
+            Some(p) => p.join("skills"),
+            None => std::path::PathBuf::from(".hadron/skills"),
+        }
+    };
+
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("create {}: {e}", target_dir.display()))?;
+    let skill_file = target_dir.join(format!("{clean}.md"));
+    let content = format!(
+        "---\nname: {clean}\n---\n\n# Skill: {clean}\nCustom skill procedure and instructions.\n"
+    );
+    std::fs::write(&skill_file, content)
+        .map_err(|e| format!("write {}: {e}", skill_file.display()))?;
+    Ok(skill_file)
+}
+
+/// Blocking removal of a custom skill file. Must only run off the UI thread.
+pub(super) fn remove_skill_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
+impl super::Chamber {
     /// Open the native file picker to choose an avatar image; the choice is parked
     /// in `pending_image_pick` for `render` to apply (see the field's doc — the
     /// picker task has no `Window`, which `set_value` needs).
@@ -64,72 +166,30 @@ impl super::Chamber {
         }
     }
 
-    pub(super) fn loaded_skills(&self) -> Vec<SkillInfo> {
-        struct CachedLoadedSkills {
-            chamber_path: std::path::PathBuf,
-            last_scanned: std::time::Instant,
-            skills: Vec<SkillInfo>,
-        }
+    /// Cached custom skills discovered off-thread; strictly in-memory on the UI thread.
+    pub(super) fn loaded_skills(&self) -> &[SkillInfo] {
+        &self.cached_custom_skills
+    }
 
-        thread_local! {
-            static LOADED_SKILLS_CACHE: std::cell::RefCell<Option<CachedLoadedSkills>> = const { std::cell::RefCell::new(None) };
-        }
-
-        LOADED_SKILLS_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(ref c) = *cache {
-                if c.chamber_path == self.path && c.last_scanned.elapsed() < std::time::Duration::from_millis(1500) {
-                    return c.skills.clone();
+    /// Refresh repo and global custom skills off the UI thread and notify when changed.
+    pub(super) fn refresh_custom_skills_in_background(&self, cx: &mut Context<Self>) {
+        let field_path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let skills = cx
+                .background_executor()
+                .spawn(async move {
+                    let user_dir = hadron_lattice::user_hadron_dir();
+                    scan_custom_skills(&field_path, user_dir.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.cached_custom_skills != skills {
+                    chamber.cached_custom_skills = skills;
+                    cx.notify();
                 }
-            }
-
-            let mut skills = Vec::new();
-
-            // Helper to scan a dir for markdown files
-            let mut scan_dir = |dir: &std::path::Path, is_global: bool| {
-                if let Ok(rd) = std::fs::read_dir(dir) {
-                    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-                    entries.sort_by_key(|e| e.path());
-                    for entry in entries {
-                        let path = entry.path();
-                        if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
-                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                                let name = stem.to_string();
-                                if !skills.iter().any(|s: &SkillInfo| s.name == name) {
-                                    skills.push(SkillInfo {
-                                        name,
-                                        path,
-                                        is_global,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            // 1. Repo skills (.hadron/skills and fallback .hadron/preons)
-            let hadron_dir = match self.path.parent() {
-                Some(p) => p.to_path_buf(),
-                None => std::path::PathBuf::from(".hadron"),
-            };
-            scan_dir(&hadron_dir.join("skills"), false);
-            scan_dir(&hadron_dir.join("preons"), false);
-
-            // 2. Global skills (~/.hadron/skills and fallback ~/.hadron/preons)
-            if let Some(user_dir) = hadron_lattice::user_hadron_dir() {
-                scan_dir(&user_dir.join("skills"), true);
-                scan_dir(&user_dir.join("preons"), true);
-            }
-
-            *cache = Some(CachedLoadedSkills {
-                chamber_path: self.path.clone(),
-                last_scanned: std::time::Instant::now(),
-                skills: skills.clone(),
             });
-
-            skills
         })
+        .detach();
     }
 
     pub(super) fn available_skills(&self) -> Vec<String> {
@@ -139,45 +199,86 @@ impl super::Chamber {
             .collect();
         for skill in self.loaded_skills() {
             if !list.iter().any(|r| r.eq_ignore_ascii_case(&skill.name)) {
-                list.push(skill.name);
+                list.push(skill.name.clone());
             }
         }
         list
     }
 
-    pub(super) fn add_custom_skill(&self, skill_name: &str, is_global: bool) -> Option<std::path::PathBuf> {
-        let clean = skill_name.trim().to_lowercase();
-        if clean.is_empty() {
-            return None;
-        }
-        let target_dir = if is_global {
-            hadron_lattice::user_hadron_dir()?.join("skills")
-        } else {
-            match self.path.parent() {
-                Some(p) => p.join("skills"),
-                None => std::path::PathBuf::from(".hadron/skills"),
-            }
-        };
-
-        if std::fs::create_dir_all(&target_dir).is_ok() {
-            let skill_file = target_dir.join(format!("{clean}.md"));
-            let content = format!("---\nname: {clean}\n---\n\n# Skill: {clean}\nCustom skill procedure and instructions.\n");
-            if std::fs::write(&skill_file, content).is_ok() {
-                Some(skill_file)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    /// Create a custom skill file off the UI thread, refresh cached skills, and open it.
+    pub(super) fn create_custom_skill_in_background(
+        &mut self,
+        skill_name: String,
+        is_global: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let field_path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let (result, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let user_dir = hadron_lattice::user_hadron_dir();
+                    let res = write_custom_skill_file(
+                        &field_path,
+                        user_dir.as_deref(),
+                        &skill_name,
+                        is_global,
+                    );
+                    let skills = scan_custom_skills(&field_path, user_dir.as_deref());
+                    (res, skills)
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.cached_custom_skills = refreshed;
+                match result {
+                    Ok(path) => {
+                        chamber.open_in_editor(&path, None);
+                    }
+                    Err(err) => {
+                        chamber.toast_manager.push(
+                            ToastKind::Error,
+                            format!("Failed to create skill: {err}"),
+                            Some(4),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn delete_skill_file(&self, path: &std::path::Path) -> bool {
-        if path.exists() {
-            std::fs::remove_file(path).is_ok()
-        } else {
-            false
-        }
+    /// Delete a custom skill file off the UI thread and resync cached skills on completion.
+    pub(super) fn delete_skill_file_in_background(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.cached_custom_skills.retain(|s| s.path != path);
+        let field_path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let (result, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = remove_skill_file(&path);
+                    let user_dir = hadron_lattice::user_hadron_dir();
+                    let skills = scan_custom_skills(&field_path, user_dir.as_deref());
+                    (res, skills)
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.cached_custom_skills = refreshed;
+                if let Err(err) = result {
+                    chamber.toast_manager.push(
+                        ToastKind::Error,
+                        format!("Failed to delete skill: {err}"),
+                        Some(4),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn skill_selector(&self, cx: &mut Context<Self>) -> gpui::AnyElement {

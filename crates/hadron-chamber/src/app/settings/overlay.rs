@@ -1037,7 +1037,7 @@ impl super::Chamber {
 
     /// Dedicated Skills management view: standard swarm procedures, global & repo skills (with Edit & Delete), and skill creation.
     pub(super) fn skills_settings_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let skills = self.loaded_skills();
+        let skills = self.loaded_skills().to_vec();
 
         // 1. Standard Skills Accordion Card
         let builtins = hadron_gluon::skills::builtins();
@@ -1226,7 +1226,7 @@ impl super::Chamber {
                                 .child(
                                     text_button(SharedString::from(format!("del-skill-{idx}")), "Delete")
                                         .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.delete_skill_file(&path_to_del);
+                                            this.delete_skill_file_in_background(path_to_del.clone(), cx);
                                             cx.notify();
                                         })),
                                 ),
@@ -1286,9 +1286,18 @@ impl super::Chamber {
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 let val = f_repo.read(cx).value().trim().to_string();
                                 if !val.is_empty() {
-                                    if let Some(path) = this.add_custom_skill(&val, false) {
-                                        f_repo.update(cx, |s, cx| s.set_value("", _window, cx));
-                                        this.open_in_editor(&path, None);
+                                    match super::identity::sanitize_skill_name(&val) {
+                                        Ok(_) => {
+                                            f_repo.update(cx, |s, cx| s.set_value("", _window, cx));
+                                            this.create_custom_skill_in_background(val, false, cx);
+                                        }
+                                        Err(err) => {
+                                            this.toast_manager.push(
+                                                ToastKind::Error,
+                                                format!("Invalid skill name: {err}"),
+                                                Some(4),
+                                            );
+                                        }
                                     }
                                 }
                                 cx.notify();
@@ -1327,9 +1336,18 @@ impl super::Chamber {
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 let val = f_global.read(cx).value().trim().to_string();
                                 if !val.is_empty() {
-                                    if let Some(path) = this.add_custom_skill(&val, true) {
-                                        f_global.update(cx, |s, cx| s.set_value("", _window, cx));
-                                        this.open_in_editor(&path, None);
+                                    match super::identity::sanitize_skill_name(&val) {
+                                        Ok(_) => {
+                                            f_global.update(cx, |s, cx| s.set_value("", _window, cx));
+                                            this.create_custom_skill_in_background(val, true, cx);
+                                        }
+                                        Err(err) => {
+                                            this.toast_manager.push(
+                                                ToastKind::Error,
+                                                format!("Invalid skill name: {err}"),
+                                                Some(4),
+                                            );
+                                        }
                                     }
                                 }
                                 cx.notify();

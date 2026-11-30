@@ -664,3 +664,50 @@ fn acp_probe_respects_effort_selector_unless_model_encodes_effort() {
     assert!(effort_options_for_seat(&acp_seat, Some(&ready_with_effort)).is_empty());
     assert!(!seat_allows_persisted_effort(&acp_seat, Some(&ready_with_effort)));
 }
+
+#[test]
+fn custom_skills_helpers_sanitize_write_scan_and_remove() {
+    use super::identity::{
+        remove_skill_file, sanitize_skill_name, scan_custom_skills, write_custom_skill_file,
+    };
+
+    assert_eq!(sanitize_skill_name("  My-Skill "), Ok("my-skill".to_string()));
+    assert!(sanitize_skill_name("").is_err());
+    assert!(sanitize_skill_name("   ").is_err());
+    assert!(sanitize_skill_name("../escape").is_err());
+    assert!(sanitize_skill_name("a/b").is_err());
+    assert!(sanitize_skill_name("a\\b").is_err());
+    assert!(sanitize_skill_name(".hidden").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_field = dir.path().join("repo").join(".hadron").join("field.jsonl");
+    let user_dir = dir.path().join("user_hadron");
+
+    let repo_path = write_custom_skill_file(&repo_field, Some(&user_dir), "shared-skill", false)
+        .expect("write repo skill");
+    let global_dup = write_custom_skill_file(&repo_field, Some(&user_dir), "shared-skill", true)
+        .expect("write global duplicate skill");
+    let global_only = write_custom_skill_file(&repo_field, Some(&user_dir), "global-only", true)
+        .expect("write global-only skill");
+
+    assert!(repo_path.is_file());
+    assert!(global_dup.is_file());
+    assert!(global_only.is_file());
+
+    // Repo skill takes precedence over same-named global skill.
+    let scanned = scan_custom_skills(&repo_field, Some(&user_dir));
+    assert_eq!(scanned.len(), 2);
+    assert_eq!(scanned[0].name, "shared-skill");
+    assert!(!scanned[0].is_global);
+    assert_eq!(scanned[0].path, repo_path);
+    assert_eq!(scanned[1].name, "global-only");
+    assert!(scanned[1].is_global);
+    assert_eq!(scanned[1].path, global_only);
+
+    // Removing the repo override reveals the global skill on rescan; deleting a missing file is Ok.
+    remove_skill_file(&repo_path).expect("remove repo skill");
+    remove_skill_file(&repo_path).expect("idempotent remove on missing file");
+    let rescanned = scan_custom_skills(&repo_field, Some(&user_dir));
+    assert_eq!(rescanned.len(), 2);
+    assert!(rescanned.iter().any(|s| s.name == "shared-skill" && s.is_global));
+}
