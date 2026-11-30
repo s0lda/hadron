@@ -2237,52 +2237,6 @@ impl super::Chamber {
             )
     }
 
-
-    /// Best-effort, read-only probe of whether `hadron-gluon` currently holds
-    /// `gluon.lock` — the same flock check `main.rs` runs once at chamber startup
-    /// (`gluon_running`), made callable live each time the Process Manager opens.
-    /// Any lock this acquires is released immediately; it never blocks the daemon.
-    /// `pub(in crate::app)` (not private) so the 400ms reload tick (`app::reload`,
-    /// a sibling of `app::render`, not a descendant) can poll it for the "gluon
-    /// stopped" banner, not just this module.
-    pub(in crate::app) fn probe_gluon_running(field_path: &std::path::Path) -> bool {
-        let field_dir = hadron_lattice::hadron_dir_of(field_path);
-        let lock_path = field_dir.join("gluon.lock");
-        if !lock_path.exists() {
-            return false;
-        }
-        if let Ok(content) = std::fs::read_to_string(&lock_path) {
-            if let Some(first_line) = content.lines().next() {
-                if let Ok(pid) = first_line.trim().parse::<u32>() {
-                    if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, &field_dir) {
-                        return true;
-                    }
-                }
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            else {
-                return false;
-            };
-            let fd = file.as_raw_fd();
-            let acquired = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
-            if acquired {
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
-            }
-            !acquired
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
     /// Live rows for the Process Manager overlay: Chamber UI, Gluon daemon,
     /// adopted quark seats, active PTY terminals, and child subprocesses.
     pub(super) fn resolve_running_processes(&self) -> Vec<crate::model::ProcessRow> {

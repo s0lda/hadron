@@ -1301,6 +1301,13 @@ fn eval_cache_hit_label(ratio: Option<f64>) -> String {
         .unwrap_or_else(|| "n/a".to_string())
 }
 
+fn actionable_dream_issue_count(d: &hadron_lattice::dream::DreamSummary) -> usize {
+    d.dead_index_links.len()
+        + d.duplicate_index_slugs.len()
+        + d.orphan_notes.len()
+        + d.stale_worktrees_found
+}
+
 fn eval_health_badge(
     report: Option<&hadron_gluon::eval::TrajectoryEvalReport>,
     dream: Option<&hadron_lattice::dream::DreamSummary>,
@@ -1309,9 +1316,7 @@ fn eval_health_badge(
         return ("Evaluating…".to_string(), EvalHealthLevel::Evaluating);
     };
     let eval_alerts = report.double_wake_incidents.len() + report.skill_misfires.len();
-    let dream_issues = dream.map_or(0, |d| {
-        d.dead_index_links.len() + d.duplicate_index_slugs.len() + d.stale_worktrees_found
-    });
+    let dream_issues = dream.map_or(0, actionable_dream_issue_count);
     let total_alerts = eval_alerts + dream_issues;
     if total_alerts == 0 {
         ("Healthy".to_string(), EvalHealthLevel::Healthy)
@@ -1337,9 +1342,10 @@ fn dream_health_advisories(dream: Option<&hadron_lattice::dream::DreamSummary>) 
     let ts_label = chrono::DateTime::from_timestamp(d.timestamp as i64, 0)
         .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| "recent".to_string());
+    let actionable_count = actionable_dream_issue_count(d);
     let header = format!(
-        "DreamDaemon ({ts_label}) · {} notes scanned · {} cleaned",
-        d.notes_scanned, d.notes_cleaned
+        "DreamDaemon ({ts_label}) · {} notes scanned · {} actionable · {} cleaned",
+        d.notes_scanned, actionable_count, d.notes_cleaned
     );
 
     let preview_items = |label: &str, items: &[String]| -> String {
@@ -1362,20 +1368,29 @@ fn dream_health_advisories(dream: Option<&hadron_lattice::dream::DreamSummary>) 
             preview_items("Duplicate index slugs", &d.duplicate_index_slugs),
         ));
     }
+    if !d.orphan_notes.is_empty() {
+        lines.push((
+            true,
+            preview_items("Orphan notes (unindexed)", &d.orphan_notes),
+        ));
+    }
     if d.stale_worktrees_found > 0 {
         lines.push((
             true,
             format!("• Stale worktrees found: {}", d.stale_worktrees_found),
         ));
     }
-    if !d.orphan_notes.is_empty() {
-        lines.push((false, preview_items("Orphan notes", &d.orphan_notes)));
+    if actionable_count == 0 {
+        lines.push((false, "✓ Nucleus index and worktrees healthy".to_string()));
     }
     if !d.cold_notes.is_empty() {
-        lines.push((false, format!("• Cold notes (>=30d, 0 opens): {}", d.cold_notes.len())));
-    }
-    if lines.is_empty() {
-        lines.push((false, "✓ Nucleus index and worktrees healthy".to_string()));
+        lines.push((
+            false,
+            format!(
+                "• MCP-untracked / low tool reads (>=30d): {} note(s) (direct file reads not tracked)",
+                d.cold_notes.len()
+            ),
+        ));
     }
 
     DreamHealthDisplay { header, lines }
@@ -1668,9 +1683,9 @@ mod tests {
     #[test]
     fn eval_card_formatting_and_health_badge_helpers() {
         use super::{
-            dream_health_advisories, eval_cache_hit_label, eval_events_fingerprint,
-            eval_gate_pass_rate_label, eval_health_badge, eval_roster_fingerprint,
-            EvalHealthLevel,
+            actionable_dream_issue_count, dream_health_advisories, eval_cache_hit_label,
+            eval_events_fingerprint, eval_gate_pass_rate_label, eval_health_badge,
+            eval_roster_fingerprint, EvalHealthLevel,
         };
         use hadron_gluon::eval::{GateSummary, SpendTotals, TrajectoryEvalReport, EVAL_SCHEMA_VERSION};
         use hadron_lattice::{dream::DreamSummary, Actor, Event, Flavor, Kind, QuarkId, Seat, Team};
@@ -1737,8 +1752,53 @@ mod tests {
         };
         let clean_display = dream_health_advisories(Some(&clean_dream));
         assert!(clean_display.header.contains("10 notes scanned"));
+        assert!(clean_display.header.contains("0 actionable"));
         assert_eq!(clean_display.lines.len(), 1);
         assert!(!clean_display.lines[0].0);
+        assert!(clean_display.lines[0].1.contains("healthy"));
+
+        // Cold notes alone (MCP-untracked / direct file reads) must stay Healthy and
+        // never drown out the healthy status line.
+        let cold_only_dream = DreamSummary {
+            cold_notes: (0..239).map(|i| format!("note-{i}")).collect(),
+            ..clean_dream.clone()
+        };
+        assert_eq!(actionable_dream_issue_count(&cold_only_dream), 0);
+        assert_eq!(
+            eval_health_badge(Some(&report), Some(&cold_only_dream)),
+            ("Healthy".to_string(), EvalHealthLevel::Healthy)
+        );
+        let cold_only_display = dream_health_advisories(Some(&cold_only_dream));
+        assert!(cold_only_display.header.contains("0 actionable"));
+        assert_eq!(cold_only_display.lines.len(), 2);
+        assert!(
+            !cold_only_display.lines[0].0 && cold_only_display.lines[0].1.contains("healthy"),
+            "healthy status must remain visible when only cold_notes are present"
+        );
+        assert!(
+            !cold_only_display.lines[1].0
+                && cold_only_display.lines[1].1.contains("MCP-untracked")
+                && cold_only_display.lines[1].1.contains("239 note(s)"),
+            "cold_notes must be labeled truthfully as MCP-untracked / low tool reads: {:?}",
+            cold_only_display.lines[1]
+        );
+
+        // Orphan notes are actionable and must be highlighted and counted in badge.
+        let orphan_only_dream = DreamSummary {
+            orphan_notes: vec!["unindexed-note".into()],
+            ..clean_dream.clone()
+        };
+        assert_eq!(actionable_dream_issue_count(&orphan_only_dream), 1);
+        assert_eq!(
+            eval_health_badge(Some(&report), Some(&orphan_only_dream)),
+            ("1 advisory".to_string(), EvalHealthLevel::Warning)
+        );
+        let orphan_display = dream_health_advisories(Some(&orphan_only_dream));
+        assert!(orphan_display.header.contains("1 actionable"));
+        assert!(orphan_display
+            .lines
+            .iter()
+            .any(|(act, txt)| *act && txt.contains("Orphan notes (unindexed)") && txt.contains("unindexed-note")));
 
         let dirty_dream = DreamSummary {
             stale_worktrees_found: 2,
@@ -1748,12 +1808,20 @@ mod tests {
             cold_notes: vec!["cold".into()],
             ..clean_dream
         };
+        assert_eq!(actionable_dream_issue_count(&dirty_dream), 8);
         let dirty_display = dream_health_advisories(Some(&dirty_dream));
+        assert!(dirty_display.header.contains("8 actionable"));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("(+1 more)")));
+        assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Duplicate index slugs")));
+        assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Orphan notes (unindexed)")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Stale worktrees found: 2")));
+        assert!(dirty_display
+            .lines
+            .last()
+            .is_some_and(|(act, txt)| !*act && txt.contains("MCP-untracked")));
         assert_eq!(
             eval_health_badge(Some(&report), Some(&dirty_dream)),
-            ("7 advisory".to_string(), EvalHealthLevel::Warning)
+            ("8 advisory".to_string(), EvalHealthLevel::Warning)
         );
 
         report.double_wake_incidents.push(hadron_gluon::eval::DoubleWakeIncident {
@@ -1764,7 +1832,7 @@ mod tests {
         });
         assert_eq!(
             eval_health_badge(Some(&report), Some(&dirty_dream)),
-            ("8 alert(s)".to_string(), EvalHealthLevel::Alert)
+            ("9 alert(s)".to_string(), EvalHealthLevel::Alert)
         );
 
         let e1 = Event::new(Actor::Human, None, Kind::Message { body: "hi".into() });

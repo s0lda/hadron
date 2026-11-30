@@ -1722,16 +1722,10 @@ impl VisualizerGraphsDiskCache {
 
     pub fn save(&self, repo_root: &std::path::Path) -> std::io::Result<()> {
         let path = Self::cache_path(repo_root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut payload = self.clone();
         payload.version = VISUALIZER_GRAPHS_CACHE_VERSION;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let body = serde_json::to_string(&payload)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &path)
+        hadron_lattice::json_store::write_json_atomic(&path, &payload)
+            .map_err(std::io::Error::other)
     }
 
     /// Compares workspace metadata fingerprints against `self`, rebuilds only missing or stale
