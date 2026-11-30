@@ -373,10 +373,23 @@ const STREAM_ERROR_DETAIL_CHARS: usize = 400;
 /// The human-readable part of one error step line from a streaming CLI: the first
 /// string found at a known message path, else the raw line. Capped in chars (never
 /// bytes — a mid-character cut panics label rendering).
-fn error_step_detail(line: &str) -> String {
-    let parsed: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
-    let found = parsed.as_ref().and_then(|v| {
-        [
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ErrorStepDetail {
+    /// Human-readable error message extracted from JSON error fields or a plain-text line.
+    Message(String),
+    /// Metadata-only JSON envelope (e.g. `agy` `step_update` with `step_type: "error_message"`
+    /// and no message field). Must NOT shadow subprocess stderr (`run_error`).
+    RawEnvelope(String),
+}
+
+fn classify_error_step(line: &str) -> Option<ErrorStepDetail> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: Option<serde_json::Value> = serde_json::from_str(trimmed).ok();
+    if let Some(v) = parsed.as_ref() {
+        let found = [
             "/error/message",
             "/error",
             "/message",
@@ -387,31 +400,59 @@ fn error_step_detail(line: &str) -> String {
             "/step_update/message",
             "/step_update/text",
             "/step_update/text_delta",
+            "/result/error",
+            "/result/message",
         ]
         .iter()
-        .find_map(|p| v.pointer(p).and_then(|s| s.as_str()).map(str::trim).filter(|s| !s.is_empty()))
-        .map(str::to_string)
-    });
-    found.unwrap_or_else(|| line.trim().to_string()).chars().take(STREAM_ERROR_DETAIL_CHARS).collect()
+        .find_map(|p| {
+            v.pointer(p)
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+        return Some(match found {
+            Some(msg) => ErrorStepDetail::Message(msg.chars().take(STREAM_ERROR_DETAIL_CHARS).collect()),
+            None => ErrorStepDetail::RawEnvelope(trimmed.chars().take(STREAM_ERROR_DETAIL_CHARS).collect()),
+        });
+    }
+    Some(ErrorStepDetail::Message(
+        trimmed.chars().take(STREAM_ERROR_DETAIL_CHARS).collect(),
+    ))
+}
+
+#[cfg(test)]
+fn error_step_detail(line: &str) -> String {
+    match classify_error_step(line) {
+        Some(ErrorStepDetail::Message(s) | ErrorStepDetail::RawEnvelope(s)) => s,
+        None => String::new(),
+    }
 }
 
 /// Why a streaming turn ended in its error state, best evidence first: the agent's
-/// own transcript error, then the last error step the stream carried, then the
-/// subprocess failure (which carries its stderr tail). Only when all three are
-/// silent does the generic placeholder remain.
+/// own transcript error, then an explicit error message from the stream step, then
+/// the subprocess failure (which carries its stderr tail, e.g. hard quota errors),
+/// then a metadata-only JSON error envelope if the subprocess itself exited cleanly.
+/// Only when all four are silent does the generic placeholder remain.
 fn stream_error_cause(
     transcript_error: Option<String>,
-    last_error_step: Option<String>,
+    last_error_step: Option<ErrorStepDetail>,
     run_error: Option<&anyhow::Error>,
 ) -> String {
     let nonempty = |s: String| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.chars().take(STREAM_ERROR_DETAIL_CHARS).collect::<String>())
     };
+    let (step_msg, step_raw) = match last_error_step {
+        Some(ErrorStepDetail::Message(s)) => (Some(s), None),
+        Some(ErrorStepDetail::RawEnvelope(s)) => (None, Some(s)),
+        None => (None, None),
+    };
     transcript_error
         .and_then(nonempty)
-        .or_else(|| last_error_step.and_then(nonempty))
+        .or_else(|| step_msg.and_then(nonempty))
         .or_else(|| run_error.map(|e| format!("{e:#}")).and_then(nonempty))
+        .or_else(|| step_raw.and_then(nonempty))
         .unwrap_or_else(|| "quark stream entered error state".to_string())
 }
 
@@ -854,12 +895,19 @@ impl<R: CliRunner> CliQuark<R> {
             }
         }
         let _heartbeat_guard = AbortOnDrop(heartbeat_task);
-        let mut last_error_step: Option<String> = None;
+        let mut last_error_step: Option<ErrorStepDetail> = None;
         let mut on_line = |line: &str| -> bool {
             let errors_before = acc.error_step_count();
             let changed = acc.on_line(line);
             if acc.error_step_count() > errors_before {
-                last_error_step = Some(error_step_detail(line));
+                if let Some(detail) = classify_error_step(line) {
+                    // Never downgrade an already-captured Message to a metadata-only RawEnvelope.
+                    let should_update = matches!(detail, ErrorStepDetail::Message(_))
+                        || !matches!(last_error_step, Some(ErrorStepDetail::Message(_)));
+                    if should_update {
+                        last_error_step = Some(detail);
+                    }
+                }
             }
             let status_is_error = acc.status() == "error message" || acc.status() == "error";
             in_error_for_line.store(
@@ -2210,16 +2258,40 @@ mod tests {
 
     #[test]
     fn stream_error_cause_prefers_real_evidence_over_the_placeholder() {
-        let run_err = anyhow::anyhow!("agy exited with 1: RESOURCE_EXHAUSTED: quota");
+        let run_err = anyhow::anyhow!("agy exited with 1: You hit your usage limit for Claude Opus");
+        let step_msg = classify_error_step(r#"{"event":"error","error":{"message":"step boom"}}"#);
+        let raw_envelope = classify_error_step(
+            r#"{"event":"step_update","step_update":{"conversation_id":"438f29d7-d9e8-4f56-b8d2-524a56444fe9","step_index":1,"state":"DONE","step_type":"error_message"}}"#,
+        );
+        assert!(matches!(step_msg, Some(ErrorStepDetail::Message(_))));
+        assert!(matches!(raw_envelope, Some(ErrorStepDetail::RawEnvelope(_))));
+
         // Transcript error wins.
         assert_eq!(
-            stream_error_cause(Some("transcript boom".into()), Some("step boom".into()), Some(&run_err)),
+            stream_error_cause(Some("transcript boom".into()), step_msg.clone(), Some(&run_err)),
             "transcript boom"
         );
-        // Blank transcript → last error step.
-        assert_eq!(stream_error_cause(Some("  ".into()), Some("step boom".into()), Some(&run_err)), "step boom");
+        // Blank transcript → extracted error step message.
+        assert_eq!(
+            stream_error_cause(Some("  ".into()), step_msg, Some(&run_err)),
+            "step boom"
+        );
+        // Metadata-only `step_update` JSON envelope must NOT mask subprocess stderr (`run_error`),
+        // so hard-quota errors in stderr survive into `is_hard_quota_error`.
+        let cause = stream_error_cause(None, raw_envelope.clone(), Some(&run_err));
+        assert!(
+            cause.contains("usage limit"),
+            "subprocess stderr must beat metadata-only step_update envelope, got: {cause}"
+        );
+        assert!(is_hard_quota_error(&cause), "preserved stderr must classify as hard quota");
+        assert!(!is_retryable_cli_error(&cause));
+        // When `run_error` is also absent, raw envelope still beats the generic placeholder.
+        assert!(
+            stream_error_cause(None, raw_envelope, None).contains("error_message"),
+            "raw envelope should remain fallback when subprocess exited cleanly"
+        );
         // No step → subprocess error, which carries stderr.
-        assert!(stream_error_cause(None, None, Some(&run_err)).contains("RESOURCE_EXHAUSTED"));
+        assert!(stream_error_cause(None, None, Some(&run_err)).contains("usage limit"));
         // Nothing at all → the placeholder.
         assert_eq!(stream_error_cause(None, None, None), "quark stream entered error state");
         // Error-step parsing: a known path, else the raw line; capped in chars.

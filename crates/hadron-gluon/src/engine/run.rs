@@ -185,13 +185,80 @@ enum AutoRetryDecision {
     RapidIdentical,
 }
 
-/// An error's reason with its volatile parts (durations, counts, ids) folded away,
-/// so "silent for 183s" and "silent for 191s" compare equal.
+/// Whether `bytes[i..]` begins a canonical 36-byte UUID (`8-4-4-4-12` hex) on token boundaries.
+fn is_uuid_at(bytes: &[u8], i: usize) -> bool {
+    if i + 36 > bytes.len() {
+        return false;
+    }
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if i + 36 < bytes.len() && bytes[i + 36].is_ascii_alphanumeric() {
+        return false;
+    }
+    for (offset, &b) in bytes[i..i + 36].iter().enumerate() {
+        if matches!(offset, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// If `bytes[i..]` begins a standalone hex token (`>= 8` hex chars containing at least one digit)
+/// on alphanumeric boundaries, return its byte length.
+fn hex_token_len_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut j = i;
+    let mut has_digit = false;
+    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+        if bytes[j].is_ascii_digit() {
+            has_digit = true;
+        }
+        j += 1;
+    }
+    let len = j - i;
+    if len >= 8 && has_digit && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric()) {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+/// An error's reason with its volatile parts (UUIDs, hex IDs, durations, counts) folded away,
+/// so "silent for 183s" / "silent for 191s" and two `agy` `error_message` envelopes carrying
+/// distinct `conversation_id` UUIDs compare equal.
 fn normalize_retry_reason(err: &str) -> String {
-    let mut out = String::with_capacity(err.len().min(256));
+    let mut folded = String::with_capacity(err.len().min(320));
+    let bytes = err.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_uuid_at(bytes, i) {
+            folded.push_str("<uuid>");
+            i += 36;
+        } else if let Some(len) = hex_token_len_at(bytes, i) {
+            folded.push_str("<hex>");
+            i += len;
+        } else if let Some(ch) = err[i..].chars().next() {
+            folded.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+        if folded.len() >= 320 {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(folded.len().min(256));
     let mut prev_digit = false;
     let mut prev_space = false;
-    for ch in err.chars().flat_map(char::to_lowercase) {
+    for ch in folded.chars().flat_map(char::to_lowercase) {
         if ch.is_ascii_digit() {
             if !prev_digit {
                 out.push('#');
@@ -2878,5 +2945,116 @@ mod tests {
             })
             .expect("Gluon warning answering the human dispatch");
         assert_eq!(human_warn.to, None);
+    }
+
+    #[test]
+    fn auto_retry_aborts_rapid_identical_failure_across_distinct_uuids() {
+        let t0 = std::time::Instant::now();
+        let err1 = r#"quark stream failed with error steps: {"event":"step_update","step_update":{"conversation_id":"438f29d7-d9e8-4f56-b8d2-524a56444fe9","step_index":1,"state":"DONE","step_type":"error_message"}}"#;
+        let err2 = r#"quark stream failed with error steps: {"event":"step_update","step_update":{"conversation_id":"2a451ccc-1402-44fb-a14f-8664624b7a45","step_index":1,"state":"DONE","step_type":"error_message"}}"#;
+        assert_eq!(normalize_retry_reason(err1), normalize_retry_reason(err2));
+        // Long hex IDs fold when they contain a digit, while plain alpha words ("feedback") stay intact.
+        assert_eq!(
+            normalize_retry_reason("request deadbeef01 failed"),
+            normalize_retry_reason("request 98765432ab failed")
+        );
+        assert!(normalize_retry_reason("feedback loop").contains("feedback"));
+
+        let mut s = AutoRetryState::default();
+        assert_eq!(s.decide(err1, t0), AutoRetryDecision::Retry(1));
+        let t1 = t0 + std::time::Duration::from_secs(9);
+        assert_eq!(s.decide(err2, t1), AutoRetryDecision::RapidIdentical);
+    }
+
+    #[test]
+    fn projection_excludes_disabled_seats_and_uses_display_names_in_handoff_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+
+        let orch = QuarkId::new("cli-agy");
+        let active_worker = QuarkId::new("acp-agy");
+        let disabled_worker = QuarkId::new("acp-claude-2");
+        let depleted_worker = QuarkId::new("cli-agy-2");
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    active_worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    disabled_worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    depleted_worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+            ],
+            8,
+        );
+        for card in &mut engine.roster {
+            match card.id.as_str() {
+                "cli-agy" => {
+                    card.display_name = Some("Agy".into());
+                    card.model = "gemini-4-neon-high".into();
+                }
+                "acp-agy" => {
+                    card.display_name = Some("Antigravity".into());
+                    card.model = "gemini-4-hydrogen".into();
+                }
+                "acp-claude-2" => {
+                    card.display_name = Some("Sonnet".into());
+                    card.model = "sonnet".into();
+                }
+                "cli-agy-2" => {
+                    card.display_name = Some("Opus".into());
+                    card.model = "claude-opus-5-5-high".into();
+                    card.energy = hadron_lattice::EnergyState::Depleted;
+                }
+                _ => {}
+            }
+        }
+        engine.set_enabled(&disabled_worker, false);
+
+        let driver = Driver {
+            assignment: ulid::Ulid::new(),
+            task: "write a plan for auth".into(),
+            invariants: vec![],
+        };
+        let proj = engine.projection_for(&[], &orch, Some(&driver), String::new(), None);
+        let prompt = crate::adapter::prompt::build(&proj, &orch);
+
+        assert!(
+            !prompt.contains("@Sonnet"),
+            "disabled seat must not be advertised as available in # Roster:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("- `@Antigravity` (worker, gemini-4-hydrogen) — available"),
+            "enabled available worker must render in # Roster:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("- `@Opus` (worker, claude-opus-5-5-high) — (depleted)"),
+            "enabled depleted worker must render as (depleted) in # Roster:\n{prompt}"
+        );
+        let skill = proj.active_skill.unwrap_or_default();
+        assert!(
+            skill.contains("`@Antigravity`"),
+            "Who can take the next step must use display name `@Antigravity`: {skill}"
+        );
+        assert!(
+            !skill.contains("`@acp-agy`"),
+            "Who can take the next step must not fall back to raw id when display_name is set: {skill}"
+        );
     }
 }

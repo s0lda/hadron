@@ -15,11 +15,17 @@ const CRITICAL_DIRECTIVE_HEADER: &str =
 /// ever showed ids; naming peers by display name here makes them write `@GoogleGirl`
 /// instead. Safe because the router resolves a display-name mention back to the seat
 /// (`match_longest_mention` tries id AND display_name), so nothing stops resolving.
-fn display_for(roster: &[QuarkCard], id: &QuarkId) -> String {
+pub(crate) fn display_for(roster: &[QuarkCard], id: &QuarkId) -> String {
     roster
         .iter()
         .find(|c| &c.id == id)
-        .and_then(|c| c.display_name.clone())
+        .and_then(|c| {
+            c.display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| id.as_str().to_string())
 }
 

@@ -904,7 +904,9 @@ impl super::Engine {
                 .filter(|c| c.energy != EnergyState::Depleted)
                 .filter(|c| self.is_enabled(&c.id))
                 .filter(|c| !c.deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&m.id)))
-                .map(|c| c.id.clone())
+                .map(|c| {
+                    QuarkId::new(crate::adapter::prompt::display_for(&self.roster, &c.id))
+                })
                 .collect();
 
             // Provenance read off DISK, not taken from the turn's word for it: this is
@@ -1067,6 +1069,13 @@ impl super::Engine {
         let nucleus_digest =
             filter_nucleus_digest_for_task(&self.nucleus_digest, &task_desc, slim_turn);
 
+        let enabled_roster: Vec<QuarkCard> = self
+            .roster
+            .iter()
+            .filter(|c| &c.id == target || self.is_enabled(&c.id))
+            .cloned()
+            .collect();
+
         Projection {
             nucleus_index,
             nucleus_index_truncated,
@@ -1077,7 +1086,7 @@ impl super::Engine {
             invariants: invariants_text,
             available_invariants,
             nucleus_digest,
-            roster: self.roster.clone(),
+            roster: enabled_roster,
             live_activities,
             // NOT `events.to_vec()`. The whole field is unbounded; it grew past the
             // kernel's 128 KiB single-argv limit and killed every agy turn with
