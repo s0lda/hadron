@@ -426,6 +426,22 @@ pub fn find_callers_in_source(
     call_sites
 }
 
+fn extract_c_declarator_name<'a>(node: Node<'a>, source: &'a str) -> Option<&'a str> {
+    let mut cur = node.child_by_field_name("declarator")?;
+    for _ in 0..8 {
+        match cur.kind() {
+            "identifier" | "field_identifier" => return Some(&source[cur.byte_range()]),
+            "qualified_identifier" => {
+                return cur.child_by_field_name("name").map(|n| &source[n.byte_range()]);
+            }
+            _ => {
+                cur = cur.child_by_field_name("declarator")?;
+            }
+        }
+    }
+    None
+}
+
 fn walk_callers(
     node: Node,
     source: &str,
@@ -446,10 +462,17 @@ fn walk_callers(
             | "method_declaration"
             | "constructor_declaration"
             | "method"
+            | "singleton_method"
     );
 
     let scope_name = if is_scope {
-        node.child_by_field_name("name").map(|n| &source[n.byte_range()])
+        node.child_by_field_name("name")
+            .map(|n| &source[n.byte_range()])
+            .or_else(|| {
+                (kind == "function_definition")
+                    .then(|| extract_c_declarator_name(node, source))
+                    .flatten()
+            })
     } else {
         None
     };
@@ -458,7 +481,13 @@ fn walk_callers(
 
     let is_ident = matches!(
         kind,
-        "identifier" | "field_identifier" | "property_identifier" | "type_identifier"
+        "identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "type_identifier"
+            | "namespace_identifier"
+            | "constant"
+            | "name"
     );
 
     if is_ident {
@@ -470,7 +499,11 @@ fn walk_callers(
             // - Python: `from m import foo`, `import foo`, `fn(foo=1)`
             // - Java: `obj.foo()`, `@MyAttr`
             // - C#: `obj.Foo`, `obj?.Foo`, `Ns.Type`, `global::Foo`, `[MyAttr]`
-            const REFERENCE_PARENTS: [&str; 19] = [
+            // - Go: `pkg.Foo()`, `obj.Method()` (`selector_expression`)
+            // - C/C++: `obj.foo()`, `ptr->foo()` (`field_expression`), `ns::foo()` (`scoped_identifier` / `qualified_identifier`)
+            // - Ruby: `obj.foo()` (`call`), `Mod::Klass` (`scope_resolution`)
+            // - PHP: `$obj->foo()` (`member_call_expression`), `$obj?->foo()` (`nullsafe_member_call_expression`), `Foo::bar()` (`scoped_call_expression`)
+            const REFERENCE_PARENTS: [&str; 27] = [
                 "scoped_identifier",
                 "scoped_type_identifier",
                 "struct_expression",
@@ -490,11 +523,22 @@ fn walk_callers(
                 "member_binding_expression",
                 "qualified_name",
                 "alias_qualified_name",
+                "selector_expression",
+                "field_expression",
+                "qualified_identifier",
+                "call",
+                "scope_resolution",
+                "member_call_expression",
+                "nullsafe_member_call_expression",
+                "scoped_call_expression",
             ];
             let parent = node.parent();
             let is_declaration_name = parent.map_or(false, |p| {
-                !REFERENCE_PARENTS.contains(&p.kind())
-                    && p.child_by_field_name("name").map_or(false, |n| n.id() == node.id())
+                (!REFERENCE_PARENTS.contains(&p.kind())
+                    && p.child_by_field_name("name").map_or(false, |n| n.id() == node.id()))
+                    || (p.kind() == "function_declarator"
+                        && p.child_by_field_name("declarator")
+                            .map_or(false, |d| d.id() == node.id()))
             });
 
             if !is_declaration_name {
@@ -947,5 +991,81 @@ class Runner {
                 .map(|c| c.line)
                 .collect();
         assert_eq!(cs_worker, vec![3, 6]);
+    }
+
+    #[test]
+    fn ast_symbols_finds_polyglot_callers_across_go_c_cpp_ruby_and_php() {
+        // Go: `selector_expression` (`pkg.SaveRecord()`, `svc.SaveRecord()`)
+        let go_src = r#"
+package app
+func SaveRecord() {}
+func handle(svc *Service) {
+    pkg.SaveRecord()
+    svc.SaveRecord()
+}
+"#;
+        let go_sites = find_callers_in_source(Lang::Go, "app.go", go_src, "SaveRecord");
+        let go_lines: Vec<usize> = go_sites.iter().map(|c| c.line).collect();
+        assert_eq!(go_lines, vec![5, 6], "Go selector_expression calls: {go_sites:?}");
+        assert_eq!(go_sites[0].caller_symbol.as_deref(), Some("handle"));
+
+        // C: `field_expression` (`obj.save_record()`, `ptr->save_record()`)
+        let c_src = r#"
+void save_record(void) {}
+void handle(struct S obj, struct S *ptr) {
+    obj.save_record();
+    ptr->save_record();
+}
+"#;
+        let c_sites = find_callers_in_source(Lang::C, "app.c", c_src, "save_record");
+        let c_lines: Vec<usize> = c_sites.iter().map(|c| c.line).collect();
+        assert_eq!(c_lines, vec![4, 5], "C field_expression calls: {c_sites:?}");
+        assert_eq!(c_sites[0].caller_symbol.as_deref(), Some("handle"));
+
+        // C++: `field_expression` + `qualified_identifier` (`ns::save_record()`)
+        let cpp_src = r#"
+void save_record() {}
+void handle(Service& obj) {
+    ns::save_record();
+    obj.save_record();
+}
+"#;
+        let cpp_sites = find_callers_in_source(Lang::Cpp, "app.cpp", cpp_src, "save_record");
+        let cpp_lines: Vec<usize> = cpp_sites.iter().map(|c| c.line).collect();
+        assert_eq!(cpp_lines, vec![4, 5], "C++ qualified_identifier + field_expression: {cpp_sites:?}");
+        assert_eq!(cpp_sites[0].caller_symbol.as_deref(), Some("handle"));
+
+        // Ruby: `call` (`svc.save_record`) + `scope_resolution` (`Mod::Runner`)
+        let rb_src = r#"
+class Runner
+end
+def save_record
+end
+def self.boot(svc)
+  Mod::Runner.new
+  svc.save_record
+end
+"#;
+        let rb_call = find_callers_in_source(Lang::Ruby, "app.rb", rb_src, "save_record");
+        let rb_call_lines: Vec<usize> = rb_call.iter().map(|c| c.line).collect();
+        assert_eq!(rb_call_lines, vec![8], "Ruby call sites: {rb_call:?}");
+        assert_eq!(rb_call[0].caller_symbol.as_deref(), Some("boot"));
+        let rb_scope = find_callers_in_source(Lang::Ruby, "app.rb", rb_src, "Runner");
+        let rb_scope_lines: Vec<usize> = rb_scope.iter().map(|c| c.line).collect();
+        assert_eq!(rb_scope_lines, vec![7], "Ruby scope_resolution sites: {rb_scope:?}");
+
+        // PHP: `member_call_expression`, `nullsafe_member_call_expression`, `scoped_call_expression`
+        let php_src = r#"<?php
+function saveRecord() {}
+function handle($svc) {
+    $svc->saveRecord();
+    $svc?->saveRecord();
+    Repo::saveRecord();
+}
+"#;
+        let php_sites = find_callers_in_source(Lang::Php, "app.php", php_src, "saveRecord");
+        let php_lines: Vec<usize> = php_sites.iter().map(|c| c.line).collect();
+        assert_eq!(php_lines, vec![4, 5, 6], "PHP member/nullsafe/scoped calls: {php_sites:?}");
+        assert_eq!(php_sites[0].caller_symbol.as_deref(), Some("handle"));
     }
 }

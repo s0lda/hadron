@@ -559,6 +559,141 @@ pub async fn run_tests_within(
     run_tests_within_streaming(wt, program, args, deadline, None).await
 }
 
+fn is_cargo_program(program: &str) -> bool {
+    Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"))
+}
+
+fn should_inject_cache_isolation(program: &str, build_env: &[(String, String)]) -> bool {
+    if !is_cargo_program(program) {
+        return false;
+    }
+    let explicit = std::env::var("HADRON_GATE_CACHE_ISOLATION")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    explicit || !build_env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
+}
+
+/// Refresh mtimes of workspace crate entrypoints (`src/lib.rs`, `src/main.rs`,
+/// `build.rs`) and modified `.rs` files in any crate touched relative to `base`.
+///
+/// Prevents Cargo from linking a stale `.rlib` written into the shared `target/`
+/// directory by a sibling worktree without injecting per-worktree `-C metadata`
+/// `RUSTFLAGS` that would rebuild all third-party dependencies. Updating mtimes
+/// leaves `git status` clean.
+fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
+    let mut changed_files = Vec::new();
+    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", &format!("{base}...HEAD")]) {
+        changed_files.extend(
+            out.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", "HEAD"]) {
+        changed_files.extend(
+            out.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    if changed_files.is_empty() {
+        return;
+    }
+
+    let now = std::time::SystemTime::now();
+    let mut crate_roots = std::collections::BTreeSet::new();
+    let mut files_to_touch = std::collections::BTreeSet::new();
+
+    for rel in &changed_files {
+        let abs = wt_path.join(rel);
+        if abs.is_file() && abs.extension().and_then(|e| e.to_str()) == Some("rs") {
+            files_to_touch.insert(abs.clone());
+        }
+        let mut cursor = if abs.is_dir() {
+            Some(abs.as_path())
+        } else {
+            abs.parent()
+        };
+        while let Some(dir) = cursor {
+            if dir.join("Cargo.toml").is_file() {
+                crate_roots.insert(dir.to_path_buf());
+                break;
+            }
+            if dir == wt_path {
+                break;
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    for crate_root in crate_roots {
+        for rel_entry in ["src/lib.rs", "src/main.rs", "build.rs"] {
+            let p = crate_root.join(rel_entry);
+            if p.is_file() {
+                files_to_touch.insert(p);
+            }
+        }
+    }
+
+    for path in files_to_touch {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
+fn configure_gate_test_env(
+    cmd: &mut std::process::Command,
+    wt_path: &Path,
+    program: &str,
+    build_env: Vec<(String, String)>,
+    isolate_cache: bool,
+) {
+    let mut merged_env = build_env;
+    if isolate_cache {
+        let existing_rustflags = merged_env
+            .iter()
+            .find(|(k, _)| k == "RUSTFLAGS")
+            .map(|(_, v)| v.clone());
+        hadron_gatekeeper::cache_guard::inject_cache_isolation_flags(cmd, program, wt_path);
+        if let Some(salt_flags) = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("RUSTFLAGS"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+        {
+            let combined = match existing_rustflags {
+                Some(prev) if !prev.trim().is_empty() && !salt_flags.contains(prev.trim()) => {
+                    format!("{} {}", prev.trim(), salt_flags.trim())
+                }
+                _ => salt_flags,
+            };
+            merged_env.retain(|(k, _)| k != "RUSTFLAGS");
+            merged_env.push(("RUSTFLAGS".to_string(), combined));
+        }
+    }
+
+    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(wt_path) {
+        let mut keys = Vec::with_capacity(merged_env.len());
+        for (k, v) in merged_env {
+            let translated = hadron_lattice::wsl::translate_arg_for_wsl(&distro, &v);
+            cmd.env(&k, translated);
+            keys.push(k);
+        }
+        let wslenv = hadron_lattice::wsl::wslenv_for_keys(keys.iter().map(String::as_str));
+        if !wslenv.is_empty() {
+            cmd.env("WSLENV", wslenv);
+        }
+    } else {
+        cmd.envs(merged_env);
+    }
+}
+
 /// Line-streaming variant of [`run_tests_within`]. Streams stdout and stderr lines
 /// incrementally to `sink` while preserving bounded tail accumulation, process-group
 /// isolation, `kill_on_drop`, `QuarkProbe` timeout dumps, and hard deadline killing.
@@ -576,6 +711,13 @@ pub async fn run_tests_within_streaming(
         (program.to_string(), args.iter().map(|s| s.to_string()).collect())
     };
     let is_wsl = hadron_lattice::wsl::is_wsl_unc_path(&wt.path);
+
+    if is_cargo_program(program) {
+        let base = crate::snapshot::main_repo_root(&wt.path)
+            .map(|r| crate::worktree::default_branch(&r))
+            .unwrap_or_else(|_| "main".to_string());
+        touch_changed_crate_entrypoints(&wt.path, &base);
+    }
 
     let mut cmd = tokio::process::Command::new(&actual_prog);
     cmd.args(&actual_args)
@@ -606,23 +748,8 @@ pub async fn run_tests_within_streaming(
         .find(|(k, _)| k == "HADRON_TEST_LOW_PRIORITY")
         .map(|(_, v)| v != "0" && v != "false")
         .unwrap_or(true);
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(&wt.path) {
-        let mut keys = Vec::with_capacity(build_env.len());
-        for (k, v) in build_env {
-            let translated = hadron_lattice::wsl::translate_arg_for_wsl(&distro, &v);
-            cmd.env(&k, translated);
-            keys.push(k);
-        }
-        let wslenv = hadron_lattice::wsl::wslenv_for_keys(keys.iter().map(String::as_str));
-        if !wslenv.is_empty() {
-            cmd.env("WSLENV", wslenv);
-        }
-    } else {
-        cmd.envs(build_env);
-    }
-
-    // Inject cache metadata isolation flags to prevent foreign rlib collisions
-    hadron_gatekeeper::cache_guard::inject_cache_isolation_flags(cmd.as_std_mut(), program, &wt.path);
+    let isolate_cache = should_inject_cache_isolation(program, &build_env);
+    configure_gate_test_env(cmd.as_std_mut(), &wt.path, program, build_env, isolate_cache);
 
     // Its own process group, so the deadline can kill the whole tree rather than just
     // the launcher. `cargo test` is a launcher: killing it orphans the test binary,
@@ -1887,6 +2014,84 @@ mod tests {
         assert!(combined.contains("Caused by:"), "{combined}");
         assert!(combined.contains("[truncated"), "expected giant rustdoc line to be truncated: {combined}");
         assert!(combined.contains("error: doctest failed"), "{combined}");
+    }
+
+    #[test]
+    fn configure_gate_test_env_forwards_rustflags_in_wslenv_when_isolated_and_avoids_salt_on_shared_target() {
+        let wsl_wt = Path::new(r"\\wsl.localhost\Ubuntu\home\dev\repo\.hadron\trees\q1");
+        let build_env = vec![
+            ("CARGO_TARGET_DIR".to_string(), r"\\wsl.localhost\Ubuntu\home\dev\repo\target".to_string()),
+            ("RUSTFLAGS".to_string(), "-C link-arg=-fuse-ld=mold".to_string()),
+        ];
+
+        assert!(!should_inject_cache_isolation("npm", &[]));
+        assert!(should_inject_cache_isolation("cargo", &[]));
+        if std::env::var_os("HADRON_GATE_CACHE_ISOLATION").is_none() {
+            assert!(
+                !should_inject_cache_isolation("cargo", &build_env),
+                "shared CARGO_TARGET_DIR must not salt RUSTFLAGS across all 3p deps by default"
+            );
+        }
+
+        // When cache isolation IS enabled on a WSL UNC worktree, RUSTFLAGS must contain both
+        // the existing accelerator flags and the `-C metadata=` salt, AND appear in WSLENV.
+        let mut isolated_cmd = std::process::Command::new("wsl.exe");
+        configure_gate_test_env(&mut isolated_cmd, wsl_wt, "cargo", build_env.clone(), true);
+        let envs: std::collections::HashMap<String, String> = isolated_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        let rustflags = envs.get("RUSTFLAGS").expect("RUSTFLAGS set");
+        assert!(rustflags.contains("-fuse-ld=mold"), "lost build_env RUSTFLAGS: {rustflags}");
+        assert!(rustflags.contains("-C metadata="), "missing cache salt: {rustflags}");
+        let wslenv = envs.get("WSLENV").expect("WSLENV set");
+        assert!(
+            wslenv.split(':').any(|e| e == "RUSTFLAGS/u"),
+            "WSLENV must forward RUSTFLAGS/u, got: {wslenv}"
+        );
+
+        // When cache isolation is disabled (default shared target), no `-C metadata=` salt is added.
+        let mut shared_cmd = std::process::Command::new("wsl.exe");
+        configure_gate_test_env(&mut shared_cmd, wsl_wt, "cargo", build_env, false);
+        let shared_rustflags = shared_cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("RUSTFLAGS"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(!shared_rustflags.contains("-C metadata="), "{shared_rustflags}");
+        assert!(shared_rustflags.contains("-fuse-ld=mold"), "{shared_rustflags}");
+    }
+
+    #[test]
+    fn touch_changed_crate_entrypoints_refreshes_only_changed_crate_without_dirtying_git() {
+        let repo = git_repo();
+        init_multi_crate_workspace(repo.path());
+        std::fs::write(repo.path().join("crates/hadron-lattice/src/lib.rs"), "pub fn base() {}\n").unwrap();
+        std::fs::write(repo.path().join("crates/hadron-leaf/src/lib.rs"), "pub fn leaf() {}\n").unwrap();
+        git(repo.path(), &["add", "-A"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "add lib entrypoints"]).unwrap();
+
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01TCH").unwrap();
+        std::fs::write(wt.path.join("crates/hadron-lattice/src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        worktree::commit_turn(&wt, "opus: touch lattice").unwrap();
+
+        let lattice_lib = wt.path.join("crates/hadron-lattice/src/lib.rs");
+        let leaf_lib = wt.path.join("crates/hadron-leaf/src/lib.rs");
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new().write(true).open(&lattice_lib).unwrap().set_modified(stale_time).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&leaf_lib).unwrap().set_modified(stale_time).unwrap();
+
+        touch_changed_crate_entrypoints(&wt.path, "main");
+
+        let lattice_mtime = std::fs::metadata(&lattice_lib).unwrap().modified().unwrap();
+        let leaf_mtime = std::fs::metadata(&leaf_lib).unwrap().modified().unwrap();
+        assert!(lattice_mtime > stale_time, "changed crate entrypoint mtime must advance");
+        assert_eq!(leaf_mtime, stale_time, "untouched crate entrypoint mtime must remain untouched");
+        assert!(
+            git(&wt.path, &["status", "--porcelain"]).unwrap().trim().is_empty(),
+            "touching mtimes must leave git status clean"
+        );
     }
 }
 
