@@ -20,6 +20,21 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.62",
+        date: Some("2026-11-30"),
+        added: &[
+            "Hardened InvariantLinter & Polyglot AST Callers (hadron-gatekeeper, hadron-forge): Added Untracked .hadron/ Guard, brace-depth #[cfg(test)] tracking with conservative @@ resets, expanded is_chamber_ui_path across app/settings/, app/widgets.rs, and app/mod.rs, and extended ast_symbols qualified caller matching to Go, C/C++, Ruby, and PHP",
+        ],
+        changed: &[
+            "Single-Root hadron-chamber Crate & Atomic json_store Consolidation (hadron-chamber, hadron-lattice): Collapsed dual lib.rs/main.rs crate roots into single-root lib.rs + thin main.rs wrapper (launcher.rs + structural guard test) and migrated remaining ad-hoc .tmp writes in clipboard, team/io, live, nucleus_usage, and schedules onto json_store::write_json_atomic",
+        ],
+        fixed: &[
+            "Swarm Error Fidelity, UUID-Safe Retry Deduplication & Honest # Roster (hadron-gluon): Preserved subprocess stderr over metadata-only step_update envelopes in stream_error_cause, folded UUIDs/hex tokens in normalize_retry_reason for RapidIdentical aborts, excluded disabled seats from # Roster, and rendered display names in ## Who can take the next step",
+            "Merge Gate WSLENV / cache_guard Ordering & Shared-target/ Mtime Refresh (hadron-gluon): Ordered cache_guard before WSLENV assembly (gating -C metadata salting behind HADRON_GATE_CACHE_ISOLATION=1 on shared target/) and added touch_changed_crate_entrypoints before streaming gate runs",
+            "Off-Thread Chamber Settings Skills I/O (hadron-chamber): Offloaded app/settings/identity.rs custom skills scan/create/delete onto cx.background_executor() backed by cached_custom_skills with sanitize_skill_name path safety and error toasts",
+        ],
+    },
+    Release {
         version: "0.33.61",
         date: Some("2026-11-30"),
         added: &[

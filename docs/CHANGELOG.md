@@ -5,6 +5,28 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.62] - 2026-11-30
+
+### Added
+- **Hardened `InvariantLinter` & Polyglot AST Callers (`hadron-gatekeeper`, `hadron-forge`)**:
+  - Added `Untracked .hadron/ Guard` to `InvariantLinter::lint_diff` blocking committed `.hadron/` paths at the merge gate, replaced single-line `#[cfg(test)]` latching with string/comment-aware brace-depth tracking (`count_code_braces`) and conservative `@@` hunk resets, and extended `is_chamber_ui_path` to cover `app/settings/`, `app/widgets.rs`, and `app/mod.rs` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Extended `ast_symbols.rs` `REFERENCE_PARENTS`, `is_ident`, and `is_scope` to cover qualified callers in Go (`selector_expression`), C/C++ (`field_expression`, `scoped_identifier`, `qualified_identifier`), Ruby (`call`, `scope_resolution`), and PHP (`member_call_expression`, `nullsafe_member_call_expression`, `scoped_call_expression`) (`crates/hadron-forge/src/ast_symbols.rs`).
+
+### Changed
+- **Single-Root `hadron-chamber` Crate & Atomic `json_store` Consolidation (`hadron-chamber`, `hadron-lattice`)**:
+  - Collapsed `hadron-chamber` dual crate roots into a single `src/lib.rs` root (`launcher.rs` + structural guard test `main_rs_is_single_root_entrypoint_with_no_mod_declarations`), reducing `src/main.rs` to a thin `hadron::launcher::run_cli()` wrapper so `--lib` and `--bin hadron` share one compilation unit and cannot drift (`crates/hadron-chamber/src/lib.rs`, `crates/hadron-chamber/src/main.rs`, `crates/hadron-chamber/src/launcher.rs`).
+  - Consolidated remaining ad-hoc `.tmp` JSON writes across `clipboard.rs`, `team/io.rs`, `live.rs`, `nucleus_usage.rs`, and `schedules.rs` onto `hadron_lattice::json_store::write_json_atomic` (`crates/hadron-lattice/src/clipboard.rs`, `crates/hadron-lattice/src/team/io.rs`, `crates/hadron-lattice/src/live.rs`, `crates/hadron-lattice/src/nucleus_usage.rs`, `crates/hadron-lattice/src/schedules.rs`).
+
+### Fixed
+- **Swarm Error Fidelity, UUID-Safe Retry Deduplication & Honest `# Roster` (`hadron-gluon`)**:
+  - Split `adapter/cli.rs` error extraction into `ErrorStepDetail::{Message, RawEnvelope}` so metadata-only `step_update` JSON envelopes no longer shadow subprocess stderr (`run_error`) in `stream_error_cause` or blind `is_hard_quota_error` (`crates/hadron-gluon/src/adapter/cli.rs`).
+  - Extended `AutoRetryState::normalize_retry_reason` to fold UUIDs and digit-bearing hex tokens into stable placeholders so rapid identical CLI `error_message` retries abort on attempt 1 via `AutoRetryDecision::RapidIdentical` (`crates/hadron-gluon/src/engine/run.rs`).
+  - Excluded disabled seats from `Projection.roster` (`# Roster`) while preserving `Engine.roster` (`disable-is-not-unseat`), and rendered resolved display names via SSOT `prompt::display_for` in `## Who can take the next step` (`crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`, `crates/hadron-gluon/src/skills/select.rs`).
+- **Merge Gate `WSLENV` / `cache_guard` Ordering & Shared-`target/` Mtime Refresh (`hadron-gluon`)**:
+  - Added `configure_gate_test_env` so `cache_guard::inject_cache_isolation_flags` runs before `WSLENV` assembly (gating `-C metadata` salting on shared `CARGO_TARGET_DIR` behind `HADRON_GATE_CACHE_ISOLATION=1` to preserve dependency cache reuse) and added `touch_changed_crate_entrypoints` to refresh mtimes on changed workspace crate entrypoints before streaming gate tests (`crates/hadron-gluon/src/merge.rs`).
+- **Off-Thread Chamber Settings Skills I/O (`hadron-chamber`)**:
+  - Offloaded custom skills directory scans, file creation, and deletion in `app/settings/identity.rs` onto `cx.background_executor()` backed by `Chamber::cached_custom_skills`, with `sanitize_skill_name` path confinement and `ToastKind::Error` surfacing (`crates/hadron-chamber/src/app/settings/identity.rs`, `crates/hadron-chamber/src/app/settings/mod.rs`, `crates/hadron-chamber/src/app/settings/overlay.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+
 ## [0.33.61] - 2026-11-30
 
 ### Added
