@@ -417,6 +417,7 @@ impl super::Engine {
             // Stop *starting* work once we're aborting or out of budget — but keep
             // looping, so already-running turns are drained rather than dropped.
             if first_err.is_none() && !backstop {
+                self.refresh_roster_energy();
                 let mut events = read_events(&self.field_path)?;
 
                 // The human's force-restart, serviced on the same re-read the poll
@@ -763,6 +764,82 @@ impl super::Engine {
                             &format!("{} is disabled — skipping the turn addressed to it", target.as_str()),
                         );
                         self.park_blocked(&target).await?;
+                        continue;
+                    }
+
+                    if self.roster.iter().any(|c| {
+                        c.id == target && c.energy == hadron_lattice::EnergyState::Depleted
+                    }) {
+                        let trigger_id = driver.as_ref().map(|d| d.assignment);
+                        let orch_id = self.orchestrator_id().filter(|o| o != &target);
+                        let dispatched_by_orch =
+                            orch_id.as_ref().zip(trigger_id).is_some_and(|(o, tid)| {
+                                events
+                                    .iter()
+                                    .any(|e| e.id == tid && e.from == Actor::Quark(o.clone()))
+                            });
+                        let notice_to = if dispatched_by_orch { orch_id } else { None };
+                        let reason = self
+                            .depletion_reasons
+                            .get(&target)
+                            .map(String::as_str)
+                            .unwrap_or("quota exhausted or cooldown active");
+                        let available_peers: Vec<String> = self
+                            .roster
+                            .iter()
+                            .filter(|c| {
+                                c.id != target
+                                    && c.energy != hadron_lattice::EnergyState::Depleted
+                                    && self.is_enabled(&c.id)
+                            })
+                            .map(|c| {
+                                let name = c.display_name.as_deref().unwrap_or(c.id.as_str());
+                                format!("@{name}")
+                            })
+                            .collect();
+                        let peers_note = if available_peers.is_empty() {
+                            "no other enabled available peers".to_string()
+                        } else {
+                            format!("available peers: {}", available_peers.join(", "))
+                        };
+                        term::warn(
+                            Source::Gluon,
+                            &format!("{} is depleted/benched ({reason}) — skipping turn", target.as_str()),
+                        );
+                        let already_notified = trigger_id.is_some_and(|tid| {
+                            events.iter().any(|e| {
+                                e.from == Actor::Gluon
+                                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                                    && e.answers == Some(tid)
+                            })
+                        });
+                        if !already_notified {
+                            let body = format!(
+                                "Quark `@{}` is depleted/benched ({reason}); skipping dispatch — {peers_note}.",
+                                target.as_str(),
+                            );
+                            self.append(
+                                Event::new(Actor::Gluon, notice_to, Kind::Message { body })
+                                    .with_severity(hadron_lattice::Severity::Warning)
+                                    .answering(trigger_id),
+                            )
+                            .await?;
+                        }
+                        if let Some(tid) = trigger_id {
+                            self.append(
+                                Event::new(
+                                    Actor::Quark(target.clone()),
+                                    None,
+                                    Kind::Status {
+                                        state: QuarkState::Blocked,
+                                    },
+                                )
+                                .answering(Some(tid)),
+                            )
+                            .await?;
+                        } else {
+                            self.park_blocked(&target).await?;
+                        }
                         continue;
                     }
 
@@ -1203,7 +1280,7 @@ impl super::Engine {
                         }
                     }
 
-                    let projection = self.projection_for(
+                    let projection = self.build_projection(
                         &events,
                         &target,
                         driver.as_ref(),
@@ -1569,6 +1646,7 @@ impl super::Engine {
                         }
                         let err_str = format!("{err:#}");
                         if tree.is_some()
+                            && !crate::adapter::cli::is_hard_quota_error(&err_str)
                             && (crate::adapter::cli::is_retryable_cli_error(&err_str)
                                 || err_str
                                     .to_lowercase()
@@ -2587,5 +2665,216 @@ mod tests {
         assert_eq!(assigns[0].skill.as_deref(), Some("writing-plans"));
         assert_eq!(assigns[1].answers, Some(m2.id));
         assert_eq!(assigns[1].skill, None);
+    }
+
+    #[test]
+    fn refresh_roster_energy_flips_depleted_and_recovers_on_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+        let q1 = QuarkId::new("w1");
+        let q2 = QuarkId::new("w2");
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(q1.clone(), Flavor::Worker, "ok")),
+                Box::new(crate::mock::MockQuark::repeating(q2.clone(), Flavor::Worker, "ok")),
+            ],
+            4,
+        );
+        engine.roster[0].model = "claude-opus-5-5-high".to_string();
+        engine.roster[1].model = "gemini-4-hydrogen".to_string();
+
+        // Active cooldown benches q1; depleted 3p-weekly in q2's file does NOT deplete gemini model.
+        let future = chrono::Utc::now() + chrono::Duration::hours(6);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &q1, future, "Opus limit").unwrap();
+        hadron_lattice::quota::save(
+            &quota_dir,
+            &q2,
+            &[
+                hadron_lattice::QuotaBucket {
+                    key: "3p-weekly".to_string(),
+                    remaining_fraction: 0.0,
+                    reset_time: Some(future),
+                },
+                hadron_lattice::QuotaBucket {
+                    key: "gemini-weekly".to_string(),
+                    remaining_fraction: 0.5,
+                    reset_time: Some(future),
+                },
+            ],
+        )
+        .unwrap();
+
+        engine.refresh_roster_energy();
+        assert_eq!(engine.roster[0].energy, hadron_lattice::EnergyState::Depleted);
+        assert_eq!(engine.roster[1].energy, hadron_lattice::EnergyState::Available);
+        assert!(engine.depletion_reasons.contains_key(&q1));
+
+        // Expired cooldown + depleted gemini bucket flips q1 Available and q2 Depleted.
+        let past = chrono::Utc::now() - chrono::Duration::minutes(5);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &q1, past, "expired").unwrap();
+        hadron_lattice::quota::save(
+            &quota_dir,
+            &q2,
+            &[hadron_lattice::QuotaBucket {
+                key: "gemini-weekly".to_string(),
+                remaining_fraction: 0.0,
+                reset_time: Some(future),
+            }],
+        )
+        .unwrap();
+
+        engine.refresh_roster_energy();
+        assert_eq!(engine.roster[0].energy, hadron_lattice::EnergyState::Available);
+        assert_eq!(engine.roster[1].energy, hadron_lattice::EnergyState::Depleted);
+        assert!(!engine.depletion_reasons.contains_key(&q1));
+        assert!(engine.depletion_reasons.contains_key(&q2));
+
+        // Clearing / expiring q2's bucket flips q2 back to Available.
+        hadron_lattice::quota::save(
+            &quota_dir,
+            &q2,
+            &[hadron_lattice::QuotaBucket {
+                key: "gemini-weekly".to_string(),
+                remaining_fraction: 0.0,
+                reset_time: Some(past),
+            }],
+        )
+        .unwrap();
+        engine.refresh_roster_energy();
+        assert_eq!(engine.roster[1].energy, hadron_lattice::EnergyState::Available);
+    }
+
+    #[tokio::test]
+    async fn dispatch_skips_depleted_worker_notifies_orchestrator_and_excludes_from_handoff_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+
+        let orch = QuarkId::new("orch");
+        let w_dep = QuarkId::new("cli-agy-2");
+        let w_ok = QuarkId::new("acp-agy");
+
+        let future = chrono::Utc::now() + chrono::Duration::hours(24);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &w_dep, future, "Opus limit").unwrap();
+
+        let dep_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountingQuark {
+            id: QuarkId,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl crate::quark::Quark for CountingQuark {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Worker
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            async fn excite(
+                &mut self,
+                _turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(TurnOutcome::default())
+            }
+        }
+
+        // Orchestrator dispatches to the depleted worker on turn 1, then sees the Gluon
+        // warning on turn 2 and hands back to the human.
+        let orch_dispatch = Event::new(
+            Actor::Quark(orch.clone()),
+            Some(w_dep.clone()),
+            Kind::Message {
+                body: "@cli-agy-2 implement task".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &orch_dispatch).unwrap();
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "Noted, rerouting to @acp-agy.",
+                )),
+                Box::new(CountingQuark {
+                    id: w_dep.clone(),
+                    calls: dep_calls.clone(),
+                }),
+                Box::new(crate::mock::MockQuark::repeating(
+                    w_ok.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+            ],
+            8,
+        );
+
+        engine.run_until_quiesce().await.unwrap();
+
+        assert_eq!(
+            dep_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "depleted worker must never be excited"
+        );
+
+        let events = read_events(&field).unwrap();
+        let warn = events
+            .iter()
+            .find(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                    && e.answers == Some(orch_dispatch.id)
+            })
+            .expect("Gluon warning answering the orchestrator dispatch");
+        assert_eq!(warn.to.as_ref(), Some(&orch));
+        if let Kind::Message { body } = &warn.kind {
+            assert!(body.contains("cli-agy-2"), "{body}");
+            assert!(body.contains("acp-agy"), "should list available peers: {body}");
+        } else {
+            panic!("expected Kind::Message warning");
+        }
+
+        // Handoff.peers in projection_for excludes the depleted worker.
+        let handoff_driver = Driver {
+            assignment: ulid::Ulid::new(),
+            task: "write a plan for auth".into(),
+            invariants: vec![],
+        };
+        let proj = engine.projection_for(&events, &orch, Some(&handoff_driver), String::new(), None);
+        let skill = proj.active_skill.unwrap_or_default();
+        assert!(!skill.contains("`@cli-agy-2`"), "depleted peer must not be in Handoff.peers: {skill}");
+        assert!(skill.contains("`@acp-agy`"), "available peer should be in Handoff.peers: {skill}");
+
+        // Direct human dispatch to the depleted worker emits `to: None` (non-orchestrator wake).
+        let human_dispatch = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@cli-agy-2 try again".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &human_dispatch).unwrap();
+        engine.run_until_quiesce().await.unwrap();
+        assert_eq!(dep_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let events_after = read_events(&field).unwrap();
+        let human_warn = events_after
+            .iter()
+            .find(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                    && e.answers == Some(human_dispatch.id)
+            })
+            .expect("Gluon warning answering the human dispatch");
+        assert_eq!(human_warn.to, None);
     }
 }

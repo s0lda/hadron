@@ -780,6 +780,20 @@ impl super::Engine {
         (trigger.from == Actor::Gluon).then_some(trigger.answers).flatten()
     }
 
+    /// Refresh roster energy from `<hadron_dir>/quota/` and build the projection
+    /// handed to `target` for this turn.
+    pub(super) fn build_projection(
+        &mut self,
+        events: &[Event],
+        target: &QuarkId,
+        driver: Option<&Driver>,
+        git_diff: String,
+        cwd: Option<PathBuf>,
+    ) -> Projection {
+        self.refresh_roster_energy();
+        self.projection_for(events, target, driver, git_diff, cwd)
+    }
+
     /// Build the projection handed to `target` for this turn, from the field as read
     /// at dispatch time and the already-resolved [`Driver`] (so the projection's task
     /// and the quark's branch name cannot disagree — they come from one event).

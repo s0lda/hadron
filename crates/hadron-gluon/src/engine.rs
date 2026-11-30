@@ -530,8 +530,8 @@ pub struct Engine {
     gate_semaphore: Arc<tokio::sync::Semaphore>,
     /// Fast-path micro-RPC bus between active quarks.
     pub rpc_bus: hadron_lattice::MicroRpcBus,
-    /// Ephemeral peer-to-peer subchannel manager.
-    pub subchannel_manager: Arc<AsyncMutex<hadron_lattice::SubChannelManager>>,
+    /// Per-quark depletion/cooldown reasons populated by [`Engine::refresh_roster_energy`].
+    depletion_reasons: HashMap<QuarkId, String>,
     /// Content-addressable storage for build and test artifacts.
     pub cas: Option<crate::cas::SemanticCas>,
     git_author_name: Option<String>,
@@ -644,7 +644,7 @@ impl Engine {
                 bus.register_method("gluon", "health", |_| Ok(serde_json::json!({"status": "healthy"})));
                 bus
             },
-            subchannel_manager: Arc::new(AsyncMutex::new(hadron_lattice::SubChannelManager::new())),
+            depletion_reasons: HashMap::new(),
             cas,
             git_author_name: None,
             git_author_email: None,
@@ -769,9 +769,78 @@ impl Engine {
         &self.rpc_bus
     }
 
-    /// Subchannel manager for ephemeral peer-to-peer communication.
-    pub fn subchannel_manager(&self) -> Arc<AsyncMutex<hadron_lattice::SubChannelManager>> {
-        self.subchannel_manager.clone()
+    /// Refresh each seated quark's [`hadron_lattice::EnergyState`] from
+    /// `<hadron_dir>/quota/` (`cooldowns.json` and per-quark quota bucket files),
+    /// recording active depletion reasons on `self.depletion_reasons`.
+    pub(crate) fn refresh_roster_energy(&mut self) {
+        if self.roster.iter().any(|c| c.model.trim().is_empty()) {
+            let repo_team = hadron_lattice::repo_team_for_field(&self.field_path)
+                .map(|p| hadron_lattice::load_team(&p))
+                .unwrap_or_default();
+            let mut global_team = if self.global_skills_dir.is_some() {
+                hadron_lattice::team_config_path()
+                    .map(|p| hadron_lattice::load_team(&p))
+                    .unwrap_or_default()
+            } else {
+                hadron_lattice::Team::default()
+            };
+            if self.global_skills_dir.is_some() {
+                hadron_lattice::merge_wsl_catalogue(&mut global_team, &self.field_path);
+            }
+            let resolved_seats = if !repo_team.quarks.is_empty() || !repo_team.roster.is_empty() {
+                hadron_lattice::resolve_team(&repo_team, &global_team).quarks
+            } else {
+                global_team.quarks
+            };
+            for card in &mut self.roster {
+                if card.model.trim().is_empty() {
+                    if let Some(seat) = resolved_seats.iter().find(|s| s.id == card.id) {
+                        card.model = seat.model.clone();
+                        if card.provider.trim().is_empty() {
+                            card.provider = seat.vendor.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let quota_dir = hadron_lattice::quota::quota_dir(&self.field_path);
+        let now = chrono::Utc::now();
+        self.depletion_reasons.clear();
+
+        for card in &mut self.roster {
+            if let Some(cooldown) =
+                hadron_lattice::quota::active_cooldown(&quota_dir, &card.id, now)
+            {
+                card.energy = hadron_lattice::EnergyState::Depleted;
+                let eta = format_reset_eta(cooldown.until, now);
+                let detail = if cooldown.reason.trim().is_empty() {
+                    format!("benched until {eta}")
+                } else {
+                    format!("benched until {eta}: {}", cooldown.reason.trim())
+                };
+                self.depletion_reasons.insert(card.id.clone(), detail);
+                continue;
+            }
+
+            let buckets = hadron_lattice::quota::load(&quota_dir, &card.id);
+            card.energy =
+                hadron_lattice::quota::energy_state_from_buckets(&buckets, &card.model, now);
+            if card.energy == hadron_lattice::EnergyState::Depleted {
+                if let Some(bucket) =
+                    hadron_lattice::quota::depleted_bucket_for_model(&buckets, &card.model, now)
+                {
+                    let reset_part = bucket
+                        .reset_time
+                        .map(|t| format!(" (resets {})", format_reset_eta(t, now)))
+                        .unwrap_or_default();
+                    self.depletion_reasons.insert(
+                        card.id.clone(),
+                        format!("quota bucket `{}` exhausted{reset_part}", bucket.key),
+                    );
+                }
+            }
+        }
     }
 
     /// Semantic CAS for build and artifact caching.
@@ -1325,6 +1394,25 @@ fn has_extension(s: &str) -> bool {
         }
     }
     false
+}
+
+fn format_reset_eta(
+    until: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let mins = (until - now).num_minutes().max(1);
+    if mins >= 60 * 24 {
+        format!(
+            "in {}d {}h ({})",
+            mins / (60 * 24),
+            (mins % (60 * 24)) / 60,
+            until.format("%Y-%m-%d %H:%MZ")
+        )
+    } else if mins >= 60 {
+        format!("in {}h {}m ({})", mins / 60, mins % 60, until.format("%H:%MZ"))
+    } else {
+        format!("in {mins}m ({})", until.format("%H:%MZ"))
+    }
 }
 
 

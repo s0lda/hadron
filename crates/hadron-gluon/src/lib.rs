@@ -22,12 +22,10 @@ pub mod statusline;
 pub mod nucleus_status;
 pub mod proc;
 pub mod env;
-pub mod preon_evolution;
 pub mod cas;
 pub mod scout;
 pub mod tournament;
 
-pub use preon_evolution::*;
 pub use cas::*;
 pub use scout::*;
 pub use tournament::*;

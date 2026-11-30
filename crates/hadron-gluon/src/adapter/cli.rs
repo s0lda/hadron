@@ -415,9 +415,26 @@ fn stream_error_cause(
         .unwrap_or_else(|| "quark stream entered error state".to_string())
 }
 
+/// Returns `true` if an error string indicates explicit subscription/window
+/// quota exhaustion (multi-hour or multi-day limit) rather than a transient
+/// network drop or per-minute 429 burst.
+pub fn is_hard_quota_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("quota exceeded")
+        || lower.contains("hit your limit")
+        || lower.contains("usage limit")
+        || lower.contains("daily limit")
+        || lower.contains("weekly limit")
+        || lower.contains("out of quota")
+        || lower.contains("rate limit resets")
+}
+
 /// Returns true if an error string from a CLI subprocess execution represents
 /// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM, 503).
 pub fn is_retryable_cli_error(msg: &str) -> bool {
+    if is_hard_quota_error(msg) {
+        return false;
+    }
     let lower = msg.to_lowercase();
     lower.contains("\"retryable\":true")
         || lower.contains("\"retryable\": true")
@@ -2097,6 +2114,29 @@ mod tests {
         assert!(is_retryable_cli_error("connection reset by peer"));
         assert!(is_retryable_cli_error("Error: The stream was interrupted. Please continue the task you were working on."));
         assert!(!is_retryable_cli_error("command not found: foobar"));
+    }
+
+    #[test]
+    fn detects_hard_quota_errors_and_excludes_them_from_retries() {
+        for hard in [
+            "Quota exceeded for model claude-opus-5-5-high",
+            "You've hit your limit · resets 3pm",
+            "Usage limit reached for this billing window",
+            "Daily limit exceeded",
+            "Weekly limit reached",
+            "Out of quota — please try again later",
+            "Rate limit resets at 2026-12-02T15:00:00Z",
+            "429 Too Many Requests: RESOURCE_EXHAUSTED: quota exceeded",
+        ] {
+            assert!(is_hard_quota_error(hard), "expected hard quota match for: {hard}");
+            assert!(!is_retryable_cli_error(hard), "hard quota must not retry: {hard}");
+        }
+
+        // Transient 429 TPM bursts stay retryable.
+        assert!(!is_hard_quota_error("429 Too Many Requests"));
+        assert!(!is_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"));
+        assert!(is_retryable_cli_error("429 Too Many Requests"));
+        assert!(is_retryable_cli_error("RESOURCE_EXHAUSTED: tokens per minute"));
     }
 
     #[tokio::test]

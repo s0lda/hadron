@@ -646,6 +646,30 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
 
     // Peer skill restrictions (for orchestrator dispatch awareness)
     if is_orchestrator(projection, self_id) {
+        if !projection.roster.is_empty() {
+            p.push_str("# Roster\n");
+            for card in &projection.roster {
+                let name = display_for(&projection.roster, &card.id);
+                let role = match card.flavor {
+                    Flavor::Orchestrator => "orchestrator",
+                    Flavor::Worker => "worker",
+                };
+                let status = match card.energy {
+                    hadron_lattice::EnergyState::Available => "available",
+                    hadron_lattice::EnergyState::Depleted => "(depleted)",
+                    hadron_lattice::EnergyState::Unknown => "unknown",
+                };
+                if card.model.trim().is_empty() {
+                    p.push_str(&format!("- `@{name}` ({role}) — {status}\n"));
+                } else {
+                    p.push_str(&format!(
+                        "- `@{name}` ({role}, {}) — {status}\n",
+                        card.model.trim()
+                    ));
+                }
+            }
+            p.push('\n');
+        }
         let restricted: Vec<String> = projection
             .roster
             .iter()
@@ -813,3 +837,79 @@ fn is_worker(projection: &Projection, self_id: &QuarkId) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod roster_energy_tests {
+    use super::*;
+    use hadron_lattice::{EnergyState, Flavor, Mode, QuarkCard};
+
+    #[test]
+    fn orchestrator_prompt_renders_depleted_status_in_roster_outside_cache_prefix() {
+        let proj = Projection {
+            task: "Plan next wave".into(),
+            invariants: "Follow Standard Model".into(),
+            available_invariants: vec![],
+            nucleus_digest: String::new(),
+            nucleus_index: String::new(),
+            nucleus_index_path: std::path::PathBuf::new(),
+            nucleus_index_truncated: false,
+            nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
+            nucleus_notes_dir: std::path::PathBuf::new(),
+            roster: vec![
+                QuarkCard {
+                    id: QuarkId::new("orch"),
+                    display_name: Some("Agy".into()),
+                    flavor: Flavor::Orchestrator,
+                    energy: EnergyState::Available,
+                    provider: "agy".into(),
+                    model: "gemini-4-neon-high".into(),
+                    commands: Default::default(),
+                    energy_limit: None,
+                    deny_skills: vec![],
+                    has_forge_tools: false,
+                },
+                QuarkCard {
+                    id: QuarkId::new("cli-agy-2"),
+                    display_name: None,
+                    flavor: Flavor::Worker,
+                    energy: EnergyState::Depleted,
+                    provider: "agy".into(),
+                    model: "claude-opus-5-5-high".into(),
+                    commands: Default::default(),
+                    energy_limit: None,
+                    deny_skills: vec![],
+                    has_forge_tools: false,
+                },
+            ],
+            live_activities: vec![],
+            field_window: vec![],
+            field_truncated: false,
+            git_diff: String::new(),
+            isolated: false,
+            cwd: std::path::PathBuf::from("/repo"),
+            mode: Mode::Bypass,
+            active_skill: None,
+            named_specifically: true,
+            from_human_directly: true,
+            has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
+        };
+
+        let prefix = build_cache_stable_prefix(&proj);
+        assert!(!prefix.contains("# Roster"), "roster energy must stay out of cache prefix");
+
+        let prompt = build(&proj, &QuarkId::new("orch"));
+        assert!(prompt.contains("# Roster"), "{prompt}");
+        assert!(
+            prompt.contains("- `@cli-agy-2` (worker, claude-opus-5-5-high) — (depleted)"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- `@Agy` (orchestrator, gemini-4-neon-high) — available"),
+            "{prompt}"
+        );
+    }
+}
