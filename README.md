@@ -84,7 +84,7 @@ hadron init
 hadron run "Implement user authentication with tests"
 hadron ci --plan .hadron/docs/plans/<plan_name>
 hadron-gluon --mcp
-hadron-gluon eval .hadron/field.jsonl
+hadron-gluon eval
 ```
 
 ---

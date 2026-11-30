@@ -20,6 +20,18 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.63",
+        date: Some("2026-11-30"),
+        added: &[],
+        changed: &[
+            "Shared-target/ Gate Serialization, Workspace Atomic JSON Writes & Pure Display-Only Render Cleanup (hadron-gluon, hadron-lattice, hadron-chamber, hadron-gatekeeper): Serialized shared-target merge-gate cargo test concurrency to 1 permit unless HADRON_GATE_CACHE_ISOLATION=1, defaulted hadron-gluon eval to .hadron/field.jsonl with --field support, consolidated remaining ad-hoc .tmp JSON writers (RPC metadata, tournament, bakeoff, registry cache, visualizer cache) onto json_store::write_json_atomic, moved probe_gluon_running out of overlays.rs into reload.rs, clarified DreamSummary actionable health advisories vs MCP-untracked cold notes in Stats, and pruned dead gatekeeper functions",
+        ],
+        fixed: &[
+            "Gatekeeper SSOT #[cfg(test)] Brace-Depth Tracking & claim_auditor Precision (hadron-gatekeeper): Shared string/comment/char-literal-aware cfg_test.rs tracking across invariant_linter, liveness, and red_team so production code after inline #[cfg(test)] blocks is scanned, non-secret red-team heuristics skip inline #[cfg(test)] while SecretLeak stays global, and claim_auditor ranks real test runs above --no-run/cargo check while flagging --bin-only mismatches",
+            "Off-Thread Chamber Slash-Command I/O & FieldWriteQueue-Serialized /resume (hadron-chamber): Offloaded /health, /clear-history, /export, /add-skill, /learn*, and FieldWriteQueue-serialized /resume disk/process I/O off the UI thread with explicit chat error surfacing",
+        ],
+    },
+    Release {
         version: "0.33.62",
         date: Some("2026-11-30"),
         added: &[

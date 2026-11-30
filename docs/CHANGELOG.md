@@ -5,6 +5,23 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.63] - 2026-11-30
+
+### Changed
+- **Shared-`target/` Gate Serialization, Workspace Atomic JSON Writes & Pure Display-Only Render Cleanup (`hadron-gluon`, `hadron-lattice`, `hadron-chamber`, `hadron-gatekeeper`)**:
+  - Serialized concurrent merge-gate `cargo test` permits to `1` whenever Cargo `target/` is shared without per-worktree isolation (`HADRON_GATE_CACHE_ISOLATION != "1"`) via SSOT `merge::effective_gate_concurrency_for_repo` at daemon boot and team hot-reload, eliminating concurrent `rustdoc`/`.rlib` missing-extern races while preserving higher concurrency when isolated (`crates/hadron-gluon/src/merge.rs`, `crates/hadron-gluon/src/cli.rs`).
+  - Made `hadron-gluon eval` default to `.hadron/field.jsonl` (local or main-repo root) when omitted and accept `--field <path>` / `--field=<path>` alongside positional `<field.jsonl>`, deriving the fallback usage line from SSOT `EVAL_USAGE` (`crates/hadron-gluon/src/cli.rs`).
+  - Exposed `hadron_lattice::json_store::write_json_atomic` and migrated remaining workspace ad-hoc `.tmp` JSON writers in `wire/protocol.rs` (`write_rpc_metadata`, preserving `.gluon.rpc.tmp` cleanup), `tournament.rs`, `bakeoff.rs`, `adapter/registry/loader.rs`, and `VisualizerGraphsDiskCache::save` (`app/render/visualizer.rs`) onto it.
+  - Relocated `probe_gluon_running` out of `app/render/overlays.rs` into its sole background caller `app/reload.rs` (zero `std::fs` calls remaining in `overlays.rs`), clarified `Swarm Eval & Health` `DreamSummary` advisories in `app/render/stats.rs` (`actionable_dream_issue_count` surfacing `orphan_notes` alongside dead links / duplicate slugs / stale worktrees while labeling `cold_notes` as MCP-untracked / low tool reads with zero v1 schema drift), and pruned confirmed zero-caller gatekeeper functions `lint_candidate_invariants` and `auto_shard_index` (`crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/render/overlays.rs`, `crates/hadron-chamber/src/app/render/stats.rs`, `crates/hadron-gatekeeper/src/merge.rs`, `crates/hadron-gatekeeper/src/nucleus_linter.rs`, `crates/hadron-gatekeeper/src/lib.rs`).
+
+### Fixed
+- **Gatekeeper SSOT `#[cfg(test)]` Brace-Depth Tracking & `claim_auditor` Precision (`hadron-gatekeeper`)**:
+  - Extracted string/comment/raw-string/char-literal-aware `#[cfg(test)]` tracking (`count_code_braces`, `consume_char_literal`, `CfgTestTracker`, `cfg_test_line_mask`) into SSOT `cfg_test.rs` and reused it across `invariant_linter.rs`, `liveness.rs`, and `red_team.rs` (`crates/hadron-gatekeeper/src/cfg_test.rs`).
+  - Fixed `liveness.rs` so production symbols and callers appearing *after* inline `#[cfg(test)]` blocks (e.g. `actions.rs`) are scanned with accurate 1-based line numbers instead of truncating at the first `#[cfg(test)]` attribute, and updated `red_team.rs` to skip inline `#[cfg(test)]` blocks for non-secret heuristics while keeping `SecretLeak` global (`crates/hadron-gatekeeper/src/liveness.rs`, `crates/hadron-gatekeeper/src/red_team.rs`).
+  - Updated `claim_auditor.rs` `claimed_command` to prefer real test-execution commands over `--no-run` / `cargo check` and flag `--bin`-only vs full-crate mismatches (`crates/hadron-gatekeeper/src/claim_auditor.rs`).
+- **Off-Thread Chamber Slash-Command I/O & `FieldWriteQueue`-Serialized `/resume` (`hadron-chamber`)**:
+  - Offloaded remaining synchronous UI-thread disk and process I/O in `handle_chat_command` onto `spawn_background_command_notice` / `cx.background_executor()` across `/health`, `/clear-history` (refreshing archives post-completion), `/export`, `/add-skill`, `/learn*`, and `/resume` (serialized through `FieldWriteQueue::enqueue` with `notify_daemon_wake`, `sync_view`, and `resync_lists_to_projection`), surfacing I/O errors directly to chat (`crates/hadron-chamber/src/app/actions.rs`).
+
 ## [0.33.62] - 2026-11-30
 
 ### Added
