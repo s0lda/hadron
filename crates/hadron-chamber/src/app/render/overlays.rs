@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.61",
+        date: Some("2026-11-30"),
+        added: &[
+            "Live Quota-Aware Cooldowns, /bench & /unbench Commands, and Roster BENCHED Badges (hadron-lattice, hadron-gluon, hadron-chamber): Added schema-v1 CooldownStore (cooldowns.json), SSOT is_bucket_live / depleted_bucket_for_model / energy_state_from_buckets, atomic json_store writes for quota & prompt_cost, Engine::refresh_roster_energy depleted dispatch skip & hard-quota error classification, /bench & /unbench off-thread commands, and in-memory Roster BENCHED pills",
+            "Automated always.md Invariant Enforcement in InvariantLinter (hadron-gatekeeper): Enforced WSL-Wrapped Git/GH and UI Render-Thread I/O Guard in lint_diff with #[cfg(test)] and background_executor tracking",
+        ],
+        changed: &[
+            "Dead-Scaffolding Pruning (hadron-gatekeeper, hadron-gluon, hadron-lattice): Pruned zero-caller mutation, benchmark_guard, gluon preon_evolution, and subchannel modules",
+        ],
+        fixed: &[
+            "Production WSL git & gh Wrapping Bypasses (hadron-gluon, hadron-chamber): Routed ast_healer.rs git rebase --continue through wsl::git_command and Chamber /pr gh calls through wsl::wsl_aware_command",
+        ],
+    },
+    Release {
         version: "0.33.60",
         date: Some("2026-11-30"),
         added: &[

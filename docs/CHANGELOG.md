@@ -5,6 +5,24 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.61] - 2026-11-30
+
+### Added
+- **Live Quota-Aware Cooldowns, `/bench` & `/unbench` Commands, and Roster `BENCHED` Badges (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added schema-v1 `CooldownStore` (`COOLDOWN_SCHEMA_VERSION = 1` in `<quota_dir>/cooldowns.json` with forward-version guard, `load_cooldowns`, `set_cooldown`, `clear_cooldown`, `active_cooldown`, `active_cooldowns_map`, `parse_cooldown_duration`) and SSOT quota helpers (`is_bucket_live`, family-scoped `depleted_bucket_for_model`, `energy_state_from_buckets`) in `hadron-lattice`, migrating `quota::save` and `prompt_cost::save` onto `json_store::write_json_atomic` with unique PID+seq temp markers (`crates/hadron-lattice/src/quota.rs`, `crates/hadron-lattice/src/prompt_cost.rs`).
+  - Wired `Engine::refresh_roster_energy` in `hadron-gluon` (resolving missing seat models from team config, checking active cooldowns once per pass and model-scoped quota buckets), skipped dispatching `EnergyState::Depleted` seats with a per-target answering `Actor::Gluon` `Severity::Warning` notice (`to: Some(orch_id)` when orchestrator-dispatched, else `None`) and `QuarkState::Blocked` status, rendered `(depleted)` in `# Roster`, and classified explicit hard subscription/window quota errors (`is_hard_quota_error`) as non-retryable while keeping transient 429 TPM bursts retryable (`crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/engine.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/engine/run.rs`, `crates/hadron-gluon/src/adapter/prompt/mod.rs`).
+  - Registered `/bench` (`<quark> [duration] [reason]`, default `24h`) and `/unbench` (`<quark>`) in Chamber `text::COMMANDS`, `input.rs`, `actions.rs` (strictly off UI thread via `spawn_background_command_notice`), and `docs/commands.md`; polled `active_cooldowns_map` in `FieldPoll::gather` to display in-memory `BENCHED` pills and countdown banners on Roster cards; and replaced `stats.rs`'s private `quota_is_live` with SSOT `hadron_lattice::quota::is_bucket_live` (`crates/hadron-chamber/src/text.rs`, `crates/hadron-chamber/src/app/input.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/roster.rs`, `crates/hadron-chamber/src/app/render/stats.rs`, `docs/commands.md`).
+- **Automated `always.md` Invariant Enforcement in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter::lint_diff` with `#[cfg(test)]`/`background_executor` tracking to enforce **WSL-Wrapped Git/GH** (flagging raw `Command::new("git"|"gh")` in production `.rs` files) and **UI Render-Thread I/O Guard** (flagging `std::fs::` and `Command::new(` in `crates/hadron-chamber/src/app/render/**`) at merge-gate time (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **Dead-Scaffolding Pruning (`hadron-gatekeeper`, `hadron-gluon`, `hadron-lattice`)**:
+  - Removed confirmed zero-caller modules `hadron_gatekeeper::mutation`, `hadron_gatekeeper::benchmark_guard` (and `evaluate_benchmark_verdict`), `hadron_gluon::preon_evolution` (and `Engine::subchannel_manager`), and `hadron_lattice::subchannel` (`crates/hadron-gatekeeper/src/lib.rs`, `crates/hadron-gatekeeper/src/merge.rs`, `crates/hadron-gluon/src/lib.rs`, `crates/hadron-gluon/src/engine.rs`, `crates/hadron-lattice/src/lib.rs`).
+
+### Fixed
+- **Production WSL `git` & `gh` Wrapping Bypasses (`hadron-gluon`, `hadron-chamber`)**:
+  - Migrated raw `Command::new("git")` in `ast_healer.rs` (`git rebase --continue`) to `hadron_lattice::wsl::git_command` and raw `Command::new("gh")` in Chamber's `/pr` handler to `hadron_lattice::wsl::wsl_aware_command` (`crates/hadron-gluon/src/merge/ast_healer.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+
 ## [0.33.60] - 2026-11-30
 
 ### Added
