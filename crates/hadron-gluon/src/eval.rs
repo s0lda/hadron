@@ -609,6 +609,33 @@ fn is_orchestrator_in_roster(id: &QuarkId, roster: &[QuarkCard]) -> bool {
         })
 }
 
+struct SkillEvalCase {
+    ev_id: Ulid,
+    target: QuarkId,
+    task: String,
+    trigger_id: Option<Ulid>,
+    recorded_skill: Option<String>,
+}
+
+fn expected_explicit_skill<'a>(
+    explicit_skill: Option<&'a str>,
+    think_not_do: bool,
+    skills: &'a [ResolvedSkill],
+) -> Option<&'a str> {
+    let exp = explicit_skill?;
+    let matched = skills.iter().find(|s| s.id.eq_ignore_ascii_case(exp))?;
+    if !think_not_do || !is_implementation_gated_skill(&matched.id) {
+        return Some(matched.id.as_str());
+    }
+    if matched.id == "brainstorming" {
+        return skills
+            .iter()
+            .find(|s| s.id == "team-brainstorm")
+            .map(|s| s.id.as_str());
+    }
+    None
+}
+
 fn evaluate_skills(
     events: &[Event],
     by_id: &HashMap<Ulid, &Event>,
@@ -621,7 +648,7 @@ fn evaluate_skills(
     let mut misfires = Vec::new();
     let mut legacy_misfires_prevented = 0usize;
 
-    let mut eval_cases: Vec<(Ulid, QuarkId, String, Option<Ulid>)> = Vec::new();
+    let mut eval_cases: Vec<SkillEvalCase> = Vec::new();
     let mut assigned_triggers: HashSet<(String, Ulid)> = HashSet::new();
 
     for e in events {
@@ -629,7 +656,13 @@ fn evaluate_skills(
             if let Some(ans) = e.answers {
                 assigned_triggers.insert((target.as_str().to_string(), ans));
             }
-            eval_cases.push((e.id, target.clone(), task.clone(), e.answers));
+            eval_cases.push(SkillEvalCase {
+                ev_id: e.id,
+                target: target.clone(),
+                task: task.clone(),
+                trigger_id: e.answers,
+                recorded_skill: e.skill.clone(),
+            });
         }
     }
 
@@ -648,7 +681,13 @@ fn evaluate_skills(
                         }
                         for target in targets {
                             if !assigned_triggers.contains(&(target.as_str().to_string(), e.id)) {
-                                eval_cases.push((e.id, target, body.clone(), Some(e.id)));
+                                eval_cases.push(SkillEvalCase {
+                                    ev_id: e.id,
+                                    target,
+                                    task: body.clone(),
+                                    trigger_id: Some(e.id),
+                                    recorded_skill: None,
+                                });
                             }
                         }
                     }
@@ -660,7 +699,13 @@ fn evaluate_skills(
                         };
                         for target in targets {
                             if !assigned_triggers.contains(&(target.as_str().to_string(), e.id)) {
-                                eval_cases.push((e.id, target, body.clone(), Some(e.id)));
+                                eval_cases.push(SkillEvalCase {
+                                    ev_id: e.id,
+                                    target,
+                                    task: body.clone(),
+                                    trigger_id: Some(e.id),
+                                    recorded_skill: None,
+                                });
                             }
                         }
                     }
@@ -670,7 +715,14 @@ fn evaluate_skills(
         }
     }
 
-    for (ev_id, target, task, trigger_id) in eval_cases {
+    for case in eval_cases {
+        let SkillEvalCase {
+            ev_id,
+            target,
+            task,
+            trigger_id,
+            recorded_skill,
+        } = case;
         let trigger_ev = trigger_id.and_then(|id| by_id.get(&id).copied());
         let from_human_directly = trigger_ev.is_some_and(|t| t.from == Actor::Human);
         let parent_broadcast = trigger_ev
@@ -693,6 +745,86 @@ fn evaluate_skills(
             card.is_some_and(|c| task_names_card_specifically(&task, c, &[]));
 
         let think_not_do = broadcast_fan_in || is_broadcast_turn(&task);
+
+        if let Some(recorded_id) = recorded_skill {
+            *histogram.entry(recorded_id.clone()).or_insert(0) += 1;
+            if think_not_do
+                && !is_implementation_gated_skill(&recorded_id)
+                && select(&task, skills)
+                    .is_some_and(|legacy| is_implementation_gated_skill(&legacy.id))
+            {
+                legacy_misfires_prevented += 1;
+            }
+
+            if think_not_do && is_implementation_gated_skill(&recorded_id) {
+                misfires.push(SkillMisfire {
+                    actor: target.clone(),
+                    event_id: ev_id,
+                    skill_id: recorded_id,
+                    reason: "recorded skill is implementation-gated on broadcast or fan-in"
+                        .to_string(),
+                });
+            } else if card.is_some_and(|c| {
+                c.deny_skills
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&recorded_id))
+            }) {
+                misfires.push(SkillMisfire {
+                    actor: target.clone(),
+                    event_id: ev_id,
+                    skill_id: recorded_id,
+                    reason: "recorded skill is listed in seat's deny_skills".to_string(),
+                });
+            } else if let Some(exp_raw) = explicit_skill
+                .filter(|exp| skills.iter().any(|s| s.id.eq_ignore_ascii_case(exp)))
+            {
+                let expected = expected_explicit_skill(Some(exp_raw), think_not_do, skills);
+                if expected.is_none_or(|exp_id| !recorded_id.eq_ignore_ascii_case(exp_id)) {
+                    misfires.push(SkillMisfire {
+                        actor: target.clone(),
+                        event_id: ev_id,
+                        skill_id: recorded_id,
+                        reason: format!(
+                            "recorded skill diverged from explicit annotation `{exp_raw}`"
+                        ),
+                    });
+                }
+            } else if skills.iter().any(|s| s.id.eq_ignore_ascii_case(&recorded_id)) {
+                let deny = card.map(|c| c.deny_skills.as_slice()).unwrap_or(&[]);
+                let allowed_skills: Vec<ResolvedSkill> = skills
+                    .iter()
+                    .filter(|s| !deny.iter().any(|d| d.eq_ignore_ascii_case(&s.id)))
+                    .cloned()
+                    .collect();
+                let selector_match = select_for_turn_with_explicit(
+                    &task,
+                    &target,
+                    roster,
+                    &allowed_skills,
+                    named_specifically,
+                    posture,
+                );
+                if selector_match
+                    .as_ref()
+                    .is_none_or(|m| !m.id.eq_ignore_ascii_case(&recorded_id))
+                {
+                    let expected_desc = selector_match
+                        .as_ref()
+                        .map(|m| format!("`{}`", m.id))
+                        .unwrap_or_else(|| "none".to_string());
+                    misfires.push(SkillMisfire {
+                        actor: target.clone(),
+                        event_id: ev_id,
+                        skill_id: recorded_id,
+                        reason: format!(
+                            "recorded skill differs from current selector (expected {expected_desc})"
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
+
         let selected = select_for_turn_with_explicit(
             &task,
             &target,
@@ -763,7 +895,7 @@ fn evaluate_skills(
     )
 }
 
-fn extract_recorded_skill_header(text: &str) -> Option<&str> {
+pub(crate) fn extract_recorded_skill_header(text: &str) -> Option<&str> {
     const PREFIX: &str = "# Skill for this turn:";
     for line in text.lines() {
         let trimmed = line.trim();
@@ -804,29 +936,119 @@ fn aggregate_spend(events: &[Event]) -> SpendTotals {
     totals
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GateOutcomeKind {
+    Passed,
+    Blocked,
+}
+
+fn parse_receipt_field<'a>(receipt: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}: `");
+    let start = receipt.find(&prefix)? + prefix.len();
+    let rest = &receipt[start..];
+    rest.find('`').map(|end| &rest[..end])
+}
+
+fn classify_receipt_gate_outcome(receipt: &str) -> Option<GateOutcomeKind> {
+    let verdict = parse_receipt_field(receipt, "gate")?;
+    match verdict.trim().to_ascii_lowercase().as_str() {
+        "passed" | "pass" | "landed" | "already on base" => Some(GateOutcomeKind::Passed),
+        "failed" | "fail" | "conflicted" | "blocked" => Some(GateOutcomeKind::Blocked),
+        _ => None,
+    }
+}
+
+fn classify_legacy_gate_prose(body: &str) -> Option<GateOutcomeKind> {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with("merged `")
+        || trimmed.starts_with("mirrored `")
+        || trimmed.starts_with("nothing to merge: every commit on `")
+    {
+        Some(GateOutcomeKind::Passed)
+    } else if body.contains(GATE_HANDBACK_MARKER)
+        || body.contains("still cannot land, so the gate is escalating")
+        || trimmed.starts_with("could not merge `")
+        || (body.contains("merge of `") && body.contains("` blocked:"))
+    {
+        Some(GateOutcomeKind::Blocked)
+    } else {
+        None
+    }
+}
+
+fn extract_backticked_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    rest.find('`').map(|end| &rest[..end])
+}
+
+fn extract_prose_gate_branch(body: &str) -> Option<&str> {
+    for marker in [
+        "merged `",
+        "mirrored `",
+        "every commit on `",
+        "merge of `",
+        "landing `",
+        "could not merge `",
+    ] {
+        if let Some(branch) = extract_backticked_after(body, marker) {
+            if !branch.is_empty() {
+                return Some(branch);
+            }
+        }
+    }
+    let trimmed = body.trim_start();
+    if let Some(after_tick) = trimmed.strip_prefix('`') {
+        if let Some(end) = after_tick.find("` could not be merged") {
+            let branch = &after_tick[..end];
+            if !branch.is_empty() {
+                return Some(branch);
+            }
+        }
+    }
+    None
+}
+
 fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
     let mut passed = 0usize;
     let mut blocked = 0usize;
+    let mut pending_gluon_ack: HashMap<(String, GateOutcomeKind), usize> = HashMap::new();
 
     for e in events {
+        if let Some(receipt) = e.receipt.as_deref() {
+            if let Some(outcome) = classify_receipt_gate_outcome(receipt) {
+                match outcome {
+                    GateOutcomeKind::Passed => passed += 1,
+                    GateOutcomeKind::Blocked => blocked += 1,
+                }
+                if let Some(branch) = parse_receipt_field(receipt, "branch") {
+                    *pending_gluon_ack
+                        .entry((branch.to_string(), outcome))
+                        .or_insert(0) += 1;
+                }
+            }
+            continue;
+        }
         if e.from != Actor::Gluon {
             continue;
         }
         let Kind::Message { body } = &e.kind else {
             continue;
         };
-        let trimmed = body.trim_start();
-        if trimmed.starts_with("merged `")
-            || trimmed.starts_with("mirrored `")
-            || trimmed.starts_with("nothing to merge: every commit on `")
-        {
-            passed += 1;
-        } else if body.contains(GATE_HANDBACK_MARKER)
-            || body.contains("still cannot land, so the gate is escalating")
-            || trimmed.starts_with("could not merge `")
-            || (body.contains("merge of `") && body.contains("` blocked:"))
-        {
-            blocked += 1;
+        let Some(outcome) = classify_legacy_gate_prose(body) else {
+            continue;
+        };
+        if let Some(branch) = extract_prose_gate_branch(body) {
+            if let Some(remaining) = pending_gluon_ack.get_mut(&(branch.to_string(), outcome)) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    continue;
+                }
+            }
+        }
+        match outcome {
+            GateOutcomeKind::Passed => passed += 1,
+            GateOutcomeKind::Blocked => blocked += 1,
         }
     }
 
@@ -1141,5 +1363,165 @@ mod tests {
         assert_eq!(report.spend.output_tokens, 100);
         assert_eq!(report.spend.turns_with_cache_telemetry, 0);
         assert_eq!(report.cache_hit_ratio, None);
+    }
+
+    #[test]
+    fn evaluate_skills_prefers_recorded_assign_skill_over_resimulation() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        // 1. Clean ground-truth match: Assign.skill agrees with selector.
+        let h1 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus write a plan for task X".to_string(),
+            },
+        );
+        let a1 = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@opus write a plan for task X".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(h1.id)
+        .with_skill("writing-plans");
+
+        // 2. Historical selector misfire recorded on Assign.skill (`release` on a benign task)
+        //    must appear in both histogram (`release`) and misfires even when today's selector
+        //    returns None.
+        let h2 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus investigate released binary crash".to_string(),
+            },
+        );
+        let a2 = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@opus investigate released binary crash".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(h2.id)
+        .with_skill("release");
+
+        // 3. Explicit annotation mismatch: human asked for `/debate`, Assign recorded `brainstorming`.
+        let h3 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus compare option A and B".to_string(),
+            },
+        )
+        .with_skill("debate");
+        let a3 = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@opus compare option A and B".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(h3.id)
+        .with_skill("brainstorming");
+
+        let report = evaluate_field_events(&[h1, a1, h2, a2, h3, a3], &roster, &skills);
+        assert_eq!(report.skill_histogram.get("writing-plans"), Some(&1));
+        assert_eq!(report.skill_histogram.get("release"), Some(&1));
+        assert_eq!(report.skill_histogram.get("brainstorming"), Some(&1));
+        assert_eq!(report.skill_misfires.len(), 2);
+        assert_eq!(report.skill_misfires[0].skill_id, "release");
+        assert_eq!(report.skill_misfires[1].skill_id, "brainstorming");
+        assert!(report.skill_misfires[1]
+            .reason
+            .contains("explicit annotation `debate`"));
+    }
+
+    #[test]
+    fn evaluate_gate_outcomes_prefers_structured_receipt_without_double_counting() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let branch_a = "quark/opus/01AAA";
+        // Turn 1 on branch_a: pre-gate FAILED receipt + Gluon handback prose (same turn).
+        let worker_fail = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator attempt 1".to_string(),
+            },
+        )
+        .with_receipt(format!(
+            "branch: `{branch_a}` | head: `11111111` | files (1): `a.rs` | gate: `FAILED`"
+        ));
+        let gluon_handback = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Message {
+                body: format!(
+                    "@opus {GATE_HANDBACK_MARKER} merge of `{branch_a}` blocked: tests failed."
+                ),
+            },
+        );
+        // Turn 2 on branch_a (retry): pre-gate passed receipt + Gluon merged prose.
+        let worker_pass = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator fixed".to_string(),
+            },
+        )
+        .with_receipt(format!(
+            "branch: `{branch_a}` | head: `22222222` | files (1): `a.rs` | gate: `passed`"
+        ));
+        let gluon_merged_a = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: format!("merged `{branch_a}` → `main` (fast-forward)."),
+            },
+        );
+        // Read-only turn (`no commits`) must NOT count as passed or blocked.
+        let worker_readonly = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator read-only audit".to_string(),
+            },
+        )
+        .with_receipt(
+            "branch: `quark/opus/01RO` | head: `33333333` | changes: `none` | gate: `no commits`"
+                .to_string(),
+        );
+        // Orchestrator / legacy turn with no receipt falls back to Gluon prose.
+        let gluon_merged_orch = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: "merged `quark/orch/01BBB` → `main` (fast-forward).".to_string(),
+            },
+        );
+
+        let report = evaluate_field_events(
+            &[
+                worker_fail,
+                gluon_handback,
+                worker_pass,
+                gluon_merged_a,
+                worker_readonly,
+                gluon_merged_orch,
+            ],
+            &roster,
+            &skills,
+        );
+        assert_eq!(report.gate.passed, 2);
+        assert_eq!(report.gate.blocked, 1);
+        let rate = report.gate.pass_rate.expect("gate pass rate");
+        assert!((rate - (2.0 / 3.0)).abs() < 1e-9, "got {rate}");
     }
 }

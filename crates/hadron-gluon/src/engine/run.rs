@@ -1235,17 +1235,23 @@ impl super::Engine {
                                 && e.answers == Some(driver.assignment)
                         });
                         if !already_recorded {
-                            dispatch_batch.push(
-                                Event::new(
-                                    Actor::Gluon,
-                                    Some(target.clone()),
-                                    Kind::Assign {
-                                        task: driver.task.clone(),
-                                        invariants: driver.invariants.clone(),
-                                    },
-                                )
-                                .with_answers(driver.assignment),
-                            );
+                            let mut assign_ev = Event::new(
+                                Actor::Gluon,
+                                Some(target.clone()),
+                                Kind::Assign {
+                                    task: driver.task.clone(),
+                                    invariants: driver.invariants.clone(),
+                                },
+                            )
+                            .with_answers(driver.assignment);
+                            if let Some(skill_id) = projection
+                                .active_skill
+                                .as_deref()
+                                .and_then(crate::eval::extract_recorded_skill_header)
+                            {
+                                assign_ev = assign_ev.with_skill(skill_id);
+                            }
+                            dispatch_batch.push(assign_ev);
                         }
                     }
 
@@ -2514,5 +2520,62 @@ mod tests {
             &in_flight,
             &in_gate,
         ));
+    }
+
+    #[tokio::test]
+    async fn assign_event_records_actually_injected_skill_on_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join("field.jsonl");
+        let w = QuarkId::new("worker");
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::ModeSet {
+                    mode: hadron_lattice::Mode::Bypass,
+                },
+            ),
+        )
+        .unwrap();
+        let m1 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@worker write a plan for the new config loader".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &m1).unwrap();
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![Box::new(crate::mock::MockQuark::repeating(
+                w.clone(),
+                Flavor::Worker,
+                "done",
+            ))],
+            8,
+        );
+        engine.run_until_quiesce().await.unwrap();
+
+        let m2 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@worker check the README typo".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &m2).unwrap();
+        engine.run_until_quiesce().await.unwrap();
+
+        let assigns: Vec<Event> = read_events(&field)
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.kind, Kind::Assign { .. }))
+            .collect();
+        assert_eq!(assigns.len(), 2);
+        assert_eq!(assigns[0].answers, Some(m1.id));
+        assert_eq!(assigns[0].skill.as_deref(), Some("writing-plans"));
+        assert_eq!(assigns[1].answers, Some(m2.id));
+        assert_eq!(assigns[1].skill, None);
     }
 }
