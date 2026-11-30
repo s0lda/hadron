@@ -60,7 +60,12 @@ pub fn save(dir: &Path, quark: &QuarkId, breakdown: &PromptBreakdown) -> std::io
     ));
     std::fs::write(&marker_tmp, quark.as_str())?;
     std::fs::rename(&marker_tmp, &marker).map_err(|e| {
-        let _ = std::fs::remove_file(&marker_tmp);
+        if let Err(cleanup) = std::fs::remove_file(&marker_tmp) {
+            return std::io::Error::new(
+                e.kind(),
+                format!("{e}; temp file {} left behind: {cleanup}", marker_tmp.display()),
+            );
+        }
         e
     })
 }
