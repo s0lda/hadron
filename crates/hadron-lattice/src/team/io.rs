@@ -193,13 +193,7 @@ pub fn merge_wsl_catalogue(catalogue: &mut Team, workspace_or_field_path: &Path)
 /// all. Both layers stay: the parse guard is what makes a *crashed* save safe, and
 /// the rename is what makes a *concurrent* save safe.
 pub fn save_team(path: &Path, team: &Team) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut versioned = team.clone();
     versioned.schema_version = super::TEAM_SCHEMA_VERSION;
-    let json = serde_json::to_string_pretty(&versioned).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    crate::json_store::write_json_atomic(path, &versioned).map_err(std::io::Error::other)
 }

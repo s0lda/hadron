@@ -61,15 +61,7 @@ fn load_store(path: &Path) -> std::io::Result<ClipboardFile> {
 }
 
 fn save_store(path: &Path, store: &ClipboardFile) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_string_pretty(store)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::json_store::write_json_atomic(path, store).map_err(std::io::Error::other)
 }
 
 /// Store or overwrite a named clipboard artifact in the shared `.hadron/clipboard/clips.json`.

@@ -39,8 +39,59 @@ fn is_wsl_command_exempt_path(path: &str) -> bool {
         || path.ends_with("crates/hadron-gatekeeper/src/invariant_linter.rs")
 }
 
-fn is_chamber_render_path(path: &str) -> bool {
-    path.ends_with(".rs") && path.contains("crates/hadron-chamber/src/app/render/")
+fn is_hadron_workspace_path(path: &str) -> bool {
+    path == ".hadron"
+        || path.starts_with(".hadron/")
+        || path.contains("/.hadron/")
+        || path.ends_with("/.hadron")
+}
+
+fn is_chamber_ui_path(path: &str) -> bool {
+    path.ends_with(".rs")
+        && (path.contains("crates/hadron-chamber/src/app/render/")
+            || path.contains("crates/hadron-chamber/src/app/settings/")
+            || path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
+            || path.ends_with("crates/hadron-chamber/src/app/mod.rs"))
+}
+
+fn count_code_braces(line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut chars = line.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            if c == '\\' {
+                let _ = chars.next();
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '/' if chars.peek() == Some(&'/') => break,
+            '"' => in_string = true,
+            '\'' => {
+                // Skip `'{'` / `'}'` char literals without misclassifying `'a` lifetimes.
+                if let Some(&next) = chars.peek() {
+                    if next == '{' || next == '}' {
+                        let mut lookahead = chars.clone();
+                        let _ = lookahead.next();
+                        if lookahead.peek() == Some(&'\'') {
+                            let _ = chars.next();
+                            let _ = chars.next();
+                            continue;
+                        }
+                    }
+                }
+            }
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
 }
 
 fn hunk_context_after_at(line: &str) -> &str {
@@ -84,22 +135,30 @@ impl InvariantLinter {
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
         let mut in_cfg_test = false;
-        let mut cfg_test_pending_single = false;
+        let mut cfg_test_pending = false;
+        let mut cfg_test_brace_depth: usize = 0;
+        let mut cfg_test_saw_open_brace = false;
         let mut in_ui_render_fn = false;
         let mut in_background_exec = false;
 
         for line in diff.lines() {
-            if line.starts_with("+++ b/") || line.starts_with("+++ ") {
-                current_file = line
-                    .trim_start_matches("+++ b/")
-                    .trim_start_matches("+++ ")
-                    .trim()
-                    .to_string();
+            if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
+                current_file = raw_path.trim().to_string();
                 current_line = 0;
                 in_cfg_test = false;
-                cfg_test_pending_single = false;
+                cfg_test_pending = false;
+                cfg_test_brace_depth = 0;
+                cfg_test_saw_open_brace = false;
                 in_ui_render_fn = false;
                 in_background_exec = false;
+                if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
+                    violations.push(InvariantViolation {
+                        rule_name: "Untracked .hadron/ Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: 1,
+                        snippet: line.trim().to_string(),
+                    });
+                }
                 continue;
             }
 
@@ -112,10 +171,16 @@ impl InvariantLinter {
                 let ctx = hunk_context_after_at(line);
                 if ctx.contains("mod tests") || ctx.contains("fn test_") {
                     in_cfg_test = true;
+                    cfg_test_brace_depth = 1;
+                    cfg_test_saw_open_brace = true;
+                } else {
+                    in_cfg_test = false;
+                    cfg_test_brace_depth = 0;
+                    cfg_test_saw_open_brace = false;
                 }
                 in_ui_render_fn = is_ui_render_signature(ctx);
                 in_background_exec = ctx.contains("background_executor");
-                cfg_test_pending_single = false;
+                cfg_test_pending = false;
                 continue;
             }
 
@@ -128,24 +193,22 @@ impl InvariantLinter {
             let trimmed = code_line.trim();
             current_line += 1;
 
-            // Track `#[cfg(test)]` modules/items so in-file unit tests never trip production rules.
-            if trimmed.starts_with("#[cfg(test)]") {
+            // Track `#[cfg(test)]` modules/items via brace depth so in-file unit tests
+            // never trip production rules without suppressing rules for items below them.
+            let mut brace_scan_text = code_line;
+            if let Some(after_cfg) = trimmed.strip_prefix("#[cfg(test)]") {
                 in_cfg_test = true;
-                cfg_test_pending_single = true;
-                continue;
-            }
-            if cfg_test_pending_single && !trimmed.is_empty() && !trimmed.starts_with("#[") {
-                // `#[cfg(test)] mod tests { ... }` stays in test mode for the rest of the file;
-                // single-line items like `#[cfg(test)] use ...;` or `#[cfg(test)] mod tests;` end immediately.
-                if trimmed.ends_with(';') && !trimmed.contains('{') {
-                    cfg_test_pending_single = false;
-                    in_cfg_test = false;
+                cfg_test_pending = true;
+                cfg_test_brace_depth = 0;
+                cfg_test_saw_open_brace = false;
+                let rest = after_cfg.trim();
+                if rest.is_empty() {
                     continue;
                 }
-                cfg_test_pending_single = false;
+                brace_scan_text = rest;
             }
 
-            // Track UI render function vs background_executor context inside render/ files.
+            // Track UI render function vs background_executor context inside Chamber UI files.
             if !is_comment_or_string_line(trimmed) {
                 if is_ui_render_signature(trimmed) {
                     in_ui_render_fn = true;
@@ -163,89 +226,114 @@ impl InvariantLinter {
                 }
             }
 
-            if !is_added {
-                continue;
-            }
+            if is_added {
+                let is_prod_rs = current_file.ends_with(".rs")
+                    && !is_test_or_build_path(&current_file)
+                    && !in_cfg_test;
 
-            let is_prod_rs = current_file.ends_with(".rs")
-                && !is_test_or_build_path(&current_file)
-                && !in_cfg_test;
-
-            // 1. Ban Allow Dead Code: Only in Rust production source files (.rs, not in tests/, benches/, or examples/)
-            if is_prod_rs {
-                // Must be an actual Rust attribute, not a comment, docstring, or string literal
-                if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
-                    && trimmed.contains("dead_code")
-                {
-                    violations.push(InvariantViolation {
-                        rule_name: "Ban Allow Dead Code".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                // 1. Ban Allow Dead Code: Only in Rust production source files (.rs, not in tests/, benches/, or examples/)
+                if is_prod_rs {
+                    // Must be an actual Rust attribute, not a comment, docstring, or string literal
+                    if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
+                        && trimmed.contains("dead_code")
+                    {
+                        violations.push(InvariantViolation {
+                            rule_name: "Ban Allow Dead Code".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        });
+                    }
                 }
-            }
 
-            // 2. One Font Family: GPUI font stack cannot be comma-separated
-            if current_file.ends_with(".rs")
-                && (current_file.contains("crates/hadron-chamber") || current_file.contains("theme"))
-            {
-                if (trimmed.contains("font_family =") || trimmed.contains("font_family:"))
-                    && trimmed.contains(',')
+                // 2. One Font Family: GPUI font stack cannot be comma-separated
+                if current_file.ends_with(".rs")
+                    && (current_file.contains("crates/hadron-chamber") || current_file.contains("theme"))
+                {
+                    if (trimmed.contains("font_family =") || trimmed.contains("font_family:"))
+                        && trimmed.contains(',')
+                        && !is_comment_or_string_line(trimmed)
+                    {
+                        violations.push(InvariantViolation {
+                            rule_name: "One Font Family".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        });
+                    }
+                }
+
+                // 3. WSL-Wrapped Git/GH (`always.md`): production git/gh calls must route via
+                // `hadron_lattice::wsl::git_command` / `wsl_aware_command` so WSL UNC repos work on Windows.
+                if is_prod_rs
+                    && !is_wsl_command_exempt_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
+                    && has_raw_git_or_gh_command(trimmed)
                 {
                     violations.push(InvariantViolation {
-                        rule_name: "One Font Family".to_string(),
+                        rule_name: "WSL-Wrapped Git/GH".to_string(),
                         file_path: current_file.clone(),
                         line_number: current_line,
                         snippet: trimmed.to_string(),
                     });
                 }
-            }
 
-            // 3. WSL-Wrapped Git/GH (`always.md`): production git/gh calls must route via
-            // `hadron_lattice::wsl::git_command` / `wsl_aware_command` so WSL UNC repos work on Windows.
-            if is_prod_rs
-                && !is_wsl_command_exempt_path(&current_file)
-                && !is_comment_or_string_line(trimmed)
-                && has_raw_git_or_gh_command(trimmed)
-            {
-                violations.push(InvariantViolation {
-                    rule_name: "WSL-Wrapped Git/GH".to_string(),
-                    file_path: current_file.clone(),
-                    line_number: current_line,
-                    snippet: trimmed.to_string(),
-                });
-            }
-
-            // 4. UI Render-Thread I/O Guard (`always.md`): Chamber `app/render/**` must never
-            // spawn subprocesses and must not perform synchronous `std::fs::` inside UI render methods.
-            if is_prod_rs
-                && is_chamber_render_path(&current_file)
-                && !is_comment_or_string_line(trimmed)
-                && (has_raw_command_new(trimmed)
-                    || (in_ui_render_fn && !in_background_exec && trimmed.contains("std::fs::")))
-            {
-                violations.push(InvariantViolation {
-                    rule_name: "UI Render-Thread I/O Guard".to_string(),
-                    file_path: current_file.clone(),
-                    line_number: current_line,
-                    snippet: trimmed.to_string(),
-                });
-            }
-
-            // 5. Any additional custom regex rules registered in self.rules
-            for (name, re) in &self.rules {
-                if name == "Ban Allow Dead Code" || name == "One Font Family" {
-                    continue;
-                }
-                if re.is_match(trimmed) {
+                // 4. UI Render-Thread I/O Guard (`always.md`): Chamber UI paths (`app/render/`,
+                // `app/settings/`, `app/widgets.rs`, `app/mod.rs`) must never spawn subprocesses
+                // and must not perform synchronous `std::fs::` inside UI render methods.
+                if is_prod_rs
+                    && is_chamber_ui_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && (has_raw_command_new(trimmed)
+                        || (in_ui_render_fn && !in_background_exec && trimmed.contains("std::fs::")))
+                {
                     violations.push(InvariantViolation {
-                        rule_name: name.clone(),
+                        rule_name: "UI Render-Thread I/O Guard".to_string(),
                         file_path: current_file.clone(),
                         line_number: current_line,
                         snippet: trimmed.to_string(),
                     });
+                }
+
+                // 5. Any additional custom regex rules registered in self.rules
+                for (name, re) in &self.rules {
+                    if name == "Ban Allow Dead Code" || name == "One Font Family" {
+                        continue;
+                    }
+                    if re.is_match(trimmed) {
+                        violations.push(InvariantViolation {
+                            rule_name: name.clone(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+
+            if in_cfg_test {
+                let scan_trimmed = brace_scan_text.trim();
+                let (opens, closes) = count_code_braces(brace_scan_text);
+                if opens > 0 {
+                    cfg_test_saw_open_brace = true;
+                    cfg_test_pending = false;
+                }
+                cfg_test_brace_depth = cfg_test_brace_depth
+                    .saturating_add(opens)
+                    .saturating_sub(closes);
+
+                if cfg_test_saw_open_brace && cfg_test_brace_depth == 0 {
+                    in_cfg_test = false;
+                    cfg_test_pending = false;
+                    cfg_test_saw_open_brace = false;
+                } else if cfg_test_pending
+                    && !scan_trimmed.is_empty()
+                    && !scan_trimmed.starts_with("#[")
+                    && !is_comment_or_string_line(scan_trimmed)
+                    && scan_trimmed.ends_with(';')
+                {
+                    in_cfg_test = false;
+                    cfg_test_pending = false;
                 }
             }
         }
@@ -425,5 +513,91 @@ mod tests {
         let violations = linter.lint_diff(&diff);
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].rule_name, "WSL-Wrapped Git/GH");
+    }
+
+    #[test]
+    fn test_invariant_linter_flags_untracked_hadron_diffs_and_allows_deletions() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/.hadron/docs/plans/foo.md b/.hadron/docs/plans/foo.md
+new file mode 100644
+--- /dev/null
++++ b/.hadron/docs/plans/foo.md
+@@ -0,0 +1 @@
++# Secret plan
+diff --git a/.hadron/empty.txt b/.hadron/empty.txt
+new file mode 100644
+--- /dev/null
++++ b/.hadron/empty.txt
+diff --git a/.hadron/old.txt b/.hadron/old.txt
+deleted file mode 100644
+--- a/.hadron/old.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-removed
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 2, "expected 2 .hadron/ violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "Untracked .hadron/ Guard"));
+        assert_eq!(violations[0].file_path, ".hadron/docs/plans/foo.md");
+        assert_eq!(violations[1].file_path, ".hadron/empty.txt");
+    }
+
+    #[test]
+    fn test_invariant_linter_cfg_test_helper_brace_depth_does_not_suppress_prod_below() {
+        let linter = InvariantLinter::new();
+        let raw_git = concat!("Command::new(\"", "git", "\")");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-gluon/src/engine.rs b/crates/hadron-gluon/src/engine.rs\n\
+             +++ b/crates/hadron-gluon/src/engine.rs\n\
+             @@ -1,1 +1,11 @@\n\
+             +#[cfg(test)]\n\
+             +fn helper() {{\n\
+             +    let s = \"}}\"; // }}\n\
+             +    let _ = {raw_git};\n\
+             +}}\n\
+             +fn prod() {{\n\
+             +    let _ = {raw_git};\n\
+             +}}\n\
+             @@ -40,1 +48,3 @@ fn prod_later()\n\
+             +    let _ = {raw_git};\n\
+             @@ -90,1 +100,3 @@ mod tests\n\
+             +    let _ = {raw_git};\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(violations.len(), 2, "expected prod() and prod_later() violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "WSL-Wrapped Git/GH"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_ui_io_in_settings_widgets_and_app_mod() {
+        let linter = InvariantLinter::new();
+        let cmd_new = concat!("std::process::Command::", "new(\"ls\")");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-chamber/src/app/settings/identity.rs b/crates/hadron-chamber/src/app/settings/identity.rs\n\
+             +++ b/crates/hadron-chamber/src/app/settings/identity.rs\n\
+             @@ -10,1 +10,6 @@ fn render_skills(&mut self, window: &mut Window, cx: &mut Context<Self>)\n\
+             +    let _ = std::fs::read_dir(\"skills\");\n\
+             +    cx.background_executor().spawn(async move {{\n\
+             +        let _ = std::fs::read_dir(\"ok_bg\");\n\
+             +    }});\n\
+             +fn pure_bg_helper() {{\n\
+             +    let _ = std::fs::read_to_string(\"ok_non_render\");\n\
+             +}}\n\
+             diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs\n\
+             +++ b/crates/hadron-chamber/src/app/widgets.rs\n\
+             @@ -20,1 +20,2 @@ fn helper()\n\
+             +    let _ = {cmd_new};\n\
+             diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs\n\
+             +++ b/crates/hadron-chamber/src/app/mod.rs\n\
+             @@ -30,1 +30,2 @@ fn render(&mut self, window: &mut Window, cx: &mut Context<Self>)\n\
+             +    let _ = std::fs::write(\"bad\", b\"x\");\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(violations.len(), 3, "expected 3 UI I/O violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/widgets.rs");
+        assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/mod.rs");
     }
 }

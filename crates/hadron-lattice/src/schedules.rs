@@ -260,16 +260,11 @@ impl ScheduleRegistry {
 
     /// Save the schedule registry to `<repo_root>/.hadron/schedules/schedules.json`.
     pub fn save(&self, repo_root: &Path) -> anyhow::Result<()> {
-        let dir = Self::schedules_dir(repo_root);
-        std::fs::create_dir_all(&dir)?;
         let file = Self::schedules_file(repo_root);
         let mut versioned = self.clone();
         versioned.schema_version = SCHEDULES_SCHEMA_VERSION;
-        let content = serde_json::to_string_pretty(&versioned)?;
-        let tmp = dir.join(format!("schedules.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, content)?;
-        std::fs::rename(&tmp, &file)?;
-        Ok(())
+        crate::json_store::write_json_atomic(&file, &versioned)
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// Find a job by ID.

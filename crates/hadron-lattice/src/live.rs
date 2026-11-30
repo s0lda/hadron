@@ -193,13 +193,8 @@ fn file_for(dir: &Path, quark: &QuarkId) -> PathBuf {
 /// Publish what this quark is doing. Atomic (temp + rename), so a reader can
 /// never observe a half-written file — the same rule `save_team` learned.
 pub fn publish(dir: &Path, activity: &Activity) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let final_path = file_for(dir, &activity.quark);
-    let tmp = final_path.with_extension("json.tmp");
-    let body = serde_json::to_string(activity)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &final_path)
+    crate::json_store::write_json_atomic(&final_path, activity).map_err(std::io::Error::other)
 }
 
 /// Convenience helper to publish an activity to `<field_dir>/live/<quark>.json` or `<live_dir>/<quark>.json`.
@@ -293,13 +288,8 @@ fn gate_file_for(dir: &Path, branch: &str) -> PathBuf {
 /// Publish a merge gate's heartbeat, keyed by `branch` rather than `activity.quark` —
 /// see [`gates_dir`]. Atomic, same as [`publish`].
 pub fn publish_gate(dir: &Path, branch: &str, activity: &Activity) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let final_path = gate_file_for(dir, branch);
-    let tmp = final_path.with_extension("json.tmp");
-    let body = serde_json::to_string(activity)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &final_path)
+    crate::json_store::write_json_atomic(&final_path, activity).map_err(std::io::Error::other)
 }
 
 /// The gate has stopped running. Missing is success, same as [`clear`].
