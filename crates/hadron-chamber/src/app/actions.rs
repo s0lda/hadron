@@ -1717,59 +1717,48 @@ impl Chamber {
                     );
                     return true;
                 }
+                let field_path = self.path.clone();
                 let sessions_dir = self.sessions_dir();
-                // Listed fresh, not from `self.sessions`: `/resume` may be typed against an
-                // archive another process wrote since this chamber last rebuilt its cache.
-                let sessions = crate::model::list_sessions(&sessions_dir);
-                let Some(session) = crate::model::find_session(&sessions, target) else {
-                    eprintln!("chamber: no session matches {target:?}");
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("No archived session matches `{target}` (run `/sessions` to list available archives)."),
-                        cx,
-                    );
-                    return true;
-                };
-                let chosen_dir = sessions_dir.join(&session.id);
-                let chosen_field = chosen_dir.join("field.jsonl");
-                let mut resumed_events = match io::read_events(&chosen_field) {
-                    Ok(evs) => evs,
-                    Err(e) => {
-                        eprintln!("chamber: failed to read session {}: {e}", session.id);
-                        return true;
-                    }
-                };
-                resumed_events.extend(crate::model::post_clear_reboots(&self.view.roster));
-
-                // Archive the current live field first — same shape `/clear` uses.
+                let roster = self.view.roster.clone();
+                let target_owned = target.to_string();
                 let archive_id = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-                let archive_dir = sessions_dir.join(&archive_id);
-                if let Err(e) = std::fs::create_dir_all(&archive_dir) {
-                    eprintln!("chamber: failed to create session archive directory: {e}");
-                    return true;
-                }
-                if let Err(e) = std::fs::copy(&self.path, archive_dir.join("field.jsonl")) {
-                    eprintln!("chamber: failed to archive field.jsonl: {e}");
-                    return true;
-                }
-                // Reopen the chosen session as live (atomically replacing `self.path` and
-                // invalidating `field_cache`), then drop its archive directory so it is not
-                // double-counted by `load_archived_messages`.
-                if let Err(e) = io::replace_events(&self.path, &resumed_events) {
-                    eprintln!("chamber: failed to resume session {}: {e}", session.id);
-                    return true;
-                }
-                if let Err(e) = std::fs::remove_dir_all(&chosen_dir) {
-                    eprintln!("chamber: resumed session {} but failed to drop its archive dir: {e}", session.id);
-                }
-
-                self.field_write_queue.bump_epoch();
-                self.sync_view(&resumed_events);
-                // `/resume` is a KNOWN wholesale swap — same reasoning as `/clear` above,
-                // force the unconditional resync rather than trust the append heuristic.
-                self.resync_lists_to_projection();
-                self.reload_archives_in_background(cx);
-                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn({
+                            let field_path = field_path.clone();
+                            async move {
+                                resume_archived_session(
+                                    &field_path,
+                                    &sessions_dir,
+                                    &target_owned,
+                                    &roster,
+                                    &archive_id,
+                                )
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| match result {
+                        Ok(outcome) => {
+                            if chamber.path == field_path {
+                                chamber.field_write_queue.bump_epoch();
+                                chamber.sync_view(&outcome.resumed_events);
+                                // `/resume` is a KNOWN wholesale swap — same reasoning as `/clear` above,
+                                // force the unconditional resync rather than trust the append heuristic.
+                                chamber.resync_lists_to_projection();
+                                chamber.reload_archives_in_background(cx);
+                                if let Some(warning) = outcome.warning {
+                                    chamber.post_chat_message(Actor::Gluon, warning, cx);
+                                }
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => {
+                            chamber.post_chat_message(Actor::Gluon, err, cx);
+                        }
+                    });
+                })
+                .detach();
                 true
             }
             "reboot" | "stop" | "kill" => {
@@ -2091,97 +2080,16 @@ impl Chamber {
                     );
                     return true;
                 };
-                let nucleus = hadron_dir.join("nucleus");
-                if let Err(e) = std::fs::create_dir_all(&nucleus) {
-                    eprintln!("chamber: failed to create nucleus dir: {e}");
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("`/{cmd}` failed to create nucleus directory: {e}"),
-                        cx,
-                    );
-                    return true;
-                }
-                if cmd.starts_with("learn-std-model") {
-                    let laws_path = nucleus.join("laws.md");
-                    if let Err(e) = append_line(&laws_path, &format!("- {text}\n")) {
-                        eprintln!("chamber: failed to write laws.md: {e}");
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Failed to write `{}`: {e}", laws_path.display()),
-                            cx,
-                        );
-                    } else {
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Pinned law to `{}`.", laws_path.display()),
-                            cx,
-                        );
-                    }
-                } else {
-                    let slug = crate::text::slugify(text);
-                    let hook = crate::text::hook(text);
-                    let index_path = nucleus.join("index.md");
-                    let index_line = crate::text::learn_line(&slug, &hook);
-                    let budget_bytes = hadron_gluon::nucleus_status::resolve_budget_bytes(&self.team);
-                    let current_len =
-                        std::fs::metadata(&index_path).map(|m| m.len() as usize).unwrap_or(0);
-
-                    // The budget is checked when the prompt is READ (`prompt::build`);
-                    // nothing checked it when a line was APPENDED, so this is the only
-                    // thing standing between the swarm and a dark nucleus. Refuse BEFORE
-                    // writing the note — a note with no index pointer is worse than no
-                    // note at all, and refusing here makes the cliff unreachable rather
-                    // than merely reported after the fact.
-                    if crate::text::would_exceed_index_budget(current_len, &index_line, budget_bytes) {
-                        let msg = format!(
-                            "`/{cmd}` refused — this would push `index.md` past its \
-                             {budget_bytes}-byte budget ({current_len} + {} bytes). Prune \
-                             `.hadron/nucleus/index.md` first, or raise the budget in Settings.",
-                            index_line.len()
-                        );
-                        eprintln!("chamber: {msg}");
-                        self.post_chat_message(Actor::Gluon, msg, cx);
-                        return true;
-                    }
-
-                    // Two writes, in this order: the note holds the fact, the index
-                    // holds a pointer to it and nothing else. An index line whose
-                    // note does not exist is the worse failure of the two, so the
-                    // note is written first and a failure there skips the pointer.
-                    let note = crate::text::note_body(
-                        &slug,
-                        &hook,
-                        // `/learn` is the human typing a fact directly — what the
-                        // old `[pinned]` marker meant, now carried by the type.
-                        crate::text::MemoryType::User,
-                        text,
-                    );
-                    let notes = nucleus.join("notes");
-                    let note_path = notes.join(format!("{slug}.md"));
-                    let wrote_note = std::fs::create_dir_all(&notes)
-                        .and_then(|()| std::fs::write(&note_path, note));
-                    if let Err(e) = wrote_note {
-                        eprintln!("chamber: failed to write the note for `{slug}`: {e}");
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Failed to write note `{}`: {e}", note_path.display()),
-                            cx,
-                        );
-                    } else if let Err(e) = append_line(&index_path, &index_line) {
-                        eprintln!("chamber: failed to write index.md: {e}");
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Failed to update `{}`: {e}", index_path.display()),
-                            cx,
-                        );
-                    } else {
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Pinned lesson `{slug}` to `{}`.", note_path.display()),
-                            cx,
-                        );
-                    }
-                }
+                let cmd_owned = cmd.to_string();
+                let text_owned = text.to_string();
+                let budget_bytes = hadron_gluon::nucleus_status::resolve_budget_bytes(&self.team);
+                self.spawn_background_command_notice(
+                    move || {
+                        learn_into_nucleus(&hadron_dir, &cmd_owned, &text_owned, budget_bytes)
+                            .unwrap_or_else(|e| e)
+                    },
+                    cx,
+                );
                 true
             }
             "status" => {
@@ -2443,21 +2351,12 @@ impl Chamber {
                 true
             }
             "health" => {
+                let field_path = self.path.clone();
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let lock_path = self.path.parent().unwrap_or(std::path::Path::new(".hadron")).join("gluon.lock");
-                let daemon_pid = std::fs::read_to_string(&lock_path)
-                    .ok()
-                    .and_then(|c| c.trim().parse::<u32>().ok());
-                let pid_alive = daemon_pid.map_or(false, |pid| {
-                    hadron_lattice::sys::is_process_alive_in_dir(pid, &self.path)
-                });
-
-                let trees_dir = hadron_gluon::worktree::trees_dir(&repo_root);
-                let wt_count = std::fs::read_dir(&trees_dir)
-                    .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().is_dir()).count())
-                    .unwrap_or(0);
-                let body = crate::text::health_body(daemon_pid, pid_alive, &repo_root, wt_count);
-                self.post_chat_message(Actor::Gluon, body, cx);
+                self.spawn_background_command_notice(
+                    move || gather_health_summary(&field_path, &repo_root),
+                    cx,
+                );
                 true
             }
             "sessions" => {
@@ -2475,20 +2374,24 @@ impl Chamber {
             }
             "clear-history" => {
                 let sessions_dir = self.sessions_dir();
-                let mut cleared = 0;
-                if let Ok(rd) = std::fs::read_dir(&sessions_dir) {
-                    for entry in rd.flatten() {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            if std::fs::remove_dir_all(&path).is_ok() {
-                                cleared += 1;
+                cx.spawn(async move |this, cx| {
+                    let body = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match clear_archived_sessions(&sessions_dir) {
+                                Ok(cleared) => format!(
+                                    "Cleared {cleared} archived session(s). Token usage ledger was preserved."
+                                ),
+                                Err(err) => err,
                             }
-                        }
-                    }
-                }
-                self.reload_archives_in_background(cx);
-                let body = format!("Cleared {cleared} archived session(s). Token usage ledger was preserved.");
-                self.post_chat_message(Actor::Gluon, body, cx);
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        chamber.reload_archives_in_background(cx);
+                        chamber.post_chat_message(Actor::Gluon, body, cx);
+                    });
+                })
+                .detach();
                 true
             }
             "spend" => {
@@ -2557,39 +2460,43 @@ impl Chamber {
                     );
                     return true;
                 }
-                let (label, messages) = if session_arg.is_empty() {
-                    ("current".to_string(), self.view.messages.clone())
+                let current_messages = if session_arg.is_empty() {
+                    Some(self.view.messages.clone())
                 } else {
-                    let field_path = self.sessions_dir().join(session_arg).join("field.jsonl");
-                    let events = io::read_events(&field_path).unwrap_or_default();
-                    (session_arg.to_string(), crate::model::project(&events).messages)
+                    None
                 };
-                if messages.iter().filter(|m| m.is_chat()).count() == 0 {
-                    eprintln!("chamber: `/export {session_arg}` — no messages found for `{label}`");
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("No chat messages found to export for `{label}`."),
-                        cx,
-                    );
-                    return true;
+                if let Some(ref msgs) = current_messages {
+                    if msgs.iter().filter(|m| m.is_chat()).count() == 0 {
+                        eprintln!("chamber: `/export {session_arg}` — no messages found for `current`");
+                        self.post_chat_message(
+                            Actor::Gluon,
+                            "No chat messages found to export for `current`.".to_string(),
+                            cx,
+                        );
+                        return true;
+                    }
                 }
-                let hadron_dir = self.path.parent().map(std::path::Path::to_path_buf)
+                let session_arg = session_arg.to_string();
+                let sessions_dir = self.sessions_dir();
+                let hadron_dir = self
+                    .path
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
                     .unwrap_or_else(|| std::path::PathBuf::from(".hadron"));
-                let exports_dir = hadron_dir.join("exports");
-                if let Err(e) = std::fs::create_dir_all(&exports_dir) {
-                    eprintln!("chamber: failed to create exports dir: {e}");
-                    return true;
-                }
-                let markdown = crate::text::render_session_markdown(&messages);
-                let filename = format!("{label}-{}.md", chrono::Utc::now().format("%Y%m%d%H%M%S"));
-                let dest = exports_dir.join(&filename);
-                if let Err(e) = std::fs::write(&dest, markdown) {
-                    eprintln!("chamber: failed to write export: {e}");
-                    return true;
-                }
-                let count = messages.iter().filter(|m| m.is_chat()).count();
-                let body = crate::text::export_body(&dest, count);
-                self.post_chat_message(Actor::Gluon, body, cx);
+                let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+                self.spawn_background_command_notice(
+                    move || {
+                        export_session_markdown(
+                            &hadron_dir,
+                            &sessions_dir,
+                            &session_arg,
+                            current_messages.as_deref(),
+                            &timestamp,
+                        )
+                        .unwrap_or_else(|e| e)
+                    },
+                    cx,
+                );
                 true
             }
             // `load_skills` globs `*.md` from `.hadron/skills` — writing one
@@ -2616,81 +2523,10 @@ impl Chamber {
                     return true;
                 };
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let skills_dir = repo_root.join(".hadron").join("skills");
-                if let Err(e) = std::fs::create_dir_all(&skills_dir) {
-                    eprintln!("chamber: failed to create {}: {e}", skills_dir.display());
-                    return true;
-                }
-                let (dest, content) = match source {
-                    crate::text::AddSkillSource::Path(path_arg) => {
-                        let src = std::path::Path::new(&path_arg);
-                        let src = if src.is_absolute() { src.to_path_buf() } else { repo_root.join(src) };
-                        let content = match std::fs::read_to_string(&src) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("chamber: `/add-skill @{path_arg}` — could not read {}: {e}", src.display());
-                                self.post_chat_message(
-                                    Actor::Gluon,
-                                    format!("`/add-skill @{path_arg}` — could not read `{}`: {e}", src.display()),
-                                    cx,
-                                );
-                                return true;
-                            }
-                        };
-                        let Some(basename) = src.file_name().and_then(|n| n.to_str()) else {
-                            eprintln!("chamber: `/add-skill @{path_arg}` — no filename to copy");
-                            return true;
-                        };
-                        (skills_dir.join(basename), content)
-                    }
-                    crate::text::AddSkillSource::Inline { name, content } => {
-                        let Some(filename) = crate::text::add_skill_filename(&name) else {
-                            eprintln!(
-                                "chamber: `/add-skill {name}` — not a valid skill name \
-                                 (no `/`, `\\`, `.`, or `..`)"
-                            );
-                            self.post_chat_message(
-                                Actor::Gluon,
-                                format!("`/add-skill {name}` — invalid skill name (must not contain `/`, `\\`, `.`, or `..`)."),
-                                cx,
-                            );
-                            return true;
-                        };
-                        if content.trim().is_empty() {
-                            eprintln!(
-                                "chamber: `/add-skill {name}` — no content followed the name; \
-                                 paste the skill file's content on the lines after it"
-                            );
-                            self.post_chat_message(
-                                Actor::Gluon,
-                                format!("`/add-skill {name}` — no content followed the skill name; paste the skill markdown on the lines after it."),
-                                cx,
-                            );
-                            return true;
-                        }
-                        (skills_dir.join(filename), content)
-                    }
-                };
-                // Warn rather than silently accept a `tools:` line nothing
-                // enforces (spec §10), and rather than silently write a file
-                // the loader will skip for having no `name:` — reuses the same
-                // front-matter parser `load_skills` itself uses (rule 3).
-                let (front, _) = hadron_gluon::skills::split_front_matter(&content);
-                let skill_name = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("custom-skill");
-                let content = if front.and_then(|f| hadron_gluon::skills::front_matter_value(f, "name")).is_none() {
-                    format!("---\nname: {skill_name}\ndescription: {skill_name}\ntriggers: [{skill_name}]\n---\n\n{}", content.trim_start())
-                } else {
-                    content
-                };
-                let (front, _) = hadron_gluon::skills::split_front_matter(&content);
-                let has_tools = front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "tools").is_some());
-                let has_name = front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "name").is_some());
-                if let Err(e) = std::fs::write(&dest, &content) {
-                    eprintln!("chamber: failed to write {}: {e}", dest.display());
-                    return true;
-                }
-                let body = crate::text::add_skill_written_body(&dest, has_tools, has_name);
-                self.post_chat_message(Actor::Gluon, body, cx);
+                self.spawn_background_command_notice(
+                    move || add_skill_to_repo(&repo_root, source).unwrap_or_else(|e| e),
+                    cx,
+                );
                 true
             }
             "retry" => {
@@ -5925,6 +5761,274 @@ mod tests {
         human.severity = None;
         assert_eq!(classify_chat_alert(&human, false, &[]), None);
     }
+
+    #[test]
+    fn gather_health_summary_counts_worktrees_and_reports_daemon_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let field_path = hadron_dir.join("field.jsonl");
+        let trees_dir = hadron_gluon::worktree::trees_dir(tmp.path());
+        std::fs::create_dir_all(trees_dir.join("wt-alpha")).unwrap();
+        std::fs::create_dir_all(trees_dir.join("wt-beta")).unwrap();
+        std::fs::write(trees_dir.join("not-a-dir.txt"), "ignored").unwrap();
+        std::fs::write(hadron_dir.join("gluon.lock"), "999999999").unwrap();
+
+        let summary = gather_health_summary(&field_path, tmp.path());
+        assert!(summary.contains("999999999"));
+        assert!(summary.contains("2"));
+    }
+
+    #[test]
+    fn clear_archived_sessions_handles_missing_happy_and_error_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("no-such-sessions");
+        assert_eq!(clear_archived_sessions(&missing), Ok(0));
+
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(sessions_dir.join("20261130_100000")).unwrap();
+        std::fs::create_dir_all(sessions_dir.join("20261130_110000")).unwrap();
+        std::fs::write(sessions_dir.join("keep-file.txt"), "not a dir").unwrap();
+
+        assert_eq!(clear_archived_sessions(&sessions_dir), Ok(2));
+        assert!(!sessions_dir.join("20261130_100000").exists());
+        assert!(!sessions_dir.join("20261130_110000").exists());
+        assert!(sessions_dir.join("keep-file.txt").exists());
+
+        // Passing a regular file as sessions_dir propagates read_dir error.
+        let blocked = sessions_dir.join("keep-file.txt");
+        let err = clear_archived_sessions(&blocked).unwrap_err();
+        assert!(err.contains("Failed to read sessions directory"));
+    }
+
+    #[test]
+    fn export_session_markdown_writes_file_and_surfaces_io_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let sessions_dir = hadron_dir.join("sessions");
+        let archived_dir = sessions_dir.join("20261130_090000");
+        std::fs::create_dir_all(&archived_dir).unwrap();
+        io::append_event(
+            &archived_dir.join("field.jsonl"),
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "hello export".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let ok = export_session_markdown(
+            &hadron_dir,
+            &sessions_dir,
+            "20261130_090000",
+            None,
+            "20261130120000",
+        )
+        .expect("archived export should succeed");
+        assert!(ok.contains("Exported"));
+        let exported = hadron_dir
+            .join("exports")
+            .join("20261130_090000-20261130120000.md");
+        let content = std::fs::read_to_string(&exported).unwrap();
+        assert!(content.contains("hello export"));
+
+        // Empty session surfaces clean error.
+        let empty_err = export_session_markdown(
+            &hadron_dir,
+            &sessions_dir,
+            "missing-session",
+            None,
+            "20261130120000",
+        )
+        .unwrap_err();
+        assert!(empty_err.contains("No chat messages found"));
+
+        // Blocking `exports` with a regular file surfaces create_dir_all error.
+        let blocked_hadron = tmp.path().join("blocked-hadron");
+        std::fs::create_dir_all(&blocked_hadron).unwrap();
+        std::fs::write(blocked_hadron.join("exports"), "not a dir").unwrap();
+        let row = crate::model::MessageRow {
+            from: "human".into(),
+            to: None,
+            body: "msg".into(),
+            kind_label: "message",
+            usage: None,
+            ts: chrono::Utc::now(),
+            legacy_used_tokens: None,
+            turn: None,
+            severity: None,
+            receipt: None,
+        };
+        let io_err = export_session_markdown(
+            &blocked_hadron,
+            &sessions_dir,
+            "",
+            Some(&[row]),
+            "20261130120000",
+        )
+        .unwrap_err();
+        assert!(io_err.contains("Failed to create exports directory"));
+    }
+
+    #[test]
+    fn add_skill_to_repo_handles_inline_path_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok = add_skill_to_repo(
+            tmp.path(),
+            crate::text::AddSkillSource::Inline {
+                name: "quick-check".to_string(),
+                content: "Always run tests first.".to_string(),
+            },
+        )
+        .expect("inline skill write should succeed");
+        assert!(ok.contains("quick-check.md"));
+        let written = std::fs::read_to_string(tmp.path().join(".hadron/skills/quick-check.md")).unwrap();
+        assert!(written.contains("name: quick-check"));
+        assert!(written.contains("Always run tests first."));
+
+        // Missing source file surfaces read error.
+        let read_err = add_skill_to_repo(
+            tmp.path(),
+            crate::text::AddSkillSource::Path("nonexistent.md".to_string()),
+        )
+        .unwrap_err();
+        assert!(read_err.contains("could not read"));
+
+        // Blocked `.hadron/skills` surfaces create_dir_all error.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(blocked.path().join(".hadron")).unwrap();
+        std::fs::write(blocked.path().join(".hadron/skills"), "not a dir").unwrap();
+        let dir_err = add_skill_to_repo(
+            blocked.path(),
+            crate::text::AddSkillSource::Inline {
+                name: "my-skill".to_string(),
+                content: "body".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(dir_err.contains("Failed to create skills directory"));
+    }
+
+    #[test]
+    fn learn_into_nucleus_writes_laws_notes_and_enforces_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+
+        let law_msg = learn_into_nucleus(
+            &hadron_dir,
+            "learn-std-model",
+            "Always verify baseline first",
+            4096,
+        )
+        .expect("learn-std-model should succeed");
+        assert!(law_msg.contains("laws.md"));
+        let laws = std::fs::read_to_string(hadron_dir.join("nucleus/laws.md")).unwrap();
+        assert!(laws.contains("- Always verify baseline first"));
+
+        let note_msg = learn_into_nucleus(
+            &hadron_dir,
+            "learn",
+            "Keep UI render methods disk-free",
+            4096,
+        )
+        .expect("learn should succeed");
+        assert!(note_msg.contains("Pinned lesson"));
+        let index = std::fs::read_to_string(hadron_dir.join("nucleus/index.md")).unwrap();
+        assert!(index.contains("Keep UI render methods disk-free"));
+
+        // Tiny budget refuses before writing note.
+        let budget_err = learn_into_nucleus(
+            &hadron_dir,
+            "learn",
+            "Another lesson that overflows budget",
+            10,
+        )
+        .unwrap_err();
+        assert!(budget_err.contains("refused"));
+        assert!(budget_err.contains("10-byte budget"));
+    }
+
+    #[test]
+    fn resume_archived_session_swaps_fields_and_surfaces_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let field_path = hadron_dir.join("field.jsonl");
+        let sessions_dir = hadron_dir.join("sessions");
+        let chosen_dir = sessions_dir.join("20261129_080000");
+        std::fs::create_dir_all(&chosen_dir).unwrap();
+
+        io::append_event(
+            &field_path,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "current session message".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        io::append_event(
+            &chosen_dir.join("field.jsonl"),
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "archived session message".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let roster = vec![crate::model::RosterRow {
+            id: "acp-agy".to_string(),
+            display_name: Some("agy".to_string()),
+            state: hadron_lattice::QuarkState::Ground,
+            mode: hadron_lattice::Mode::Bypass,
+            mode_is_override: false,
+            vendor: "google".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            flavor: None,
+            transport: hadron_lattice::Transport::Acp,
+            effort: None,
+            enabled: true,
+            adopted: true,
+            tokens: 0,
+            unknown_turns: 0,
+        }];
+
+        let outcome = resume_archived_session(
+            &field_path,
+            &sessions_dir,
+            "20261129_080000",
+            &roster,
+            "20261130_180000",
+        )
+        .expect("resume should succeed");
+        assert!(outcome.warning.is_none());
+        assert!(!chosen_dir.exists(), "resumed archive dir should be removed");
+        assert!(sessions_dir.join("20261130_180000/field.jsonl").exists());
+
+        let live_events = io::read_events(&field_path).unwrap();
+        assert!(live_events.iter().any(|e| matches!(
+            &e.kind,
+            Kind::Message { body } if body == "archived session message"
+        )));
+        assert!(live_events.iter().any(|e| matches!(&e.kind, Kind::Reboot)));
+
+        // Unknown target surfaces clean error.
+        let missing_err = resume_archived_session(
+            &field_path,
+            &sessions_dir,
+            "does-not-exist",
+            &roster,
+            "20261130_180001",
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("No archived session matches"));
+    }
 }
 
 /// Notification classification for a newly appended chat row in [`Chamber::sync_view`].
@@ -6024,5 +6128,323 @@ pub(super) fn write_settle_adr(
              Proceed with `/brainstorm` or `/writing-plans` when ready to plan implementation."
         ),
     )
+}
+
+/// Gather daemon liveness and worktree count for `/health` off the UI thread.
+fn gather_health_summary(field_path: &std::path::Path, repo_root: &std::path::Path) -> String {
+    let lock_path = field_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(".hadron"))
+        .join("gluon.lock");
+    let daemon_pid = std::fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|c| c.trim().parse::<u32>().ok());
+    let pid_alive = daemon_pid.map_or(false, |pid| {
+        hadron_lattice::sys::is_process_alive_in_dir(pid, field_path)
+    });
+
+    let trees_dir = hadron_gluon::worktree::trees_dir(repo_root);
+    let wt_count = std::fs::read_dir(&trees_dir)
+        .map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().is_dir()).count())
+        .unwrap_or(0);
+    crate::text::health_body(daemon_pid, pid_alive, repo_root, wt_count)
+}
+
+/// Delete all archived session subdirectories under `sessions_dir` for `/clear-history`.
+///
+/// Missing `sessions_dir` (`NotFound`) returns `Ok(0)`; unreadable directories or partial
+/// removal failures return a user-facing `Err(message)` so errors reach chat.
+fn clear_archived_sessions(sessions_dir: &std::path::Path) -> Result<usize, String> {
+    let rd = match std::fs::read_dir(sessions_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read sessions directory `{}`: {e}",
+                sessions_dir.display()
+            ));
+        }
+    };
+    let mut cleared = 0usize;
+    let mut failed = 0usize;
+    let mut first_err: Option<String> = None;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => cleared += 1,
+                Err(e) => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: {e}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    if failed > 0 {
+        let err_detail = first_err.unwrap_or_else(|| "unknown error".to_string());
+        return Err(format!(
+            "Cleared {cleared} archived session(s), but failed to remove {failed} session(s) ({err_detail}). Token usage ledger was preserved."
+        ));
+    }
+    Ok(cleared)
+}
+
+/// Export either the current in-memory chat messages or an archived session's events to
+/// `<hadron_dir>/exports/<label>-<timestamp>.md` off the UI thread.
+fn export_session_markdown(
+    hadron_dir: &std::path::Path,
+    sessions_dir: &std::path::Path,
+    session_arg: &str,
+    current_messages: Option<&[MessageRow]>,
+    timestamp: &str,
+) -> Result<String, String> {
+    let (label, owned_messages);
+    let messages: &[MessageRow] = if session_arg.is_empty() {
+        label = "current".to_string();
+        current_messages.unwrap_or(&[])
+    } else {
+        label = session_arg.to_string();
+        let field_path = sessions_dir.join(session_arg).join("field.jsonl");
+        let events = match io::read_events(&field_path) {
+            Ok(evs) => evs,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read session `{session_arg}` at `{}`: {e}",
+                    field_path.display()
+                ));
+            }
+        };
+        owned_messages = crate::model::project(&events).messages;
+        &owned_messages
+    };
+    let count = messages.iter().filter(|m| m.is_chat()).count();
+    if count == 0 {
+        return Err(format!("No chat messages found to export for `{label}`."));
+    }
+    let exports_dir = hadron_dir.join("exports");
+    std::fs::create_dir_all(&exports_dir).map_err(|e| {
+        format!(
+            "Failed to create exports directory `{}`: {e}",
+            exports_dir.display()
+        )
+    })?;
+    let markdown = crate::text::render_session_markdown(messages);
+    let filename = format!("{label}-{timestamp}.md");
+    let dest = exports_dir.join(&filename);
+    std::fs::write(&dest, markdown)
+        .map_err(|e| format!("Failed to write export `{}`: {e}", dest.display()))?;
+    Ok(crate::text::export_body(&dest, count))
+}
+
+/// Copy or write a custom skill markdown file into `<repo_root>/.hadron/skills/` off the UI thread.
+fn add_skill_to_repo(
+    repo_root: &std::path::Path,
+    source: crate::text::AddSkillSource,
+) -> Result<String, String> {
+    let skills_dir = repo_root.join(".hadron").join("skills");
+    let (dest, content) = match source {
+        crate::text::AddSkillSource::Path(path_arg) => {
+            let src = std::path::Path::new(&path_arg);
+            let src = if src.is_absolute() {
+                src.to_path_buf()
+            } else {
+                repo_root.join(src)
+            };
+            let Some(basename) = src.file_name().and_then(|n| n.to_str()) else {
+                return Err(format!(
+                    "`/add-skill @{path_arg}` — no filename to copy from `{}`.",
+                    src.display()
+                ));
+            };
+            let content = std::fs::read_to_string(&src).map_err(|e| {
+                format!(
+                    "`/add-skill @{path_arg}` — could not read `{}`: {e}",
+                    src.display()
+                )
+            })?;
+            (skills_dir.join(basename), content)
+        }
+        crate::text::AddSkillSource::Inline { name, content } => {
+            let Some(filename) = crate::text::add_skill_filename(&name) else {
+                return Err(format!(
+                    "`/add-skill {name}` — invalid skill name (must not contain `/`, `\\`, `.`, or `..`)."
+                ));
+            };
+            if content.trim().is_empty() {
+                return Err(format!(
+                    "`/add-skill {name}` — no content followed the name; paste the skill markdown on the lines after it."
+                ));
+            }
+            (skills_dir.join(filename), content)
+        }
+    };
+    std::fs::create_dir_all(&skills_dir).map_err(|e| {
+        format!(
+            "Failed to create skills directory `{}`: {e}",
+            skills_dir.display()
+        )
+    })?;
+    // Warn rather than silently accept a `tools:` line nothing
+    // enforces (spec §10), and rather than silently write a file
+    // the loader will skip for having no `name:` — reuses the same
+    // front-matter parser `load_skills` itself uses (rule 3).
+    let (front, _) = hadron_gluon::skills::split_front_matter(&content);
+    let skill_name = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom-skill");
+    let content = if front
+        .and_then(|f| hadron_gluon::skills::front_matter_value(f, "name"))
+        .is_none()
+    {
+        format!(
+            "---\nname: {skill_name}\ndescription: {skill_name}\ntriggers: [{skill_name}]\n---\n\n{}",
+            content.trim_start()
+        )
+    } else {
+        content
+    };
+    let (front, _) = hadron_gluon::skills::split_front_matter(&content);
+    let has_tools =
+        front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "tools").is_some());
+    let has_name =
+        front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "name").is_some());
+    std::fs::write(&dest, &content)
+        .map_err(|e| format!("Failed to write skill `{}`: {e}", dest.display()))?;
+    Ok(crate::text::add_skill_written_body(&dest, has_tools, has_name))
+}
+
+/// Persist a `/learn*` lesson or `/learn-std-model*` law directly into `<hadron_dir>/nucleus/`.
+fn learn_into_nucleus(
+    hadron_dir: &std::path::Path,
+    cmd: &str,
+    text: &str,
+    budget_bytes: usize,
+) -> Result<String, String> {
+    let nucleus = hadron_dir.join("nucleus");
+    std::fs::create_dir_all(&nucleus)
+        .map_err(|e| format!("`/{cmd}` failed to create nucleus directory: {e}"))?;
+    if cmd.starts_with("learn-std-model") {
+        let laws_path = nucleus.join("laws.md");
+        append_line(&laws_path, &format!("- {text}\n"))
+            .map_err(|e| format!("Failed to write `{}`: {e}", laws_path.display()))?;
+        Ok(format!("Pinned law to `{}`.", laws_path.display()))
+    } else {
+        let slug = crate::text::slugify(text);
+        let hook = crate::text::hook(text);
+        let index_path = nucleus.join("index.md");
+        let index_line = crate::text::learn_line(&slug, &hook);
+        let current_len = std::fs::metadata(&index_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+
+        // The budget is checked when the prompt is READ (`prompt::build`);
+        // nothing checked it when a line was APPENDED, so this is the only
+        // thing standing between the swarm and a dark nucleus. Refuse BEFORE
+        // writing the note — a note with no index pointer is worse than no
+        // note at all, and refusing here makes the cliff unreachable rather
+        // than merely reported after the fact.
+        if crate::text::would_exceed_index_budget(current_len, &index_line, budget_bytes) {
+            return Err(format!(
+                "`/{cmd}` refused — this would push `index.md` past its \
+                 {budget_bytes}-byte budget ({current_len} + {} bytes). Prune \
+                 `.hadron/nucleus/index.md` first, or raise the budget in Settings.",
+                index_line.len()
+            ));
+        }
+
+        // Two writes, in this order: the note holds the fact, the index
+        // holds a pointer to it and nothing else. An index line whose
+        // note does not exist is the worse failure of the two, so the
+        // note is written first and a failure there skips the pointer.
+        let note = crate::text::note_body(
+            &slug,
+            &hook,
+            // `/learn` is the human typing a fact directly — what the
+            // old `[pinned]` marker meant, now carried by the type.
+            crate::text::MemoryType::User,
+            text,
+        );
+        let notes = nucleus.join("notes");
+        let note_path = notes.join(format!("{slug}.md"));
+        std::fs::create_dir_all(&notes)
+            .and_then(|()| std::fs::write(&note_path, note))
+            .map_err(|e| format!("Failed to write note `{}`: {e}", note_path.display()))?;
+        append_line(&index_path, &index_line)
+            .map_err(|e| format!("Failed to update `{}`: {e}", index_path.display()))?;
+        Ok(format!(
+            "Pinned lesson `{slug}` to `{}`.",
+            note_path.display()
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct ResumeOutcome {
+    resumed_events: Vec<Event>,
+    warning: Option<String>,
+}
+
+/// Archive the current live field, atomically replace `field_path` with the chosen archived
+/// session plus resident reboots, and remove the old archive directory.
+fn resume_archived_session(
+    field_path: &std::path::Path,
+    sessions_dir: &std::path::Path,
+    target: &str,
+    roster: &[crate::model::RosterRow],
+    archive_id: &str,
+) -> Result<ResumeOutcome, String> {
+    // Listed fresh, not from `self.sessions`: `/resume` may be typed against an
+    // archive another process wrote since this chamber last rebuilt its cache.
+    let sessions = crate::model::list_sessions(sessions_dir);
+    let Some(session) = crate::model::find_session(&sessions, target) else {
+        return Err(format!(
+            "No archived session matches `{target}` (run `/sessions` to list available archives)."
+        ));
+    };
+    let chosen_dir = sessions_dir.join(&session.id);
+    let chosen_field = chosen_dir.join("field.jsonl");
+    let mut resumed_events = io::read_events(&chosen_field)
+        .map_err(|e| format!("Failed to read archived session `{}`: {e}", session.id))?;
+    resumed_events.extend(crate::model::post_clear_reboots(roster));
+
+    if field_path.exists() {
+        // Archive the current live field first — same shape `/clear` uses.
+        // Guard against same-second timestamp collision with `chosen_dir`.
+        let mut archive_dir = sessions_dir.join(archive_id);
+        if archive_dir == chosen_dir || archive_dir.exists() {
+            archive_dir = sessions_dir.join(format!("{archive_id}-prev"));
+        }
+        std::fs::create_dir_all(&archive_dir).map_err(|e| {
+            format!(
+                "Failed to create session archive directory `{}`: {e}",
+                archive_dir.display()
+            )
+        })?;
+        std::fs::copy(field_path, archive_dir.join("field.jsonl"))
+            .map_err(|e| format!("Failed to archive `{}`: {e}", field_path.display()))?;
+    }
+
+    // Reopen the chosen session as live (atomically replacing `field_path`),
+    // then drop its archive directory so it is not double-counted by
+    // `load_archived_messages`.
+    io::replace_events(field_path, &resumed_events)
+        .map_err(|e| format!("Failed to resume session `{}`: {e}", session.id))?;
+
+    let warning = match std::fs::remove_dir_all(&chosen_dir) {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "Resumed session `{}`, but failed to remove archive directory `{}`: {e}",
+            session.id,
+            chosen_dir.display()
+        )),
+    };
+    Ok(ResumeOutcome {
+        resumed_events,
+        warning,
+    })
 }
 
