@@ -806,11 +806,13 @@ impl super::Engine {
                             Source::Gluon,
                             &format!("{} is depleted/benched ({reason}) — skipping turn", target.as_str()),
                         );
+                        let target_tag = format!("`@{}`", target.as_str());
                         let already_notified = trigger_id.is_some_and(|tid| {
                             events.iter().any(|e| {
                                 e.from == Actor::Gluon
                                     && e.severity == Some(hadron_lattice::Severity::Warning)
                                     && e.answers == Some(tid)
+                                    && matches!(&e.kind, Kind::Message { body } if body.contains(&target_tag))
                             })
                         });
                         if !already_notified {

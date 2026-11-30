@@ -806,12 +806,11 @@ impl Engine {
 
         let quota_dir = hadron_lattice::quota::quota_dir(&self.field_path);
         let now = chrono::Utc::now();
+        let active_cooldowns = hadron_lattice::quota::active_cooldowns_map(&quota_dir, now);
         self.depletion_reasons.clear();
 
         for card in &mut self.roster {
-            if let Some(cooldown) =
-                hadron_lattice::quota::active_cooldown(&quota_dir, &card.id, now)
-            {
+            if let Some(cooldown) = active_cooldowns.get(card.id.as_str()) {
                 card.energy = hadron_lattice::EnergyState::Depleted;
                 let eta = format_reset_eta(cooldown.until, now);
                 let detail = if cooldown.reason.trim().is_empty() {
