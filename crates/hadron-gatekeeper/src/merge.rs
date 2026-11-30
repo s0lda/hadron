@@ -83,15 +83,6 @@ pub fn merge_decision(
     MergeVerdict::Merge
 }
 
-/// Evaluate candidate performance metrics against baseline with maximum allowable degradation percentage.
-pub fn evaluate_benchmark_verdict(
-    baseline: &crate::benchmark_guard::BenchmarkBaseline,
-    candidate_metrics: &[crate::benchmark_guard::BenchmarkMetric],
-    max_tolerance_pct: f64,
-) -> crate::benchmark_guard::BenchmarkVerdict {
-    crate::benchmark_guard::BenchmarkVerdict::evaluate(baseline, candidate_metrics, max_tolerance_pct)
-}
-
 /// Lint candidate file contents against operational and structural invariants.
 pub fn lint_candidate_invariants(
     files: &[(&str, &str)],

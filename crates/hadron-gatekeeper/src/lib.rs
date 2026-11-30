@@ -9,8 +9,6 @@
 mod gate;
 mod matrix;
 mod merge;
-pub mod mutation;
-pub mod benchmark_guard;
 pub mod invariant_synthesis;
 pub mod sandbox;
 pub mod cache_guard;
@@ -24,12 +22,10 @@ pub use matrix::{
     AllowRules, Decision, DenyRules,
 };
 pub use merge::{
-    distill_failure_recovery_lesson, evaluate_benchmark_verdict, lint_candidate_diff,
+    distill_failure_recovery_lesson, lint_candidate_diff,
     lint_candidate_invariants, merge_approved, merge_decision, merge_op,
     BlockReason, BranchState, MergeVerdict,
 };
-pub use mutation::*;
-pub use benchmark_guard::*;
 pub use invariant_synthesis::*;
 pub use sandbox::*;
 pub use cache_guard::*;

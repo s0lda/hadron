@@ -87,11 +87,11 @@ pub fn heal_rebase_conflicts(worktree_path: &Path) -> Result<bool, String> {
         }
     }
 
-    // 3. Continue the rebase. If multiple commits conflict, this will need git rebase --continue
-    // Set GIT_EDITOR=true to avoid launching interactive editor for rebase message
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["rebase", "--continue"])
-        .current_dir(worktree_path)
+    // 3. Continue the rebase. If multiple commits conflict, this will need git rebase --continue.
+    // Route via hadron_lattice::wsl::git_command so WSL UNC worktrees execute in-distro, and set
+    // both `-c core.editor=true` and `GIT_EDITOR=true` to avoid interactive editor prompts.
+    let mut cmd = hadron_lattice::wsl::git_command(worktree_path);
+    cmd.args(["-c", "core.editor=true", "rebase", "--continue"])
         .env("GIT_EDITOR", "true");
 
     let status = cmd.status().map_err(|e| format!("Failed to spawn git rebase --continue: {e}"))?;
