@@ -1491,13 +1491,13 @@ pub fn load_from(path: &Path) -> ChamberPrefs {
     }
 }
 
-/// Write preferences to an explicit path, creating parent dirs as needed.
+/// Write preferences atomically to an explicit path, stamping [`CHAMBER_SCHEMA_VERSION`]
+/// and creating parent dirs as needed.
 pub fn save_to(path: &Path, prefs: &ChamberPrefs) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(prefs).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
+    let mut versioned = prefs.clone();
+    versioned.schema_version = CHAMBER_SCHEMA_VERSION;
+    hadron_lattice::json_store::write_json_atomic(path, &versioned)
+        .map_err(std::io::Error::other)
 }
 
 /// Load from the resolved config path (defaults if unresolved/missing).
@@ -2010,6 +2010,47 @@ mod tests {
         assert!(
             ChamberPrefs::from_versioned_json(future_json).is_err(),
             "future schema_version must be rejected"
+        );
+    }
+
+    #[test]
+    fn save_to_writes_atomically_stamps_schema_version_and_leaves_no_tmp() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("nested").join("chamber.json");
+        let prefs = ChamberPrefs {
+            schema_version: 0,
+            inspector_width: 444.0,
+            ..Default::default()
+        };
+        save_to(&nested, &prefs).unwrap();
+
+        let raw = std::fs::read_to_string(&nested).unwrap();
+        let (loaded, migrated) = ChamberPrefs::from_versioned_json(&raw).unwrap();
+        assert!(!migrated, "saved file must carry current schema_version");
+        assert_eq!(loaded.schema_version, CHAMBER_SCHEMA_VERSION);
+        assert_eq!(loaded.inspector_width, 444.0);
+
+        let leftovers: Vec<_> = std::fs::read_dir(nested.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must leave no temp files");
+    }
+
+    #[test]
+    fn load_from_preserves_forward_versioned_file_without_clobbering() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("chamber.json");
+        let future_json = r#"{"schema_version":99,"roster_width":400.0,"custom_future_flag":true}"#;
+        std::fs::write(&path, future_json).unwrap();
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded, ChamberPrefs::default());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            future_json,
+            "load_from must never overwrite a forward-versioned chamber.json"
         );
     }
 }

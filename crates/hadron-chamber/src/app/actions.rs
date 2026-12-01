@@ -776,6 +776,35 @@ pub(super) fn perform_clear_field_with_events(
     Ok(())
 }
 
+/// Execute a full `/clear` disk transition in strict causal order:
+/// 1. Reset/detach worktrees first so no stale `quark/*` branch lingers when Gluon wakes.
+/// 2. Archive and replace `field_path` with `post_events`.
+/// 3. Notify the daemon only after both worktree reset and field replacement succeed.
+pub(super) fn clear_session_in_order<R, N>(
+    field_path: &std::path::Path,
+    session_dir: &std::path::Path,
+    session_id: &str,
+    post_events: &[Event],
+    reset_worktrees: R,
+    wake_daemon: N,
+) -> bool
+where
+    R: FnOnce(),
+    N: FnOnce(&std::path::Path),
+{
+    reset_worktrees();
+    match perform_clear_field_with_events(field_path, session_dir, session_id, post_events) {
+        Err(e) => {
+            eprintln!("chamber: failed to clear session: {e}");
+            false
+        }
+        Ok(()) => {
+            wake_daemon(field_path);
+            true
+        }
+    }
+}
+
 /// Archive the current field to `session_dir`, reset `field_path`, and seed the new field
 /// with a post-clear `/clear` command event, the default mode seed, and resident reboots.
 ///
@@ -886,21 +915,23 @@ impl Chamber {
 
                 let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
                 self.field_write_queue.enqueue(cx, move || {
-                    match perform_clear_field_with_events(
+                    let ok = clear_session_in_order(
                         &field_path,
                         &session_dir,
                         &session_id,
                         &post_events,
-                    ) {
-                        Err(e) => {
-                            eprintln!("chamber: failed to clear session: {e}");
-                            let _ = done_tx.send(false);
-                        }
-                        Ok(()) => {
-                            crate::rpc_client::notify_daemon_wake(&field_path);
-                            let _ = done_tx.send(true);
-                        }
-                    }
+                        || {
+                            if let Err(e) =
+                                hadron_gluon::worktree::reset_worktrees_on_clear(&repo_root)
+                            {
+                                eprintln!("chamber: failed to reset worktrees on /clear: {e}");
+                            }
+                        },
+                        |path| {
+                            crate::rpc_client::notify_daemon_wake(path);
+                        },
+                    );
+                    let _ = done_tx.send(ok);
                 });
 
                 let sessions_dir = self.sessions_dir();
@@ -909,7 +940,6 @@ impl Chamber {
                         .background_executor()
                         .spawn(async move {
                             let ok = done_rx.recv().unwrap_or(false);
-                            let _ = hadron_gluon::worktree::reset_worktrees_on_clear(&repo_root);
                             ok.then(|| crate::model::load_archives_and_sessions(&sessions_dir))
                         })
                         .await;
@@ -2247,35 +2277,15 @@ impl Chamber {
                 self.spawn_background_command_notice(
                     move || {
                         if trimmed == "sync" {
-                            let local_notes_dir = repo_root.join(".hadron").join("nucleus").join("notes");
-                            let mut local_map = std::collections::HashMap::new();
-                            if let Ok(rd) = std::fs::read_dir(&local_notes_dir) {
-                                for e in rd.flatten() {
-                                    if let Ok(c) = std::fs::read_to_string(e.path()) {
-                                        local_map.insert(e.file_name().to_string_lossy().to_string(), c);
-                                    }
-                                }
-                            }
-                            let mut global_map = std::collections::HashMap::new();
-                            if let Some(global_notes_dir) = hadron_lattice::user_hadron_dir().map(|h| h.join("nucleus").join("notes")) {
-                                if let Ok(rd) = std::fs::read_dir(&global_notes_dir) {
-                                    for e in rd.flatten() {
-                                        if let Ok(c) = std::fs::read_to_string(e.path()) {
-                                            global_map.insert(e.file_name().to_string_lossy().to_string(), c);
-                                        }
-                                    }
-                                }
-                            }
-                            let (merged, report) = hadron_lattice::GlobalNucleusSync::merge_notes(&local_map, &global_map);
-                            return format!(
-                                "**Nucleus Global Sync**\n\n\
-                                 - **Merged Note Count**: {}\n\
-                                 - **New Local Notes**: {}\n\
-                                 - **New Global Notes**: {}\n",
-                                merged.len(),
-                                report.new_local,
-                                report.new_global
-                            );
+                            let local_notes_dir =
+                                repo_root.join(".hadron").join("nucleus").join("notes");
+                            let Some(global_notes_dir) = hadron_lattice::user_hadron_dir()
+                                .map(|h| h.join("nucleus").join("notes"))
+                            else {
+                                return "**Nucleus Global Sync**\n\n- **Error**: Could not resolve user hadron directory (`~/.hadron`).\n".to_string();
+                            };
+                            let outcome = sync_nucleus_notes(&local_notes_dir, &global_notes_dir);
+                            return format_nucleus_sync_report(&outcome);
                         }
                         if let Some(query) = trimmed.strip_prefix("search ") {
                             let query = query.trim();
@@ -6039,6 +6049,153 @@ mod tests {
         .unwrap_err();
         assert!(missing_err.contains("No archived session matches"));
     }
+
+    #[test]
+    fn clear_session_in_order_resets_worktrees_before_field_write_and_daemon_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        let field_path = hadron_dir.join("field.jsonl");
+        let session_id = "20261201_154500";
+        let session_dir = hadron_dir.join("sessions").join(session_id);
+
+        io::append_event(
+            &field_path,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "pre-clear message".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let post_events = build_post_clear_events(session_id, hadron_lattice::Mode::Bypass, &[], None);
+        let order = std::cell::RefCell::new(Vec::<&'static str>::new());
+
+        let ok = clear_session_in_order(
+            &field_path,
+            &session_dir,
+            session_id,
+            &post_events,
+            || {
+                // During worktree reset, neither archive nor replacement has occurred yet.
+                assert!(
+                    !session_dir.join("field.jsonl").exists(),
+                    "field must not be archived before worktree reset completes"
+                );
+                let pre = io::read_events(&field_path).unwrap();
+                assert_eq!(pre.len(), 1);
+                order.borrow_mut().push("reset");
+            },
+            |path| {
+                assert_eq!(path, field_path.as_path());
+                assert!(
+                    session_dir.join("field.jsonl").exists(),
+                    "field must be archived before daemon wake"
+                );
+                let live = io::read_events(&field_path).unwrap();
+                assert!(live.iter().any(|e| matches!(
+                    &e.kind,
+                    Kind::Command { cmd, .. } if cmd == "/clear"
+                )));
+                order.borrow_mut().push("wake");
+            },
+        );
+
+        assert!(ok);
+        assert_eq!(*order.borrow(), vec!["reset", "wake"]);
+
+        // Failure path: colliding session_dir path makes clear fail, skipping wake and returning false.
+        let blocked_session_dir = hadron_dir.join("blocked-session-file");
+        std::fs::write(&blocked_session_dir, "not a dir").unwrap();
+        let fail_order = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let ok_fail = clear_session_in_order(
+            &field_path,
+            &blocked_session_dir,
+            "20261201_154501",
+            &post_events,
+            || fail_order.borrow_mut().push("reset"),
+            |_| fail_order.borrow_mut().push("wake"),
+        );
+        assert!(!ok_fail);
+        assert_eq!(*fail_order.borrow(), vec!["reset"]);
+    }
+
+    #[test]
+    fn sync_nucleus_notes_persists_bidirectionally_and_preserves_existing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_dir = tmp.path().join("local").join("notes");
+        let global_dir = tmp.path().join("global").join("notes");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::create_dir_all(&global_dir).unwrap();
+
+        // Shared note exists in both with differing content — both must remain intact.
+        std::fs::write(local_dir.join("shared.md"), "local shared body").unwrap();
+        std::fs::write(global_dir.join("shared.md"), "global shared body").unwrap();
+        // Local-only and global-only notes.
+        std::fs::write(local_dir.join("local-only.md"), "from local").unwrap();
+        std::fs::write(global_dir.join("global-only.md"), "from global").unwrap();
+        // Subdirectories and non-.md files must be ignored.
+        std::fs::create_dir_all(local_dir.join("nested.md")).unwrap();
+        std::fs::write(local_dir.join("scratch.txt"), "ignore me").unwrap();
+        std::fs::write(global_dir.join("stale.tmp"), "ignore tmp").unwrap();
+
+        let outcome = sync_nucleus_notes(&local_dir, &global_dir);
+        assert!(outcome.errors.is_empty(), "unexpected errors: {:?}", outcome.errors);
+        assert_eq!(outcome.merged_count, 3);
+        assert_eq!(outcome.new_local, 1);
+        assert_eq!(outcome.new_global, 1);
+        assert_eq!(outcome.written_local, 1);
+        assert_eq!(outcome.written_global, 1);
+
+        assert_eq!(
+            std::fs::read_to_string(local_dir.join("global-only.md")).unwrap(),
+            "from global"
+        );
+        assert_eq!(
+            std::fs::read_to_string(global_dir.join("local-only.md")).unwrap(),
+            "from local"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local_dir.join("shared.md")).unwrap(),
+            "local shared body"
+        );
+        assert_eq!(
+            std::fs::read_to_string(global_dir.join("shared.md")).unwrap(),
+            "global shared body"
+        );
+        assert!(!global_dir.join("scratch.txt").exists());
+        assert!(!global_dir.join("nested.md").exists());
+        assert!(!local_dir.join("stale.tmp").exists());
+
+        // Missing destination dir is created automatically, and zero leftover .tmp files remain.
+        let fresh_global = tmp.path().join("fresh-global").join("notes");
+        let second = sync_nucleus_notes(&local_dir, &fresh_global);
+        assert!(second.errors.is_empty(), "unexpected errors: {:?}", second.errors);
+        assert_eq!(second.written_global, 3);
+        assert!(fresh_global.join("local-only.md").exists());
+        for dir in [&local_dir, &global_dir, &fresh_global] {
+            let tmps: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    name.ends_with(".tmp") && name != "stale.tmp"
+                })
+                .collect();
+            assert!(tmps.is_empty(), "leftover temp files in {}: {tmps:?}", dir.display());
+        }
+
+        // Error path: target directory is an existing regular file.
+        let blocked_global = tmp.path().join("not-a-dir");
+        std::fs::write(&blocked_global, "blocker").unwrap();
+        let err_outcome = sync_nucleus_notes(&local_dir, &blocked_global);
+        assert!(!err_outcome.errors.is_empty());
+        let report = format_nucleus_sync_report(&err_outcome);
+        assert!(report.contains("Errors ("));
+    }
 }
 
 /// Notification classification for a newly appended chat row in [`Chamber::sync_view`].
@@ -6456,5 +6613,142 @@ fn resume_archived_session(
         resumed_events,
         warning,
     })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NucleusSyncOutcome {
+    merged_count: usize,
+    new_local: usize,
+    new_global: usize,
+    written_local: usize,
+    written_global: usize,
+    errors: Vec<String>,
+}
+
+fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, body)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn read_nucleus_notes_dir(
+    dir: &std::path::Path,
+    errors: &mut Vec<String>,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return map,
+        Err(e) => {
+            errors.push(format!("read dir `{}`: {e}", dir.display()));
+            return map;
+        }
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("read dir entry in `{}`: {e}", dir.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        match std::fs::read_to_string(&path) {
+            Ok(body) => {
+                map.insert(name, body);
+            }
+            Err(e) => {
+                errors.push(format!("read `{}`: {e}", path.display()));
+            }
+        }
+    }
+    map
+}
+
+/// Bidirectionally merge and persist `.md` notes between `local_notes_dir` and
+/// `global_notes_dir` using atomic temp+rename writes, leaving existing files intact.
+fn sync_nucleus_notes(
+    local_notes_dir: &std::path::Path,
+    global_notes_dir: &std::path::Path,
+) -> NucleusSyncOutcome {
+    let mut errors = Vec::new();
+    let local_map = read_nucleus_notes_dir(local_notes_dir, &mut errors);
+    let global_map = read_nucleus_notes_dir(global_notes_dir, &mut errors);
+
+    let (merged, report) = hadron_lattice::GlobalNucleusSync::merge_notes(&local_map, &global_map);
+
+    let mut written_local = 0usize;
+    let mut written_global = 0usize;
+
+    let mut names: Vec<&String> = merged.keys().collect();
+    names.sort();
+
+    for name in names {
+        let body = &merged[name];
+        for (existing, dir, side, written) in [
+            (&local_map, local_notes_dir, "local", &mut written_local),
+            (&global_map, global_notes_dir, "global", &mut written_global),
+        ] {
+            if !existing.contains_key(name) {
+                let dest = dir.join(name);
+                if !dest.exists() {
+                    match write_text_atomic(&dest, body) {
+                        Ok(()) => *written += 1,
+                        Err(e) => errors.push(format!("write {side} `{}`: {e}", dest.display())),
+                    }
+                }
+            }
+        }
+    }
+
+    NucleusSyncOutcome {
+        merged_count: merged.len(),
+        new_local: report.new_local,
+        new_global: report.new_global,
+        written_local,
+        written_global,
+        errors,
+    }
+}
+
+fn format_nucleus_sync_report(outcome: &NucleusSyncOutcome) -> String {
+    let mut out = format!(
+        "**Nucleus Global Sync**\n\n\
+         - **Merged Note Count**: {}\n\
+         - **New Local Notes**: {} ({} written)\n\
+         - **New Global Notes**: {} ({} written)\n",
+        outcome.merged_count,
+        outcome.new_local,
+        outcome.written_local,
+        outcome.new_global,
+        outcome.written_global,
+    );
+    if !outcome.errors.is_empty() {
+        out.push_str(&format!("- **Errors ({})**:\n", outcome.errors.len()));
+        for err in &outcome.errors {
+            out.push_str(&format!("  - {err}\n"));
+        }
+    }
+    out
 }
 

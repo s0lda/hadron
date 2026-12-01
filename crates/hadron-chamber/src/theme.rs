@@ -365,12 +365,11 @@ pub fn save_custom_theme_to_dir(
     dir: &std::path::Path,
     theme: &crate::config::ThemeDefinition,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let mut versioned = theme.clone();
     versioned.schema_version = THEME_SCHEMA_VERSION;
     let file_path = dir.join(format!("{}.json", versioned.id));
-    let json = serde_json::to_string_pretty(&versioned).map_err(std::io::Error::other)?;
-    std::fs::write(file_path, json)
+    hadron_lattice::json_store::write_json_atomic(&file_path, &versioned)
+        .map_err(std::io::Error::other)
 }
 
 pub fn delete_custom_theme(id: &str) -> std::io::Result<()> {
@@ -1513,6 +1512,32 @@ mod tests {
             dirs.iter().any(|d| d.to_string_lossy().contains("themes")),
             "expected themes dir in custom_themes_dirs, got: {dirs:?}"
         );
+    }
+
+    #[test]
+    fn test_save_custom_theme_to_dir_writes_atomically_and_stamps_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("themes");
+        let mut theme = crate::config::ThemeDefinition::preset_obsidian();
+        theme.id = "custom-atomic-1".to_string();
+        theme.name = "Atomic Test".to_string();
+        theme.schema_version = 0;
+
+        save_custom_theme_to_dir(&dir, &theme).unwrap();
+
+        let saved_path = dir.join("custom-atomic-1.json");
+        let raw = std::fs::read_to_string(&saved_path).unwrap();
+        let (parsed, migrated) = crate::config::ThemeDefinition::from_versioned_json(&raw).unwrap();
+        assert!(!migrated, "saved theme must carry THEME_SCHEMA_VERSION");
+        assert_eq!(parsed.schema_version, THEME_SCHEMA_VERSION);
+        assert_eq!(parsed.name, "Atomic Test");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must leave no temp files");
     }
 }
 
