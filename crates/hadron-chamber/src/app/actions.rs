@@ -6641,7 +6641,12 @@ fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> 
     let tmp = path.with_file_name(tmp_name);
     std::fs::write(&tmp, body)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+        if let Err(cleanup) = std::fs::remove_file(&tmp) {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("rename `{}` -> `{}`: {e}; cleanup `{}`: {cleanup}", tmp.display(), path.display(), tmp.display()),
+            ));
+        }
         return Err(e);
     }
     Ok(())
