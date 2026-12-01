@@ -50,7 +50,8 @@ pub fn distill_lesson(
         input.how_to_apply.trim()
     );
 
-    std::fs::write(&note_file, note_content).map_err(|e| ForgeError::Io(e.to_string()))?;
+    hadron_lattice::json_store::write_text_atomic(&note_file, &note_content)
+        .map_err(ForgeError::Io)?;
 
     // 2. Format 1-line index pointer (hook capped at ~100 characters)
     let raw_hook = input.description.trim();
@@ -65,7 +66,7 @@ pub fn distill_lesson(
     let index_path = resolve_jailed_path(nucleus_root, "index.md")?;
     let mut index_appended = false;
 
-    if index_path.exists() {
+    let next_index_content = if index_path.exists() {
         let index_content = std::fs::read_to_string(&index_path).unwrap_or_default();
         let target_needle = format!("[{clean_slug}]");
 
@@ -79,7 +80,7 @@ pub fn distill_lesson(
                     updated_lines.push(line.to_string());
                 }
             }
-            std::fs::write(&index_path, updated_lines.join("\n") + "\n").map_err(|e| ForgeError::Io(e.to_string()))?;
+            updated_lines.join("\n") + "\n"
         } else {
             // Append under requested section if found, else append to bottom
             let target_section = input.section.as_deref().unwrap_or("Swarm Lessons");
@@ -101,14 +102,15 @@ pub fn distill_lesson(
                 lines.push(index_line.clone());
             }
 
-            std::fs::write(&index_path, lines.join("\n") + "\n").map_err(|e| ForgeError::Io(e.to_string()))?;
             index_appended = true;
+            lines.join("\n") + "\n"
         }
     } else {
-        let content = format!("# Memory index\n\n## Swarm Lessons\n{}\n", index_line);
-        std::fs::write(&index_path, content).map_err(|e| ForgeError::Io(e.to_string()))?;
         index_appended = true;
-    }
+        format!("# Memory index\n\n## Swarm Lessons\n{}\n", index_line)
+    };
+    hadron_lattice::json_store::write_text_atomic(&index_path, &next_index_content)
+        .map_err(ForgeError::Io)?;
 
     let summary = format!("Distilled nucleus lesson '{clean_slug}' to notes/{clean_slug}.md and registered in index.md");
 

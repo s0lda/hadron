@@ -51,23 +51,8 @@ pub fn save(dir: &Path, quark: &QuarkId, breakdown: &PromptBreakdown) -> std::io
     crate::json_store::write_json_atomic(&file_for(dir, quark), breakdown)
         .map_err(std::io::Error::other)?;
 
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let marker = latest_marker_file(dir);
-    let marker_tmp = dir.join(format!(
-        "latest.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::write(&marker_tmp, quark.as_str())?;
-    std::fs::rename(&marker_tmp, &marker).map_err(|e| {
-        if let Err(cleanup) = std::fs::remove_file(&marker_tmp) {
-            return std::io::Error::new(
-                e.kind(),
-                format!("{e}; temp file {} left behind: {cleanup}", marker_tmp.display()),
-            );
-        }
-        e
-    })
+    crate::json_store::write_text_atomic(&latest_marker_file(dir), quark.as_str())
+        .map_err(std::io::Error::other)
 }
 
 /// The breakdown last persisted for this quark. `None` if it has never run a

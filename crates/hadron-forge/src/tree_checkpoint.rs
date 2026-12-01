@@ -122,9 +122,7 @@ pub fn save_checkpoint(root: &Root, label: &str) -> Result<CheckpointMeta, Forge
         total_bytes,
     };
 
-    let meta_json = serde_json::to_string_pretty(&meta)
-        .map_err(|e| ForgeError::Io(format!("Failed to serialize meta: {e}")))?;
-    fs::write(ckpt_dir.join("meta.json"), meta_json)
+    hadron_lattice::json_store::write_json_atomic(&ckpt_dir.join("meta.json"), &meta)
         .map_err(|e| ForgeError::Io(format!("Failed to write meta.json: {e}")))?;
 
     Ok(meta)

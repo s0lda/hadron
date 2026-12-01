@@ -99,12 +99,13 @@ pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
                 } else if ft.is_file() && (name_str == "lib.rs" || name_str == "main.rs") {
                     if let Some(parent) = path.parent() {
                         if parent.file_name().map_or(false, |p| p == "src") {
-                            // Touch file mtime by rewriting bytes
-                            if let Ok(bytes) = std::fs::read(&path) {
-                                let _ = std::fs::write(&path, &bytes);
-                                if let Ok(rel) = path.strip_prefix(root_path) {
-                                    touched.push(rel.to_string_lossy().to_string());
-                                }
+                            // Touch file mtime atomically by rewriting bytes
+                            let bytes = std::fs::read(&path)
+                                .map_err(|e| ForgeError::Io(format!("read {}: {e}", path.display())))?;
+                            hadron_lattice::json_store::write_bytes_atomic(&path, &bytes)
+                                .map_err(ForgeError::Io)?;
+                            if let Ok(rel) = path.strip_prefix(root_path) {
+                                touched.push(rel.to_string_lossy().to_string());
                             }
                         }
                     }
