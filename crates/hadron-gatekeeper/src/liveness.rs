@@ -115,17 +115,145 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
     out
 }
 
+/// Strip a trailing `// ...` line comment outside double-quoted string literals.
+fn strip_trailing_line_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Count unquoted `[` and `]` outside strings and trailing `//` comments.
+fn count_brackets(line: &str) -> (usize, usize) {
+    let code = strip_trailing_line_comment(line);
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in code.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' => opens += 1,
+            b']' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
+/// Extract the leading attribute identifier after `#[` and check whether it is non-inert.
+fn is_dispatching_attr_header(attr_body: &str) -> bool {
+    let trimmed = attr_body.trim_start();
+    let ident_len = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if ident_len == 0 {
+        return false;
+    }
+    let ident = &trimmed[..ident_len];
+    // Path-qualified attributes like `#[rmcp::tool(...)]` are never in INERT_ATTRS.
+    if trimmed[ident_len..].starts_with("::") {
+        return true;
+    }
+    !INERT_ATTRS.contains(&ident)
+}
+
 /// Does the item defined at 1-based `line_number` carry an attribute that may
 /// register it for macro/registry dispatch?
+///
+/// Walks backward across single-line and multi-line `#[...]` attribute blocks
+/// (such as multi-line `#[tool(\n name = ...\n)]`), doc comments, and blank lines.
 fn has_dispatching_attribute(file_lines: &[String], line_number: usize) -> bool {
-    file_lines
-        .iter()
-        .take(line_number.saturating_sub(1))
-        .rev()
-        .map(|l| l.trim())
-        .take_while(|l| l.starts_with("#[") || l.starts_with("///") || l.starts_with("//!") || l.ends_with(")]"))
-        .filter_map(|l| l.strip_prefix("#["))
-        .any(|attr| !INERT_ATTRS.iter().any(|inert| attr.starts_with(inert)))
+    let mut idx = line_number.saturating_sub(1);
+    let mut attr_bracket_depth: usize = 0;
+
+    while idx > 0 {
+        idx -= 1;
+        let trimmed = file_lines[idx].trim();
+
+        if attr_bracket_depth > 0 {
+            let (opens, closes) = count_brackets(trimmed);
+            attr_bracket_depth = attr_bracket_depth.saturating_add(closes);
+            if let Some(attr_body) = trimmed.strip_prefix("#[") {
+                attr_bracket_depth = attr_bracket_depth.saturating_sub(opens);
+                if attr_bracket_depth == 0 {
+                    if is_dispatching_attr_header(attr_body) {
+                        return true;
+                    }
+                    continue;
+                }
+            } else {
+                attr_bracket_depth = attr_bracket_depth.saturating_sub(opens);
+                // Guard against runaway backward scans if a non-attribute `]` was seen.
+                if trimmed.ends_with(';')
+                    || trimmed == "}"
+                    || trimmed.starts_with("pub ")
+                    || trimmed.starts_with("fn ")
+                    || trimmed.starts_with("struct ")
+                    || trimmed.starts_with("enum ")
+                    || trimmed.starts_with("impl ")
+                    || trimmed.starts_with("trait ")
+                    || trimmed.starts_with("mod ")
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+
+        if let Some(attr_body) = trimmed.strip_prefix("#[") {
+            if is_dispatching_attr_header(attr_body) {
+                return true;
+            }
+            continue;
+        }
+
+        let code = strip_trailing_line_comment(trimmed).trim_end();
+        if code.ends_with(']') {
+            let (opens, closes) = count_brackets(code);
+            if closes > opens {
+                attr_bracket_depth = closes - opens;
+                continue;
+            }
+        }
+
+        break;
+    }
+
+    false
 }
 
 fn production_rs_files(root: &Path) -> Vec<PathBuf> {
@@ -396,5 +524,40 @@ pub fn run_action() -> u8 {
         };
         let finder_report = audit_diff_liveness(root, &diff, Some(&line_finder));
         assert_eq!(finder_report, word_report);
+    }
+
+    #[test]
+    fn skips_multiline_tool_attributes_but_still_audits_multiline_inert_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tools_rs = "\
+#[tool(
+    name = \"hadron_forge_evidence_list\",
+    description = \"List evidence entries [v1]\"
+)]
+/// Docs between attribute and function
+pub async fn evidence_list() {}
+
+#[rmcp::tool(
+    name = \"hadron_forge_semantic_search\",
+    annotations(read_only_hint = true)
+)]
+#[allow(
+    clippy::too_many_arguments,
+    unused_variables
+)]
+pub async fn semantic_search() {}
+
+#[allow(
+    clippy::too_many_arguments,
+    dead_code
+)]
+pub fn inert_multiline_unwired() {}
+";
+        write(root, "crates/a/src/tools.rs", tools_rs);
+        let report = audit_diff_liveness(root, &diff_adding("crates/a/src/tools.rs", tools_rs), None);
+        let names: Vec<&str> = report.unwired.iter().map(|u| u.symbol.as_str()).collect();
+        assert_eq!(names, vec!["inert_multiline_unwired"], "{report:?}");
+        assert_eq!(report.checked_symbols, 1, "only inert_multiline_unwired should be audited");
     }
 }

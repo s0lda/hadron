@@ -1,4 +1,4 @@
-use crate::cfg_test::{hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
+use crate::cfg_test::{count_code_braces, hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
 use regex::Regex;
 
 #[derive(Debug, Clone)]
@@ -48,10 +48,22 @@ fn is_chamber_ui_path(path: &str) -> bool {
             || path.ends_with("crates/hadron-chamber/src/app/mod.rs"))
 }
 
+fn is_chamber_ui_method_path(path: &str) -> bool {
+    is_chamber_ui_path(path)
+        || path.ends_with("crates/hadron-chamber/src/app/reload.rs")
+        || path.ends_with("crates/hadron-chamber/src/app/actions.rs")
+}
+
 fn is_ui_render_signature(text: &str) -> bool {
     text.contains("fn render")
         || text.contains("&mut Window")
         || text.contains("Context<Self>")
+}
+
+fn is_background_offload_marker(trimmed: &str) -> bool {
+    trimmed.contains("background_executor")
+        || trimmed.contains("field_write_queue.enqueue")
+        || trimmed.contains("spawn_background_command_notice")
 }
 
 fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
@@ -63,6 +75,54 @@ fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
 fn has_raw_command_new(trimmed: &str) -> bool {
     const CMD_NEW: &str = concat!("Command::", "new(");
     trimmed.contains(CMD_NEW)
+}
+
+/// Detect synchronous `std::fs::` or aliased `fs::` filesystem I/O calls outside comments/strings.
+fn has_sync_fs_io(trimmed: &str) -> bool {
+    if trimmed.contains("std::fs::") {
+        return true;
+    }
+    const ALIASED_FS_CALLS: [&str; 12] = [
+        "fs::read",
+        "fs::write",
+        "fs::metadata",
+        "fs::symlink_metadata",
+        "fs::create_dir",
+        "fs::remove_file",
+        "fs::remove_dir",
+        "fs::copy",
+        "fs::rename",
+        "fs::canonicalize",
+        "fs::OpenOptions",
+        "fs::File::",
+    ];
+    for needle in ALIASED_FS_CALLS {
+        let mut search = trimmed;
+        while let Some(idx) = search.find(needle) {
+            let preceded_by_ident = idx > 0
+                && search[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !preceded_by_ident {
+                return true;
+            }
+            search = &search[idx + needle.len()..];
+        }
+    }
+    false
+}
+
+fn has_event_handler_opener(trimmed: &str) -> bool {
+    trimmed.contains(".on_click(")
+        || trimmed.contains(".on_mouse_down(")
+        || trimmed.contains(".on_mouse_up(")
+        || trimmed.contains(".on_key_down(")
+        || trimmed.contains("cx.listener(")
+}
+
+fn has_window_state_hook(trimmed: &str) -> bool {
+    trimmed.contains("use_state(") || trimmed.contains("use_keyed_state(")
 }
 
 impl InvariantLinter {
@@ -83,6 +143,8 @@ impl InvariantLinter {
         let mut cfg_test = CfgTestTracker::new();
         let mut in_ui_render_fn = false;
         let mut in_background_exec = false;
+        let mut event_handler_pending = false;
+        let mut event_handler_depth: usize = 0;
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
@@ -91,6 +153,8 @@ impl InvariantLinter {
                 cfg_test.reset();
                 in_ui_render_fn = false;
                 in_background_exec = false;
+                event_handler_pending = false;
+                event_handler_depth = 0;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
                     violations.push(InvariantViolation {
                         rule_name: "Untracked .hadron/ Guard".to_string(),
@@ -111,7 +175,9 @@ impl InvariantLinter {
                 let ctx = hunk_context_after_at(line);
                 cfg_test.enter_hunk_context(ctx);
                 in_ui_render_fn = is_ui_render_signature(ctx);
-                in_background_exec = ctx.contains("background_executor");
+                in_background_exec = is_background_offload_marker(ctx);
+                event_handler_pending = false;
+                event_handler_depth = 0;
                 continue;
             }
 
@@ -131,11 +197,14 @@ impl InvariantLinter {
                 continue;
             }
 
-            // Track UI render function vs background_executor context inside Chamber UI files.
+            // Track UI render function vs background offload & event-handler closure context.
+            let mut opened_event_handler_on_line = false;
             if !is_comment_or_string_line(trimmed) {
                 if is_ui_render_signature(trimmed) {
                     in_ui_render_fn = true;
                     in_background_exec = false;
+                    event_handler_pending = false;
+                    event_handler_depth = 0;
                 } else if trimmed.starts_with("fn ")
                     || trimmed.starts_with("pub fn ")
                     || trimmed.starts_with("pub(crate) fn ")
@@ -143,11 +212,20 @@ impl InvariantLinter {
                 {
                     in_ui_render_fn = false;
                     in_background_exec = false;
+                    event_handler_pending = false;
+                    event_handler_depth = 0;
                 }
-                if trimmed.contains("background_executor") {
+                if is_background_offload_marker(trimmed) {
                     in_background_exec = true;
                 }
+                if has_event_handler_opener(trimmed) {
+                    opened_event_handler_on_line = true;
+                    if event_handler_depth == 0 {
+                        event_handler_pending = true;
+                    }
+                }
             }
+            let in_event_handler = event_handler_depth > 0 || opened_event_handler_on_line;
 
             if is_added {
                 let is_prod_rs = current_file.ends_with(".rs")
@@ -203,12 +281,15 @@ impl InvariantLinter {
 
                 // 4. UI Render-Thread I/O Guard (`always.md`): Chamber UI paths (`app/render/`,
                 // `app/settings/`, `app/widgets.rs`, `app/mod.rs`) must never spawn subprocesses
-                // and must not perform synchronous `std::fs::` inside UI render methods.
+                // and must not perform synchronous `std::fs::` / aliased `fs::` I/O inside UI
+                // methods (also enforced on UI-thread methods in `app/reload.rs` & `app/actions.rs`).
                 if is_prod_rs
-                    && is_chamber_ui_path(&current_file)
+                    && is_chamber_ui_method_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
-                    && (has_raw_command_new(trimmed)
-                        || (in_ui_render_fn && !in_background_exec && trimmed.contains("std::fs::")))
+                    && ((is_chamber_ui_path(&current_file) && has_raw_command_new(trimmed))
+                        || (in_ui_render_fn
+                            && !in_background_exec
+                            && (has_sync_fs_io(trimmed) || has_raw_command_new(trimmed))))
                 {
                     violations.push(InvariantViolation {
                         rule_name: "UI Render-Thread I/O Guard".to_string(),
@@ -218,7 +299,23 @@ impl InvariantLinter {
                     });
                 }
 
-                // 5. Any additional custom regex rules registered in self.rules
+                // 5. State Hooks Outside Render (`always.md`): `window.use_state` /
+                // `window.use_keyed_state` panic outside render prepaint (`self.current_view()`).
+                if is_prod_rs
+                    && is_chamber_ui_method_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && in_event_handler
+                    && has_window_state_hook(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "State Hooks Outside Render".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 6. Any additional custom regex rules registered in self.rules
                 for (name, re) in &self.rules {
                     if name == "Ban Allow Dead Code" || name == "One Font Family" {
                         continue;
@@ -231,6 +328,22 @@ impl InvariantLinter {
                             snippet: trimmed.to_string(),
                         });
                     }
+                }
+            }
+
+            if !is_comment_or_string_line(trimmed) && (event_handler_pending || event_handler_depth > 0) {
+                let (opens, closes) = count_code_braces(brace_scan_text);
+                if event_handler_pending {
+                    if opens > 0 {
+                        event_handler_pending = false;
+                        event_handler_depth = opens.saturating_sub(closes);
+                    } else if trimmed.ends_with(';') {
+                        event_handler_pending = false;
+                    }
+                } else {
+                    event_handler_depth = event_handler_depth
+                        .saturating_add(opens)
+                        .saturating_sub(closes);
                 }
             }
 
@@ -498,5 +611,53 @@ deleted file mode 100644
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
         assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/widgets.rs");
         assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/mod.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_aliased_fs_io_and_actions_reload_ui_methods() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/actions.rs b/crates/hadron-chamber/src/app/actions.rs
++++ b/crates/hadron-chamber/src/app/actions.rs
+@@ -100,1 +100,12 @@ fn handle_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let _ = fs::read_to_string(\"bad_alias\");
++    let _ = prefs::read_cached();
++    self.field_write_queue.enqueue(cx, move || {
++        let _ = fs::write(\"ok_queued\", b\"x\");
++    });
++fn pure_bg_helper() {
++    let _ = fs::read_to_string(\"ok_bg_fn\");
++}
+diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src/app/reload.rs
++++ b/crates/hadron-chamber/src/app/reload.rs
+@@ -50,1 +50,3 @@ fn reload_if_changed(&mut self, cx: &mut Context<Self>)
++    let _ = fs::metadata(\"bad_reload_stat\");
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 2, "expected 2 UI I/O violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/actions.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/reload.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_state_hooks_in_event_handlers_and_allows_render() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/chat.rs b/crates/hadron-chamber/src/app/render/chat.rs
++++ b/crates/hadron-chamber/src/app/render/chat.rs
+@@ -20,1 +20,11 @@ fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let ok_handle = window.use_state(cx, |_, _| false);
++    btn.on_click(cx.listener(|this, _, window, cx| {
++        let bad = window.use_state(cx, |_, _| 0);
++        let also_bad = window.use_keyed_state(\"k\", cx, |_, _| 1);
++        let _ = (this, bad, also_bad);
++    }))
++    .on_mouse_down(MouseButton::Left, |_, window, cx| { let _ = window.use_state(cx, |_, _| ()); });
++    let ok_after = window.use_keyed_state(\"after\", cx, |_, _| true);
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 3, "expected 3 State Hooks Outside Render violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "State Hooks Outside Render"));
     }
 }

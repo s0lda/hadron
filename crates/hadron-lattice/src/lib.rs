@@ -26,7 +26,6 @@ pub use workspace::*;
 
 pub mod sys;
 pub mod nucleus;
-pub mod nucleus_lint;
 pub mod nucleus_usage;
 pub mod field_channel;
 pub mod semantic;
@@ -42,7 +41,6 @@ pub mod nucleus_distill;
 pub mod budget;
 
 pub use nucleus::*;
-pub use nucleus_lint::*;
 pub use field_channel::*;
 pub use semantic::*;
 pub use time_travel::*;

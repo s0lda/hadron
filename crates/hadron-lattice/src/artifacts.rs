@@ -60,8 +60,8 @@ pub fn publish_artifact(
     };
 
     let stored = StoredArtifact { meta, payload };
-    let json = serde_json::to_string_pretty(&stored)?;
-    fs::write(&target_path, json)?;
+    crate::json_store::write_json_atomic(&target_path, &stored)
+        .map_err(anyhow::Error::msg)?;
 
     Ok(target_path)
 }
@@ -120,5 +120,12 @@ mod tests {
 
         let read = read_artifact(root, "architecture-diag").unwrap();
         assert_eq!(read, payload);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(artifacts_dir(root))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "atomic write must leave no temp files");
     }
 }

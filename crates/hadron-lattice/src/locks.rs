@@ -167,14 +167,40 @@ impl IntentLockTable {
         table
     }
 
-    /// Persist active leases to disk.
+    /// Persist active leases to disk atomically via temp-file + rename.
     pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let active = self.active_leases();
-        let data = serde_json::to_string_pretty(&active)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, data)
+        crate::json_store::write_json_atomic(path, &active)
+            .map_err(std::io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn save_to_file_persists_atomically_without_tmp_leftovers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("locks").join("active.json");
+        let mut table = IntentLockTable::new();
+        table
+            .try_acquire(
+                QuarkId::new("alpha"),
+                &[PathBuf::from("src/lib.rs")],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        table.save_to_file(&path).unwrap();
+        assert!(path.is_file());
+        let restored = IntentLockTable::load_from_file(&path);
+        assert_eq!(restored.active_leases().len(), 1);
+        let tmps: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "atomic write must leave no .tmp files");
     }
 }
