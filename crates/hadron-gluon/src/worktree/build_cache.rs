@@ -127,9 +127,8 @@ impl BuildCacheMesh {
             "shared_target_dir": shared_target_dir.to_string_lossy(),
             "linked_shared_deps": linked_deps,
         });
-        let serialized = serde_json::to_string_pretty(&payload)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        fs::write(&binding_path, serialized)?;
+        hadron_lattice::json_store::write_json_atomic(&binding_path, &payload)
+            .map_err(io::Error::other)?;
         Ok(wt_cache)
     }
 
@@ -246,6 +245,13 @@ mod tests {
         let meta = mesh.read_worktree_binding("acp-agy").expect("binding json");
         assert_eq!(meta["worktree_id"], "acp-agy");
         assert_eq!(meta["shared_target_dir"], shared_target.to_string_lossy().as_ref());
+
+        let leftovers: Vec<_> = fs::read_dir(&wt_cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must leave no temp files");
     }
 
     #[test]

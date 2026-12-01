@@ -196,7 +196,24 @@ impl DreamDaemon {
             }
         }
 
-        let indexed_slugs: BTreeSet<&str> = index_slug_counts.keys().map(String::as_str).collect();
+        let mut referenced_slugs: BTreeSet<String> =
+            index_slug_counts.keys().cloned().collect();
+
+        // Also treat `.hadron/nucleus/invariants/*.md` `notes/<slug>.md` links as
+        // referenced (not orphaned) without affecting `index.md` dead/duplicate checks.
+        let invariants_dir = nucleus_root.join("invariants");
+        if let Ok(entries) = fs::read_dir(&invariants_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                    if let Ok(inv_md) = fs::read_to_string(&path) {
+                        for slug in parse_index_note_slugs(&inv_md) {
+                            referenced_slugs.insert(slug);
+                        }
+                    }
+                }
+            }
+        }
 
         let duplicate_index_slugs: Vec<String> = index_slug_counts
             .iter()
@@ -211,7 +228,7 @@ impl DreamDaemon {
 
         let orphan_notes: Vec<String> = surviving_notes
             .keys()
-            .filter(|slug| !indexed_slugs.contains(slug.as_str()))
+            .filter(|slug| !referenced_slugs.contains(slug.as_str()))
             .cloned()
             .collect();
 
@@ -269,11 +286,14 @@ impl DreamDaemon {
     }
 }
 
-/// Extract all `notes/<slug>.md` link targets from `index.md` in document order.
-fn parse_index_note_slugs(index_md: &str) -> Vec<String> {
-    let re = Regex::new(r"notes/([A-Za-z0-9][A-Za-z0-9._-]*)\.md")
-        .expect("static note link regex");
-    re.captures_iter(index_md)
+/// Extract all `notes/<slug>.md` link targets from markdown text in document order.
+fn parse_index_note_slugs(markdown: &str) -> Vec<String> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"notes/([A-Za-z0-9][A-Za-z0-9._@-]*)\.md")
+            .expect("static note link regex")
+    });
+    re.captures_iter(markdown)
         .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
         .collect()
 }
@@ -463,5 +483,77 @@ mod tests {
         assert_eq!(events[0].from, Actor::Gluon);
         assert!(events[0].to.is_none());
         assert_eq!(events[0].severity, Some(Severity::Warning));
+    }
+
+    #[test]
+    fn test_dream_daemon_supports_at_slugs_and_invariant_links_while_preserving_index_checks() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let nucleus = root.join(".hadron/nucleus");
+        let notes = nucleus.join("notes");
+        let invariants = nucleus.join("invariants");
+        fs::create_dir_all(&notes).unwrap();
+        fs::create_dir_all(&invariants).unwrap();
+
+        // 1. `@`-bearing slug referenced from index.md.
+        fs::write(notes.join("actor_str-has-no-@-sigil.md"), b"at-slug lesson").unwrap();
+        // 2. Note referenced ONLY from invariants/always.md (graduated per Rule 9.3).
+        fs::write(notes.join("graduated-invariant-note.md"), b"graduated lesson").unwrap();
+        // 3. Note referenced from another invariants/*.md file.
+        fs::write(notes.join("secondary-invariant-note.md"), b"extra invariant lesson").unwrap();
+        // 4. Truly unreferenced note (including one with `@`) must still be reported as orphan.
+        fs::write(notes.join("true-orphan.md"), b"unlinked").unwrap();
+        fs::write(notes.join("unlinked-@-note.md"), b"unlinked at").unwrap();
+        // 5. Note mentioned only in a non-.md file inside invariants/ must NOT count as referenced.
+        fs::write(notes.join("ignored-txt-note.md"), b"only in txt").unwrap();
+
+        fs::write(
+            nucleus.join("index.md"),
+            "- [actor_str-has-no-@-sigil](notes/actor_str-has-no-@-sigil.md) — bare id\n",
+        )
+        .unwrap();
+
+        fs::write(
+            invariants.join("always.md"),
+            concat!(
+                "- Rule A → `notes/graduated-invariant-note.md`\n",
+                "- Duplicate ref in invariant → `notes/graduated-invariant-note.md`\n",
+                "- Missing invariant target → `notes/missing-from-invariant.md`\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            invariants.join("extra.md"),
+            "See [note](notes/secondary-invariant-note.md) and [at](notes/actor_str-has-no-@-sigil.md)\n",
+        )
+        .unwrap();
+        fs::write(
+            invariants.join("notes.txt"),
+            "notes/ignored-txt-note.md\n",
+        )
+        .unwrap();
+
+        let summary = DreamDaemon::run_cycle(root);
+        assert_eq!(summary.notes_scanned, 6);
+        assert_eq!(
+            summary.orphan_notes,
+            vec![
+                "ignored-txt-note".to_string(),
+                "true-orphan".to_string(),
+                "unlinked-@-note".to_string(),
+            ]
+        );
+        // Dead links and duplicate slugs strictly audit `index.md`, never `invariants/*.md`.
+        assert!(
+            summary.dead_index_links.is_empty(),
+            "dead links in invariants must not enter dead_index_links: {:?}",
+            summary.dead_index_links
+        );
+        assert!(
+            summary.duplicate_index_slugs.is_empty(),
+            "repeated links across invariants/index must not enter duplicate_index_slugs: {:?}",
+            summary.duplicate_index_slugs
+        );
     }
 }

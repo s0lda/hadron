@@ -89,14 +89,16 @@ pub fn read_manifest() -> Option<BridgeManifest> {
     serde_json::from_str(&content).ok()
 }
 
+fn write_manifest_to(path: &std::path::Path, manifest: &BridgeManifest) -> anyhow::Result<()> {
+    hadron_lattice::json_store::write_json_atomic(path, manifest)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("writing manifest to {}", path.display()))
+}
+
 /// Persist the bridge manifest to `~/.hadron/bridges/agy/manifest.json`.
 pub fn write_manifest(manifest: &BridgeManifest) -> anyhow::Result<()> {
     let path = manifest_path()?;
-    let content = serde_json::to_string_pretty(manifest)
-        .context("serializing bridge manifest")?;
-    std::fs::write(&path, content)
-        .with_context(|| format!("writing manifest to {}", path.display()))?;
-    Ok(())
+    write_manifest_to(&path, manifest)
 }
 
 /// Pure evaluation of bridge health given provisioning state and recorded manifest spec version.
@@ -410,5 +412,30 @@ mod tests {
                 spec_version: BRIDGE_SPEC_VERSION + 1,
             }
         );
+    }
+
+    #[test]
+    fn test_write_manifest_to_writes_atomically_with_no_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bridges").join("agy").join("manifest.json");
+        let manifest = BridgeManifest {
+            spec_version: BRIDGE_SPEC_VERSION,
+            installed_packages: vec!["google-antigravity>=0.1.21".into()],
+            last_updated_secs: 1_728_320_000,
+            script_hash: compute_script_hash(),
+        };
+
+        write_manifest_to(&path, &manifest).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: BridgeManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, manifest);
+
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must leave no temp files");
     }
 }
