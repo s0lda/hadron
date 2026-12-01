@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.64",
+        date: Some("2026-12-01"),
+        added: &[
+            "Runtime Reliability & Advisory Telemetry in hadron-gluon eval (hadron-gluon): Added #[serde(default)] RuntimeReliabilitySummary (turn errors, stream retries, quota-depleted skips, worktree errors, Rule 1 liveness & evidence claim advisories) and matching EvalDelta fields + Markdown output with v1 baseline compatibility",
+        ],
+        changed: &[
+            "Workspace Atomic JSON Persistence & Dead-Code Pruning (hadron-chamber, hadron-gluon, hadron-lattice): Migrated config, theme, artifacts, locks, build_cache, and bridge manifest JSON writes onto SSOT json_store::write_json_atomic and pruned dead duplicate hadron-lattice::nucleus_lint",
+        ],
+        fixed: &[
+            "Serialized /clear Worktree Reset & Bidirectional /nucleus sync Persistence (hadron-chamber): Serialized reset_worktrees_on_clear inside FieldWriteQueue before field replacement and daemon wake (clear_session_in_order) to eliminate post-/clear detached-HEAD races, and persisted bidirectional /nucleus sync .md notes atomically",
+            "Multi-Line Liveness Attribute Scanning, Hardened InvariantLinter & DreamDaemon Orphan Fidelity (hadron-gatekeeper, hadron-gluon): Fixed multi-line #[tool(...)] attribute scanning in liveness.rs, extended InvariantLinter for aliased fs:: calls, reload/actions UI methods, and event-closure use_state hooks, and fixed DreamDaemon orphan accounting for @-slugs and invariants/*.md links",
+        ],
+    },
+    Release {
         version: "0.33.63",
         date: Some("2026-11-30"),
         added: &[],
