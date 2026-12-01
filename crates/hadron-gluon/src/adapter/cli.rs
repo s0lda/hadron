@@ -326,16 +326,12 @@ pub fn fit_projection_to_budget(
     (p, format!("{}\n{TRUNCATION_MARKER}", &out[..cut]))
 }
 
-/// Atomically write an argv-overflow prompt to `<hadron_dir>/prompts/<id>.md` (temp +
-/// rename, same shape as `prompt_cost::save`). `.hadron/` is untracked, so the spill
-/// never dirties a worktree's git status.
+/// Atomically write an argv-overflow prompt to `<hadron_dir>/prompts/<id>.md` via
+/// [`hadron_lattice::json_store::write_text_atomic`]. `.hadron/` is untracked, so the
+/// spill never dirties a worktree's git status.
 pub fn spill_prompt(hadron_dir: &std::path::Path, id: &QuarkId, prompt: &str) -> std::io::Result<PathBuf> {
-    let dir = hadron_dir.join("prompts");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.md", id.as_str()));
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, prompt)?;
-    std::fs::rename(&tmp, &path)?;
+    let path = hadron_dir.join("prompts").join(format!("{}.md", id.as_str()));
+    hadron_lattice::json_store::write_text_atomic(&path, prompt).map_err(std::io::Error::other)?;
     Ok(path)
 }
 
@@ -2466,6 +2462,11 @@ mod tests {
         let spill = hadron_dir.join("prompts").join("cli-agy.md");
         let full = std::fs::read_to_string(&spill).expect("prompt spilled to .hadron/prompts/<id>.md");
         assert!(full.contains("EVENT-00"), "the spill carries the oldest event");
+        let has_tmp = std::fs::read_dir(hadron_dir.join("prompts"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "spill_prompt must leave no .tmp files behind");
         let recorded = q.runner.recorded.lock().unwrap();
         let argv_prompt = recorded[0].args.iter().max_by_key(|a| a.len()).unwrap();
         assert!(argv_prompt.len() <= SAFE_ARG_BYTES);

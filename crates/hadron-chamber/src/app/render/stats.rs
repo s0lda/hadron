@@ -1131,6 +1131,22 @@ impl super::Chamber {
             let misfire_count = report.skill_misfires.len();
             let gate_label = eval_gate_pass_rate_label(&report.gate);
             let cache_label = eval_cache_hit_label(report.cache_hit_ratio);
+            let reliability_issues = reliability_issue_count(&report.reliability);
+            let reliability_display = eval_reliability_display(&report.reliability);
+            let reliability_color = if has_severe_reliability_error(&report.reliability) {
+                theme::danger()
+            } else if reliability_issues > 0 {
+                theme::warning()
+            } else {
+                theme::success()
+            };
+            let reliability_note = if reliability_issues == 0 {
+                "clean".to_string()
+            } else {
+                let severe = report.reliability.turn_errors + report.reliability.worktree_errors;
+                let soft = reliability_issues.saturating_sub(severe);
+                format!("{severe} err · {soft} adv")
+            };
 
             card = card
                 .child(
@@ -1171,6 +1187,13 @@ impl super::Chamber {
                             "Eval Cache Hit",
                             cache_label,
                             theme::accent_secondary(),
+                        ))
+                        .child(stat_tile_with_note(
+                            "Reliability",
+                            reliability_issues.to_string(),
+                            reliability_color,
+                            Some(&reliability_note),
+                            Some("Runtime reliability errors, retries, quota skips, and gate advisories."),
                         )),
                 )
                 .child(
@@ -1185,7 +1208,27 @@ impl super::Chamber {
                             report.broadcast_count,
                             report.legacy_misfires_prevented,
                         )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if reliability_issues == 0 {
+                            theme::text_muted().into()
+                        } else {
+                            reliability_color
+                        })
+                        .child(reliability_display.summary),
                 );
+
+            for (level, line) in reliability_display.items {
+                let item_color = match level {
+                    EvalHealthLevel::Alert => theme::danger(),
+                    EvalHealthLevel::Warning => theme::warning(),
+                    EvalHealthLevel::Healthy => theme::success(),
+                    EvalHealthLevel::Evaluating => theme::text_muted().into(),
+                };
+                card = card.child(div().text_xs().text_color(item_color).child(line));
+            }
 
             for inc in report.double_wake_incidents.iter().take(2) {
                 card = card.child(
@@ -1259,6 +1302,77 @@ struct DreamHealthDisplay {
     lines: Vec<(bool, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReliabilityHealthDisplay {
+    summary: String,
+    items: Vec<(EvalHealthLevel, String)>,
+}
+
+fn reliability_issue_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    r.turn_errors
+        + r.stream_error_retries
+        + r.quota_depleted_skips
+        + r.worktree_errors
+        + r.liveness_advisories
+        + r.evidence_claim_advisories
+}
+
+fn has_severe_reliability_error(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> bool {
+    r.turn_errors > 0 || r.worktree_errors > 0
+}
+
+fn eval_reliability_display(
+    r: &hadron_gluon::eval::RuntimeReliabilitySummary,
+) -> ReliabilityHealthDisplay {
+    let summary = format!(
+        "Reliability: {} turn err · {} stream retries · {} quota skips · {} worktree err · {} liveness adv · {} evidence adv",
+        r.turn_errors,
+        r.stream_error_retries,
+        r.quota_depleted_skips,
+        r.worktree_errors,
+        r.liveness_advisories,
+        r.evidence_claim_advisories,
+    );
+    let mut items = Vec::new();
+    if r.turn_errors > 0 {
+        items.push((
+            EvalHealthLevel::Alert,
+            format!("• Turn errors: {}", r.turn_errors),
+        ));
+    }
+    if r.worktree_errors > 0 {
+        items.push((
+            EvalHealthLevel::Alert,
+            format!("• Worktree errors: {}", r.worktree_errors),
+        ));
+    }
+    if r.stream_error_retries > 0 {
+        items.push((
+            EvalHealthLevel::Warning,
+            format!("• Stream error retries: {}", r.stream_error_retries),
+        ));
+    }
+    if r.quota_depleted_skips > 0 {
+        items.push((
+            EvalHealthLevel::Warning,
+            format!("• Quota depleted skips: {}", r.quota_depleted_skips),
+        ));
+    }
+    if r.liveness_advisories > 0 {
+        items.push((
+            EvalHealthLevel::Warning,
+            format!("• Rule 1 liveness advisories: {}", r.liveness_advisories),
+        ));
+    }
+    if r.evidence_claim_advisories > 0 {
+        items.push((
+            EvalHealthLevel::Warning,
+            format!("• Evidence claim advisories: {}", r.evidence_claim_advisories),
+        ));
+    }
+    ReliabilityHealthDisplay { summary, items }
+}
+
 fn eval_events_fingerprint(events: &[hadron_lattice::Event]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1316,11 +1430,14 @@ fn eval_health_badge(
         return ("Evaluating…".to_string(), EvalHealthLevel::Evaluating);
     };
     let eval_alerts = report.double_wake_incidents.len() + report.skill_misfires.len();
+    let reliability_issues = reliability_issue_count(&report.reliability);
     let dream_issues = dream.map_or(0, actionable_dream_issue_count);
-    let total_alerts = eval_alerts + dream_issues;
+    let total_alerts = eval_alerts + reliability_issues + dream_issues;
     if total_alerts == 0 {
         ("Healthy".to_string(), EvalHealthLevel::Healthy)
-    } else if !report.double_wake_incidents.is_empty() {
+    } else if !report.double_wake_incidents.is_empty()
+        || has_severe_reliability_error(&report.reliability)
+    {
         (format!("{total_alerts} alert(s)"), EvalHealthLevel::Alert)
     } else {
         (format!("{total_alerts} advisory"), EvalHealthLevel::Warning)
@@ -1850,5 +1967,88 @@ mod tests {
         let mut t2 = t1.clone();
         t2.quarks[0].flavor = Flavor::Orchestrator;
         assert_ne!(eval_roster_fingerprint(&t1), eval_roster_fingerprint(&t2));
+    }
+
+    #[test]
+    fn eval_reliability_display_and_badge_factor_in_all_six_counters() {
+        use super::{
+            eval_health_badge, eval_reliability_display, has_severe_reliability_error,
+            reliability_issue_count, EvalHealthLevel,
+        };
+        use hadron_gluon::eval::{
+            GateSummary, RuntimeReliabilitySummary, SpendTotals, TrajectoryEvalReport,
+            EVAL_SCHEMA_VERSION,
+        };
+
+        let mut report = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 10,
+            total_turns: 4,
+            human_messages: 2,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            legacy_misfires_prevented: 0,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: Some(0.9),
+            gate: GateSummary::default(),
+            reliability: RuntimeReliabilitySummary::default(),
+        };
+
+        let clean = eval_reliability_display(&report.reliability);
+        assert_eq!(reliability_issue_count(&report.reliability), 0);
+        assert!(!has_severe_reliability_error(&report.reliability));
+        assert!(clean.items.is_empty());
+        assert!(clean.summary.contains("0 turn err"));
+        assert!(clean.summary.contains("0 stream retries"));
+        assert!(clean.summary.contains("0 quota skips"));
+        assert!(clean.summary.contains("0 worktree err"));
+        assert!(clean.summary.contains("0 liveness adv"));
+        assert!(clean.summary.contains("0 evidence adv"));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("Healthy".to_string(), EvalHealthLevel::Healthy)
+        );
+
+        // Non-severe reliability signals (retries, quota skips, advisories) elevate to Warning.
+        report.reliability = RuntimeReliabilitySummary {
+            turn_errors: 0,
+            stream_error_retries: 2,
+            quota_depleted_skips: 1,
+            worktree_errors: 0,
+            liveness_advisories: 3,
+            evidence_claim_advisories: 1,
+        };
+        assert_eq!(reliability_issue_count(&report.reliability), 7);
+        assert!(!has_severe_reliability_error(&report.reliability));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("7 advisory".to_string(), EvalHealthLevel::Warning)
+        );
+        let warn_display = eval_reliability_display(&report.reliability);
+        assert_eq!(warn_display.items.len(), 4);
+        assert!(warn_display.items.iter().all(|(lvl, _)| *lvl == EvalHealthLevel::Warning));
+
+        // Severe reliability signals (turn_errors / worktree_errors) elevate to Alert.
+        report.reliability.turn_errors = 2;
+        report.reliability.worktree_errors = 1;
+        assert_eq!(reliability_issue_count(&report.reliability), 10);
+        assert!(has_severe_reliability_error(&report.reliability));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("10 alert(s)".to_string(), EvalHealthLevel::Alert)
+        );
+        let alert_display = eval_reliability_display(&report.reliability);
+        assert_eq!(alert_display.items.len(), 6);
+        assert_eq!(alert_display.items[0], (EvalHealthLevel::Alert, "• Turn errors: 2".to_string()));
+        assert_eq!(alert_display.items[1], (EvalHealthLevel::Alert, "• Worktree errors: 1".to_string()));
+        assert!(alert_display.summary.contains("2 turn err"));
+        assert!(alert_display.summary.contains("2 stream retries"));
+        assert!(alert_display.summary.contains("1 quota skips"));
+        assert!(alert_display.summary.contains("1 worktree err"));
+        assert!(alert_display.summary.contains("3 liveness adv"));
+        assert!(alert_display.summary.contains("1 evidence adv"));
     }
 }
