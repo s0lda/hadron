@@ -5611,6 +5611,7 @@ mod tests {
                 blocked: 1,
                 pass_rate: Some(0.75),
             },
+            reliability: hadron_gluon::eval::RuntimeReliabilitySummary::default(),
         };
 
         let without_dream = format_eval_command_summary(&report, None);

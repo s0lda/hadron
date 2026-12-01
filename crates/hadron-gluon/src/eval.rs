@@ -64,6 +64,17 @@ pub struct GateSummary {
     pub pass_rate: Option<f64>,
 }
 
+/// Aggregate runtime reliability and advisory counters across the transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeReliabilitySummary {
+    pub turn_errors: usize,
+    pub stream_error_retries: usize,
+    pub quota_depleted_skips: usize,
+    pub worktree_errors: usize,
+    pub liveness_advisories: usize,
+    pub evidence_claim_advisories: usize,
+}
+
 /// Deterministic evaluation summary for a `field.jsonl` trajectory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrajectoryEvalReport {
@@ -80,6 +91,8 @@ pub struct TrajectoryEvalReport {
     pub spend: SpendTotals,
     pub cache_hit_ratio: Option<f64>,
     pub gate: GateSummary,
+    #[serde(default)]
+    pub reliability: RuntimeReliabilitySummary,
 }
 
 /// Signed metric delta between a baseline [`TrajectoryEvalReport`] and a candidate report.
@@ -100,6 +113,18 @@ pub struct EvalDelta {
     pub gate_passed_delta: isize,
     pub gate_blocked_delta: isize,
     pub gate_pass_rate_delta: Option<f64>,
+    #[serde(default)]
+    pub turn_errors_delta: isize,
+    #[serde(default)]
+    pub stream_error_retries_delta: isize,
+    #[serde(default)]
+    pub quota_depleted_skips_delta: isize,
+    #[serde(default)]
+    pub worktree_errors_delta: isize,
+    #[serde(default)]
+    pub liveness_advisories_delta: isize,
+    #[serde(default)]
+    pub evidence_claim_advisories_delta: isize,
     pub skill_histogram_delta: BTreeMap<String, isize>,
 }
 
@@ -150,6 +175,18 @@ impl TrajectoryEvalReport {
         out.push_str(&format!(
             "| Merge gate (passed / blocked / rate) | {} / {} / {} |\n",
             self.gate.passed, self.gate.blocked, gate_rate
+        ));
+        out.push_str(&format!(
+            "| Turn errors / stream retries | {} / {} |\n",
+            self.reliability.turn_errors, self.reliability.stream_error_retries
+        ));
+        out.push_str(&format!(
+            "| Quota-depleted skips / worktree errors | {} / {} |\n",
+            self.reliability.quota_depleted_skips, self.reliability.worktree_errors
+        ));
+        out.push_str(&format!(
+            "| Advisories (Rule 1 liveness / evidence claim) | {} / {} |\n",
+            self.reliability.liveness_advisories, self.reliability.evidence_claim_advisories
         ));
 
         out.push_str("\n## Skill Histogram\n\n");
@@ -245,6 +282,19 @@ impl EvalDelta {
                 (Some(b), Some(c)) => Some(c - b),
                 _ => None,
             },
+            turn_errors_delta: candidate.reliability.turn_errors as isize
+                - baseline.reliability.turn_errors as isize,
+            stream_error_retries_delta: candidate.reliability.stream_error_retries as isize
+                - baseline.reliability.stream_error_retries as isize,
+            quota_depleted_skips_delta: candidate.reliability.quota_depleted_skips as isize
+                - baseline.reliability.quota_depleted_skips as isize,
+            worktree_errors_delta: candidate.reliability.worktree_errors as isize
+                - baseline.reliability.worktree_errors as isize,
+            liveness_advisories_delta: candidate.reliability.liveness_advisories as isize
+                - baseline.reliability.liveness_advisories as isize,
+            evidence_claim_advisories_delta: candidate.reliability.evidence_claim_advisories
+                as isize
+                - baseline.reliability.evidence_claim_advisories as isize,
             skill_histogram_delta,
         }
     }
@@ -274,6 +324,18 @@ impl EvalDelta {
         if let Some(d) = self.gate_pass_rate_delta {
             out.push_str(&format!("| Gate pass rate | {:+.1} pp |\n", d * 100.0));
         }
+        out.push_str(&format!(
+            "| Turn errors / stream retries | {:+} / {:+} |\n",
+            self.turn_errors_delta, self.stream_error_retries_delta
+        ));
+        out.push_str(&format!(
+            "| Quota-depleted skips / worktree errors | {:+} / {:+} |\n",
+            self.quota_depleted_skips_delta, self.worktree_errors_delta
+        ));
+        out.push_str(&format!(
+            "| Advisories (Rule 1 liveness / evidence claim) | {:+} / {:+} |\n",
+            self.liveness_advisories_delta, self.evidence_claim_advisories_delta
+        ));
         if !self.skill_histogram_delta.is_empty() {
             out.push_str("\n### Skill Histogram Delta\n\n");
             for (skill, delta) in &self.skill_histogram_delta {
@@ -339,6 +401,7 @@ pub fn evaluate_field_events(
         None
     };
     let gate = evaluate_gate_outcomes(events);
+    let reliability = evaluate_reliability(events);
 
     TrajectoryEvalReport {
         schema_version: EVAL_SCHEMA_VERSION,
@@ -354,6 +417,7 @@ pub fn evaluate_field_events(
         spend,
         cache_hit_ratio,
         gate,
+        reliability,
     }
 }
 
@@ -1060,6 +1124,52 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
     }
 }
 
+fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
+    let mut summary = RuntimeReliabilitySummary::default();
+
+    for e in events {
+        match &e.kind {
+            Kind::Status {
+                state: QuarkState::Error,
+            } => {
+                summary.turn_errors += 1;
+            }
+            Kind::Message { body } if e.from == Actor::Gluon => {
+                if body.contains(GATE_HANDBACK_MARKER) {
+                    continue;
+                }
+                if body.contains("auto-retrying assignment")
+                    || body.contains("hit a transient turn stall/error")
+                    || body.contains("not auto-retrying ")
+                {
+                    summary.stream_error_retries += 1;
+                }
+                if body.contains("is depleted/benched")
+                    || (body.contains("is depleted (exceeded ") && body.contains("tokens)"))
+                {
+                    summary.quota_depleted_skips += 1;
+                }
+                if body.contains("its worktree is not usable")
+                    || (body.contains("worktree ")
+                        && (body.contains("is on a detached HEAD")
+                            || body.contains("is on the default branch")))
+                {
+                    summary.worktree_errors += 1;
+                }
+                if body.contains("Rule 1 Liveness Advisory") {
+                    summary.liveness_advisories += 1;
+                }
+                if body.contains("Evidence Claim Advisory") {
+                    summary.evidence_claim_advisories += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,5 +1633,177 @@ mod tests {
         assert_eq!(report.gate.blocked, 1);
         let rate = report.gate.pass_rate.expect("gate pass rate");
         assert!((rate - (2.0 / 3.0)).abs() < 1e-9, "got {rate}");
+    }
+
+    #[test]
+    fn evaluates_runtime_reliability_counters_deltas_and_markdown() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let events = vec![
+            // 1. Two failed turns (`Kind::Status { state: QuarkState::Error }`).
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Status {
+                    state: QuarkState::Error,
+                },
+            ),
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Status {
+                    state: QuarkState::Error,
+                },
+            ),
+            // 2. Stream error auto-retry + rapid-identical notice.
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Quark `opus` hit a transient turn stall/error (quark stream failed with error steps); worktree checkpointed, session reset, and auto-retrying assignment (attempt 1/2)…".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "not auto-retrying opus: identical failure within 120s of the last attempt — deterministic, not transient".to_string(),
+                },
+            ),
+            // 3. Quota depleted/benched skips (both cooldown and token-limit forms).
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "Quark `@opus` is depleted/benched (benched until 2026-12-02 17:03Z); skipping dispatch — available peers: @Agy.".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Quark opus is depleted (exceeded 500000 tokens).".to_string(),
+                },
+            ),
+            // 4. Worktree refusal on detached HEAD (must count once even though both phrases appear).
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "refusing to excite cli-agy: its worktree is not usable — worktree /repo/.hadron/trees/cli-agy is on a detached HEAD — a quark's commits there would be unreachable".to_string(),
+                },
+            ),
+            // 5. Combined Rule 1 Liveness + Evidence Claim advisory (must increment both).
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Merge-gate advisory for `@opus`:\n- **Rule 1 Liveness Advisory**: 1/3 new `pub` symbol(s) have no detected production caller: `foo`.\n- **Evidence Claim Advisory**: report claims a pass but the gate FAILED (non-blocking).".to_string(),
+                },
+            ),
+            // 6. Standalone Rule 1 Liveness advisory.
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Merge-gate advisory for `@orch`:\n- **Rule 1 Liveness Advisory**: 2/4 new `pub` symbol(s) have no detected production caller: `bar`.".to_string(),
+                },
+            ),
+            // Negative controls: non-Gluon prose and gate-handback test logs must NOT count.
+            Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "Rule 1 Liveness Advisory and Evidence Claim Advisory and is depleted/benched and its worktree is not usable".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "Discussing auto-retrying assignment and worktree is on a detached HEAD".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\nfailed test output: Rule 1 Liveness Advisory / Evidence Claim Advisory / its worktree is not usable"
+                    ),
+                },
+            ),
+        ];
+
+        let baseline = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(
+            baseline.reliability,
+            RuntimeReliabilitySummary {
+                turn_errors: 2,
+                stream_error_retries: 2,
+                quota_depleted_skips: 2,
+                worktree_errors: 1,
+                liveness_advisories: 2,
+                evidence_claim_advisories: 1,
+            }
+        );
+
+        let candidate = evaluate_field_events(&events[..1], &roster, &skills);
+        assert_eq!(candidate.reliability.turn_errors, 1);
+        assert_eq!(candidate.reliability.stream_error_retries, 0);
+
+        let delta = EvalDelta::diff(&baseline, &candidate);
+        assert_eq!(delta.turn_errors_delta, -1);
+        assert_eq!(delta.stream_error_retries_delta, -2);
+        assert_eq!(delta.quota_depleted_skips_delta, -2);
+        assert_eq!(delta.worktree_errors_delta, -1);
+        assert_eq!(delta.liveness_advisories_delta, -2);
+        assert_eq!(delta.evidence_claim_advisories_delta, -1);
+
+        let report_md = baseline.to_markdown();
+        assert!(report_md.contains("| Turn errors / stream retries | 2 / 2 |"));
+        assert!(report_md.contains("| Quota-depleted skips / worktree errors | 2 / 1 |"));
+        assert!(report_md.contains("| Advisories (Rule 1 liveness / evidence claim) | 2 / 1 |"));
+
+        let delta_md = delta.to_markdown();
+        assert!(delta_md.contains("| Turn errors / stream retries | -1 / -2 |"));
+        assert!(delta_md.contains("| Quota-depleted skips / worktree errors | -2 / -1 |"));
+        assert!(delta_md.contains("| Advisories (Rule 1 liveness / evidence claim) | -2 / -1 |"));
+    }
+
+    #[test]
+    fn deserializes_legacy_v1_report_without_reliability_field() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "total_events": 10,
+            "total_turns": 2,
+            "human_messages": 1,
+            "broadcast_count": 0,
+            "double_wake_incidents": [],
+            "skill_histogram": {},
+            "turns_without_skill": 0,
+            "skill_misfires": [],
+            "legacy_misfires_prevented": 0,
+            "spend": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "turns_with_usage": 1,
+                "turns_with_cache_telemetry": 0
+            },
+            "cache_hit_ratio": null,
+            "gate": {
+                "passed": 1,
+                "blocked": 0,
+                "pass_rate": 1.0
+            }
+        }"#;
+
+        let parsed: TrajectoryEvalReport =
+            serde_json::from_str(legacy_json).expect("legacy v1 JSON must deserialize");
+        assert_eq!(parsed.schema_version, EVAL_SCHEMA_VERSION);
+        assert_eq!(parsed.reliability, RuntimeReliabilitySummary::default());
     }
 }

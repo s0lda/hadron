@@ -1723,6 +1723,7 @@ mod tests {
             spend: SpendTotals::default(),
             cache_hit_ratio: Some(0.5),
             gate: GateSummary::default(),
+            reliability: hadron_gluon::eval::RuntimeReliabilitySummary::default(),
         };
 
         assert_eq!(
