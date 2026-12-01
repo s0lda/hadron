@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.65",
+        date: Some("2026-12-01"),
+        added: &[
+            "In-App Runtime Reliability UI, Build Stamps & SSOT Atomic Write Guard (hadron-chamber, hadron-gluon, hadron-gatekeeper): Surfaced all 6 RuntimeReliabilitySummary counters in Chamber Stats (Swarm Eval & Health) and /eval, surfaced daemon_build_stamp() in hadron-gluon eval and /health, and added SSOT Atomic Write Guard to InvariantLinter blocking ad-hoc .tmp write/rename patterns outside json_store.rs",
+        ],
+        changed: &[
+            "SSOT Atomic Persistence Across Crates & Dead Lattice Module Pruning (hadron-lattice, hadron-forge, hadron-gluon, hadron-chamber): Exposed json_store::{write_bytes_atomic, write_text_atomic}, migrated prompt_cost, hadron-forge (nucleus, gate, tree_checkpoint), cli spill_prompt, SessionsIndexCache, compact_nucleus_index, and sync_nucleus_notes onto SSOT atomic writers, and pruned zero-caller budget and sync modules",
+        ],
+        fixed: &[
+            "Wired /replay & /fork-field, Truthful /gate-cancel, Configured /compact-nucleus Budget & Off-Thread Slash-Command I/O (hadron-chamber): Wired /replay to Mission > Time Travel scrubbing and /fork-field to TimeTravelEngine::fork_session resumable archives, replaced fabricated /gate-cancel SIGKILL text with truthful /stop & /abandon guidance, honored team resolve_budget_bytes in /compact-nucleus, and offloaded /compact-nucleus, /git-init, /clip, /schedule, /sessions, /bridge, and /theme I/O off the UI thread",
+            "Detached-HEAD Worktree Rescue & Truthful Forge MCP Catalog / Live has_forge_tools (hadron-gluon): Rescued dirty detached-HEAD worktree edits onto named quark/<id>/wip-<ulid> branches before cutting new branches, replaced phantom hadron_forge_note_* tool names in prompt catalog with verified hadron-forge-mcp tools, and synced live Quark::has_forge_tools() into turn projections",
+        ],
+    },
+    Release {
         version: "0.33.64",
         date: Some("2026-12-01"),
         added: &[

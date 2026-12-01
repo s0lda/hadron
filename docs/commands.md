@@ -96,7 +96,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/pr` | `/pr [args]` | Create a GitHub Pull Request for active branch via `gh`. | `/pr` |
 | `/diff` | `/diff [@Quark]` | Summarize branch diff against base branch or working tree. | `/diff @Quark` |
 | `/gate-status` | `/gate-status` | Show which branch the Merge Gate is currently testing and time remaining. | `/gate-status` |
-| `/gate-cancel` | `/gate-cancel` | Force cancel a hung merge gate run by terminating its process group. | `/gate-cancel` |
+| `/gate-cancel` | `/gate-cancel` | Check active merge-gate runs and show how to `/stop` or `/abandon` them. | `/gate-cancel` |
 | `/abandon` | `/abandon @Quark [confirm]` | Archive-tag then discard a quark's pending unmerged branch. | `/abandon @Quark confirm` |
 | `/unabandon` | `/unabandon <tag>` | Restore an archived branch from its archive tag. | `/unabandon archive/my-branch` |
 | `/revert` | `/revert` | Revert the last landed commit on `main` via `git revert`. | `/revert` |
@@ -130,16 +130,16 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | :--- | :--- | :--- | :--- |
 | `/help` / `/commands` | `/help` | List every available chat command with gloss and usage. | `/help` |
 | `/whoami` | `/whoami` | Show active orchestrator, workspace root, and field path. | `/whoami` |
-| `/health` | `/health` | Show daemon PID, process state, repo root, and active worktree count. | `/health` |
+| `/health` | `/health` | Show daemon PID, process state, build stamp, repo root, and active worktree count. | `/health` |
 | `/status` | `/status [@Quark]` | Show status (permission mode, session tokens, quota, branch state). | `/status @Quark` |
 | `/stats` | `/stats` | Switch to telemetry and token spend statistics tab. | `/stats` |
-| `/eval` | `/eval` | Run offline trajectory evaluation over the current field and post a non-waking health summary. | `/eval` |
+| `/eval` | `/eval` | Run offline trajectory evaluation over the current field and post a non-waking health & reliability summary. | `/eval` |
 | `/spend` | `/spend [@Quark] [window]` | Show spend per seat over window (`today`, `week`, `all`). | `/spend @Quark week` |
 | `/sessions` | `/sessions` | List archived sessions with timestamps and message counts. | `/sessions` |
 | `/rename` | `/rename <name>` | Name or rename the active session. | `/rename router-refactor` |
 | `/resume` | `/resume [id]` | Reopen an archived session as the live active session. | `/resume router-refactor` |
-| `/fork-field` | `/fork-field [id]` | Fork a new session starting from a historical event ID. | `/fork-field 01J8...` |
-| `/replay` | `/replay [N]` | Step backwards through historical field events. | `/replay 20` |
+| `/fork-field` | `/fork-field <event_id>` | Fork a resumable archived session from a historical event ULID (or unique prefix) under `.hadron/sessions/<fork_id>/`. | `/fork-field 01J8...` |
+| `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Time Travel` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
 | `/export` | `/export [id]` | Export the current session transcript as Markdown. | `/export` |
 | `/find` (alias `/search`) | `/find <query>` | Filter chat messages live in place from the composer (or press `Ctrl+F` / `Cmd+F`; `Esc` or **Clear** resets without writing a field event). | `/find merge gate` |
 | `/clear` | `/clear [--soft \| --keep-context]` | Archive and clear the current chat history (supports `--soft` and `--keep-context`). | `/clear` |
