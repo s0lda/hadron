@@ -655,6 +655,15 @@ pub(super) fn format_eval_command_summary(
             gate_rate,
             cache_ratio
         ),
+        format!(
+            "- **Reliability**: {} turn error(s) · {} stream retr(ies) · {} quota skip(s) · {} worktree error(s) · {} Rule 1 / {} evidence advisor(ies)",
+            report.reliability.turn_errors,
+            report.reliability.stream_error_retries,
+            report.reliability.quota_depleted_skips,
+            report.reliability.worktree_errors,
+            report.reliability.liveness_advisories,
+            report.reliability.evidence_claim_advisories,
+        ),
     ];
 
     if !report.skill_histogram.is_empty() {
@@ -2192,8 +2201,8 @@ impl Chamber {
                 } else if let Some(preset) = crate::config::ThemePreset::from_str(trimmed) {
                     self.prefs.theme_preset = Some(preset);
                     self.prefs.custom_theme = None;
-                    let _ = config::save(&self.prefs);
                     Self::apply_theme_and_typography(cx, &self.prefs);
+                    self.save_prefs_in_background(cx);
                     self.show_toast(
                         toasts::ToastKind::Success,
                         format!("Theme set to {}", preset.label()),
@@ -2205,30 +2214,42 @@ impl Chamber {
                     let body = crate::text::theme_body(trimmed, preset);
                     self.post_chat_message(Actor::Gluon, body, cx);
                 } else {
-                    let custom_themes = theme::load_custom_themes();
-                    if let Some(custom) = custom_themes
-                        .into_iter()
-                        .find(|t| t.id.eq_ignore_ascii_case(trimmed) || t.name.eq_ignore_ascii_case(trimmed))
-                    {
-                        let name = custom.name.clone();
-                        self.prefs.custom_theme = Some(custom);
-                        self.prefs.theme_preset = None;
-                        let _ = config::save(&self.prefs);
-                        Self::apply_theme_and_typography(cx, &self.prefs);
-                        self.show_toast(
-                            toasts::ToastKind::Success,
-                            format!("Custom theme set to {name}"),
-                            Some(3),
-                            cx,
-                        );
-                        cx.refresh_windows();
-                        cx.notify();
-                        let body = format!("Theme set to custom **{name}**.");
-                        self.post_chat_message(Actor::Gluon, body, cx);
-                    } else {
-                        let body = crate::text::theme_body(trimmed, current);
-                        self.post_chat_message(Actor::Gluon, body, cx);
-                    }
+                    let trimmed_owned = trimmed.to_string();
+                    cx.spawn(async move |this, cx| {
+                        let query = trimmed_owned.clone();
+                        let matched = cx
+                            .background_executor()
+                            .spawn(async move {
+                                theme::load_custom_themes().into_iter().find(|t| {
+                                    t.id.eq_ignore_ascii_case(&query)
+                                        || t.name.eq_ignore_ascii_case(&query)
+                                })
+                            })
+                            .await;
+                        let _ = this.update(cx, |chamber, cx| {
+                            if let Some(custom) = matched {
+                                let name = custom.name.clone();
+                                chamber.prefs.custom_theme = Some(custom);
+                                chamber.prefs.theme_preset = None;
+                                Self::apply_theme_and_typography(cx, &chamber.prefs);
+                                chamber.save_prefs_in_background(cx);
+                                chamber.show_toast(
+                                    toasts::ToastKind::Success,
+                                    format!("Custom theme set to {name}"),
+                                    Some(3),
+                                    cx,
+                                );
+                                cx.refresh_windows();
+                                cx.notify();
+                                let body = format!("Theme set to custom **{name}**.");
+                                chamber.post_chat_message(Actor::Gluon, body, cx);
+                            } else {
+                                let body = crate::text::theme_body(&trimmed_owned, current);
+                                chamber.post_chat_message(Actor::Gluon, body, cx);
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 true
             }
@@ -2380,16 +2401,27 @@ impl Chamber {
                 true
             }
             "sessions" => {
-                let sessions_dir = self.sessions_dir();
-                let owned;
-                let sessions = if !self.sessions.is_empty() {
-                    &self.sessions
+                if !self.sessions.is_empty() {
+                    let body = crate::text::sessions_body(&self.sessions);
+                    self.post_chat_message(Actor::Gluon, body, cx);
                 } else {
-                    owned = crate::model::list_sessions(&sessions_dir);
-                    &owned
-                };
-                let body = crate::text::sessions_body(sessions);
-                self.post_chat_message(Actor::Gluon, body, cx);
+                    let sessions_dir = self.sessions_dir();
+                    cx.spawn(async move |this, cx| {
+                        let dir_for_bg = sessions_dir.clone();
+                        let sessions = cx
+                            .background_executor()
+                            .spawn(async move { crate::model::list_sessions(&dir_for_bg) })
+                            .await;
+                        let _ = this.update(cx, |chamber, cx| {
+                            if chamber.sessions.is_empty() && chamber.sessions_dir() == sessions_dir {
+                                chamber.sessions = sessions.clone();
+                            }
+                            let body = crate::text::sessions_body(&sessions);
+                            chamber.post_chat_message(Actor::Gluon, body, cx);
+                        });
+                    })
+                    .detach();
+                }
                 true
             }
             "clear-history" => {
@@ -2616,33 +2648,7 @@ impl Chamber {
                     })
                     .detach();
                 } else {
-                    let health = hadron_gluon::adapter::bridge::check_bridge_health();
-                    let manifest = hadron_gluon::adapter::bridge::read_manifest();
-                    let pkgs = manifest
-                        .as_ref()
-                        .map(|m| m.installed_packages.join(", "))
-                        .unwrap_or_else(|| "none recorded".to_string());
-                    let status_str = match health {
-                        hadron_gluon::adapter::bridge::BridgeHealth::UpToDate { spec_version } => {
-                            format!("Up-to-date (spec v{spec_version}, packages: {pkgs})")
-                        }
-                        hadron_gluon::adapter::bridge::BridgeHealth::Outdated {
-                            installed_spec,
-                            target_spec,
-                        } => {
-                            format!(
-                                "Outdated (installed: spec v{installed_spec}, target: spec v{target_spec}, packages: {pkgs}).\nRun `/bridge update` to upgrade dependencies."
-                            )
-                        }
-                        hadron_gluon::adapter::bridge::BridgeHealth::Unprovisioned => {
-                            "Unprovisioned (venv does not exist yet).\nRun `/bridge update` to create the venv and install dependencies.".to_string()
-                        }
-                    };
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("Antigravity Bridge Status:\n{status_str}"),
-                        cx,
-                    );
+                    self.spawn_background_command_notice(bridge_status_report, cx);
                 }
                 true
             }
@@ -2657,25 +2663,41 @@ impl Chamber {
             }
             "git-init" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                match crate::vcs::init_repository(&repo_root) {
-                    Ok(msg) => {
-                        self.post_chat_message(Actor::Gluon, msg, cx);
-                        let repo = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                        self.git_branches = Some(crate::vcs::list_branches(&repo, "main"));
-                        self.git_remote_branches =
-                            Some(crate::vcs::list_remote_branches(&repo, "main"));
-                        self.git_worktrees = Some(crate::vcs::list_worktrees(&repo));
-                        self.git_log_graph = crate::vcs::commit_graph(&repo);
-                        self.rebuild_graph_rows();
-                    }
-                    Err(e) => {
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Failed to initialize git repository: {e}"),
-                            cx,
-                        );
-                    }
-                }
+                cx.spawn(async move |this, cx| {
+                    let bg_repo = repo_root.clone();
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match crate::vcs::init_repository(&bg_repo) {
+                                Ok(msg) => {
+                                    let branches = crate::vcs::list_branches(&bg_repo, "main");
+                                    let remote_branches =
+                                        crate::vcs::list_remote_branches(&bg_repo, "main");
+                                    let worktrees = crate::vcs::list_worktrees(&bg_repo);
+                                    let graph = crate::vcs::commit_graph(&bg_repo);
+                                    Ok((msg, branches, remote_branches, worktrees, graph))
+                                }
+                                Err(e) => Err(format!("Failed to initialize git repository: {e}")),
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| match outcome {
+                        Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                            if crate::vcs::repo_root_of(&chamber.path) == repo_root {
+                                chamber.git_branches = Some(branches);
+                                chamber.git_remote_branches = Some(remote_branches);
+                                chamber.git_worktrees = Some(worktrees);
+                                chamber.git_log_graph = graph;
+                                chamber.rebuild_graph_rows();
+                            }
+                            chamber.post_chat_message(Actor::Gluon, msg, cx);
+                        }
+                        Err(err_msg) => {
+                            chamber.post_chat_message(Actor::Gluon, err_msg, cx);
+                        }
+                    });
+                })
+                .detach();
                 true
             }
             "git-status" => {
@@ -2769,8 +2791,11 @@ impl Chamber {
             }
             "compact-nucleus" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let body = crate::text::compact_nucleus_index(&repo_root, args.trim());
-                self.post_chat_message(Actor::Gluon, body, cx);
+                let target_arg = args.trim().to_string();
+                self.spawn_background_command_notice(
+                    move || crate::text::compact_nucleus_index(&repo_root, &target_arg),
+                    cx,
+                );
                 true
             }
             "gate-cancel" => {
@@ -2807,93 +2832,83 @@ impl Chamber {
                 true
             }
             "replay" => {
-                let target_event = args.trim();
-                let body = if target_event.is_empty() {
-                    "**Time Travel**: replay mode active. Use `/replay <event_id>` to jump to a specific historical event.".to_string()
-                } else {
-                    format!("**Time Travel**: scrubbed projection to event `{target_event}`.")
+                let body = match resolve_replay_target(&self.events, args) {
+                    Ok(None) => {
+                        self.task_scrub = None;
+                        self.right_rail_tab = RightRailTab::Mission;
+                        self.mission_subtab = MissionSubtab::TimeTravel;
+                        self.prefs.inspector_collapsed = false;
+                        "**Time Travel**: jumped to live stream in Mission > Time Travel.".to_string()
+                    }
+                    Ok(Some((matched_id, ts))) => {
+                        self.task_scrub = Some(ts);
+                        self.right_rail_tab = RightRailTab::Mission;
+                        self.mission_subtab = MissionSubtab::TimeTravel;
+                        self.prefs.inspector_collapsed = false;
+                        format!(
+                            "**Time Travel**: scrubbed to event `{}` ({}) in Mission > Time Travel.",
+                            matched_id,
+                            ts.format("%Y-%m-%d %H:%M:%S UTC")
+                        )
+                    }
+                    Err(err) => err,
                 };
                 self.post_chat_message(Actor::Gluon, body, cx);
                 true
             }
             "fork-field" => {
-                let target_event = args.trim();
-                let body = if target_event.is_empty() {
-                    "Usage: `/fork-field <event_id>` to branch a new session from historical event.".to_string()
+                let target_event = args.trim().to_string();
+                if target_event.is_empty() {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        "Usage: `/fork-field <event_id>` to branch a new session from a historical event.".to_string(),
+                        cx,
+                    );
                 } else {
-                    format!("**Session Forked**: Created new session branch from event `{target_event}`.")
-                };
-                self.post_chat_message(Actor::Gluon, body, cx);
+                    let events = self.events.clone();
+                    let sessions_dir = self.sessions_dir();
+                    let field_path = self.path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let target_for_msg = target_event.clone();
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                fork_field_session(&sessions_dir, &events, &target_event)
+                            })
+                            .await;
+                        let _ = this.update(cx, |chamber, cx| match res {
+                            Ok(fork_meta) => {
+                                if chamber.path == field_path {
+                                    chamber.reload_archives_in_background(cx);
+                                }
+                                chamber.post_chat_message(
+                                    Actor::Gluon,
+                                    format!(
+                                        "**Session Forked**: Created archived session `{}` ({} event(s)) from `{}`. Run `/resume {}` to switch to it.",
+                                        fork_meta.fork_id,
+                                        fork_meta.event_count,
+                                        target_for_msg,
+                                        fork_meta.fork_id
+                                    ),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                chamber.post_chat_message(Actor::Gluon, err, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 true
             }
             "clip" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let trimmed = args.trim();
-                let mut parts = trimmed.splitn(3, char::is_whitespace);
-                let sub = parts.next().unwrap_or("list");
-                let body = match sub {
-                    "" | "list" => match hadron_lattice::clipboard::list_clips(&repo_root) {
-                        Ok(clips) if clips.is_empty() => {
-                            "Shared clipboard is empty (`.hadron/clipboard/clips.json`). Use `/clip put <key> <value>` to store a clip.".to_string()
-                        }
-                        Ok(clips) => {
-                            let mut lines = vec![
-                                "### Shared Inter-Quark Clipboard (`.hadron/clipboard/clips.json`)".to_string(),
-                                "".to_string(),
-                                "| Key | Author | Size | Updated |".to_string(),
-                                "|---|---|---|---|".to_string(),
-                            ];
-                            for c in clips {
-                                lines.push(format!(
-                                    "| `{}` | `{}` | {} B | `{}` |",
-                                    c.key,
-                                    c.author,
-                                    c.content.len(),
-                                    c.updated_at
-                                ));
-                            }
-                            lines.join("\n")
-                        }
-                        Err(e) => format!("Failed to read shared clipboard: {e}"),
-                    },
-                    "put" => {
-                        let key = parts.next().unwrap_or("").trim();
-                        let val = parts.next().unwrap_or("").trim();
-                        if key.is_empty() || val.is_empty() {
-                            "Usage: `/clip put <key> <value>`".to_string()
-                        } else {
-                            match hadron_lattice::clipboard::put_clip(&repo_root, key, val, "human") {
-                                Ok(entry) => format!(
-                                    "Stored clip `{}` ({} B) in `.hadron/clipboard/clips.json`.",
-                                    entry.key,
-                                    entry.content.len()
-                                ),
-                                Err(e) => format!("Failed to store clip `{key}`: {e}"),
-                            }
-                        }
-                    }
-                    "get" => {
-                        let key = parts.next().unwrap_or("").trim();
-                        if key.is_empty() {
-                            "Usage: `/clip get <key>`".to_string()
-                        } else {
-                            match hadron_lattice::clipboard::get_clip(&repo_root, key) {
-                                Ok(Some(entry)) => format!(
-                                    "**Clip `{}`** (by `{}`, updated `{}`):\n\n```\n{}\n```",
-                                    entry.key, entry.author, entry.updated_at, entry.content
-                                ),
-                                Ok(None) => format!("Clip `{key}` not found."),
-                                Err(e) => format!("Failed to read clip `{key}`: {e}"),
-                            }
-                        }
-                    }
-                    "clear" => match hadron_lattice::clipboard::clear_clips(&repo_root) {
-                        Ok(n) => format!("Cleared {n} clip(s) from `.hadron/clipboard/clips.json`."),
-                        Err(e) => format!("Failed to clear clipboard: {e}"),
-                    },
-                    _ => "Usage: `/clip [list | put <key> <value> | get <key> | clear]`".to_string(),
-                };
-                self.post_chat_message(Actor::Gluon, body, cx);
+                let args_owned = args.to_string();
+                self.spawn_background_command_notice(
+                    move || execute_clip_command(&repo_root, &args_owned),
+                    cx,
+                );
                 true
             }
             _ => {
@@ -2908,6 +2923,27 @@ impl Chamber {
         }
     }
 
+    /// Persist user preferences on GPUI's background executor so `/theme` never blocks on disk.
+    fn save_prefs_in_background(&self, cx: &mut Context<Self>) {
+        let prefs = self.prefs.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { config::save(&prefs) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |chamber, cx| {
+                    chamber.post_chat_message(
+                        Actor::Gluon,
+                        format!("Failed to save preferences: {e}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Manage scheduled tasks defined in `.hadron/schedules/schedules.json`.
     pub(super) fn handle_schedule_command(
         &mut self,
@@ -2918,189 +2954,26 @@ impl Chamber {
         let parts: Vec<&str> = args.split_whitespace().collect();
         let sub = parts.first().copied().unwrap_or("list");
         match sub {
-            "list" => {
-                match hadron_lattice::ScheduleRegistry::load(repo_root) {
-                    Ok(reg) if reg.jobs.is_empty() => {
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            "No scheduled tasks defined in `.hadron/schedules/schedules.json`.".to_string(),
-                            cx,
-                        );
-                    }
-                    Ok(reg) => {
-                        let mut lines = vec![
-                            "### Scheduled Tasks (`.hadron/schedules/schedules.json`)".to_string(),
-                            "".to_string(),
-                            "| ID | Name | Task ID | Frequency | Cron | Target | Status | Missed | Last Run |".to_string(),
-                            "|---|---|---|---|---|---|---|---|---|".to_string(),
-                        ];
-                        for job in &reg.jobs {
-                            let status = if job.enabled { "🟢 Enabled" } else { "⚪ Disabled" };
-                            let freq = hadron_lattice::describe_cron(&job.cron);
-                            let policy = job.missed_policy.label();
-                            let last_run = job
-                                .last_run_at
-                                .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
-                                .unwrap_or_else(|| "Never".to_string());
-                            lines.push(format!(
-                                "| `{}` | {} | `{}` | {} | `{}` | `{}` | {} | {} | {} |",
-                                job.id, job.name, job.task_id, freq, job.cron, job.target, status, policy, last_run
-                            ));
-                        }
-                        self.post_chat_message(Actor::Gluon, lines.join("\n"), cx);
-                    }
-                    Err(e) => {
-                        self.post_chat_message(
-                            Actor::Gluon,
-                            format!("Failed to load schedules: {e:#}"),
-                            cx,
-                        );
-                    }
-                }
-            }
-            "add" => {
-                let after_add = args.trim().strip_prefix("add").unwrap_or("").trim();
-                match parse_schedule_add_args(after_add) {
-                    Ok((id, cron, prompt)) => {
-                        if let Err(e) = hadron_lattice::validate_task_id(&id) {
-                            self.post_chat_message(Actor::Gluon, format!("Invalid schedule ID `{id}`: {e}"), cx);
-                            return;
-                        }
-                        if let Err(e) = hadron_lattice::validate_cron(&cron) {
-                            self.post_chat_message(Actor::Gluon, format!("Invalid cron expression `{cron}`: {e}"), cx);
-                            return;
-                        }
-                        let prompt_body = if prompt.trim().is_empty() {
-                            format!("# Scheduled Task: {id}\n\nExecute recurring task `{id}`.")
-                        } else {
-                            prompt
-                        };
-                        if let Err(e) = hadron_lattice::ScheduleRegistry::save_task_markdown(repo_root, &id, &prompt_body) {
-                            self.post_chat_message(Actor::Gluon, format!("Failed to write TASK.md for `{id}`: {e:#}"), cx);
-                            return;
-                        }
-                        let mut reg = hadron_lattice::ScheduleRegistry::load(repo_root).unwrap_or_default();
-                        reg.upsert_job(hadron_lattice::ScheduledJob::new(&id, &id, &id, &cron));
-                        match reg.save(repo_root) {
-                            Ok(()) => {
-                                let freq = hadron_lattice::describe_cron(&cron);
-                                self.post_chat_message(
-                                    Actor::Gluon,
-                                    format!("Scheduled task `{id}` saved ({freq}, `{cron}`). Task prompt written to `.hadron/schedules/tasks/{id}/TASK.md`."),
-                                    cx,
-                                );
-                            }
-                            Err(e) => {
-                                self.post_chat_message(Actor::Gluon, format!("Failed to save schedule `{id}`: {e:#}"), cx);
-                            }
-                        }
-                    }
-                    Err(usage) => {
-                        self.post_chat_message(Actor::Gluon, usage, cx);
-                    }
-                }
-            }
-            "remove" | "delete" | "rm" => {
-                let id = match parts.get(1) {
-                    Some(id) => *id,
-                    None => {
-                        self.post_chat_message(Actor::Gluon, "Usage: `/schedule remove <id>`".to_string(), cx);
-                        return;
-                    }
-                };
-                match hadron_lattice::ScheduleRegistry::load(repo_root) {
-                    Ok(mut reg) => {
-                        if reg.remove_job(id).is_some() {
-                            if let Err(e) = reg.save(repo_root) {
-                                self.post_chat_message(Actor::Gluon, format!("Failed to save schedules: {e:#}"), cx);
-                            } else {
-                                self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` removed."), cx);
-                            }
-                        } else {
-                            self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` not found."), cx);
-                        }
-                    }
-                    Err(e) => {
-                        self.post_chat_message(Actor::Gluon, format!("Failed to load schedules: {e:#}"), cx);
-                    }
-                }
-            }
             "settings" | "manage" | "ui" => {
                 self.settings_open = true;
                 self.settings_target = crate::app::providers::SettingsTarget::Schedules;
                 cx.notify();
             }
-            "run" => {
-                let id = match parts.get(1) {
-                    Some(id) => *id,
-                    None => {
-                        self.post_chat_message(Actor::Gluon, "Usage: `/schedule run <id>`".to_string(), cx);
-                        return;
-                    }
-                };
-                self.run_scheduled_job(id, repo_root, cx);
-            }
-            "skip" => {
-                let id = match parts.get(1) {
-                    Some(id) => *id,
-                    None => {
-                        self.post_chat_message(Actor::Gluon, "Usage: `/schedule skip <id>`".to_string(), cx);
-                        return;
-                    }
-                };
-                self.skip_scheduled_job(id, repo_root, cx);
-            }
-            "enable" => {
-                let id = match parts.get(1) {
-                    Some(id) => *id,
-                    None => {
-                        self.post_chat_message(Actor::Gluon, "Usage: `/schedule enable <id>`".to_string(), cx);
-                        return;
-                    }
-                };
-                match hadron_lattice::ScheduleRegistry::load(repo_root) {
-                    Ok(mut reg) => {
-                        if let Some(job) = reg.get_mut(id) {
-                            job.enabled = true;
-                            if let Err(e) = reg.save(repo_root) {
-                                self.post_chat_message(Actor::Gluon, format!("Failed to save schedule: {e:#}"), cx);
-                            } else {
-                                self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` enabled."), cx);
-                            }
-                        } else {
-                            self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` not found."), cx);
-                        }
-                    }
-                    Err(e) => {
-                        self.post_chat_message(Actor::Gluon, format!("Failed to load schedules: {e:#}"), cx);
-                    }
-                }
-            }
-            "disable" => {
-                let id = match parts.get(1) {
-                    Some(id) => *id,
-                    None => {
-                        self.post_chat_message(Actor::Gluon, "Usage: `/schedule disable <id>`".to_string(), cx);
-                        return;
-                    }
-                };
-                match hadron_lattice::ScheduleRegistry::load(repo_root) {
-                    Ok(mut reg) => {
-                        if let Some(job) = reg.get_mut(id) {
-                            job.enabled = false;
-                            if let Err(e) = reg.save(repo_root) {
-                                self.post_chat_message(Actor::Gluon, format!("Failed to save schedule: {e:#}"), cx);
-                            } else {
-                                self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` disabled."), cx);
-                            }
-                        } else {
-                            self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` not found."), cx);
-                        }
-                    }
-                    Err(e) => {
-                        self.post_chat_message(Actor::Gluon, format!("Failed to load schedules: {e:#}"), cx);
-                    }
-                }
+            "run" => match parts.get(1) {
+                Some(id) => self.run_scheduled_job(id, repo_root, cx),
+                None => self.post_chat_message(Actor::Gluon, "Usage: `/schedule run <id>`".to_string(), cx),
+            },
+            "skip" => match parts.get(1) {
+                Some(id) => self.skip_scheduled_job(id, repo_root, cx),
+                None => self.post_chat_message(Actor::Gluon, "Usage: `/schedule skip <id>`".to_string(), cx),
+            },
+            "list" | "add" | "remove" | "delete" | "rm" | "enable" | "disable" => {
+                let repo_owned = repo_root.to_path_buf();
+                let args_owned = args.to_string();
+                self.spawn_background_command_notice(
+                    move || execute_schedule_command(&repo_owned, &args_owned),
+                    cx,
+                );
             }
             _ => {
                 self.post_chat_message(
@@ -3112,85 +2985,42 @@ impl Chamber {
         }
     }
 
-    /// Run a scheduled job immediately by ID.
+    /// Run a scheduled job immediately by ID on the background executor.
     pub(super) fn run_scheduled_job(&mut self, id: &str, repo_root: &std::path::Path, cx: &mut Context<Self>) {
-        let mut reg = match hadron_lattice::ScheduleRegistry::load(repo_root) {
-            Ok(r) => r,
-            Err(e) => {
-                self.post_chat_message(Actor::Gluon, format!("Failed to load schedules: {e:#}"), cx);
-                return;
-            }
-        };
-
-        let Some(job) = reg.get_mut(id) else {
-            self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` not found."), cx);
-            return;
-        };
-
-        let prompt = match hadron_lattice::ScheduleRegistry::load_task_markdown(repo_root, &job.task_id) {
-            Ok(p) => p,
-            Err(e) => {
-                self.post_chat_message(
-                    Actor::Gluon,
-                    format!("Failed to load prompt for `{id}` (task `{}`): {e:#}", job.task_id),
-                    cx,
-                );
-                return;
-            }
-        };
-
-        let target = if job.target.trim().is_empty() {
-            "@orchestrator".to_string()
-        } else if job.target.starts_with('@') {
-            job.target.clone()
-        } else {
-            format!("@{}", job.target)
-        };
-
-        let task_dir_rel = format!(".hadron/schedules/tasks/{}/", job.task_id);
-        let body = format!(
-            "[Scheduled Task: {} (`{}`)]\nSchedule: `{}` | Task Dir: `{}`\n{} {}",
-            job.id,
-            job.task_id,
-            job.cron,
-            task_dir_rel,
-            target,
-            prompt.trim()
-        );
-
-        job.last_run_at = Some(chrono::Utc::now());
-        job.overdue_warned_at = None;
-        let _ = reg.save(repo_root);
-        self.overdue_schedule_jobs.retain(|(jid, _, _, _)| jid != id);
-
-        self.post_chat_message(Actor::Gluon, body, cx);
+        let id_owned = id.to_string();
+        let repo_owned = repo_root.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { execute_run_scheduled_job(&repo_owned, &id_owned) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if let Some(ref ran_id) = outcome.cleared_overdue_id {
+                    chamber.overdue_schedule_jobs.retain(|(jid, _, _, _)| jid != ran_id);
+                }
+                chamber.post_chat_message(Actor::Gluon, outcome.message, cx);
+            });
+        })
+        .detach();
     }
 
-    /// Skip an overdue scheduled job for the current window.
+    /// Skip an overdue scheduled job for the current window on the background executor.
     pub(super) fn skip_scheduled_job(&mut self, id: &str, repo_root: &std::path::Path, cx: &mut Context<Self>) {
-        let mut reg = match hadron_lattice::ScheduleRegistry::load(repo_root) {
-            Ok(r) => r,
-            Err(e) => {
-                self.post_chat_message(Actor::Gluon, format!("Failed to load schedules: {e:#}"), cx);
-                return;
-            }
-        };
-
-        let Some(job) = reg.get_mut(id) else {
-            self.post_chat_message(Actor::Gluon, format!("Scheduled task `{id}` not found."), cx);
-            return;
-        };
-
-        job.last_skipped_at = Some(chrono::Utc::now());
-        job.overdue_warned_at = None;
-        let _ = reg.save(repo_root);
-        self.overdue_schedule_jobs.retain(|(jid, _, _, _)| jid != id);
-
-        self.post_chat_message(
-            Actor::Gluon,
-            format!("Scheduled task `{id}` skipped for current window."),
-            cx,
-        );
+        let id_owned = id.to_string();
+        let repo_owned = repo_root.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { execute_skip_scheduled_job(&repo_owned, &id_owned) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if let Some(ref skipped_id) = outcome.cleared_overdue_id {
+                    chamber.overdue_schedule_jobs.retain(|(jid, _, _, _)| jid != skipped_id);
+                }
+                chamber.post_chat_message(Actor::Gluon, outcome.message, cx);
+            });
+        })
+        .detach();
     }
 
     /// Cycle the chat column's tab (Chat/Log/Stats) by `delta`, wrapping.
@@ -5611,7 +5441,14 @@ mod tests {
                 blocked: 1,
                 pass_rate: Some(0.75),
             },
-            reliability: hadron_gluon::eval::RuntimeReliabilitySummary::default(),
+            reliability: hadron_gluon::eval::RuntimeReliabilitySummary {
+                turn_errors: 2,
+                stream_error_retries: 4,
+                quota_depleted_skips: 1,
+                worktree_errors: 1,
+                liveness_advisories: 3,
+                evidence_claim_advisories: 5,
+            },
         };
 
         let without_dream = format_eval_command_summary(&report, None);
@@ -5619,6 +5456,7 @@ mod tests {
         assert!(without_dream.contains("9 turn(s) · 42 event(s)"));
         assert!(without_dream.contains("1 double-wake(s) · 0 skill misfire(s) · 2 legacy misfire(s) prevented"));
         assert!(without_dream.contains("3/4 passed (75.0%) · cache hit ratio 75.0%"));
+        assert!(without_dream.contains("2 turn error(s) · 4 stream retr(ies) · 1 quota skip(s) · 1 worktree error(s) · 3 Rule 1 / 5 evidence advisor(ies)"));
         assert!(without_dream.contains("`executing-plans` (4)"));
         assert!(without_dream.contains("no persisted summary yet"));
 
@@ -6197,6 +6035,103 @@ mod tests {
         let report = format_nucleus_sync_report(&err_outcome);
         assert!(report.contains("Errors ("));
     }
+
+    #[test]
+    fn resolve_replay_target_handles_live_full_prefix_and_missing_ids() {
+        let ev1 = Event::new(Actor::Human, None, Kind::Message { body: "one".into() });
+        let ev2 = Event::new(Actor::Gluon, None, Kind::Message { body: "two".into() });
+        let events = vec![ev1.clone(), ev2.clone()];
+
+        assert_eq!(resolve_replay_target(&events, "").unwrap(), None);
+        assert_eq!(resolve_replay_target(&events, "live").unwrap(), None);
+        assert_eq!(resolve_replay_target(&events, "LIVE").unwrap(), None);
+
+        let full = ev1.id.to_string();
+        assert_eq!(
+            resolve_replay_target(&events, &full).unwrap(),
+            Some((full.clone(), ev1.ts))
+        );
+
+        let prefix_len = (0..full.len())
+            .find(|&n| n >= 4 && !ev2.id.to_string().starts_with(&full[..n]))
+            .unwrap_or(full.len());
+        let lower_prefix = full[..prefix_len].to_ascii_lowercase();
+        assert_eq!(
+            resolve_replay_target(&events, &lower_prefix).unwrap(),
+            Some((full, ev1.ts))
+        );
+
+        let missing = resolve_replay_target(&events, "00000000000000000000000000").unwrap_err();
+        assert!(missing.contains("not found"));
+    }
+
+    #[test]
+    fn fork_field_session_writes_resumable_archive_and_rejects_missing_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let ev1 = Event::new(Actor::Human, None, Kind::Message { body: "first".into() });
+        let ev2 = Event::new(Actor::Human, None, Kind::Message { body: "second".into() });
+        let ev3 = Event::new(Actor::Human, None, Kind::Message { body: "third".into() });
+        let ev3_id = ev3.id.to_string();
+        let events = vec![ev1.clone(), ev2.clone(), ev3];
+
+        let missing = fork_field_session(&sessions_dir, &events, "00000000").unwrap_err();
+        assert!(missing.contains("not found"));
+
+        let ev2_id = ev2.id.to_string();
+        let unique_len = (1..=ev2_id.len())
+            .find(|&n| {
+                !ev1.id.to_string().starts_with(&ev2_id[..n])
+                    && !ev3_id.starts_with(&ev2_id[..n])
+            })
+            .unwrap_or(ev2_id.len());
+        let fork = fork_field_session(&sessions_dir, &events, &ev2_id[..unique_len]).unwrap();
+        assert_eq!(fork.event_count, 2);
+        let fork_field = sessions_dir.join(&fork.fork_id).join("field.jsonl");
+        assert!(fork_field.exists());
+
+        let persisted = io::read_events(&fork_field).unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].id, ev1.id);
+        assert_eq!(persisted[1].id, ev2.id);
+
+        let listed = crate::model::list_sessions(&sessions_dir);
+        assert!(listed.iter().any(|s| s.id == fork.fork_id));
+    }
+
+    #[test]
+    fn execute_clip_command_round_trips_and_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(execute_clip_command(tmp.path(), "list").contains("empty"));
+        assert!(execute_clip_command(tmp.path(), "put api_url https://example.test").contains("Stored clip `api_url`"));
+        assert!(execute_clip_command(tmp.path(), "get api_url").contains("https://example.test"));
+        assert!(execute_clip_command(tmp.path(), "list").contains("`api_url`"));
+        assert!(execute_clip_command(tmp.path(), "clear").contains("Cleared 1 clip"));
+    }
+
+    #[test]
+    fn execute_schedule_command_and_run_skip_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let add_out = execute_schedule_command(tmp.path(), "add nightly @daily Run nightly check");
+        assert!(add_out.contains("Scheduled task `nightly` saved"));
+
+        let list_out = execute_schedule_command(tmp.path(), "list");
+        assert!(list_out.contains("`nightly`"));
+
+        let dis_out = execute_schedule_command(tmp.path(), "disable nightly");
+        assert!(dis_out.contains("disabled"));
+
+        let run_out = execute_run_scheduled_job(tmp.path(), "nightly");
+        assert_eq!(run_out.cleared_overdue_id.as_deref(), Some("nightly"));
+        assert!(run_out.message.contains("Run nightly check"));
+
+        let skip_out = execute_skip_scheduled_job(tmp.path(), "nightly");
+        assert_eq!(skip_out.cleared_overdue_id.as_deref(), Some("nightly"));
+        assert!(skip_out.message.contains("skipped"));
+
+        let rm_out = execute_schedule_command(tmp.path(), "remove nightly");
+        assert!(rm_out.contains("removed"));
+    }
 }
 
 /// Notification classification for a newly appended chat row in [`Chamber::sync_view`].
@@ -6626,31 +6561,384 @@ struct NucleusSyncOutcome {
     errors: Vec<String>,
 }
 
-fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+fn bridge_status_report() -> String {
+    let health = hadron_gluon::adapter::bridge::check_bridge_health();
+    let manifest = hadron_gluon::adapter::bridge::read_manifest();
+    let pkgs = manifest
+        .as_ref()
+        .map(|m| m.installed_packages.join(", "))
+        .unwrap_or_else(|| "none recorded".to_string());
+    let status_str = match health {
+        hadron_gluon::adapter::bridge::BridgeHealth::UpToDate { spec_version } => {
+            format!("Up-to-date (spec v{spec_version}, packages: {pkgs})")
         }
+        hadron_gluon::adapter::bridge::BridgeHealth::Outdated {
+            installed_spec,
+            target_spec,
+        } => {
+            format!(
+                "Outdated (installed: spec v{installed_spec}, target: spec v{target_spec}, packages: {pkgs}).\nRun `/bridge update` to upgrade dependencies."
+            )
+        }
+        hadron_gluon::adapter::bridge::BridgeHealth::Unprovisioned => {
+            "Unprovisioned (venv does not exist yet).\nRun `/bridge update` to create the venv and install dependencies.".to_string()
+        }
+    };
+    format!("Antigravity Bridge Status:\n{status_str}")
+}
+
+fn resolve_event_by_id_or_prefix<'a>(
+    events: &'a [Event],
+    raw: &str,
+    allow_turn_fallback: bool,
+) -> Result<&'a Event, String> {
+    let needle = raw.trim().to_ascii_uppercase();
+    if needle.is_empty() {
+        return Err("Event ID cannot be empty.".to_string());
     }
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, body)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        if let Err(cleanup) = std::fs::remove_file(&tmp) {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!("rename `{}` -> `{}`: {e}; cleanup `{}`: {cleanup}", tmp.display(), path.display(), tmp.display()),
+    if let Some(exact) = events.iter().find(|ev| ev.id.to_string() == needle) {
+        return Ok(exact);
+    }
+    let id_matches: Vec<&Event> = events
+        .iter()
+        .filter(|ev| ev.id.to_string().starts_with(&needle))
+        .collect();
+    match id_matches.len() {
+        1 => return Ok(id_matches[0]),
+        n if n > 1 => {
+            return Err(format!(
+                "Ambiguous event prefix `{}` matches {n} events; pass a longer ULID prefix.",
+                raw.trim()
             ));
         }
-        return Err(e);
+        _ => {}
     }
-    Ok(())
+    if allow_turn_fallback {
+        if let Some(exact_turn) = events
+            .iter()
+            .find(|ev| ev.turn.is_some_and(|t| t.to_string() == needle))
+        {
+            return Ok(exact_turn);
+        }
+        let turn_matches: Vec<&Event> = events
+            .iter()
+            .filter(|ev| ev.turn.is_some_and(|t| t.to_string().starts_with(&needle)))
+            .collect();
+        match turn_matches.len() {
+            1 => return Ok(turn_matches[0]),
+            n if n > 1 => {
+                return Err(format!(
+                    "Ambiguous event prefix `{}` matches {n} events; pass a longer ULID prefix.",
+                    raw.trim()
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(format!("Event `{}` not found in current field.", raw.trim()))
+}
+
+fn resolve_replay_target(
+    events: &[Event],
+    arg: &str,
+) -> Result<Option<(String, chrono::DateTime<chrono::Utc>)>, String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("live") {
+        return Ok(None);
+    }
+    let ev = resolve_event_by_id_or_prefix(events, trimmed, false)?;
+    Ok(Some((ev.id.to_string(), ev.ts)))
+}
+
+fn fork_field_session(
+    sessions_dir: &std::path::Path,
+    events: &[Event],
+    target_event: &str,
+) -> Result<hadron_lattice::SessionFork, String> {
+    let ev = resolve_event_by_id_or_prefix(events, target_event, true)?;
+    let target_ulid = ev.id;
+    let fork_name = format!("fork-{}", &target_ulid.to_string()[..8]);
+    let (fork_meta, forked_events) = hadron_lattice::TimeTravelEngine::fork_session(
+        "current",
+        events,
+        Some(target_ulid),
+        &fork_name,
+    );
+    let mut payload = String::new();
+    for item in &forked_events {
+        let line = serde_json::to_string(item)
+            .map_err(|e| format!("Failed to serialize forked event: {e}"))?;
+        payload.push_str(&line);
+        payload.push('\n');
+    }
+    let fork_field_path = sessions_dir.join(&fork_meta.fork_id).join("field.jsonl");
+    hadron_lattice::json_store::write_text_atomic(&fork_field_path, &payload)
+        .map_err(|e| format!("Failed to persist forked session `{}`: {e}", fork_meta.fork_id))?;
+    Ok(fork_meta)
+}
+
+fn execute_clip_command(repo_root: &std::path::Path, args: &str) -> String {
+    let trimmed = args.trim();
+    let mut parts = trimmed.splitn(3, char::is_whitespace);
+    let sub = parts.next().unwrap_or("list");
+    match sub {
+        "" | "list" => match hadron_lattice::clipboard::list_clips(repo_root) {
+            Ok(clips) if clips.is_empty() => {
+                "Shared clipboard is empty (`.hadron/clipboard/clips.json`). Use `/clip put <key> <value>` to store a clip.".to_string()
+            }
+            Ok(clips) => {
+                let mut lines = vec![
+                    "### Shared Inter-Quark Clipboard (`.hadron/clipboard/clips.json`)".to_string(),
+                    "".to_string(),
+                    "| Key | Author | Size | Updated |".to_string(),
+                    "|---|---|---|---|".to_string(),
+                ];
+                for c in clips {
+                    lines.push(format!(
+                        "| `{}` | `{}` | {} B | `{}` |",
+                        c.key,
+                        c.author,
+                        c.content.len(),
+                        c.updated_at
+                    ));
+                }
+                lines.join("\n")
+            }
+            Err(e) => format!("Failed to read shared clipboard: {e}"),
+        },
+        "put" => {
+            let key = parts.next().unwrap_or("").trim();
+            let val = parts.next().unwrap_or("").trim();
+            if key.is_empty() || val.is_empty() {
+                "Usage: `/clip put <key> <value>`".to_string()
+            } else {
+                match hadron_lattice::clipboard::put_clip(repo_root, key, val, "human") {
+                    Ok(entry) => format!(
+                        "Stored clip `{}` ({} B) in `.hadron/clipboard/clips.json`.",
+                        entry.key,
+                        entry.content.len()
+                    ),
+                    Err(e) => format!("Failed to store clip `{key}`: {e}"),
+                }
+            }
+        }
+        "get" => {
+            let key = parts.next().unwrap_or("").trim();
+            if key.is_empty() {
+                "Usage: `/clip get <key>`".to_string()
+            } else {
+                match hadron_lattice::clipboard::get_clip(repo_root, key) {
+                    Ok(Some(entry)) => format!(
+                        "**Clip `{}`** (by `{}`, updated `{}`):\n\n```\n{}\n```",
+                        entry.key, entry.author, entry.updated_at, entry.content
+                    ),
+                    Ok(None) => format!("Clip `{key}` not found."),
+                    Err(e) => format!("Failed to read clip `{key}`: {e}"),
+                }
+            }
+        }
+        "clear" => match hadron_lattice::clipboard::clear_clips(repo_root) {
+            Ok(n) => format!("Cleared {n} clip(s) from `.hadron/clipboard/clips.json`."),
+            Err(e) => format!("Failed to clear clipboard: {e}"),
+        },
+        _ => "Usage: `/clip [list | put <key> <value> | get <key> | clear]`".to_string(),
+    }
+}
+
+struct ScheduleActionOutcome {
+    cleared_overdue_id: Option<String>,
+    message: String,
+}
+
+fn execute_schedule_command(repo_root: &std::path::Path, args: &str) -> String {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let sub = parts.first().copied().unwrap_or("list");
+    match sub {
+        "list" => match hadron_lattice::ScheduleRegistry::load(repo_root) {
+            Ok(reg) if reg.jobs.is_empty() => {
+                "No scheduled tasks defined in `.hadron/schedules/schedules.json`.".to_string()
+            }
+            Ok(reg) => {
+                let mut lines = vec![
+                    "### Scheduled Tasks (`.hadron/schedules/schedules.json`)".to_string(),
+                    "".to_string(),
+                    "| ID | Name | Task ID | Frequency | Cron | Target | Status | Missed | Last Run |".to_string(),
+                    "|---|---|---|---|---|---|---|---|---|".to_string(),
+                ];
+                for job in &reg.jobs {
+                    let status = if job.enabled { "🟢 Enabled" } else { "⚪ Disabled" };
+                    let freq = hadron_lattice::describe_cron(&job.cron);
+                    let policy = job.missed_policy.label();
+                    let last_run = job
+                        .last_run_at
+                        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| "Never".to_string());
+                    lines.push(format!(
+                        "| `{}` | {} | `{}` | {} | `{}` | `{}` | {} | {} | {} |",
+                        job.id, job.name, job.task_id, freq, job.cron, job.target, status, policy, last_run
+                    ));
+                }
+                lines.join("\n")
+            }
+            Err(e) => format!("Failed to load schedules: {e:#}"),
+        },
+        "add" => {
+            let after_add = args.trim().strip_prefix("add").unwrap_or("").trim();
+            match parse_schedule_add_args(after_add) {
+                Ok((id, cron, prompt)) => {
+                    if let Err(e) = hadron_lattice::validate_task_id(&id) {
+                        return format!("Invalid schedule ID `{id}`: {e}");
+                    }
+                    if let Err(e) = hadron_lattice::validate_cron(&cron) {
+                        return format!("Invalid cron expression `{cron}`: {e}");
+                    }
+                    let prompt_body = if prompt.trim().is_empty() {
+                        format!("# Scheduled Task: {id}\n\nExecute recurring task `{id}`.")
+                    } else {
+                        prompt
+                    };
+                    if let Err(e) = hadron_lattice::ScheduleRegistry::save_task_markdown(repo_root, &id, &prompt_body) {
+                        return format!("Failed to write TASK.md for `{id}`: {e:#}");
+                    }
+                    let mut reg = hadron_lattice::ScheduleRegistry::load(repo_root).unwrap_or_default();
+                    reg.upsert_job(hadron_lattice::ScheduledJob::new(&id, &id, &id, &cron));
+                    match reg.save(repo_root) {
+                        Ok(()) => {
+                            let freq = hadron_lattice::describe_cron(&cron);
+                            format!(
+                                "Scheduled task `{id}` saved ({freq}, `{cron}`). Task prompt written to `.hadron/schedules/tasks/{id}/TASK.md`."
+                            )
+                        }
+                        Err(e) => format!("Failed to save schedule `{id}`: {e:#}"),
+                    }
+                }
+                Err(usage) => usage,
+            }
+        }
+        "remove" | "delete" | "rm" => {
+            let Some(id) = parts.get(1).copied() else {
+                return "Usage: `/schedule remove <id>`".to_string();
+            };
+            match hadron_lattice::ScheduleRegistry::load(repo_root) {
+                Ok(mut reg) => {
+                    if reg.remove_job(id).is_some() {
+                        match reg.save(repo_root) {
+                            Ok(()) => format!("Scheduled task `{id}` removed."),
+                            Err(e) => format!("Failed to save schedules: {e:#}"),
+                        }
+                    } else {
+                        format!("Scheduled task `{id}` not found.")
+                    }
+                }
+                Err(e) => format!("Failed to load schedules: {e:#}"),
+            }
+        }
+        "enable" | "disable" => {
+            let enable = sub == "enable";
+            let Some(id) = parts.get(1).copied() else {
+                return format!("Usage: `/schedule {sub} <id>`");
+            };
+            match hadron_lattice::ScheduleRegistry::load(repo_root) {
+                Ok(mut reg) => {
+                    if let Some(job) = reg.get_mut(id) {
+                        job.enabled = enable;
+                        match reg.save(repo_root) {
+                            Ok(()) => format!(
+                                "Scheduled task `{id}` {}.",
+                                if enable { "enabled" } else { "disabled" }
+                            ),
+                            Err(e) => format!("Failed to save schedule: {e:#}"),
+                        }
+                    } else {
+                        format!("Scheduled task `{id}` not found.")
+                    }
+                }
+                Err(e) => format!("Failed to load schedules: {e:#}"),
+            }
+        }
+        _ => "Usage: `/schedule [list | add <id> <cron> <prompt> | remove <id> | run <id> | skip <id> | enable <id> | disable <id> | settings]`".to_string(),
+    }
+}
+
+fn execute_run_scheduled_job(repo_root: &std::path::Path, id: &str) -> ScheduleActionOutcome {
+    let mut reg = match hadron_lattice::ScheduleRegistry::load(repo_root) {
+        Ok(r) => r,
+        Err(e) => {
+            return ScheduleActionOutcome {
+                cleared_overdue_id: None,
+                message: format!("Failed to load schedules: {e:#}"),
+            };
+        }
+    };
+    let Some(job) = reg.get_mut(id) else {
+        return ScheduleActionOutcome {
+            cleared_overdue_id: None,
+            message: format!("Scheduled task `{id}` not found."),
+        };
+    };
+    let prompt = match hadron_lattice::ScheduleRegistry::load_task_markdown(repo_root, &job.task_id) {
+        Ok(p) => p,
+        Err(e) => {
+            return ScheduleActionOutcome {
+                cleared_overdue_id: None,
+                message: format!("Failed to load prompt for `{id}` (task `{}`): {e:#}", job.task_id),
+            };
+        }
+    };
+    let target = if job.target.trim().is_empty() {
+        "@orchestrator".to_string()
+    } else if job.target.starts_with('@') {
+        job.target.clone()
+    } else {
+        format!("@{}", job.target)
+    };
+    let task_dir_rel = format!(".hadron/schedules/tasks/{}/", job.task_id);
+    let mut body = format!(
+        "[Scheduled Task: {} (`{}`)]\nSchedule: `{}` | Task Dir: `{}`\n{} {}",
+        job.id,
+        job.task_id,
+        job.cron,
+        task_dir_rel,
+        target,
+        prompt.trim()
+    );
+    job.last_run_at = Some(chrono::Utc::now());
+    job.overdue_warned_at = None;
+    if let Err(e) = reg.save(repo_root) {
+        body.push_str(&format!("\n\n_Warning: failed to persist last_run_at: {e:#}_"));
+    }
+    ScheduleActionOutcome {
+        cleared_overdue_id: Some(id.to_string()),
+        message: body,
+    }
+}
+
+fn execute_skip_scheduled_job(repo_root: &std::path::Path, id: &str) -> ScheduleActionOutcome {
+    let mut reg = match hadron_lattice::ScheduleRegistry::load(repo_root) {
+        Ok(r) => r,
+        Err(e) => {
+            return ScheduleActionOutcome {
+                cleared_overdue_id: None,
+                message: format!("Failed to load schedules: {e:#}"),
+            };
+        }
+    };
+    let Some(job) = reg.get_mut(id) else {
+        return ScheduleActionOutcome {
+            cleared_overdue_id: None,
+            message: format!("Scheduled task `{id}` not found."),
+        };
+    };
+    job.last_skipped_at = Some(chrono::Utc::now());
+    job.overdue_warned_at = None;
+    let message = match reg.save(repo_root) {
+        Ok(()) => format!("Scheduled task `{id}` skipped for current window."),
+        Err(e) => format!("Scheduled task `{id}` skipped, but failed to save schedules: {e:#}"),
+    };
+    ScheduleActionOutcome {
+        cleared_overdue_id: Some(id.to_string()),
+        message,
+    }
 }
 
 fn read_nucleus_notes_dir(
@@ -6718,7 +7006,7 @@ fn sync_nucleus_notes(
             if !existing.contains_key(name) {
                 let dest = dir.join(name);
                 if !dest.exists() {
-                    match write_text_atomic(&dest, body) {
+                    match hadron_lattice::json_store::write_text_atomic(&dest, body) {
                         Ok(()) => *written += 1,
                         Err(e) => errors.push(format!("write {side} `{}`: {e}", dest.display())),
                     }

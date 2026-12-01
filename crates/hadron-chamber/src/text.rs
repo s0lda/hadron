@@ -200,7 +200,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "compact-nucleus", detail: "Audit and compact nucleus index against target budget limit", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "stop", detail: "Stop a quark's in-flight turn and clear its queued work (e.g. /stop @Quark or /stop all)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "kill", detail: "Immediately force-kill a quark's subprocess group", arity: Arity::Line, arg: ArgSource::Quark, listed: false },
-    Command { name: "gate-cancel", detail: "Force cancel a hung merge-gate run by killing its process group", arity: Arity::None, arg: ArgSource::None, listed: true },
+    Command { name: "gate-cancel", detail: "Check active merge-gate runs and show how to stop or abandon them", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "revert", detail: "Revert the last landed commit on main via git revert", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "unabandon", detail: "Restore an archived branch from its archive tag", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "preview-rebase", detail: "Dry-run rebase inspection of a quark branch onto main to preview incoming conflicts", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -600,30 +600,53 @@ const GATING_ASSIGNMENT_OF: &str = "assignment of `";
 ///
 /// `now` and `deadline` are parameters rather than read from the clock/constant
 /// here so the function stays pure and testable against synthetic events.
-pub fn gate_status_body(
-    events: &[hadron_lattice::Event],
-    now: chrono::DateTime<chrono::Utc>,
-    deadline: std::time::Duration,
-) -> String {
+struct GateNotice {
+    ts: chrono::DateTime<chrono::Utc>,
+    branch: String,
+    quark: Option<String>,
+}
+
+fn parse_gate_notices(events: &[hadron_lattice::Event]) -> Vec<GateNotice> {
     use hadron_lattice::Kind;
-
-    struct Notice {
-        ts: chrono::DateTime<chrono::Utc>,
-        branch: String,
-        quark: String,
-    }
-
     let mut notices = Vec::new();
     for e in events {
         let Kind::Message { body } = &e.kind else { continue };
         let Some(rest) = body.strip_prefix(GATING_PREFIX) else { continue };
         let Some(branch_end) = rest.find('`') else { continue };
         let branch = rest[..branch_end].to_string();
-        let Some(q_start) = rest.find(GATING_ASSIGNMENT_OF) else { continue };
-        let after = &rest[q_start + GATING_ASSIGNMENT_OF.len()..];
-        let Some(q_end) = after.find('`') else { continue };
-        notices.push(Notice { ts: e.ts, branch, quark: after[..q_end].to_string() });
+        let quark = rest.find(GATING_ASSIGNMENT_OF).and_then(|q_start| {
+            let after = &rest[q_start + GATING_ASSIGNMENT_OF.len()..];
+            let q_end = after.find('`')?;
+            Some(after[..q_end].to_string())
+        });
+        notices.push(GateNotice {
+            ts: e.ts,
+            branch,
+            quark,
+        });
     }
+    notices
+}
+
+fn is_gate_notice_active(events: &[hadron_lattice::Event], notice: &GateNotice) -> bool {
+    use hadron_lattice::Kind;
+    let quoted = format!("`{}`", notice.branch);
+    !events.iter().any(|e| {
+        e.ts > notice.ts
+            && matches!(&e.kind, Kind::Message { body }
+                if body.contains(&quoted) && !body.starts_with(GATING_PREFIX))
+    })
+}
+
+pub fn gate_status_body(
+    events: &[hadron_lattice::Event],
+    now: chrono::DateTime<chrono::Utc>,
+    deadline: std::time::Duration,
+) -> String {
+    let notices: Vec<GateNotice> = parse_gate_notices(events)
+        .into_iter()
+        .filter(|n| n.quark.is_some())
+        .collect();
 
     if notices.is_empty() {
         return "No merge gate has run yet this session.".to_string();
@@ -632,15 +655,9 @@ pub fn gate_status_body(
     // A notice is "still running" when no message AFTER it names its branch —
     // every terminal outcome (landed, already-landed, conflicted, handed back)
     // quotes the branch, so a mention closes it out regardless of which one fired.
-    let active: Vec<&Notice> = notices
+    let active: Vec<&GateNotice> = notices
         .iter()
-        .filter(|n| {
-            !events.iter().any(|e| {
-                e.ts > n.ts
-                    && matches!(&e.kind, Kind::Message { body }
-                        if body.contains(&format!("`{}`", n.branch)) && !body.starts_with(GATING_PREFIX))
-            })
-        })
+        .filter(|n| is_gate_notice_active(events, n))
         .collect();
 
     if active.is_empty() {
@@ -649,19 +666,20 @@ pub fn gate_status_body(
 
     let mut out = String::from("**Merge gate status**\n\n");
     for n in active {
+        let quark = n.quark.as_deref().unwrap_or("quark");
         let elapsed = (now - n.ts).to_std().unwrap_or_default();
         if elapsed > deadline {
             out.push_str(&format!(
                 "- `{}` (a previous assignment of `{}`) — no outcome recorded — the daemon probably restarted\n",
                 n.branch,
-                n.quark,
+                quark,
             ));
         } else {
             let remaining = deadline - elapsed;
             out.push_str(&format!(
                 "- `{}` (a previous assignment of `{}`) — running {}s, {}s left of {}s\n",
                 n.branch,
-                n.quark,
+                quark,
                 elapsed.as_secs(),
                 remaining.as_secs(),
                 deadline.as_secs(),
@@ -963,13 +981,16 @@ pub fn health_body(
         Some(pid) => format!("`{pid}` (dead/stale PID)"),
         None => "none (stopped)".to_string(),
     };
+    let build_stamp = hadron_gluon::adapter::prompt::daemon_build_stamp();
 
     format!(
         "**System Health**\n\n\
          - **Daemon PID**: {}\n\
+         - **Build**: `{}`\n\
          - **Repo Root**: `{}`\n\
          - **Worktrees**: {}\n",
         daemon_str,
+        build_stamp,
         repo_root.display(),
         worktree_count
     )
@@ -1062,10 +1083,12 @@ pub fn compact_nucleus_index(workspace_root: &std::path::Path, _target_arg: &str
         format!("{}\n", kept_lines.join("\n"))
     };
     let new_content = hadron_lattice::NucleusCompactor::compact_index(&uncompacted);
-    let within_budget = hadron_lattice::NucleusCompactor::check_budget(&new_content, 32 * 1024);
+    let team = hadron_lattice::load_team_for_repo(workspace_root);
+    let budget_bytes = hadron_gluon::nucleus_status::resolve_budget_bytes(&team);
+    let within_budget = hadron_lattice::NucleusCompactor::check_budget(&new_content, budget_bytes);
     let new_bytes = new_content.len();
 
-    if let Err(e) = std::fs::write(&index_path, &new_content) {
+    if let Err(e) = hadron_lattice::json_store::write_text_atomic(&index_path, &new_content) {
         return format!("Failed to write compacted index to `{}`: {e}", index_path.display());
     }
 
@@ -1073,13 +1096,14 @@ pub fn compact_nucleus_index(workspace_root: &std::path::Path, _target_arg: &str
         "**Nucleus Index Compacted**\n\n\
          - **Lines**: {} -> {}\n\
          - **Orphan Pointers Pruned**: {}\n\
-         - **Size**: {} B -> {} B (saved {} B, within budget: {})\n",
+         - **Size**: {} B -> {} B (saved {} B, budget: {} B, within budget: {})\n",
         orig_lines,
         kept_lines.len(),
         pruned_count,
         orig_bytes,
         new_bytes,
         orig_bytes.saturating_sub(new_bytes),
+        budget_bytes,
         within_budget
     )
 }
@@ -2271,30 +2295,27 @@ pub fn find_retryable_message_for_targets(
     None
 }
 
-/// Format `/gate-cancel` output based on whether a merge-gate run is active in events.
+/// Format `/gate-cancel` output truthfully based on active merge-gate notices in `events`,
+/// providing actionable `/stop` / `/abandon` guidance rather than claiming an unperformed kill.
 pub fn gate_cancel_body(events: &[hadron_lattice::Event]) -> String {
-    use hadron_lattice::Kind;
+    let notices = parse_gate_notices(events);
+    let active_notice = notices
+        .iter()
+        .rev()
+        .find(|n| is_gate_notice_active(events, n));
 
-    struct Notice {
-        branch: String,
-    }
-
-    let mut notices = Vec::new();
-    for e in events {
-        let Kind::Message { body } = &e.kind else { continue };
-        let Some(rest) = body.strip_prefix(GATING_PREFIX) else { continue };
-        let Some(branch_end) = rest.find('`') else { continue };
-        let branch = rest[..branch_end].to_string();
-        notices.push((e.ts, Notice { branch }));
-    }
-
-    let active_notice = notices.iter().rev().find(|(ts, n)| {
-        let quoted = format!("`{}`", n.branch);
-        !events.iter().any(|later| later.ts > *ts && matches!(&later.kind, Kind::Message { body } if body.contains(&quoted)))
-    });
-
-    if let Some((_, n)) = active_notice {
-        format!("Cancelled active merge-gate run for branch `{}` by terminating runner process group (SIGKILL).", n.branch)
+    if let Some(n) = active_notice {
+        if let Some(ref quark) = n.quark {
+            format!(
+                "Active merge-gate run detected for branch `{}` (quark `{}`). Direct gate cancellation is not available from Chamber; run `/stop @{}` to interrupt the quark or `/abandon @{}` to archive and discard the pending branch.",
+                n.branch, quark, quark, quark
+            )
+        } else {
+            format!(
+                "Active merge-gate run detected for branch `{}`. Direct gate cancellation is not available from Chamber; run `/stop @quark` to interrupt the quark or `/abandon @quark` to archive and discard the pending branch.",
+                n.branch
+            )
+        }
     } else {
         "No active merge-gate run is currently in progress.".to_string()
     }
@@ -3206,10 +3227,12 @@ mod tests {
     fn health_body_formats_running_or_stopped_daemon() {
         let body_live = health_body(Some(1234), true, std::path::Path::new("/repo"), 2);
         assert!(body_live.contains("`1234` (running, `hadron-gluon`)"));
+        assert!(body_live.contains(&hadron_gluon::adapter::prompt::daemon_build_stamp()));
         assert!(body_live.contains("Worktrees**: 2"));
 
         let body_dead = health_body(None, false, std::path::Path::new("/repo"), 0);
         assert!(body_dead.contains("none (stopped)"));
+        assert!(body_dead.contains(&hadron_gluon::adapter::prompt::daemon_build_stamp()));
     }
 
     #[test]
@@ -3475,7 +3498,11 @@ mod tests {
     fn test_gate_cancel_body_detects_active_gate() {
         let events = vec![gating_notice("feature-branch", "acp-claude", chrono::Utc::now())];
         let body = gate_cancel_body(&events);
-        assert!(body.contains("Cancelled active merge-gate"));
+        assert!(body.contains("Active merge-gate run detected for branch `feature-branch` (quark `acp-claude`)"));
+        assert!(body.contains("`/stop @acp-claude`"));
+        assert!(body.contains("`/abandon @acp-claude`"));
+        assert!(!body.contains("Cancelled"));
+        assert!(!body.contains("SIGKILL"));
 
         let no_events = vec![];
         let body_none = gate_cancel_body(&no_events);
@@ -3484,17 +3511,41 @@ mod tests {
 
     #[test]
     fn test_compact_nucleus_index_removes_invalid_pointers() {
-        let dir = std::env::temp_dir().join("test_compact_nucleus");
-        let n_dir = dir.join(".hadron").join("nucleus");
-        let _ = std::fs::create_dir_all(n_dir.join("notes"));
+        let dir = tempfile::tempdir().unwrap();
+        let n_dir = dir.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(n_dir.join("notes")).unwrap();
         let index_path = n_dir.join("index.md");
-        let _ = std::fs::write(&index_path, "- [valid](notes/valid.md) — hook\n- [orphan](notes/orphan.md) — hook\n");
-        let _ = std::fs::write(n_dir.join("notes").join("valid.md"), "content");
+        std::fs::write(&index_path, "- [valid](notes/valid.md) — hook\n- [orphan](notes/orphan.md) — hook\n").unwrap();
+        std::fs::write(n_dir.join("notes").join("valid.md"), "content").unwrap();
 
-        let res = compact_nucleus_index(&dir, "");
+        let res = compact_nucleus_index(dir.path(), "");
         assert!(res.contains("Orphan Pointers Pruned") && res.contains(": 1"));
+    }
 
-        let _ = std::fs::remove_dir_all(dir);
+    #[test]
+    fn test_compact_nucleus_index_uses_configured_team_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron = dir.path().join(".hadron");
+        let n_dir = hadron.join("nucleus");
+        std::fs::create_dir_all(n_dir.join("notes")).unwrap();
+        std::fs::write(
+            hadron.join("team.json"),
+            r#"{"schema_version":2,"nucleus_index_budget_kb":64}"#,
+        )
+        .unwrap();
+        std::fs::write(n_dir.join("notes").join("valid.md"), "content").unwrap();
+        let padded_hook = "x".repeat(40 * 1024);
+        std::fs::write(
+            n_dir.join("index.md"),
+            format!("- [valid](notes/valid.md) — {padded_hook}\n"),
+        )
+        .unwrap();
+
+        let res = compact_nucleus_index(dir.path(), "");
+        assert!(
+            res.contains("budget: 65536 B, within budget: true"),
+            "compact_nucleus_index must honor 64 KB configured budget, got:\n{res}"
+        );
     }
 
     #[test]

@@ -449,13 +449,8 @@ impl SessionsIndexCache {
         Self::default()
     }
 
-    pub fn save(&self, cache_path: &std::path::Path) {
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(cache_path, json);
-        }
+    pub fn save(&self, cache_path: &std::path::Path) -> Result<(), String> {
+        hadron_lattice::json_store::write_json_atomic(cache_path, self)
     }
 }
 
@@ -534,7 +529,9 @@ pub fn list_sessions_with_cache(
     }
 
     if cache_updated {
-        cache.save(cache_path);
+        if let Err(err) = cache.save(cache_path) {
+            eprintln!("chamber: failed to persist sessions cache `{}`: {err}", cache_path.display());
+        }
     }
 
     sessions
@@ -1315,4 +1312,37 @@ pub fn project_with_team(events: &[Event], team: &Team, global: &Team) -> Chambe
 // can address several quarks; the daemon resolves and fans them out. (A former
 // `parse_mention` here lifted a single leading mention into `to` — which silently
 // dropped the second addressee — and has been removed.)
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_index_cache_save_writes_atomically_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache").join("sessions_index.json");
+        let mut cache = SessionsIndexCache::default();
+        cache.entries.insert(
+            "20261201_120000".to_string(),
+            SessionCacheEntry {
+                id: "20261201_120000".to_string(),
+                name: Some("evolve-sprint".to_string()),
+                file_len: 512,
+                mtime_secs: 1_700_000_000,
+            },
+        );
+        cache.save(&cache_path).unwrap();
+        let reloaded = SessionsIndexCache::load(&cache_path);
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(
+            reloaded.entries.get("20261201_120000").and_then(|e| e.name.as_deref()),
+            Some("evolve-sprint")
+        );
+        let has_tmp = std::fs::read_dir(cache_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
+        assert!(!has_tmp, "no .tmp files should remain after atomic cache save");
+    }
+}
 
