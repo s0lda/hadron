@@ -791,6 +791,13 @@ impl super::Engine {
         cwd: Option<PathBuf>,
     ) -> Projection {
         self.refresh_roster_energy();
+        for card in &mut self.roster {
+            if let Some(lanes) = self.quarks.get(&card.id) {
+                if let Ok(q) = lanes.work.try_lock() {
+                    card.has_forge_tools = q.has_forge_tools();
+                }
+            }
+        }
         self.projection_for(events, target, driver, git_diff, cwd)
     }
 
@@ -1061,10 +1068,15 @@ impl super::Engine {
             };
 
         let has_forge_tools = self
-            .roster
-            .iter()
-            .find(|c| &c.id == target)
-            .map(|c| c.has_forge_tools)
+            .quarks
+            .get(target)
+            .and_then(|lanes| lanes.work.try_lock().ok().map(|q| q.has_forge_tools()))
+            .or_else(|| {
+                self.roster
+                    .iter()
+                    .find(|c| &c.id == target)
+                    .map(|c| c.has_forge_tools)
+            })
             .unwrap_or(false);
         let nucleus_digest =
             filter_nucleus_digest_for_task(&self.nucleus_digest, &task_desc, slim_turn);
@@ -1109,5 +1121,73 @@ impl super::Engine {
             rotation_handoff,
             peer_touched_files,
         }
+    }
+}
+
+#[cfg(test)]
+mod live_forge_tools_tests {
+    use super::*;
+    use crate::quark::Quark;
+    use async_trait::async_trait;
+    use hadron_lattice::{EnergyState, Flavor, Projection, QuarkId, TurnOutcome};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct DynamicForgeQuark {
+        id: QuarkId,
+        forge: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Quark for DynamicForgeQuark {
+        fn id(&self) -> QuarkId {
+            self.id.clone()
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Worker
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        fn has_forge_tools(&self) -> bool {
+            self.forge.load(Ordering::Relaxed)
+        }
+        async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            Ok(TurnOutcome {
+                message: Some("ok".into()),
+                usage: hadron_lattice::Usage::default(),
+                permission: None,
+                cancelled: false,
+            })
+        }
+    }
+
+    #[test]
+    fn projection_reads_live_quark_has_forge_tools_over_stale_pre_boot_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        let forge = Arc::new(AtomicBool::new(false));
+        let q = Box::new(DynamicForgeQuark {
+            id: QuarkId::new("acp-worker"),
+            forge: Arc::clone(&forge),
+        });
+        let mut engine = Engine::new(field, vec![q], 10);
+        let target = QuarkId::new("acp-worker");
+
+        // Pre-boot: false.
+        let p0 = engine.build_projection(&[], &target, None, String::new(), None);
+        assert!(!p0.has_forge_tools);
+        assert!(!p0.roster.iter().find(|c| c.id == target).unwrap().has_forge_tools);
+
+        // Post-boot flip on the live quark without reseating: projection & roster must reflect true.
+        forge.store(true, Ordering::Relaxed);
+        let p1 = engine.build_projection(&[], &target, None, String::new(), None);
+        assert!(p1.has_forge_tools);
+        assert!(p1.roster.iter().find(|c| c.id == target).unwrap().has_forge_tools);
+
+        // Flip back to false (e.g. session rotated / fallback without MCP): must reflect false.
+        forge.store(false, Ordering::Relaxed);
+        let p2 = engine.projection_for(&[], &target, None, String::new(), None);
+        assert!(!p2.has_forge_tools);
     }
 }

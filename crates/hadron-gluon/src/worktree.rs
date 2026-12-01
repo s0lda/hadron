@@ -313,7 +313,23 @@ pub fn ensure_with_base_and_carry(
     // cross-assignment contamination. Snapshot the dirty tree on its existing
     // branch first so the work is preserved and the worktree becomes clean.
     if is_dirty(&path)? {
-        let current_b = current_branch(&path).unwrap_or_default();
+        let current_b = match current_branch(&path) {
+            Some(existing) if !existing.is_empty() => existing,
+            _ => {
+                // Detached HEAD with dirty edits: attach a named WIP branch at HEAD
+                // before committing so the snapshot is never orphaned when we cut the
+                // next assignment branch from `base`.
+                let wip_branch = branch_name(quark, &format!("wip-{}", ulid::Ulid::new()));
+                git(&path, &["checkout", "-q", "-b", &wip_branch]).with_context(|| {
+                    format!(
+                        "creating WIP rescue branch {} from detached HEAD in {}",
+                        wip_branch,
+                        path.display()
+                    )
+                })?;
+                wip_branch
+            }
+        };
         let prev_wt = Worktree {
             quark: quark.clone(),
             path: path.clone(),
@@ -2711,5 +2727,32 @@ pub(crate) mod tests {
         assert!(peers[0].1.contains(&"committed.rs".to_string()));
         assert!(peers[0].1.contains(&"uncommitted.rs".to_string()));
         assert!(!peers[0].1.contains(&"mine.txt".to_string()));
+    }
+
+    #[test]
+    fn dirty_detached_head_is_rescued_onto_named_wip_branch_before_cutting_new_branch() {
+        let repo = git_repo();
+        let wt = ensure_with_base(repo.path(), &q("agy"), "01FIRST", "main").unwrap();
+
+        // Simulate a detached-HEAD worktree with uncommitted WIP edits.
+        git(&wt.path, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
+        assert_eq!(current_branch(&wt.path), None);
+        std::fs::write(wt.path.join("rescued_wip.txt"), "do not lose me\n").unwrap();
+
+        // Next assignment cuts a fresh branch from `main`; dirty detached-HEAD edits must
+        // be committed onto a reachable `quark/agy/wip-*` branch rather than orphaned.
+        let wt2 = ensure_with_base(repo.path(), &q("agy"), "02SECOND", "main").unwrap();
+        assert_eq!(wt2.branch, "quark/agy/02SECOND");
+        assert_eq!(current_branch(&wt2.path).as_deref(), Some("quark/agy/02SECOND"));
+        assert!(!wt2.path.join("rescued_wip.txt").exists(), "new branch must be clean from main");
+
+        let wip_branches = git(repo.path(), &["branch", "--list", "quark/agy/wip-*"]).unwrap();
+        let wip_branch = wip_branches
+            .lines()
+            .map(|l| l.trim().trim_start_matches("* ").trim())
+            .find(|l| !l.is_empty())
+            .expect("must create a named quark/agy/wip-* rescue branch");
+        let saved_body = git(repo.path(), &["show", &format!("{wip_branch}:rescued_wip.txt")]).unwrap();
+        assert_eq!(saved_body.trim(), "do not lose me");
     }
 }

@@ -143,7 +143,10 @@ impl TrajectoryEvalReport {
 
     /// Format this report as a concise Markdown summary.
     pub fn to_markdown(&self) -> String {
-        let mut out = String::from("# Trajectory Evaluation Report\n\n");
+        let mut out = format!(
+            "# Trajectory Evaluation Report ({})\n\n",
+            crate::adapter::prompt::daemon_build_stamp()
+        );
         out.push_str("| Metric | Value |\n|---|---|\n");
         out.push_str(&format!("| Events | {} |\n", self.total_events));
         out.push_str(&format!("| Turns | {} |\n", self.total_turns));
@@ -1805,5 +1808,11 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy v1 JSON must deserialize");
         assert_eq!(parsed.schema_version, EVAL_SCHEMA_VERSION);
         assert_eq!(parsed.reliability, RuntimeReliabilitySummary::default());
+        assert!(
+            parsed
+                .to_markdown()
+                .contains(&crate::adapter::prompt::daemon_build_stamp()),
+            "eval Markdown output must surface daemon_build_stamp()"
+        );
     }
 }

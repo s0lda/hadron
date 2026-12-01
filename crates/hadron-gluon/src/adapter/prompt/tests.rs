@@ -1579,3 +1579,75 @@ fn worker_hub_and_spoke_rules_are_stated_exactly_once() {
     assert_eq!(prompt.matches(WORKER_HUB_AND_SPOKE_BLOCK).count(), 1);
     assert_eq!(prompt.matches("Hub-and-Spoke").count(), 1);
 }
+
+#[test]
+fn forge_tools_catalog_matches_real_mcp_tools_with_no_phantom_names() {
+    let mut proj = projection("use forge tools");
+    proj.has_forge_tools = true;
+    let prefix = build_cache_stable_prefix(&proj);
+
+    for phantom in [
+        "hadron_forge_note_read",
+        "hadron_forge_note_create",
+        "hadron_forge_note_update",
+        "hadron_forge_index_read",
+        "65 tools across 24 families",
+    ] {
+        assert!(
+            !prefix.contains(phantom),
+            "AVAILABLE_FORGE_TOOLS_DESCRIPTION must not advertise phantom/stale entry `{phantom}`"
+        );
+    }
+
+    for real_tool in [
+        "hadron_forge_nucleus_distill_lesson",
+        "hadron_forge_nucleus_promote",
+        "hadron_forge_nucleus_semantic_search",
+        "hadron_forge_nucleus_lint",
+        "hadron_forge_invariant_synthesize",
+        "hadron_forge_clip_put",
+        "hadron_forge_clip_get",
+        "hadron_forge_clip_list",
+    ] {
+        assert!(
+            prefix.contains(real_tool),
+            "AVAILABLE_FORGE_TOOLS_DESCRIPTION must include real tool `{real_tool}`"
+        );
+    }
+
+    // Cross-check every backticked `hadron_forge_*` tool name in AVAILABLE_FORGE_TOOLS_DESCRIPTION
+    // against `crates/hadron-forge-mcp/src/tools/*.rs` so phantom tool names fail CI immediately.
+    let tools_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../hadron-forge-mcp/src/tools");
+    assert!(tools_dir.is_dir(), "expected hadron-forge-mcp tools dir at {}", tools_dir.display());
+    let mut registered = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(&tools_dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        let mut rest = body.as_str();
+        while let Some(idx) = rest.find("name = \"hadron_forge_") {
+            let after = &rest[idx + "name = \"".len()..];
+            let end = after.find('"').expect("closing quote for tool name");
+            registered.insert(after[..end].to_string());
+            rest = &after[end + 1..];
+        }
+    }
+
+    let mut rest = AVAILABLE_FORGE_TOOLS_DESCRIPTION;
+    let mut checked = 0usize;
+    while let Some(idx) = rest.find("`hadron_forge_") {
+        let after = &rest[idx + 1..];
+        let end = after.find('`').expect("closing backtick for tool name");
+        let tool = &after[..end];
+        assert!(
+            registered.contains(tool),
+            "prompt advertises `{tool}` which is not registered in crates/hadron-forge-mcp/src/tools/"
+        );
+        checked += 1;
+        rest = &after[end + 1..];
+    }
+    assert!(checked >= 40, "expected >=40 advertised forge tools checked, got {checked}");
+}
