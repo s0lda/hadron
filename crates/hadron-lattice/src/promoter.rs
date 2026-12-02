@@ -9,6 +9,58 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Validates a nucleus note slug so filesystem operations under `.hadron/nucleus/notes/`
+/// can never escape via path traversal, empty names, or disallowed separators.
+pub fn validate_nucleus_slug(slug: &str) -> io::Result<&str> {
+    if slug.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nucleus note slug must not be empty",
+        ));
+    }
+    if slug == "."
+        || slug == ".."
+        || slug.starts_with('.')
+        || slug.contains("..")
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid nucleus note slug '{slug}': path traversal or separator is not allowed"),
+        ));
+    }
+    if !slug
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid nucleus note slug '{slug}': contains disallowed character"),
+        ));
+    }
+    if !slug.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid nucleus note slug '{slug}': must contain an alphanumeric character"),
+        ));
+    }
+    Ok(slug)
+}
+
+/// Truncates a routing-index hook to at most `max_chars` Unicode scalar values,
+/// appending `…` when truncated. Never slices on raw UTF-8 byte boundaries.
+pub(crate) fn truncate_hook(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > max_chars {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotionRequest {
     pub slug: String,
@@ -25,7 +77,6 @@ pub fn promote_to_note(
 ) -> io::Result<PathBuf> {
     let nucleus_dir = repo_root.join(".hadron").join("nucleus");
     let notes_dir = nucleus_dir.join("notes");
-    fs::create_dir_all(&notes_dir)?;
 
     let clean_slug = req
         .slug
@@ -34,7 +85,10 @@ pub fn promote_to_note(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
         .collect::<String>();
+    let clean_slug = clean_slug.trim_matches('-').to_string();
+    validate_nucleus_slug(&clean_slug)?;
 
+    fs::create_dir_all(&notes_dir)?;
     let note_path = notes_dir.join(format!("{}.md", clean_slug));
     let note_type = req.note_type.as_deref().unwrap_or("project");
 
@@ -46,15 +100,11 @@ pub fn promote_to_note(
         req.fact.trim()
     );
 
-    fs::write(&note_path, note_content)?;
+    crate::json_store::write_text_atomic(&note_path, &note_content).map_err(io::Error::other)?;
 
     // Update index.md with pointer line if not already present
     let index_path = nucleus_dir.join("index.md");
-    let hook = if req.description.len() > 95 {
-        format!("{}…", &req.description[..95])
-    } else {
-        req.description.clone()
-    };
+    let hook = truncate_hook(&req.description, 95);
     let pointer_line = format!("- [{slug}](notes/{slug}.md) — {hook}\n", slug = clean_slug);
 
     let existing_index = fs::read_to_string(&index_path).unwrap_or_default();
@@ -64,7 +114,7 @@ pub fn promote_to_note(
             new_index.push('\n');
         }
         new_index.push_str(&pointer_line);
-        fs::write(&index_path, new_index)?;
+        crate::json_store::write_text_atomic(&index_path, &new_index).map_err(io::Error::other)?;
     }
 
     Ok(note_path)
@@ -89,7 +139,6 @@ pub fn promote_bug_postmortem(
 ) -> io::Result<PathBuf> {
     let nucleus_dir = repo_root.join(".hadron").join("nucleus");
     let notes_dir = nucleus_dir.join("notes");
-    fs::create_dir_all(&notes_dir)?;
 
     let raw_slug = postmortem.slug.trim().to_ascii_lowercase();
     let base_slug = if let Some(stripped) = raw_slug.strip_prefix("bug-") {
@@ -102,8 +151,11 @@ pub fn promote_bug_postmortem(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
         .collect::<String>();
+    let clean_base = clean_base.trim_matches('-');
+    validate_nucleus_slug(clean_base)?;
     let clean_slug = format!("bug-{}", clean_base);
 
+    fs::create_dir_all(&notes_dir)?;
     let note_path = notes_dir.join(format!("{}.md", clean_slug));
 
     let description = format!(
@@ -146,7 +198,7 @@ pub fn promote_bug_postmortem(
     }
 
     let note_content = format!("{}{}", frontmatter, body);
-    fs::write(&note_path, note_content)?;
+    crate::json_store::write_text_atomic(&note_path, &note_content).map_err(io::Error::other)?;
 
     // Update index.md with pointer line if not already present
     let index_path = nucleus_dir.join("index.md");
@@ -155,11 +207,7 @@ pub fn promote_bug_postmortem(
         postmortem.symptom.trim(),
         postmortem.prevention_invariant.trim()
     );
-    let hook = if hook_raw.len() > 95 {
-        format!("{}…", &hook_raw[..95])
-    } else {
-        hook_raw
-    };
+    let hook = truncate_hook(&hook_raw, 95);
     let pointer_line = format!("- [{slug}](notes/{slug}.md) — {hook}\n", slug = clean_slug);
 
     let existing_index = fs::read_to_string(&index_path).unwrap_or_default();
@@ -169,7 +217,7 @@ pub fn promote_bug_postmortem(
             new_index.push('\n');
         }
         new_index.push_str(&pointer_line);
-        fs::write(&index_path, new_index)?;
+        crate::json_store::write_text_atomic(&index_path, &new_index).map_err(io::Error::other)?;
     }
 
     Ok(note_path)
@@ -234,5 +282,70 @@ mod tests {
         assert!(index_path.exists());
         let index_content = fs::read_to_string(&index_path).unwrap();
         assert!(index_content.contains("- [bug-chat-copy-action](notes/bug-chat-copy-action.md) — Chat text copy failed in context menu -> Always register Copy at window root"));
+    }
+
+    #[test]
+    fn test_promote_handles_multibyte_utf8_hooks_without_panicking() {
+        let temp = tempdir().unwrap();
+        // Put multi-byte UTF-8 em-dashes and arrows right across byte index 95.
+        let description = format!("{}—→🚀 overflow suffix beyond ninety-five characters", "a".repeat(94));
+        let req = PromotionRequest {
+            slug: "utf8-hook-safety".to_string(),
+            description,
+            fact: "Multi-byte UTF-8 hooks must truncate on char boundaries.".to_string(),
+            note_type: Some("project".to_string()),
+        };
+        let note_path = promote_to_note(temp.path(), &req).unwrap();
+        assert!(note_path.exists());
+        let index_content =
+            fs::read_to_string(temp.path().join(".hadron").join("nucleus").join("index.md")).unwrap();
+        assert!(index_content.contains("- [utf8-hook-safety](notes/utf8-hook-safety.md) — "));
+        assert!(index_content.contains("…"));
+
+        let postmortem = BugPostmortem {
+            slug: "utf8-postmortem".to_string(),
+            symptom: format!("{}—panic", "b".repeat(92)),
+            root_cause: "Raw byte slicing".to_string(),
+            prevention_invariant: "Always slice by char boundary → never byte index".to_string(),
+            how_to_apply: None,
+            target_files: vec![],
+            regression_test: None,
+        };
+        let pm_path = promote_bug_postmortem(temp.path(), &postmortem).unwrap();
+        assert!(pm_path.exists());
+    }
+
+    #[test]
+    fn test_validate_nucleus_slug_rejects_empty_and_traversal() {
+        assert!(validate_nucleus_slug("valid-slug_1@v0.33").is_ok());
+        for bad in ["", ".", "..", ".hidden", "../escape", "a/b", "a\\b", "foo..bar", "a\0b", "---", "bad slug"] {
+            let err = validate_nucleus_slug(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "expected InvalidInput for {bad:?}");
+        }
+
+        let temp = tempdir().unwrap();
+        let bad_req = PromotionRequest {
+            slug: "!!!   ".to_string(),
+            description: "empty sanitized slug".to_string(),
+            fact: "must fail".to_string(),
+            note_type: None,
+        };
+        assert_eq!(
+            promote_to_note(temp.path(), &bad_req).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let bad_pm = BugPostmortem {
+            slug: "bug----".to_string(),
+            symptom: "s".to_string(),
+            root_cause: "r".to_string(),
+            prevention_invariant: "p".to_string(),
+            how_to_apply: None,
+            target_files: vec![],
+            regression_test: None,
+        };
+        assert_eq!(
+            promote_bug_postmortem(temp.path(), &bad_pm).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

@@ -121,15 +121,17 @@ pub fn write_synthesized_invariant(
     repo_root: &Path,
     invariant: &SynthesizedInvariant,
 ) -> io::Result<PathBuf> {
+    hadron_lattice::promoter::validate_nucleus_slug(&invariant.slug)?;
     let invariants_dir = repo_root
         .join(".hadron")
         .join("nucleus")
         .join("invariants")
         .join(invariant.category.directory_name());
-    
+
     fs::create_dir_all(&invariants_dir)?;
     let file_path = invariants_dir.join(format!("{}.md", invariant.slug));
-    fs::write(&file_path, &invariant.rule_markdown)?;
+    hadron_lattice::json_store::write_text_atomic(&file_path, &invariant.rule_markdown)
+        .map_err(io::Error::other)?;
     Ok(file_path)
 }
 
@@ -165,5 +167,18 @@ error[E0277]: the trait bound `PopupMenuItem: From<&str>` is not satisfied
         let inv = synthesize_invariant(borrow_output, InvariantCategory::BorrowChecker);
         assert_eq!(inv.slug, "prevent-concurrent-mutable-borrow");
         assert!(inv.description.contains("cannot borrow"));
+    }
+
+    #[test]
+    fn test_write_synthesized_invariant_rejects_traversal_slug() {
+        let temp = tempdir().unwrap();
+        let bad = SynthesizedInvariant {
+            slug: "../escape".to_string(),
+            category: InvariantCategory::SecurityViolation,
+            description: "bad".to_string(),
+            rule_markdown: "bad".to_string(),
+        };
+        let err = write_synthesized_invariant(temp.path(), &bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

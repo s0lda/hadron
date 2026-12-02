@@ -221,9 +221,9 @@ impl ScheduleRegistry {
     /// Write the markdown prompt for a given task_id to `.hadron/schedules/tasks/<task_id>/TASK.md`.
     pub fn save_task_markdown(repo_root: &Path, task_id: &str, content: &str) -> anyhow::Result<PathBuf> {
         let dir = Self::task_dir(repo_root, task_id)?;
-        std::fs::create_dir_all(&dir)?;
         let path = dir.join("TASK.md");
-        std::fs::write(&path, content)?;
+        crate::json_store::write_text_atomic(&path, content)
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?;
         Ok(path)
     }
 

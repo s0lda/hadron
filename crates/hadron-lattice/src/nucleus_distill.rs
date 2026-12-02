@@ -47,20 +47,20 @@ pub fn distill_failure_recovery(error_tail: &str, fix_diff: &str) -> Option<Cand
 }
 
 pub fn write_distilled_lesson(repo_root: &Path, lesson: &CandidateLesson) -> Result<PathBuf> {
+    crate::promoter::validate_nucleus_slug(&lesson.slug)
+        .with_context(|| format!("Invalid distilled lesson slug '{}'", lesson.slug))?;
+
     let nucleus_dir = repo_root.join(".hadron").join("nucleus");
     let notes_dir = nucleus_dir.join("notes");
     fs::create_dir_all(&notes_dir)
         .with_context(|| format!("Failed to create notes directory at {:?}", notes_dir))?;
 
     let note_path = notes_dir.join(format!("{}.md", lesson.slug));
-    fs::write(&note_path, &lesson.fact_markdown)?;
+    crate::json_store::write_text_atomic(&note_path, &lesson.fact_markdown)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let index_path = nucleus_dir.join("index.md");
-    let hook = if lesson.description.len() > 95 {
-        format!("{}…", &lesson.description[..94])
-    } else {
-        lesson.description.clone()
-    };
+    let hook = crate::promoter::truncate_hook(&lesson.description, 94);
 
     let pointer_line = format!("- [{slug}](notes/{slug}.md) — {hook}\n", slug = lesson.slug);
 
@@ -72,10 +72,12 @@ pub fn write_distilled_lesson(repo_root: &Path, lesson: &CandidateLesson) -> Res
                 updated.push('\n');
             }
             updated.push_str(&pointer_line);
-            fs::write(&index_path, updated)?;
+            crate::json_store::write_text_atomic(&index_path, &updated)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     } else {
-        fs::write(&index_path, format!("# Memory Index\n\n{pointer_line}"))?;
+        crate::json_store::write_text_atomic(&index_path, &format!("# Memory Index\n\n{pointer_line}"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
     Ok(note_path)
@@ -102,5 +104,24 @@ mod tests {
 
         let index_content = fs::read_to_string(root.join(".hadron/nucleus/index.md")).unwrap();
         assert!(index_content.contains("- [missing-export-or-module-seam](notes/missing-export-or-module-seam.md)"));
+    }
+
+    #[test]
+    fn test_write_distilled_lesson_utf8_and_slug_validation() {
+        let dir = tempdir().unwrap();
+        let utf8_lesson = CandidateLesson {
+            slug: "utf8-distill".to_string(),
+            description: format!("{}—→ trailing UTF-8 text beyond ninety-four chars", "x".repeat(93)),
+            fact_markdown: "---\nname: utf8-distill\n---\nbody\n".to_string(),
+        };
+        let path = write_distilled_lesson(dir.path(), &utf8_lesson).expect("utf8 hook should not panic");
+        assert!(path.exists());
+
+        let traversal = CandidateLesson {
+            slug: "../escape".to_string(),
+            description: "bad".to_string(),
+            fact_markdown: "bad".to_string(),
+        };
+        assert!(write_distilled_lesson(dir.path(), &traversal).is_err());
     }
 }

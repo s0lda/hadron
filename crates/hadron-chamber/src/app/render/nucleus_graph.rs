@@ -202,11 +202,13 @@ pub fn remove_dead_link_from_note(
     source_slug: &str,
     target_slug: &str,
 ) -> std::io::Result<()> {
+    hadron_lattice::promoter::validate_nucleus_slug(source_slug)?;
     let note_path = nucleus_dir.join("notes").join(format!("{}.md", source_slug));
     let content = std::fs::read_to_string(&note_path)?;
     let updated = remove_dead_link_from_markdown(&content, target_slug);
     if updated != content {
-        std::fs::write(&note_path, updated)?;
+        hadron_lattice::json_store::write_text_atomic(&note_path, &updated)
+            .map_err(std::io::Error::other)?;
     }
     Ok(())
 }
@@ -227,6 +229,7 @@ fn extract_note_description(content: &str, slug: &str) -> String {
 
 /// Adds a pointer line `- [<slug>](notes/<slug>.md) — <description>` to `index.md` if not present.
 pub fn index_orphan_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::Result<()> {
+    hadron_lattice::promoter::validate_nucleus_slug(slug)?;
     let note_path = nucleus_dir.join("notes").join(format!("{}.md", slug));
     let note_content = std::fs::read_to_string(&note_path).unwrap_or_default();
     let hook = extract_note_description(&note_content, slug);
@@ -244,11 +247,13 @@ pub fn index_orphan_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::
         updated.push('\n');
     }
     updated.push_str(&format!("- [{}](notes/{}.md) — {}\n", slug, slug, hook));
-    std::fs::write(&index_path, updated)
+    hadron_lattice::json_store::write_text_atomic(&index_path, &updated)
+        .map_err(std::io::Error::other)
 }
 
 /// Deletes an orphaned note file `notes/<slug>.md`.
 pub fn delete_orphan_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::Result<()> {
+    hadron_lattice::promoter::validate_nucleus_slug(slug)?;
     let note_path = nucleus_dir.join("notes").join(format!("{}.md", slug));
     if note_path.exists() {
         std::fs::remove_file(note_path)?;
@@ -258,6 +263,7 @@ pub fn delete_orphan_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io:
 
 /// Creates a stub note `notes/<slug>.md` with standard YAML frontmatter and indexes it in `index.md`.
 pub fn create_stub_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::Result<()> {
+    hadron_lattice::promoter::validate_nucleus_slug(slug)?;
     let notes_dir = nucleus_dir.join("notes");
     std::fs::create_dir_all(&notes_dir)?;
     let note_path = notes_dir.join(format!("{}.md", slug));
@@ -265,7 +271,8 @@ pub fn create_stub_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::R
         let stub = format!(
             "---\nname: {slug}\ndescription: {slug}\nmetadata:\n  type: project\n---\n\nStub note created from Nucleus Graph for `{slug}`.\n"
         );
-        std::fs::write(&note_path, stub)?;
+        hadron_lattice::json_store::write_text_atomic(&note_path, &stub)
+            .map_err(std::io::Error::other)?;
     }
     index_orphan_note(nucleus_dir, slug)
 }
@@ -2250,5 +2257,38 @@ mod tests {
         assert_eq!(err_stub.succeeded, 0);
         assert_eq!(err_stub.errors.len(), 1);
         assert!(err_stub.error_toast("Create stub note").is_some());
+    }
+
+    #[test]
+    fn test_nucleus_graph_remediation_rejects_path_traversal_slugs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nucleus_dir = tmp.path().join(".hadron/nucleus");
+        std::fs::create_dir_all(nucleus_dir.join("notes")).unwrap();
+        let victim = tmp.path().join(".hadron/victim.md");
+        std::fs::write(&victim, "do not delete").unwrap();
+
+        for bad in ["../victim", "../../etc/passwd", "sub/dir", "sub\\dir", "", ".hidden", "a\0b"] {
+            assert_eq!(
+                remove_dead_link_from_note(&nucleus_dir, bad, "x").unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "remove_dead_link_from_note must reject {bad:?}"
+            );
+            assert_eq!(
+                index_orphan_note(&nucleus_dir, bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "index_orphan_note must reject {bad:?}"
+            );
+            assert_eq!(
+                delete_orphan_note(&nucleus_dir, bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "delete_orphan_note must reject {bad:?}"
+            );
+            assert_eq!(
+                create_stub_note(&nucleus_dir, bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "create_stub_note must reject {bad:?}"
+            );
+        }
+        assert!(victim.exists(), "traversal attempt must not delete sibling file");
     }
 }
