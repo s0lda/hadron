@@ -470,6 +470,9 @@ impl super::Engine {
         // turn hits a transient stall/silence deadline or stream error, preserving its
         // branch commits and continuing overnight work without stranding the run.
         let mut turn_auto_retries: HashMap<(QuarkId, Option<ulid::Ulid>), AutoRetryState> = HashMap::new();
+        // Tracks disabled/depleted seats already skipped silently for a `@team` broadcast
+        // assignment so repeated poll ticks within the same run do not spam daemon logs.
+        let mut skipped_broadcast_seats: HashSet<(QuarkId, ulid::Ulid)> = HashSet::new();
         // The first turn error wins; siblings still run to completion (and still get
         // their terminal status) so a single failure can't strand the rest as
         // forever-Excited in the field.
@@ -814,18 +817,51 @@ impl super::Engine {
                         break;
                     }
 
+                    // A `@team` broadcast fans out across the whole roster; disabled or
+                    // depleted seats that were NOT named explicitly should be skipped
+                    // silently instead of spamming `Status{Blocked}` and
+                    // `quota_depleted_skips` warnings into `field.jsonl`. Direct mentions
+                    // keep explicit `Blocked` + warning behavior.
+                    let broadcast_assignment = driver.as_ref().and_then(|d| {
+                        let is_human_broadcast = events.iter().any(|e| {
+                            e.id == d.assignment && e.from == Actor::Human && e.to.is_none()
+                        }) && crate::router::is_broadcast_turn(&d.task);
+                        if !is_human_broadcast {
+                            return None;
+                        }
+                        let preons = self.loaded_preons();
+                        let named_specifically = self
+                            .roster
+                            .iter()
+                            .find(|c| c.id == target)
+                            .is_some_and(|card| {
+                                crate::router::task_names_card_specifically(&d.task, card, &preons)
+                            });
+                        (!named_specifically).then_some(d.assignment)
+                    });
+
                     // Switched off by the human — the ONE refusal that gets no chat
                     // message. Every other reroute tells the human something they did
                     // not already know; this one restates a switch they flipped
                     // themselves, and it fires once per disabled seat on every `@team`
                     // broadcast, which is pure noise.
                     //
-                    // It is NOT a silent drop, which is the failure mode this codebase
-                    // keeps rediscovering: `park_blocked` still writes `Status{Blocked}`,
-                    // so the field records the refusal and the roster shows the seat
-                    // blocked rather than forever-Excited — and the daemon log still
-                    // names it, exactly like the "seated but DISABLED" line at startup.
+                    // It is NOT a silent drop when directly named: `park_blocked` still
+                    // writes `Status{Blocked}`, so the field records the refusal and
+                    // the roster shows the seat blocked rather than forever-Excited.
                     if !self.is_enabled(&target) {
+                        if let Some(assign_id) = broadcast_assignment {
+                            if skipped_broadcast_seats.insert((target.clone(), assign_id)) {
+                                term::warn(
+                                    Source::Gluon,
+                                    &format!(
+                                        "{} is disabled — skipping @team broadcast silently",
+                                        target.as_str()
+                                    ),
+                                );
+                            }
+                            continue;
+                        }
                         term::warn(
                             Source::Gluon,
                             &format!("{} is disabled — skipping the turn addressed to it", target.as_str()),
@@ -837,6 +873,23 @@ impl super::Engine {
                     if self.roster.iter().any(|c| {
                         c.id == target && c.energy == hadron_lattice::EnergyState::Depleted
                     }) {
+                        let reason = self
+                            .depletion_reasons
+                            .get(&target)
+                            .map(String::as_str)
+                            .unwrap_or("quota exhausted or cooldown active");
+                        if let Some(assign_id) = broadcast_assignment {
+                            if skipped_broadcast_seats.insert((target.clone(), assign_id)) {
+                                term::warn(
+                                    Source::Gluon,
+                                    &format!(
+                                        "{} is depleted/benched ({reason}) — skipping @team broadcast silently",
+                                        target.as_str()
+                                    ),
+                                );
+                            }
+                            continue;
+                        }
                         let trigger_id = driver.as_ref().map(|d| d.assignment);
                         let orch_id = self.orchestrator_id().filter(|o| o != &target);
                         let dispatched_by_orch =
@@ -846,11 +899,6 @@ impl super::Engine {
                                     .any(|e| e.id == tid && e.from == Actor::Quark(o.clone()))
                             });
                         let notice_to = if dispatched_by_orch { orch_id } else { None };
-                        let reason = self
-                            .depletion_reasons
-                            .get(&target)
-                            .map(String::as_str)
-                            .unwrap_or("quota exhausted or cooldown active");
                         let available_peers: Vec<String> = self
                             .roster
                             .iter()
@@ -975,6 +1023,19 @@ impl super::Engine {
                             .or(self.default_energy_limit);
                         if let Some(limit) = limit {
                             if ledger.is_depleted(&target, limit)? {
+                                if let Some(assign_id) = broadcast_assignment {
+                                    if skipped_broadcast_seats.insert((target.clone(), assign_id)) {
+                                        term::warn(
+                                            Source::Gluon,
+                                            &format!(
+                                                "{} is depleted (exceeded {} tokens) — skipping @team broadcast silently",
+                                                target.as_str(),
+                                                limit
+                                            ),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let msg = format!("Quark {} is depleted (exceeded {} tokens).", target.as_str(), limit);
                                 self.reroute_blocked(&target, &msg).await?;
                                 continue;
@@ -3055,6 +3116,113 @@ mod tests {
         assert!(
             !skill.contains("`@acp-agy`"),
             "Who can take the next step must not fall back to raw id when display_name is set: {skill}"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_broadcast_skips_disabled_and_depleted_seats_silently_while_direct_mention_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+
+        let orch = QuarkId::new("orch");
+        let w_ok = QuarkId::new("worker-ok");
+        let w_dis = QuarkId::new("worker-disabled");
+        let w_dep = QuarkId::new("worker-depleted");
+
+        let future = chrono::Utc::now() + chrono::Duration::hours(24);
+        hadron_lattice::quota::set_cooldown(&quota_dir, &w_dep, future, "Opus limit").unwrap();
+
+        let broadcast = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@team status check".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &broadcast).unwrap();
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "All set.",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    w_ok.clone(),
+                    Flavor::Worker,
+                    "@orchestrator worker-ok ready.",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    w_dis.clone(),
+                    Flavor::Worker,
+                    "should not run",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    w_dep.clone(),
+                    Flavor::Worker,
+                    "should not run",
+                )),
+            ],
+            8,
+        );
+        engine.set_enabled(&w_dis, false);
+        engine.run_until_quiesce().await.unwrap();
+
+        let events = read_events(&field).unwrap();
+        assert!(
+            !events.iter().any(|e| {
+                (e.from == Actor::Quark(w_dis.clone()) || e.from == Actor::Quark(w_dep.clone()))
+                    && matches!(e.kind, Kind::Status { state: QuarkState::Blocked })
+            }),
+            "@team broadcast must not emit Status{{Blocked}} for skipped disabled/depleted seats: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                    && matches!(&e.kind, Kind::Message { body } if body.contains("is depleted/benched"))
+            }),
+            "@team broadcast must not emit quota_depleted_skips warning: {events:?}"
+        );
+
+        // Directly naming a disabled or depleted seat (even alongside @team) preserves Blocked + warning.
+        let direct = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@team including @worker-disabled and @worker-depleted check in".to_string(),
+            },
+        );
+        crate::field::append_event(&field, &direct).unwrap();
+        engine.run_until_quiesce().await.unwrap();
+
+        let events_after = read_events(&field).unwrap();
+        assert!(
+            events_after.iter().any(|e| {
+                e.from == Actor::Quark(w_dis.clone())
+                    && matches!(e.kind, Kind::Status { state: QuarkState::Blocked })
+            }),
+            "directly naming a disabled seat must still record Status{{Blocked}}"
+        );
+        assert!(
+            events_after.iter().any(|e| {
+                e.from == Actor::Quark(w_dep.clone())
+                    && matches!(e.kind, Kind::Status { state: QuarkState::Blocked })
+            }),
+            "directly naming a depleted seat must still record Status{{Blocked}}"
+        );
+        assert!(
+            events_after.iter().any(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Warning)
+                    && e.answers == Some(direct.id)
+                    && matches!(&e.kind, Kind::Message { body } if body.contains("worker-depleted") && body.contains("is depleted/benched"))
+            }),
+            "directly naming a depleted seat must still emit Gluon warning"
         );
     }
 }

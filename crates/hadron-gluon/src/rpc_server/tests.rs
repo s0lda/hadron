@@ -22,6 +22,10 @@ async fn test_rpc_dispatcher_engine_status_and_roster() {
     assert_eq!(result["status"], "running");
     assert_eq!(result["active_quarks"].as_array().unwrap().len(), 2);
     assert_eq!(result["event_count"], 0);
+    assert_eq!(
+        result["build_stamp"].as_str(),
+        Some(crate::adapter::prompt::daemon_build_stamp().as_str())
+    );
 
     // Call unknown method
     let bad_req = JsonRpcRequest::new("invalid/method", serde_json::json!({}));
@@ -68,6 +72,90 @@ async fn test_rpc_dispatcher_wake_and_poll() {
     let poll2_req = JsonRpcRequest::new("field/poll", serde_json::json!({ "offset": next_off }));
     let poll2_res = dispatcher.dispatch(poll2_req).await;
     assert_eq!(poll2_res.result.unwrap()["events"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_rpc_dispatcher_field_poll_count_pagination_preserves_unread_events() {
+    let bus = ActorBus::new(16);
+    let tmp = tempfile::tempdir().unwrap();
+    let field_path = tmp.path().join("field.jsonl");
+
+    let ev1 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "msg 1".into() },
+    );
+    let ev2 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "msg 2".into() },
+    );
+    let ev3 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "msg 3".into() },
+    );
+    hadron_lattice::io::append_events(&field_path, &[ev1.clone(), ev2.clone(), ev3.clone()]).unwrap();
+
+    let dispatcher = RpcDispatcher::new(bus).with_field_and_wake(field_path, mpsc::channel(1).0);
+
+    // count=0 returns no events and does not advance offset
+    let p0 = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/poll",
+            serde_json::json!({ "offset": 0, "count": 0 }),
+        ))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(p0["events"].as_array().unwrap().len(), 0);
+    assert_eq!(p0["next_offset"], 0);
+    assert_eq!(p0["total_count"], 3);
+
+    // Page 1: count=2 returns [ev1, ev2] and advances only past ev2
+    let p1 = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/poll",
+            serde_json::json!({ "offset": 0, "count": 2 }),
+        ))
+        .await
+        .result
+        .unwrap();
+    let p1_events: Vec<hadron_lattice::Event> =
+        serde_json::from_value(p1["events"].clone()).unwrap();
+    assert_eq!(p1_events, vec![ev1, ev2]);
+    assert_eq!(p1["total_count"], 3);
+    let off1 = p1["next_offset"].as_u64().unwrap();
+    assert!(off1 > 0);
+
+    // Page 2: count=2 from off1 returns [ev3] without skipping
+    let p2 = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/poll",
+            serde_json::json!({ "offset": off1, "count": 2 }),
+        ))
+        .await
+        .result
+        .unwrap();
+    let p2_events: Vec<hadron_lattice::Event> =
+        serde_json::from_value(p2["events"].clone()).unwrap();
+    assert_eq!(p2_events, vec![ev3]);
+    assert_eq!(p2["total_count"], 3);
+    let off2 = p2["next_offset"].as_u64().unwrap();
+    assert!(off2 > off1);
+
+    // Page 3: at EOF returns empty
+    let p3 = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/poll",
+            serde_json::json!({ "offset": off2, "count": 2 }),
+        ))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(p3["events"].as_array().unwrap().len(), 0);
+    assert_eq!(p3["next_offset"], off2);
+    assert_eq!(p3["total_count"], 3);
 }
 
 #[tokio::test]

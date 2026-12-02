@@ -928,9 +928,58 @@ fn hair_trigger_words_no_longer_select_a_skill() {
         ("debug this panic in the router", "systematic-debugging"),
         ("plan the api migration for sessions", "migration-deprecation"),
         ("run benchmarks on the parser", "benchmarking"),
+        ("/using-git-worktrees isolate feature X", "using-git-worktrees"),
+        ("create a worktree for the refactor", "using-git-worktrees"),
+        ("set up an isolated worktree before coding", "using-git-worktrees"),
     ] {
         assert_eq!(select(task, &builtins).map(|m| m.id).as_deref(), Some(id), "{task}");
     }
+
+    // Bare "git worktree" prose (e.g. Risks/reports) must not hijack executing-plans,
+    // and `@self` segment isolation keeps sibling slices from bleeding across targets.
+    assert_eq!(
+        select("Risks: git worktree is managed by the engine", &builtins).map(|m| m.id),
+        None
+    );
+    let multi_slice_roster = vec![
+        hadron_lattice::QuarkCard {
+            id: QuarkId::new("cli-agy"),
+            display_name: Some("Agy".into()),
+            flavor: hadron_lattice::Flavor::Orchestrator,
+            energy: hadron_lattice::EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: vec![],
+            has_forge_tools: false,
+        },
+        hadron_lattice::QuarkCard {
+            id: QuarkId::new("acp-agy"),
+            display_name: Some("Antigravity".into()),
+            flavor: hadron_lattice::Flavor::Worker,
+            energy: hadron_lattice::EnergyState::Available,
+            provider: String::new(),
+            model: String::new(),
+            commands: Default::default(),
+            energy_limit: None,
+            deny_skills: vec![],
+            has_forge_tools: false,
+        },
+    ];
+    let multi_slice = "@Antigravity execute plan .hadron/docs/plans/x.md\n@self create a worktree for spike\nRisks: git worktree already exists";
+    assert_eq!(
+        select_for_target(multi_slice, &QuarkId::new("acp-agy"), &multi_slice_roster, &builtins)
+            .map(|m| m.id)
+            .as_deref(),
+        Some("executing-plans")
+    );
+    assert_eq!(
+        select_for_target(multi_slice, &QuarkId::new("cli-agy"), &multi_slice_roster, &builtins)
+            .map(|m| m.id)
+            .as_deref(),
+        Some("using-git-worktrees")
+    );
 }
 
 #[test]

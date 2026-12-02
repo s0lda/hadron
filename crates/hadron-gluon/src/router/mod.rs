@@ -214,6 +214,7 @@ pub const SELF_ALIAS: &str = "self";
 enum ResolvedMention<'a> {
     Quark(&'a QuarkCard),
     Team,
+    SelfAlias,
 }
 
 /// Does `text` start (case-insensitively) with `target_name`, at a mention-safe word
@@ -266,6 +267,7 @@ fn match_longest_mention<'a>(
     let mut best_match: Option<(usize, ResolvedMention<'a>)> = None;
 
     try_match(text, TEAM_ALIAS, ResolvedMention::Team, &mut best_match);
+    try_match(text, SELF_ALIAS, ResolvedMention::SelfAlias, &mut best_match);
 
     if let Some(orch) = roster.iter().find(|c| c.flavor == Flavor::Orchestrator) {
         try_match(text, ORCHESTRATOR_ALIAS, ResolvedMention::Quark(orch), &mut best_match);
@@ -463,7 +465,7 @@ pub fn parse_addressee(
                         return Some(card.id.clone());
                     }
                 }
-                ResolvedMention::Team => {}
+                ResolvedMention::Team | ResolvedMention::SelfAlias => {}
             }
         }
     }
@@ -513,6 +515,7 @@ pub fn parse_all_addressees(
                         saw_orch_self = Some(card.id.clone());
                     }
                 }
+                ResolvedMention::SelfAlias => {}
                 ResolvedMention::Team => {
                     for card in roster {
                         if Some(&card.id) != sender {
@@ -600,6 +603,7 @@ pub fn human_mentions(body: &str, roster: &[QuarkCard], preons: &[Preon]) -> Vec
                             out.push(card.id.clone());
                         }
                     }
+                    ResolvedMention::SelfAlias => {}
                 }
                 i = actual_at + 1 + match_len;
                 continue;
@@ -694,6 +698,13 @@ pub fn extract_target_segment(body: &str, target: &QuarkId, roster: &[QuarkCard]
                 let targets: Vec<QuarkId> = match resolution {
                     ResolvedMention::Team => roster.iter().map(|c| c.id.clone()).collect(),
                     ResolvedMention::Quark(card) => vec![card.id.clone()],
+                    ResolvedMention::SelfAlias => {
+                        if let Some(orch) = roster.iter().find(|c| c.flavor == Flavor::Orchestrator) {
+                            vec![orch.id.clone()]
+                        } else {
+                            vec![QuarkId::new(SELF_ALIAS)]
+                        }
+                    }
                 };
 
                 let shares_previous_clause = if let Some(prev_end) = prev_mention_end {

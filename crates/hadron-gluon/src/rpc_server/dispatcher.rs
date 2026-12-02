@@ -74,6 +74,7 @@ impl RpcDispatcher {
                         "active_quarks": quarks,
                         "engine": "hadron-gluon-headless",
                         "version": env!("CARGO_PKG_VERSION"),
+                        "build_stamp": crate::adapter::prompt::daemon_build_stamp(),
                         "pid": std::process::id(),
                         "event_count": event_count,
                     }),
@@ -182,14 +183,14 @@ impl RpcDispatcher {
                 let offset = request.params.get("offset").and_then(|o| o.as_u64()).unwrap_or(0);
                 let count = request.params.get("count").and_then(|c| c.as_u64()).map(|c| c as usize);
 
-                match hadron_lattice::io::read_new(field, offset) {
-                    Ok((mut events, next_offset)) => {
-                        let total_count = hadron_lattice::io::read_events(field).map(|e| e.len()).unwrap_or(0);
-                        if let Some(limit) = count {
-                            if limit < events.len() {
-                                events.truncate(limit);
-                            }
-                        }
+                match poll_field_page(field, offset, count) {
+                    Ok((events, next_offset, total_hint)) => {
+                        let total_count = match total_hint {
+                            Some(total) => total,
+                            None => hadron_lattice::io::read_events(field)
+                                .map(|e| e.len())
+                                .unwrap_or(0),
+                        };
                         JsonRpcResponse::success(
                             &request.id,
                             serde_json::json!({
@@ -210,5 +211,102 @@ impl RpcDispatcher {
             ),
         }
     }
+}
+
+/// Read a page of complete events from `field` starting at byte `offset`, returning
+/// `(events, next_offset, total_count_hint)`.
+///
+/// When `limit` truncates the slice, `next_offset` advances only to the byte offset
+/// immediately after the last returned event so subsequent polls never skip unread
+/// events. When `offset == 0`, `total_count_hint` is computed in the same pass to
+/// avoid a redundant whole-file read.
+fn poll_field_page(
+    field: &std::path::Path,
+    offset: u64,
+    limit: Option<usize>,
+) -> std::io::Result<(Vec<hadron_lattice::Event>, u64, Option<usize>)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = match std::fs::File::open(field) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), offset, Some(0)));
+        }
+        Err(e) => return Err(e),
+    };
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        let total_hint = if offset == 0 { Some(0) } else { None };
+        return Ok((Vec::new(), offset, total_hint));
+    };
+    let complete = &buf[..=last_nl];
+    let mut events = Vec::new();
+    let mut page_end = 0usize;
+    let mut truncated = false;
+    let mut total_in_slice = 0usize;
+
+    let mut line_start = 0usize;
+    while line_start <= last_nl {
+        let rel_nl = complete[line_start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("complete slice ends with newline");
+        let line_end_excl = line_start + rel_nl;
+        let next_line_start = line_end_excl + 1;
+        let line = &complete[line_start..line_end_excl];
+
+        if let Ok(raw) = std::str::from_utf8(line) {
+            let trimmed_start_ws = raw.len() - raw.trim_start().len();
+            let text = raw.trim();
+            if !text.is_empty() {
+                if let Ok(ev) = serde_json::from_str::<hadron_lattice::Event>(text) {
+                    total_in_slice += 1;
+                    if limit.is_none_or(|max| events.len() < max) {
+                        events.push(ev);
+                        page_end = next_line_start;
+                    } else {
+                        truncated = true;
+                    }
+                } else {
+                    let mut iter = serde_json::Deserializer::from_str(text)
+                        .into_iter::<hadron_lattice::Event>();
+                    let mut line_truncated = false;
+                    while let Some(Ok(ev)) = iter.next() {
+                        total_in_slice += 1;
+                        if limit.is_none_or(|max| events.len() < max) {
+                            events.push(ev);
+                            page_end = line_start + trimmed_start_ws + iter.byte_offset();
+                        } else {
+                            truncated = true;
+                            line_truncated = true;
+                        }
+                    }
+                    if !line_truncated && !truncated {
+                        page_end = next_line_start;
+                    }
+                }
+            }
+        }
+
+        line_start = next_line_start;
+    }
+
+    let next_offset = if limit == Some(0) {
+        offset
+    } else if truncated {
+        offset + page_end as u64
+    } else {
+        offset + complete.len() as u64
+    };
+    let total_hint = if offset == 0 {
+        Some(total_in_slice)
+    } else {
+        None
+    };
+
+    Ok((events, next_offset, total_hint))
 }
 

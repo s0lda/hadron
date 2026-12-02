@@ -679,6 +679,30 @@ fn extract_target_segment_isolates_per_quark_clauses() {
         extract_target_segment(conjoined, &QuarkId::new("quark3"), &r),
         "@quark3 /plan write steps"
     );
+
+    // Multi-slice orchestrator message with `@self` splits into distinct segments
+    let orch_roster = roster();
+    let orch_msg = "@worker execute the plan\n@self audit docs and summarize";
+    assert_eq!(
+        extract_target_segment(orch_msg, &QuarkId::new("worker"), &orch_roster),
+        "@worker execute the plan"
+    );
+    assert_eq!(
+        extract_target_segment(orch_msg, &QuarkId::new("orch"), &orch_roster),
+        "@self audit docs and summarize"
+    );
+
+    // Solo `@self` collapses to empty so the caller evaluates the full body
+    assert_eq!(
+        extract_target_segment("@self continue wave 2", &QuarkId::new("orch"), &orch_roster),
+        ""
+    );
+
+    // Worker-only roster still isolates `@worker` from `@self`
+    assert_eq!(
+        extract_target_segment("@quark1 do X\n@self do Y", &QuarkId::new("quark1"), &r),
+        "@quark1 do X"
+    );
 }
 
 #[test]

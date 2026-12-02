@@ -219,7 +219,16 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "using-git-worktrees",
-        triggers: &["use worktree", "create worktree", "isolated workspace", "git worktree"],
+        // No bare "git worktree": engine-managed worktrees are routine in reports and
+        // Risks bullets, so prose mentions must not hijack `executing-plans`.
+        triggers: &[
+            "use worktree",
+            "create worktree",
+            "create a worktree",
+            "isolated worktree",
+            "isolated workspace",
+            "/using-git-worktrees",
+        ],
         body: include_str!("../invariants/skills/using-git-worktrees.md"),
         min_mode: Mode::Write,
     },
