@@ -524,7 +524,7 @@ impl super::Chamber {
                             text_button("file-tree-collapse-all", "Collapse").on_click(cx.listener(
                                 |this, _, _window, cx| {
                                     this.file_tree_expanded.clear();
-                                    this.refresh_file_tree();
+                                    this.refresh_file_tree(cx);
                                     cx.notify();
                                 },
                             )),
@@ -542,7 +542,7 @@ impl super::Chamber {
                         .child(
                             text_button("file-tree-refresh", "Refresh").on_click(cx.listener(
                                 |this, _, _window, cx| {
-                                    this.refresh_file_tree();
+                                    this.refresh_file_tree(cx);
                                     cx.notify();
                                 },
                             )),
@@ -849,7 +849,7 @@ impl super::Chamber {
                                         } else {
                                             this.file_tree_expanded.insert(toggle_path.clone());
                                         }
-                                        this.refresh_file_tree();
+                                        this.refresh_file_tree(cx);
                                         cx.notify();
                                     }
                                 },

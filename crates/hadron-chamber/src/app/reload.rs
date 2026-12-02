@@ -429,6 +429,7 @@ pub(super) struct FieldPoll {
     pub(super) gluon_pid: Option<u32>,
     pub(super) hadron_processes: Option<Vec<hadron_lattice::sys::inspect::ProcessInfo>>,
     pub(super) rpc_endpoint: Option<hadron_lattice::wire::RpcEndpointMetadata>,
+    pub(super) file_tree_refresh_seq: u64,
 }
 
 impl FieldPoll {
@@ -452,6 +453,7 @@ impl FieldPoll {
         terminal_pids: &[u32],
         selected_branch: Option<&str>,
         selected_worktree_path: Option<&str>,
+        file_tree_refresh_seq: u64,
     ) -> Self {
         let (events, field_epoch) = field_write_queue.read_events_if_quiescent(path);
         let read_strict = |p: &std::path::Path| -> Option<Team> {
@@ -550,6 +552,7 @@ impl FieldPoll {
             gluon_pid,
             hadron_processes,
             rpc_endpoint,
+            file_tree_refresh_seq,
         }
     }
 }
@@ -606,22 +609,7 @@ impl super::Chamber {
         self.events = events.to_vec();
         let resolved = resolve_team(&self.team, &self.global);
         self.view = model::project_with_team(events, &resolved, &self.global);
-        let alias_map: std::collections::HashMap<String, hadron_lattice::QuarkId> = self
-            .view
-            .roster
-            .iter()
-            .flat_map(|r| {
-                let qid = hadron_lattice::QuarkId::new(&r.id);
-                let mut pairs = vec![(r.id.clone(), qid.clone())];
-                if let Some(ref dn) = r.display_name {
-                    pairs.push((dn.clone(), qid.clone()));
-                }
-                if r.id.contains("agy") || r.id.contains("orchestrator") {
-                    pairs.push(("orchestrator".to_string(), qid));
-                }
-                pairs
-            })
-            .collect();
+        let alias_map = super::build_delegation_alias_map(&self.view.roster);
         self.delegations = delegation::parse_delegations(events, &alias_map);
         self.update_active_plan();
     }
@@ -962,7 +950,8 @@ impl super::Chamber {
                     }
                     changed = true;
                 }
-                if scan.files != self.file_tree_paths {
+                let file_tree_seq_current = poll.file_tree_refresh_seq == self.file_tree_refresh_seq;
+                if file_tree_seq_current && scan.files != self.file_tree_paths {
                     // Gitignored entries included, mirroring `new` — see the note there.
                     *self.completion_files.borrow_mut() = scan.files.clone();
                     self.file_tree_paths = scan.files;
@@ -992,7 +981,7 @@ impl super::Chamber {
                     changed = true;
                 }
 
-                if scan.git_statuses != self.git_statuses {
+                if file_tree_seq_current && scan.git_statuses != self.git_statuses {
                     self.git_statuses = scan.git_statuses;
                     changed = true;
                 }

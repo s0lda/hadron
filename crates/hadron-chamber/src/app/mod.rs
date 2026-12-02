@@ -674,6 +674,9 @@ struct Chamber {
     /// Every workspace entry with its ignored flag; drives the file tree. Gitignored
     /// entries are flagged `true` (rendered muted) and wholly-ignored dirs are collapsed.
     file_tree_paths: Vec<(String, bool)>,
+    /// Monotonic sequence guard for asynchronous File Tree refreshes & mutations so
+    /// older in-flight background scans never overwrite newer interactive updates.
+    file_tree_refresh_seq: u64,
     _lock_file: Option<std::fs::File>,
     git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
     completion_files: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
@@ -1569,6 +1572,7 @@ impl Chamber {
                     terminal_pids,
                     selected_branch,
                     selected_worktree_path,
+                    chamber.file_tree_refresh_seq,
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -1612,6 +1616,7 @@ impl Chamber {
                         &state.14,
                         state.15.as_deref(),
                         state.16.as_deref(),
+                        state.17,
                     )
                 })
                 .await;
@@ -1797,21 +1802,7 @@ impl Chamber {
                 render::visualizer::compute_nucleus_graph_fingerprint(&repo_root),
             )
         };
-        let alias_map: std::collections::HashMap<String, hadron_lattice::QuarkId> = view
-            .roster
-            .iter()
-            .flat_map(|r| {
-                let qid = hadron_lattice::QuarkId::new(&r.id);
-                let mut pairs = vec![(r.id.clone(), qid.clone())];
-                if let Some(ref dn) = r.display_name {
-                    pairs.push((dn.clone(), qid.clone()));
-                }
-                if r.id.contains("agy") || r.id.contains("orchestrator") {
-                    pairs.push(("orchestrator".to_string(), qid));
-                }
-                pairs
-            })
-            .collect();
+        let alias_map = build_delegation_alias_map(&view.roster);
         let delegations = delegation::parse_delegations(&events, &alias_map);
         let audio_manager = audio::AudioTelemetryManager::new(prefs.audio.clone());
         let rpc_endpoint = if workspace_mode == WorkspaceMode::Selector || is_wsl {
@@ -2117,6 +2108,7 @@ impl Chamber {
             toast_manager: ToastManager::new(),
             agy_bridge_probe: None,
             file_tree_paths: files,
+            file_tree_refresh_seq: 0,
             _lock_file: lock_file,
             git_statuses: if workspace_mode == WorkspaceMode::Selector || is_wsl {
                 std::collections::HashMap::new()
@@ -2751,6 +2743,55 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
 }
 
 
+/// Resolve the preferred default quark ID from the roster: an enabled+adopted orchestrator first,
+/// then any orchestrator seat (`Flavor::Orchestrator`), then the first enabled+adopted seat, then
+/// the first seat overall. Returns `None` when the roster is empty (never a vendor-hardcoded ID).
+pub(super) fn default_roster_quark_id(roster: &[model::RosterRow]) -> Option<String> {
+    roster
+        .iter()
+        .find(|r| r.enabled && r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
+        .or_else(|| {
+            roster
+                .iter()
+                .find(|r| r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
+        })
+        .or_else(|| roster.iter().find(|r| r.enabled && r.adopted))
+        .or_else(|| roster.first())
+        .map(|r| r.id.clone())
+}
+
+/// Build the SSOT delegation mention-alias table (`id`, `display_name`, and `"orchestrator"`)
+/// strictly from `RosterRow.flavor == Some(Flavor::Orchestrator)` with zero vendor-substring coupling.
+pub(super) fn build_delegation_alias_map(
+    roster: &[model::RosterRow],
+) -> std::collections::HashMap<String, hadron_lattice::QuarkId> {
+    let mut map = std::collections::HashMap::new();
+    for r in roster {
+        let qid = hadron_lattice::QuarkId::new(&r.id);
+        map.insert(r.id.clone(), qid.clone());
+        if let Some(ref dn) = r.display_name {
+            if !dn.is_empty() {
+                map.insert(dn.clone(), qid);
+            }
+        }
+    }
+    if let Some(orch) = roster
+        .iter()
+        .find(|r| r.enabled && r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
+        .or_else(|| {
+            roster
+                .iter()
+                .find(|r| r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
+        })
+    {
+        map.insert(
+            "orchestrator".to_string(),
+            hadron_lattice::QuarkId::new(&orch.id),
+        );
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3000,6 +3041,129 @@ mod tests {
         assert_eq!(
             resolve_link_for_active_workspace("https://github.com/zed-industries/zed"),
             None
+        );
+    }
+
+    fn roster_row_with_flavor(
+        id: &str,
+        display_name: Option<&str>,
+        flavor: Option<hadron_lattice::Flavor>,
+        enabled: bool,
+        adopted: bool,
+    ) -> model::RosterRow {
+        model::RosterRow {
+            id: id.to_string(),
+            display_name: display_name.map(str::to_string),
+            state: hadron_lattice::QuarkState::Ground,
+            mode: hadron_lattice::Mode::Write,
+            mode_is_override: false,
+            vendor: String::new(),
+            model: String::new(),
+            flavor,
+            transport: hadron_lattice::Transport::Cli,
+            effort: None,
+            enabled,
+            adopted,
+            tokens: 0,
+            unknown_turns: 0,
+        }
+    }
+
+    #[test]
+    fn build_delegation_alias_map_uses_orchestrator_flavor_not_vendor_name() {
+        let roster = vec![
+            roster_row_with_flavor(
+                "cli-agy",
+                Some("Agy"),
+                Some(hadron_lattice::Flavor::Worker),
+                true,
+                true,
+            ),
+            roster_row_with_flavor(
+                "cli-claude",
+                Some("Claude Lead"),
+                Some(hadron_lattice::Flavor::Orchestrator),
+                true,
+                true,
+            ),
+            roster_row_with_flavor(
+                "dormant-orch",
+                Some("Old Lead"),
+                Some(hadron_lattice::Flavor::Orchestrator),
+                false,
+                false,
+            ),
+        ];
+
+        let map = build_delegation_alias_map(&roster);
+        assert_eq!(
+            map.get("orchestrator"),
+            Some(&hadron_lattice::QuarkId::new("cli-claude")),
+            "non-agy orchestrator must map to 'orchestrator' without agy worker hijacking it"
+        );
+        assert_eq!(
+            map.get("Claude Lead"),
+            Some(&hadron_lattice::QuarkId::new("cli-claude"))
+        );
+        assert_eq!(
+            map.get("Agy"),
+            Some(&hadron_lattice::QuarkId::new("cli-agy"))
+        );
+
+        // A worker named `cli-agy` without Orchestrator flavor must never map `"orchestrator"`.
+        let worker_only = vec![roster_row_with_flavor(
+            "cli-agy",
+            Some("Agy"),
+            Some(hadron_lattice::Flavor::Worker),
+            true,
+            true,
+        )];
+        let worker_map = build_delegation_alias_map(&worker_only);
+        assert_eq!(worker_map.get("orchestrator"), None);
+    }
+
+    #[test]
+    fn default_roster_quark_id_prefers_active_orchestrator_and_returns_none_when_empty() {
+        assert_eq!(default_roster_quark_id(&[]), None);
+
+        let roster = vec![
+            roster_row_with_flavor(
+                "inactive-orch",
+                None,
+                Some(hadron_lattice::Flavor::Orchestrator),
+                false,
+                true,
+            ),
+            roster_row_with_flavor(
+                "active-worker",
+                None,
+                Some(hadron_lattice::Flavor::Worker),
+                true,
+                true,
+            ),
+            roster_row_with_flavor(
+                "active-orch",
+                None,
+                Some(hadron_lattice::Flavor::Orchestrator),
+                true,
+                true,
+            ),
+        ];
+        assert_eq!(
+            default_roster_quark_id(&roster).as_deref(),
+            Some("active-orch")
+        );
+
+        let worker_only = vec![roster_row_with_flavor(
+            "cli-codex",
+            None,
+            Some(hadron_lattice::Flavor::Worker),
+            true,
+            true,
+        )];
+        assert_eq!(
+            default_roster_quark_id(&worker_only).as_deref(),
+            Some("cli-codex")
         );
     }
 }

@@ -1122,37 +1122,40 @@ impl Chamber {
                     (!first_word.is_empty()).then_some(first_word)
                 });
 
-                let default_quark = self
-                    .view
-                    .roster
-                    .iter()
-                    .find(|r| r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
-                    .or_else(|| self.view.roster.first())
-                    .map(|r| r.id.clone())
-                    .unwrap_or_else(|| "cli-agy".to_string());
+                let default_quark = super::default_roster_quark_id(&self.view.roster);
 
                 let target_id = if let Some(target) = target_name {
                     let cleaned = target.trim_start_matches('@');
-                    self.view
-                        .roster
-                        .iter()
-                        .find(|r| {
-                            r.id.eq_ignore_ascii_case(cleaned)
-                                || self.resolve_identity(&r.id).name.eq_ignore_ascii_case(cleaned)
-                        })
-                        .map(|r| r.id.clone())
-                        .unwrap_or_else(|| cleaned.to_string())
+                    Some(
+                        self.view
+                            .roster
+                            .iter()
+                            .find(|r| {
+                                r.id.eq_ignore_ascii_case(cleaned)
+                                    || self.resolve_identity(&r.id).name.eq_ignore_ascii_case(cleaned)
+                            })
+                            .map(|r| r.id.clone())
+                            .unwrap_or_else(|| cleaned.to_string()),
+                    )
                 } else if let Some(sel_ix) = self.selected_quark_ix {
                     self.view
                         .roster
                         .get(sel_ix)
                         .map(|r| r.id.clone())
-                        .unwrap_or(default_quark)
+                        .or(default_quark)
                 } else {
                     default_quark
                 };
 
-                self.open_quark_info(target_id, InfoTab::Home, cx);
+                if let Some(target_id) = target_id {
+                    self.open_quark_info(target_id, InfoTab::Home, cx);
+                } else {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        "No quark is seated in the roster yet.".to_string(),
+                        cx,
+                    );
+                }
                 true
             }
             "canvas" => {
@@ -1309,34 +1312,38 @@ impl Chamber {
             }
             "radar" => {
                 let (target, _) = crate::text::split_target(args);
-                let default_quark = self
-                    .view
-                    .roster
-                    .iter()
-                    .find(|r| r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
-                    .or_else(|| self.view.roster.first())
-                    .map(|r| r.id.clone())
-                    .unwrap_or_else(|| "cli-agy".to_string());
+                let default_quark = super::default_roster_quark_id(&self.view.roster);
 
                 let quark_id = if let Some(target) = target {
                     let cleaned = target.trim_start_matches('@');
-                    self.view
-                        .roster
-                        .iter()
-                        .find(|r| {
-                            r.id.eq_ignore_ascii_case(cleaned)
-                                || self.resolve_identity(&r.id).name.eq_ignore_ascii_case(cleaned)
-                        })
-                        .map(|r| r.id.clone())
-                        .unwrap_or_else(|| cleaned.to_string())
+                    Some(
+                        self.view
+                            .roster
+                            .iter()
+                            .find(|r| {
+                                r.id.eq_ignore_ascii_case(cleaned)
+                                    || self.resolve_identity(&r.id).name.eq_ignore_ascii_case(cleaned)
+                            })
+                            .map(|r| r.id.clone())
+                            .unwrap_or_else(|| cleaned.to_string()),
+                    )
                 } else if let Some(sel_ix) = self.selected_quark_ix {
                     self.view
                         .roster
                         .get(sel_ix)
                         .map(|r| r.id.clone())
-                        .unwrap_or(default_quark)
+                        .or(default_quark)
                 } else {
                     default_quark
+                };
+
+                let Some(quark_id) = quark_id else {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        "Intent Drift Radar: no quark seated in the roster.".to_string(),
+                        cx,
+                    );
+                    return true;
                 };
 
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
@@ -1396,25 +1403,26 @@ impl Chamber {
                         cmd.args(["test", "--workspace", "--", "--test-threads=4"]);
                         let target_dir = repo_root.join("target");
                         if target_dir.is_dir() {
-                            cmd.env("CARGO_TARGET_DIR", target_dir);
-                        }
-                        let out = cmd.output();
-                        let output_str = out
-                            .map(|o| format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
-                            .unwrap_or_default();
-                        let snapshot = hadron_gatekeeper::baseline::BaselineHealthSnapshotter::create_snapshot(&output_str, vec![]);
-                        let known_count = snapshot.known_failing_tests.len();
-                        format!(
-                            "Baseline Health Snapshot (Standard Model Rule 5):\n- Timestamp: {}\n- Known failing tests: {}\n- Known warnings: {}\n{}",
-                            snapshot.timestamp,
-                            known_count,
-                            snapshot.known_warnings.len(),
-                            if known_count == 0 {
-                                "Workspace baseline verified: 0 failing tests."
-                            } else {
-                                "Workspace baseline contains pre-existing failures; inspect before starting."
+                            let (cargo_target_dir, wslenv) =
+                                resolve_baseline_target_env(&repo_root, &target_dir);
+                            cmd.env("CARGO_TARGET_DIR", cargo_target_dir);
+                            if let Some(wslenv) = wslenv {
+                                cmd.env("WSLENV", wslenv);
                             }
-                        )
+                        }
+                        let outcome = match cmd.output() {
+                            Ok(o) => Ok((
+                                o.status.success(),
+                                o.status.code(),
+                                format!(
+                                    "{}\n{}",
+                                    String::from_utf8_lossy(&o.stdout),
+                                    String::from_utf8_lossy(&o.stderr)
+                                ),
+                            )),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        format_baseline_outcome(outcome)
                     },
                     cx,
                 );
@@ -3548,30 +3556,39 @@ impl Chamber {
                 );
             }
             ContextMenuAction::PromoteToNucleus { slug, fact, description } => {
-                let repo = crate::vcs::repo_root_of(&self.path);
+                let repo = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let req = hadron_lattice::promoter::PromotionRequest {
                     slug,
                     description,
                     fact,
                     note_type: Some("project".to_string()),
                 };
-                match hadron_lattice::promoter::promote_to_note(repo, &req) {
-                    Ok(path) => {
-                        self.toast_manager.push(
-                            ToastKind::Success,
-                            format!("Promoted lesson note to {}", path.display()),
-                            Some(4),
-                        );
-                    }
-                    Err(e) => {
-                        self.toast_manager.push(
-                            ToastKind::Error,
-                            format!("Failed to promote note: {e}"),
-                            Some(6),
-                        );
-                    }
-                }
-                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { hadron_lattice::promoter::promote_to_note(&repo, &req) })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        match res {
+                            Ok(path) => {
+                                chamber.toast_manager.push(
+                                    ToastKind::Success,
+                                    format!("Promoted lesson note to {}", path.display()),
+                                    Some(4),
+                                );
+                            }
+                            Err(e) => {
+                                chamber.toast_manager.push(
+                                    ToastKind::Error,
+                                    format!("Failed to promote note: {e}"),
+                                    Some(6),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             ContextMenuAction::OpenInEditor(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
@@ -3626,76 +3643,133 @@ impl Chamber {
                 let Some(clip) = self.file_tree_clipboard.clone() else {
                     return;
                 };
+                let seq = self.next_file_tree_refresh_seq();
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                match crate::sys::copy_or_move_workspace_item(
-                    &repo_root,
-                    &clip.rel_path,
-                    &dest_dir,
-                    clip.is_cut,
-                ) {
-                    Ok(new_rel) => {
-                        if clip.is_cut {
-                            self.file_tree_clipboard = None;
-                        }
-                        if !dest_dir.is_empty() {
-                            self.file_tree_expanded
-                                .insert(dest_dir.trim_matches('/').to_string());
-                        }
-                        self.refresh_file_tree();
-                        self.toast_manager.push(
-                            ToastKind::Success,
-                            format!(
-                                "{} to '{new_rel}'",
-                                if clip.is_cut { "Moved" } else { "Pasted" }
-                            ),
-                            Some(3),
-                        );
-                    }
-                    Err(e) => {
-                        self.toast_manager.push(ToastKind::Error, e, Some(4));
-                    }
+                let dest_clean = dest_dir.trim_matches('/').to_string();
+                let mut expanded = self.file_tree_expanded.clone();
+                if !dest_clean.is_empty() {
+                    expanded.insert(dest_clean.clone());
                 }
+                cx.spawn(async move |this, cx| {
+                    let clip_rel_bg = clip.rel_path.clone();
+                    let clip_is_cut = clip.is_cut;
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let new_rel = crate::sys::copy_or_move_workspace_item(
+                                &repo_root,
+                                &clip_rel_bg,
+                                &dest_dir,
+                                clip_is_cut,
+                            )?;
+                            let (paths, statuses) = scan_file_tree_snapshot(&repo_root, &expanded);
+                            Ok::<_, String>((new_rel, paths, statuses))
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        match res {
+                            Ok((new_rel, paths, statuses)) => {
+                                if clip.is_cut
+                                    && chamber.file_tree_clipboard.as_ref().is_some_and(|c| {
+                                        c.rel_path == clip.rel_path && c.is_cut
+                                    })
+                                {
+                                    chamber.file_tree_clipboard = None;
+                                }
+                                if !dest_clean.is_empty() {
+                                    chamber.file_tree_expanded.insert(dest_clean);
+                                }
+                                chamber.apply_file_tree_snapshot(seq, paths, statuses, true, cx);
+                                chamber.toast_manager.push(
+                                    ToastKind::Success,
+                                    format!(
+                                        "{} to '{new_rel}'",
+                                        if clip.is_cut { "Moved" } else { "Pasted" }
+                                    ),
+                                    Some(3),
+                                );
+                            }
+                            Err(e) => {
+                                chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             ContextMenuAction::DuplicateFileItem(path) => {
+                let seq = self.next_file_tree_refresh_seq();
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                match crate::sys::duplicate_workspace_item(&repo_root, &path) {
-                    Ok(new_rel) => {
-                        self.refresh_file_tree();
-                        self.toast_manager.push(
-                            ToastKind::Success,
-                            format!("Duplicated as '{new_rel}'"),
-                            Some(3),
-                        );
-                    }
-                    Err(e) => {
-                        self.toast_manager.push(ToastKind::Error, e, Some(4));
-                    }
-                }
+                let expanded = self.file_tree_expanded.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let new_rel = crate::sys::duplicate_workspace_item(&repo_root, &path)?;
+                            let (paths, statuses) = scan_file_tree_snapshot(&repo_root, &expanded);
+                            Ok::<_, String>((new_rel, paths, statuses))
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        match res {
+                            Ok((new_rel, paths, statuses)) => {
+                                chamber.apply_file_tree_snapshot(seq, paths, statuses, true, cx);
+                                chamber.toast_manager.push(
+                                    ToastKind::Success,
+                                    format!("Duplicated as '{new_rel}'"),
+                                    Some(3),
+                                );
+                            }
+                            Err(e) => {
+                                chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             ContextMenuAction::DeleteFileItem(path) => {
                 let clean = path.trim_matches('/').to_string();
+                let seq = self.next_file_tree_refresh_seq();
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                match crate::sys::delete_workspace_item(&repo_root, &clean) {
-                    Ok(()) => {
-                        if self
-                            .file_tree_open
-                            .as_ref()
-                            .is_some_and(|(open_p, _)| open_p == &clean || open_p.starts_with(&format!("{clean}/")))
-                        {
-                            self.file_tree_open = None;
+                let mut expanded = self.file_tree_expanded.clone();
+                expanded.remove(&clean);
+                cx.spawn(async move |this, cx| {
+                    let clean_bg = clean.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::sys::delete_workspace_item(&repo_root, &clean_bg)?;
+                            let (paths, statuses) = scan_file_tree_snapshot(&repo_root, &expanded);
+                            Ok::<_, String>((paths, statuses))
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        match res {
+                            Ok((paths, statuses)) => {
+                                if chamber.file_tree_open.as_ref().is_some_and(|(open_p, _)| {
+                                    open_p == &clean || open_p.starts_with(&format!("{clean}/"))
+                                }) {
+                                    chamber.file_tree_open = None;
+                                }
+                                chamber.file_tree_expanded.remove(&clean);
+                                chamber.apply_file_tree_snapshot(seq, paths, statuses, true, cx);
+                                chamber.toast_manager.push(
+                                    ToastKind::Success,
+                                    format!("Deleted '{clean}'"),
+                                    Some(3),
+                                );
+                            }
+                            Err(e) => {
+                                chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                            }
                         }
-                        self.file_tree_expanded.remove(&clean);
-                        self.refresh_file_tree();
-                        self.toast_manager.push(
-                            ToastKind::Success,
-                            format!("Deleted '{clean}'"),
-                            Some(3),
-                        );
-                    }
-                    Err(e) => {
-                        self.toast_manager.push(ToastKind::Error, e, Some(4));
-                    }
-                }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             ContextMenuAction::NewFileIn(dir) => {
                 self.file_tree_pending_op = Some(FileTreePendingOp::NewFile {
@@ -3726,13 +3800,45 @@ impl Chamber {
         cx.notify();
     }
 
-    /// Re-scan the workspace file tree and git statuses and sync `@`-mention completion candidates.
-    pub(super) fn refresh_file_tree(&mut self) {
-        let repo_root = crate::vcs::repo_root_of(&self.path);
-        self.file_tree_paths =
-            crate::sys::list_workspace_files(repo_root, &self.file_tree_expanded);
-        self.git_statuses = crate::vcs::get_git_statuses(repo_root);
-        *self.completion_files.borrow_mut() = self.file_tree_paths.clone();
+    fn next_file_tree_refresh_seq(&mut self) -> u64 {
+        self.file_tree_refresh_seq = self.file_tree_refresh_seq.wrapping_add(1);
+        self.file_tree_refresh_seq
+    }
+
+    fn apply_file_tree_snapshot(
+        &mut self,
+        seq: u64,
+        paths: Vec<(String, bool)>,
+        statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
+        rescan_if_superseded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_tree_refresh_seq == seq {
+            self.file_tree_paths = paths;
+            self.git_statuses = statuses;
+            *self.completion_files.borrow_mut() = self.file_tree_paths.clone();
+        } else if rescan_if_superseded {
+            self.refresh_file_tree(cx);
+        }
+    }
+
+    /// Re-scan the workspace file tree and git statuses off the UI thread and sync
+    /// `@`-mention completion candidates with sequence-guarded state updates.
+    pub(super) fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+        let seq = self.next_file_tree_refresh_seq();
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let expanded = self.file_tree_expanded.clone();
+        cx.spawn(async move |this, cx| {
+            let (paths, statuses) = cx
+                .background_executor()
+                .spawn(async move { scan_file_tree_snapshot(&repo_root, &expanded) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.apply_file_tree_snapshot(seq, paths, statuses, false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Begin an inline File Tree operation (`New File…`, `New Folder…`, or `Rename…`),
@@ -3795,22 +3901,42 @@ impl Chamber {
                 } else {
                     format!("{}/{typed}", parent_dir.trim_end_matches('/'))
                 };
-                match crate::sys::create_workspace_file(&repo_root, &rel) {
-                    Ok(_) => {
-                        if !parent_dir.is_empty() {
-                            self.file_tree_expanded.insert(parent_dir);
-                        }
-                        self.refresh_file_tree();
-                        self.toast_manager.push(
-                            ToastKind::Success,
-                            format!("Created file '{rel}'"),
-                            Some(3),
-                        );
-                    }
-                    Err(e) => {
-                        self.toast_manager.push(ToastKind::Error, e, Some(4));
-                    }
+                let seq = self.next_file_tree_refresh_seq();
+                let mut expanded = self.file_tree_expanded.clone();
+                if !parent_dir.is_empty() {
+                    expanded.insert(parent_dir.clone());
                 }
+                cx.spawn(async move |this, cx| {
+                    let rel_bg = rel.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::sys::create_workspace_file(&repo_root, &rel_bg)?;
+                            let (paths, statuses) = scan_file_tree_snapshot(&repo_root, &expanded);
+                            Ok::<_, String>((paths, statuses))
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        match res {
+                            Ok((paths, statuses)) => {
+                                if !parent_dir.is_empty() {
+                                    chamber.file_tree_expanded.insert(parent_dir);
+                                }
+                                chamber.apply_file_tree_snapshot(seq, paths, statuses, true, cx);
+                                chamber.toast_manager.push(
+                                    ToastKind::Success,
+                                    format!("Created file '{rel}'"),
+                                    Some(3),
+                                );
+                            }
+                            Err(e) => {
+                                chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             FileTreePendingOp::NewFolder { parent_dir } => {
                 let rel = if parent_dir.is_empty() {
@@ -3818,29 +3944,50 @@ impl Chamber {
                 } else {
                     format!("{}/{typed}", parent_dir.trim_end_matches('/'))
                 };
-                match crate::sys::create_workspace_dir(&repo_root, &rel) {
-                    Ok(_) => {
-                        if !parent_dir.is_empty() {
-                            self.file_tree_expanded.insert(parent_dir);
-                        }
-                        self.file_tree_expanded.insert(rel.clone());
-                        self.refresh_file_tree();
-                        self.toast_manager.push(
-                            ToastKind::Success,
-                            format!("Created folder '{rel}'"),
-                            Some(3),
-                        );
-                    }
-                    Err(e) => {
-                        self.toast_manager.push(ToastKind::Error, e, Some(4));
-                    }
+                let seq = self.next_file_tree_refresh_seq();
+                let mut expanded = self.file_tree_expanded.clone();
+                if !parent_dir.is_empty() {
+                    expanded.insert(parent_dir.clone());
                 }
+                expanded.insert(rel.clone());
+                cx.spawn(async move |this, cx| {
+                    let rel_bg = rel.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::sys::create_workspace_dir(&repo_root, &rel_bg)?;
+                            let (paths, statuses) = scan_file_tree_snapshot(&repo_root, &expanded);
+                            Ok::<_, String>((paths, statuses))
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        match res {
+                            Ok((paths, statuses)) => {
+                                if !parent_dir.is_empty() {
+                                    chamber.file_tree_expanded.insert(parent_dir);
+                                }
+                                chamber.file_tree_expanded.insert(rel.clone());
+                                chamber.apply_file_tree_snapshot(seq, paths, statuses, true, cx);
+                                chamber.toast_manager.push(
+                                    ToastKind::Success,
+                                    format!("Created folder '{rel}'"),
+                                    Some(3),
+                                );
+                            }
+                            Err(e) => {
+                                chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             FileTreePendingOp::Rename { target_path } => {
-                let clean_target = target_path.trim_end_matches('/');
+                let clean_target = target_path.trim_end_matches('/').to_string();
                 let dst_rel = if typed.contains('/') {
                     typed
-                } else if let Some(parent) = std::path::Path::new(clean_target)
+                } else if let Some(parent) = std::path::Path::new(&clean_target)
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                 {
@@ -3849,26 +3996,59 @@ impl Chamber {
                     typed
                 };
                 if dst_rel != clean_target {
-                    match crate::sys::rename_workspace_item(&repo_root, clean_target, &dst_rel) {
-                        Ok(_) => {
-                            if let Some((open_p, content)) = self.file_tree_open.take() {
-                                if open_p == clean_target {
-                                    self.file_tree_open = Some((dst_rel.clone(), content));
-                                } else {
-                                    self.file_tree_open = Some((open_p, content));
+                    let seq = self.next_file_tree_refresh_seq();
+                    let mut expanded = self.file_tree_expanded.clone();
+                    if expanded.remove(&clean_target) {
+                        expanded.insert(dst_rel.clone());
+                    }
+                    cx.spawn(async move |this, cx| {
+                        let src_bg = clean_target.clone();
+                        let dst_bg = dst_rel.clone();
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                crate::sys::rename_workspace_item(&repo_root, &src_bg, &dst_bg)?;
+                                let (paths, statuses) =
+                                    scan_file_tree_snapshot(&repo_root, &expanded);
+                                Ok::<_, String>((paths, statuses))
+                            })
+                            .await;
+                        let _ = this.update(cx, |chamber, cx| {
+                            match res {
+                                Ok((paths, statuses)) => {
+                                    if let Some((open_p, content)) = chamber.file_tree_open.take() {
+                                        if open_p == clean_target {
+                                            chamber.file_tree_open =
+                                                Some((dst_rel.clone(), content));
+                                        } else if let Some(rest) =
+                                            open_p.strip_prefix(&format!("{clean_target}/"))
+                                        {
+                                            chamber.file_tree_open =
+                                                Some((format!("{dst_rel}/{rest}"), content));
+                                        } else {
+                                            chamber.file_tree_open = Some((open_p, content));
+                                        }
+                                    }
+                                    if chamber.file_tree_expanded.remove(&clean_target) {
+                                        chamber.file_tree_expanded.insert(dst_rel.clone());
+                                    }
+                                    chamber.apply_file_tree_snapshot(
+                                        seq, paths, statuses, true, cx,
+                                    );
+                                    chamber.toast_manager.push(
+                                        ToastKind::Success,
+                                        format!("Renamed '{clean_target}' to '{dst_rel}'"),
+                                        Some(3),
+                                    );
+                                }
+                                Err(e) => {
+                                    chamber.toast_manager.push(ToastKind::Error, e, Some(4));
                                 }
                             }
-                            self.refresh_file_tree();
-                            self.toast_manager.push(
-                                ToastKind::Success,
-                                format!("Renamed '{clean_target}' to '{dst_rel}'"),
-                                Some(3),
-                            );
-                        }
-                        Err(e) => {
-                            self.toast_manager.push(ToastKind::Error, e, Some(4));
-                        }
-                    }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
             }
         }
@@ -6133,6 +6313,76 @@ mod tests {
         let rm_out = execute_schedule_command(tmp.path(), "remove nightly");
         assert!(rm_out.contains("removed"));
     }
+
+    #[test]
+    fn format_baseline_outcome_reports_spawn_error_as_failure() {
+        let msg = format_baseline_outcome(Err("No such file or directory".to_string()));
+        assert!(msg.contains("FAILED"), "spawn error must report FAILED: {msg}");
+        assert!(msg.contains("No such file or directory"));
+        assert!(
+            !msg.contains("0 failing tests"),
+            "spawn error must never report false-green 0 failing tests: {msg}"
+        );
+    }
+
+    #[test]
+    fn format_baseline_outcome_reports_compile_error_nonzero_exit_as_failure() {
+        let stderr = "\
+   Compiling hadron-chamber v0.33.65
+error[E0425]: cannot find value `missing_ident` in this scope
+  --> crates/hadron-chamber/src/app/actions.rs:10:5
+error: could not compile `hadron` (lib test) due to 1 previous error
+";
+        let msg = format_baseline_outcome(Ok((false, Some(101), stderr.to_string())));
+        assert!(msg.contains("FAILED"), "compile error must report FAILED: {msg}");
+        assert!(msg.contains("exit 101"), "exit code should be surfaced: {msg}");
+        assert!(
+            msg.contains("error[E0425]"),
+            "compiler diagnostic line should be surfaced: {msg}"
+        );
+        assert!(
+            !msg.contains("Workspace baseline verified"),
+            "compile error must never claim baseline verified: {msg}"
+        );
+    }
+
+    #[test]
+    fn format_baseline_outcome_reports_passing_and_known_failures() {
+        let pass_msg = format_baseline_outcome(Ok((
+            true,
+            Some(0),
+            "test a::ok ... ok\ntest result: ok. 1 passed; 0 failed;\n".to_string(),
+        )));
+        assert!(pass_msg.contains("Workspace baseline verified: 0 failing tests."));
+
+        let fail_msg = format_baseline_outcome(Ok((
+            false,
+            Some(101),
+            "test legacy::broken ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\n"
+                .to_string(),
+        )));
+        assert!(fail_msg.contains("Known failing tests: 1"));
+        assert!(fail_msg.contains("Workspace baseline contains pre-existing failures"));
+    }
+
+    #[test]
+    fn resolve_baseline_target_env_translates_wsl_unc_and_sets_wslenv() {
+        let wsl_repo = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\hadron");
+        let wsl_target = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\hadron\target");
+        let (target_val, wslenv) = resolve_baseline_target_env(wsl_repo, wsl_target);
+        assert_eq!(target_val, "/home/dev/hadron/target");
+        let wslenv = wslenv.expect("WSLENV must be set when running under WSL");
+        assert!(
+            wslenv.contains("CARGO_TARGET_DIR/u"),
+            "WSLENV must forward CARGO_TARGET_DIR/u, got: {wslenv}"
+        );
+
+        let native_repo = std::path::Path::new("/home/dev/hadron");
+        let native_target = std::path::Path::new("/home/dev/hadron/target");
+        let (native_val, native_wslenv) = resolve_baseline_target_env(native_repo, native_target);
+        assert_eq!(native_val, "/home/dev/hadron/target");
+        assert_eq!(native_wslenv, None);
+    }
 }
 
 /// Notification classification for a newly appended chat row in [`Chamber::sync_view`].
@@ -7045,5 +7295,122 @@ fn format_nucleus_sync_report(outcome: &NucleusSyncOutcome) -> String {
         }
     }
     out
+}
+
+/// Off-thread workspace file tree & git status scan used by `refresh_file_tree` and
+/// post-mutation file-tree operations.
+fn scan_file_tree_snapshot(
+    repo_root: &std::path::Path,
+    expanded: &std::collections::HashSet<String>,
+) -> (
+    Vec<(String, bool)>,
+    std::collections::HashMap<String, crate::vcs::GitStatus>,
+) {
+    let paths = crate::sys::list_workspace_files(repo_root, expanded);
+    let statuses = crate::vcs::get_git_statuses(repo_root);
+    (paths, statuses)
+}
+
+/// Resolve `CARGO_TARGET_DIR` (and optional `WSLENV`) for `/baseline`: when `repo_root` is a
+/// Windows WSL UNC path, translate `target_dir` into its in-distro Linux path and build a
+/// `WSLENV` forwarding `CARGO_TARGET_DIR/u` into `wsl.exe`.
+fn resolve_baseline_target_env(
+    repo_root: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> (String, Option<String>) {
+    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
+        let translated = hadron_lattice::wsl::translate_arg_for_wsl(
+            &distro,
+            &target_dir.to_string_lossy(),
+        );
+        let wslenv = hadron_lattice::wsl::wslenv_for_keys(["CARGO_TARGET_DIR"]);
+        let wslenv_opt = (!wslenv.is_empty()).then_some(wslenv);
+        (translated, wslenv_opt)
+    } else {
+        (target_dir.to_string_lossy().into_owned(), None)
+    }
+}
+
+/// Format `/baseline` command execution outcome truthfully: spawn errors and non-zero exits
+/// without parsed test failures (e.g. compilation/linker errors) report explicit failure
+/// instead of false-green `"0 failing tests"`.
+fn format_baseline_outcome(outcome: Result<(bool, Option<i32>, String), String>) -> String {
+    let (success, exit_code, raw_output) = match outcome {
+        Ok(v) => v,
+        Err(err) => {
+            return format!(
+                "Baseline Health Snapshot (Standard Model Rule 5):\n- Status: FAILED (could not run `cargo test`: {err})"
+            );
+        }
+    };
+
+    let output_str = hadron_lattice::wsl::strip_wsl_noise(&raw_output);
+    let snapshot =
+        hadron_gatekeeper::baseline::BaselineHealthSnapshotter::create_snapshot(&output_str, vec![]);
+    let known_count = snapshot.known_failing_tests.len();
+
+    if success && known_count == 0 {
+        return format!(
+            "Baseline Health Snapshot (Standard Model Rule 5):\n- Timestamp: {}\n- Known failing tests: 0\n- Known warnings: {}\nWorkspace baseline verified: 0 failing tests.",
+            snapshot.timestamp,
+            snapshot.known_warnings.len(),
+        );
+    }
+
+    if !success && known_count == 0 {
+        let exit_label = exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let mut diag: Vec<&str> = output_str
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                l.starts_with("error")
+                    || l.contains("error[")
+                    || l.starts_with("fatal:")
+                    || l.starts_with("thread ")
+            })
+            .take(5)
+            .collect();
+        if diag.is_empty() {
+            let tail: Vec<&str> = output_str
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .rev()
+                .take(5)
+                .collect();
+            diag = tail.into_iter().rev().collect();
+        }
+        let detail = if diag.is_empty() {
+            String::new()
+        } else {
+            format!("\n```\n{}\n```", diag.join("\n"))
+        };
+        return format!(
+            "Baseline Health Snapshot (Standard Model Rule 5):\n- Timestamp: {}\n- Exit code: {}\n- Known failing tests: 0\n- Known warnings: {}\nWorkspace baseline FAILED (exit {}): `cargo test` exited non-zero (build/compile/runtime error).{}",
+            snapshot.timestamp,
+            exit_label,
+            snapshot.known_warnings.len(),
+            exit_label,
+            detail,
+        );
+    }
+
+    let exit_line = if success {
+        String::new()
+    } else {
+        let code = exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        format!("\n- Exit code: {code}")
+    };
+    format!(
+        "Baseline Health Snapshot (Standard Model Rule 5):\n- Timestamp: {}{}\n- Known failing tests: {}\n- Known warnings: {}\nWorkspace baseline contains pre-existing failures; inspect before starting.",
+        snapshot.timestamp,
+        exit_line,
+        known_count,
+        snapshot.known_warnings.len(),
+    )
 }
 

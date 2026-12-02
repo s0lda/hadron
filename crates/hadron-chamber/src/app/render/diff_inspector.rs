@@ -128,14 +128,8 @@ impl Chamber {
         let staged_count = self.diff_steering.staged_hunks().len();
         let rejected_count = self.diff_steering.rejected_hunks().len();
         let primary_file = files_to_check.first().cloned().unwrap_or_default();
-        let default_steer_quark = self
-            .view
-            .roster
-            .iter()
-            .find(|r| r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
-            .or_else(|| self.view.roster.first())
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| "cli-agy".to_string());
+        let default_steer_quark = super::super::default_roster_quark_id(&self.view.roster)
+            .unwrap_or_else(|| "orchestrator".to_string());
 
         if staged_count > 0 || rejected_count > 0 {
             let file_for_directive = primary_file.clone();
