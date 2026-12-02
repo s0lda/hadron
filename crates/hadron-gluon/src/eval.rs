@@ -16,7 +16,8 @@ use ulid::Ulid;
 
 use crate::engine::GATE_HANDBACK_MARKER;
 use crate::router::{
-    human_mentions, is_broadcast_turn, parse_all_addressees, task_names_card_specifically,
+    extract_target_segment, human_mentions, is_broadcast_turn, parse_all_addressees,
+    strip_markdown_code, task_names_card_specifically,
 };
 use crate::skills::{
     is_implementation_gated_skill, load_skills, select, select_for_turn_with_explicit,
@@ -62,6 +63,14 @@ pub struct GateSummary {
     pub passed: usize,
     pub blocked: usize,
     pub pass_rate: Option<f64>,
+    #[serde(default)]
+    pub red_team_blocks: usize,
+    #[serde(default)]
+    pub invariant_lint_blocks: usize,
+    #[serde(default)]
+    pub rebase_conflicts: usize,
+    #[serde(default)]
+    pub test_failures: usize,
 }
 
 /// Aggregate runtime reliability and advisory counters across the transcript.
@@ -178,6 +187,13 @@ impl TrajectoryEvalReport {
         out.push_str(&format!(
             "| Merge gate (passed / blocked / rate) | {} / {} / {} |\n",
             self.gate.passed, self.gate.blocked, gate_rate
+        ));
+        out.push_str(&format!(
+            "| Gate blocks (red-team / invariant / rebase / test) | {} / {} / {} / {} |\n",
+            self.gate.red_team_blocks,
+            self.gate.invariant_lint_blocks,
+            self.gate.rebase_conflicts,
+            self.gate.test_failures
         ));
         out.push_str(&format!(
             "| Turn errors / stream retries | {} / {} |\n",
@@ -432,16 +448,85 @@ pub fn evaluate_field_file(
     if !field_path.is_file() {
         anyhow::bail!("field file not found: {}", field_path.display());
     }
-    let events = crate::field::read_events(field_path)
-        .with_context(|| format!("reading field events from {}", field_path.display()))?;
+    evaluate_field_files(&[field_path.to_path_buf()], field_path, explicit_team)
+}
+
+/// Evaluate the active `field_path` plus up to `recent_archives` newest archived
+/// `.hadron/sessions/*/field.jsonl` files, aggregating all metrics into one report.
+pub fn evaluate_field_with_recent(
+    field_path: &Path,
+    explicit_team: Option<&Path>,
+    recent_archives: usize,
+) -> anyhow::Result<TrajectoryEvalReport> {
+    let paths = collect_recent_field_paths(field_path, recent_archives);
+    if paths.is_empty() {
+        anyhow::bail!("field file not found: {}", field_path.display());
+    }
+    evaluate_field_files(&paths, field_path, explicit_team)
+}
+
+/// Discover up to `recent_archives` newest `.hadron/sessions/*/field.jsonl` files
+/// (ordered oldest-to-newest) followed by `field_path` itself if present.
+pub(crate) fn collect_recent_field_paths(
+    field_path: &Path,
+    recent_archives: usize,
+) -> Vec<PathBuf> {
+    let mut archived: Vec<(String, PathBuf)> = Vec::new();
+    if recent_archives > 0 {
+        let hadron_dir = hadron_lattice::hadron_dir_of(field_path);
+        let sessions_dir = hadron_dir.join("sessions");
+        if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let archived_field = dir.join("field.jsonl");
+                if archived_field.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    archived.push((name, archived_field));
+                }
+            }
+        }
+        archived.sort_by(|a, b| b.0.cmp(&a.0));
+        archived.truncate(recent_archives);
+        archived.reverse();
+    }
+
+    let mut paths: Vec<PathBuf> = archived.into_iter().map(|(_, p)| p).collect();
+    if field_path.is_file() {
+        let active_canon = std::fs::canonicalize(field_path).ok();
+        let already_included = paths.iter().any(|p| {
+            p == field_path
+                || (active_canon.is_some() && std::fs::canonicalize(p).ok() == active_canon)
+        });
+        if !already_included {
+            paths.push(field_path.to_path_buf());
+        }
+    }
+    paths
+}
+
+fn evaluate_field_files(
+    field_paths: &[PathBuf],
+    anchor_field_path: &Path,
+    explicit_team: Option<&Path>,
+) -> anyhow::Result<TrajectoryEvalReport> {
+    let mut session_events: Vec<Vec<Event>> = Vec::with_capacity(field_paths.len());
+    for path in field_paths {
+        let events = crate::field::read_events(path)
+            .with_context(|| format!("reading field events from {}", path.display()))?;
+        session_events.push(events);
+    }
+
     let team_path = explicit_team
         .map(PathBuf::from)
-        .or_else(|| hadron_lattice::repo_team_for_field(field_path))
+        .or_else(|| hadron_lattice::repo_team_for_field(anchor_field_path))
         .or_else(|| {
             hadron_lattice::team_config_path()
                 .filter(|p| p.exists())
                 .or_else(|| {
-                    hadron_lattice::wsl::wsl_catalogue_path_for_field(field_path)
+                    hadron_lattice::wsl::wsl_catalogue_path_for_field(anchor_field_path)
                         .filter(|p| p.exists())
                 })
         });
@@ -455,19 +540,89 @@ pub fn evaluate_field_file(
         .as_deref()
         .map(hadron_lattice::load_team)
         .unwrap_or_default();
-    hadron_lattice::merge_wsl_catalogue(&mut global_team, field_path);
+    hadron_lattice::merge_wsl_catalogue(&mut global_team, anchor_field_path);
     let team = hadron_lattice::resolve_team(&repo_team, &global_team);
     let mut roster = roster_from_team(&team);
     if roster.is_empty() {
-        roster = infer_roster_from_events(&events);
+        let combined: Vec<Event> = session_events.iter().flatten().cloned().collect();
+        roster = infer_roster_from_events(&combined);
     }
 
-    let workspace_root = hadron_lattice::repo_root_of(field_path);
+    let workspace_root = hadron_lattice::repo_root_of(anchor_field_path);
     let repo_skills_dir = workspace_root.join(".hadron").join("skills");
     let global_skills_dir = hadron_lattice::user_hadron_dir().map(|d| d.join("skills"));
     let skills = load_skills(global_skills_dir.as_deref(), Some(&repo_skills_dir));
 
-    Ok(evaluate_field_events(&events, &roster, &skills))
+    let reports: Vec<TrajectoryEvalReport> = session_events
+        .iter()
+        .map(|events| evaluate_field_events(events, &roster, &skills))
+        .collect();
+    Ok(merge_reports(&reports))
+}
+
+fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
+    if reports.len() == 1 {
+        return reports[0].clone();
+    }
+    let mut merged = TrajectoryEvalReport {
+        schema_version: EVAL_SCHEMA_VERSION,
+        total_events: 0,
+        total_turns: 0,
+        human_messages: 0,
+        broadcast_count: 0,
+        double_wake_incidents: Vec::new(),
+        skill_histogram: BTreeMap::new(),
+        turns_without_skill: 0,
+        skill_misfires: Vec::new(),
+        legacy_misfires_prevented: 0,
+        spend: SpendTotals::default(),
+        cache_hit_ratio: None,
+        gate: GateSummary::default(),
+        reliability: RuntimeReliabilitySummary::default(),
+    };
+
+    for r in reports {
+        merged.total_events += r.total_events;
+        merged.total_turns += r.total_turns;
+        merged.human_messages += r.human_messages;
+        merged.broadcast_count += r.broadcast_count;
+        merged
+            .double_wake_incidents
+            .extend(r.double_wake_incidents.iter().cloned());
+        for (skill, count) in &r.skill_histogram {
+            *merged.skill_histogram.entry(skill.clone()).or_insert(0) += count;
+        }
+        merged.turns_without_skill += r.turns_without_skill;
+        merged.skill_misfires.extend(r.skill_misfires.iter().cloned());
+        merged.legacy_misfires_prevented += r.legacy_misfires_prevented;
+        merged.spend.input_tokens += r.spend.input_tokens;
+        merged.spend.output_tokens += r.spend.output_tokens;
+        merged.spend.cache_read_tokens += r.spend.cache_read_tokens;
+        merged.spend.cache_write_tokens += r.spend.cache_write_tokens;
+        merged.spend.turns_with_usage += r.spend.turns_with_usage;
+        merged.spend.turns_with_cache_telemetry += r.spend.turns_with_cache_telemetry;
+        merged.gate.passed += r.gate.passed;
+        merged.gate.blocked += r.gate.blocked;
+        merged.gate.red_team_blocks += r.gate.red_team_blocks;
+        merged.gate.invariant_lint_blocks += r.gate.invariant_lint_blocks;
+        merged.gate.rebase_conflicts += r.gate.rebase_conflicts;
+        merged.gate.test_failures += r.gate.test_failures;
+        merged.reliability.turn_errors += r.reliability.turn_errors;
+        merged.reliability.stream_error_retries += r.reliability.stream_error_retries;
+        merged.reliability.quota_depleted_skips += r.reliability.quota_depleted_skips;
+        merged.reliability.worktree_errors += r.reliability.worktree_errors;
+        merged.reliability.liveness_advisories += r.reliability.liveness_advisories;
+        merged.reliability.evidence_claim_advisories += r.reliability.evidence_claim_advisories;
+    }
+
+    if merged.spend.turns_with_cache_telemetry > 0 {
+        let denom = merged.spend.input_tokens + merged.spend.cache_read_tokens;
+        merged.cache_hit_ratio =
+            (denom > 0).then(|| merged.spend.cache_read_tokens as f64 / denom as f64);
+    }
+    let gate_total = merged.gate.passed + merged.gate.blocked;
+    merged.gate.pass_rate = (gate_total > 0).then(|| merged.gate.passed as f64 / gate_total as f64);
+    merged
 }
 
 fn roster_from_team(team: &Team) -> Vec<QuarkCard> {
@@ -703,6 +858,57 @@ fn expected_explicit_skill<'a>(
     None
 }
 
+fn has_explicit_worktree_skill(
+    task: &str,
+    trigger_body: Option<&str>,
+    explicit_skill: Option<&str>,
+) -> bool {
+    if explicit_skill.is_some_and(|s| s.eq_ignore_ascii_case("using-git-worktrees")) {
+        return true;
+    }
+    let contains_cmd = |text: &str| {
+        strip_markdown_code(text)
+            .to_ascii_lowercase()
+            .contains("/using-git-worktrees")
+    };
+    contains_cmd(task) || trigger_body.is_some_and(contains_cmd)
+}
+
+fn is_non_worktree_turn(task: &str, target: &QuarkId, roster: &[QuarkCard]) -> bool {
+    let segment = extract_target_segment(task, target, roster);
+    let scope = if segment.trim().is_empty() {
+        task
+    } else {
+        segment.as_str()
+    };
+    let lower = strip_markdown_code(scope).to_ascii_lowercase();
+    let conflicting_workflow = [
+        "executing-plans",
+        "writing-plans",
+        "reviewing-work",
+        "requesting-code-review",
+        "systematic-debugging",
+        "read-only",
+        "do not edit",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (lower.contains("execute ") && lower.contains("task ") && lower.contains(".hadron/docs/plans/"));
+    if conflicting_workflow {
+        return true;
+    }
+    let requests_worktree = [
+        "use worktree",
+        "create worktree",
+        "create a worktree",
+        "isolated worktree",
+        "new worktree",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    !requests_worktree
+}
+
 fn evaluate_skills(
     events: &[Event],
     by_id: &HashMap<Ulid, &Event>,
@@ -791,6 +997,11 @@ fn evaluate_skills(
             recorded_skill,
         } = case;
         let trigger_ev = trigger_id.and_then(|id| by_id.get(&id).copied());
+        let trigger_body = trigger_ev.and_then(|t| match &t.kind {
+            Kind::Message { body } => Some(body.as_str()),
+            Kind::Assign { task, .. } => Some(task.as_str()),
+            _ => None,
+        });
         let from_human_directly = trigger_ev.is_some_and(|t| t.from == Actor::Human);
         let parent_broadcast = trigger_ev
             .filter(|_| is_orchestrator_in_roster(&target, roster))
@@ -856,6 +1067,16 @@ fn evaluate_skills(
                         ),
                     });
                 }
+            } else if recorded_id.eq_ignore_ascii_case("using-git-worktrees")
+                && !has_explicit_worktree_skill(&task, trigger_body, explicit_skill)
+                && is_non_worktree_turn(&task, &target, roster)
+            {
+                misfires.push(SkillMisfire {
+                    actor: target.clone(),
+                    event_id: ev_id,
+                    skill_id: recorded_id,
+                    reason: "workflow contradiction: `using-git-worktrees` assigned on non-worktree turn without explicit `/using-git-worktrees`".to_string(),
+                });
             } else if skills.iter().any(|s| s.id.eq_ignore_ascii_case(&recorded_id)) {
                 let deny = card.map(|c| c.deny_skills.as_slice()).unwrap_or(&[]);
                 let allowed_skills: Vec<ResolvedSkill> = skills
@@ -929,6 +1150,16 @@ fn evaluate_skills(
                         event_id: ev_id,
                         skill_id: m.id.clone(),
                         reason: "selected skill is listed in seat's deny_skills".to_string(),
+                    });
+                } else if m.id.eq_ignore_ascii_case("using-git-worktrees")
+                    && !has_explicit_worktree_skill(&task, trigger_body, explicit_skill)
+                    && is_non_worktree_turn(&task, &target, roster)
+                {
+                    misfires.push(SkillMisfire {
+                        actor: target.clone(),
+                        event_id: ev_id,
+                        skill_id: m.id.clone(),
+                        reason: "workflow contradiction: `using-git-worktrees` selected on non-worktree turn without explicit `/using-git-worktrees`".to_string(),
                     });
                 }
             }
@@ -1009,6 +1240,54 @@ enum GateOutcomeKind {
     Blocked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateBlockReasonKind {
+    RedTeam,
+    InvariantLint,
+    RebaseConflict,
+    TestFailure,
+}
+
+fn classify_receipt_block_reason(receipt: &str) -> Option<GateBlockReasonKind> {
+    let verdict = parse_receipt_field(receipt, "gate")?;
+    match verdict.trim().to_ascii_lowercase().as_str() {
+        "failed" | "fail" => Some(GateBlockReasonKind::TestFailure),
+        "conflicted" => Some(GateBlockReasonKind::RebaseConflict),
+        _ => None,
+    }
+}
+
+fn classify_prose_block_reason(body: &str) -> Option<GateBlockReasonKind> {
+    if body.contains("Merge gate rejected by RedTeamAuditor") {
+        Some(GateBlockReasonKind::RedTeam)
+    } else if body.contains("Merge gate rejected by InvariantLinter") {
+        Some(GateBlockReasonKind::InvariantLint)
+    } else if (body.contains("rebasing onto ") && body.contains(" conflicts"))
+        || body.contains("AST block conflict detected")
+        || body.contains("Rebase merge conflict")
+    {
+        Some(GateBlockReasonKind::RebaseConflict)
+    } else if body.contains("the workspace tests are red on this branch")
+        || body.to_ascii_lowercase().contains("tests failed")
+        || body.contains("Test suite failed")
+        || body.contains("Compilation failed")
+    {
+        Some(GateBlockReasonKind::TestFailure)
+    } else {
+        None
+    }
+}
+
+fn record_block_reason(summary: &mut GateSummary, reason: Option<GateBlockReasonKind>) {
+    match reason {
+        Some(GateBlockReasonKind::RedTeam) => summary.red_team_blocks += 1,
+        Some(GateBlockReasonKind::InvariantLint) => summary.invariant_lint_blocks += 1,
+        Some(GateBlockReasonKind::RebaseConflict) => summary.rebase_conflicts += 1,
+        Some(GateBlockReasonKind::TestFailure) => summary.test_failures += 1,
+        None => {}
+    }
+}
+
 fn parse_receipt_field<'a>(receipt: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{key}: `");
     let start = receipt.find(&prefix)? + prefix.len();
@@ -1077,21 +1356,30 @@ fn extract_prose_gate_branch(body: &str) -> Option<&str> {
 }
 
 fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
-    let mut passed = 0usize;
-    let mut blocked = 0usize;
-    let mut pending_gluon_ack: HashMap<(String, GateOutcomeKind), usize> = HashMap::new();
+    let mut summary = GateSummary::default();
+    let mut pending_gluon_ack: HashMap<(String, GateOutcomeKind), Vec<Option<GateBlockReasonKind>>> =
+        HashMap::new();
 
     for e in events {
         if let Some(receipt) = e.receipt.as_deref() {
             if let Some(outcome) = classify_receipt_gate_outcome(receipt) {
-                match outcome {
-                    GateOutcomeKind::Passed => passed += 1,
-                    GateOutcomeKind::Blocked => blocked += 1,
-                }
+                let reason = match outcome {
+                    GateOutcomeKind::Passed => {
+                        summary.passed += 1;
+                        None
+                    }
+                    GateOutcomeKind::Blocked => {
+                        summary.blocked += 1;
+                        let r = classify_receipt_block_reason(receipt);
+                        record_block_reason(&mut summary, r);
+                        r
+                    }
+                };
                 if let Some(branch) = parse_receipt_field(receipt, "branch") {
-                    *pending_gluon_ack
+                    pending_gluon_ack
                         .entry((branch.to_string(), outcome))
-                        .or_insert(0) += 1;
+                        .or_default()
+                        .push(reason);
                 }
             }
             continue;
@@ -1106,25 +1394,28 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
             continue;
         };
         if let Some(branch) = extract_prose_gate_branch(body) {
-            if let Some(remaining) = pending_gluon_ack.get_mut(&(branch.to_string(), outcome)) {
-                if *remaining > 0 {
-                    *remaining -= 1;
+            if let Some(pending) = pending_gluon_ack.get_mut(&(branch.to_string(), outcome)) {
+                if !pending.is_empty() {
+                    let prior_reason = pending.remove(0);
+                    if outcome == GateOutcomeKind::Blocked && prior_reason.is_none() {
+                        record_block_reason(&mut summary, classify_prose_block_reason(body));
+                    }
                     continue;
                 }
             }
         }
         match outcome {
-            GateOutcomeKind::Passed => passed += 1,
-            GateOutcomeKind::Blocked => blocked += 1,
+            GateOutcomeKind::Passed => summary.passed += 1,
+            GateOutcomeKind::Blocked => {
+                summary.blocked += 1;
+                record_block_reason(&mut summary, classify_prose_block_reason(body));
+            }
         }
     }
 
-    let total = passed + blocked;
-    GateSummary {
-        passed,
-        blocked,
-        pass_rate: (total > 0).then(|| passed as f64 / total as f64),
-    }
+    let total = summary.passed + summary.blocked;
+    summary.pass_rate = (total > 0).then(|| summary.passed as f64 / total as f64);
+    summary
 }
 
 fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
@@ -1808,11 +2099,249 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy v1 JSON must deserialize");
         assert_eq!(parsed.schema_version, EVAL_SCHEMA_VERSION);
         assert_eq!(parsed.reliability, RuntimeReliabilitySummary::default());
+        assert_eq!(parsed.gate.red_team_blocks, 0);
+        assert_eq!(parsed.gate.invariant_lint_blocks, 0);
+        assert_eq!(parsed.gate.rebase_conflicts, 0);
+        assert_eq!(parsed.gate.test_failures, 0);
         assert!(
             parsed
                 .to_markdown()
                 .contains(&crate::adapter::prompt::daemon_build_stamp()),
             "eval Markdown output must surface daemon_build_stamp()"
         );
+    }
+
+    #[test]
+    fn evaluate_gate_outcomes_breaks_down_block_causes_without_double_counting() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let branch_test = "quark/opus/01TEST";
+        let branch_rebase = "quark/opus/01REBASE";
+        let branch_redteam = "quark/opus/01REDTEAM";
+        let branch_inv = "quark/opus/01INV";
+
+        let events = vec![
+            // 1. Test failure receipt + matching Gluon handback (must count once as test_failures).
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator test attempt".to_string(),
+                },
+            )
+            .with_receipt(format!(
+                "branch: `{branch_test}` | head: `11111111` | files (1): `a.rs` | gate: `FAILED`"
+            )),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\nmerge of `{branch_test}` blocked: the workspace tests are red on this branch."
+                    ),
+                },
+            ),
+            // 2. Pre-gate rebase conflict receipt + matching Gluon handback (must count once as rebase_conflicts).
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator conflict attempt".to_string(),
+                },
+            )
+            .with_receipt(format!(
+                "branch: `{branch_rebase}` | head: `22222222` | files (1): `b.rs` | gate: `conflicted`"
+            )),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `{branch_rebase}` → `main`: rebasing onto `main` conflicts."
+                    ),
+                },
+            ),
+            // 3. RedTeamAuditor rejection after pre-gate passed receipt.
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator redteam attempt".to_string(),
+                },
+            )
+            .with_receipt(format!(
+                "branch: `{branch_redteam}` | head: `33333333` | files (1): `c.rs` | gate: `passed`"
+            )),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `{branch_redteam}` → `main`:\n\nMerge gate rejected by RedTeamAuditor: 1 critical, 0 high security vulnerability(ies) found."
+                    ),
+                },
+            ),
+            // 4. InvariantLinter rejection in Gluon prose.
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `{branch_inv}` → `main`:\n\nMerge gate rejected by InvariantLinter:\n- Invariant `SSOT Atomic Write Guard` violated"
+                    ),
+                },
+            ),
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.gate.passed, 1);
+        assert_eq!(report.gate.blocked, 4);
+        assert_eq!(report.gate.red_team_blocks, 1);
+        assert_eq!(report.gate.invariant_lint_blocks, 1);
+        assert_eq!(report.gate.rebase_conflicts, 1);
+        assert_eq!(report.gate.test_failures, 1);
+        let md = report.to_markdown();
+        assert!(
+            md.contains("| Gate blocks (red-team / invariant / rebase / test) | 1 / 1 / 1 / 1 |"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn independent_workflow_contradiction_flags_non_worktree_using_git_worktrees() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        // 1. Contradiction: `using-git-worktrees` assigned on an `executing-plans` turn without `/using-git-worktrees`.
+        let h1 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus execute Task 1 of .hadron/docs/plans/plan.md (`executing-plans`)"
+                    .to_string(),
+            },
+        );
+        let a1 = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@opus execute Task 1 of .hadron/docs/plans/plan.md (executing-plans) in isolated workspace".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(h1.id)
+        .with_skill("using-git-worktrees");
+
+        // 2. Explicit `/using-git-worktrees` is allowed and NOT flagged.
+        let h2 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus /using-git-worktrees isolate feature".to_string(),
+            },
+        );
+        let a2 = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@opus /using-git-worktrees isolate feature".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(h2.id)
+        .with_skill("using-git-worktrees");
+
+        // 3. Genuine worktree provisioning phrasing without conflicting workflow is NOT flagged.
+        let h3 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus create a worktree for spike".to_string(),
+            },
+        );
+        let a3 = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("opus")),
+            Kind::Assign {
+                task: "@opus create a worktree for spike".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(h3.id)
+        .with_skill("using-git-worktrees");
+
+        let report = evaluate_field_events(&[h1, a1, h2, a2, h3, a3], &roster, &skills);
+        assert_eq!(report.skill_misfires.len(), 1, "{:?}", report.skill_misfires);
+        assert_eq!(report.skill_misfires[0].skill_id, "using-git-worktrees");
+        assert!(
+            report.skill_misfires[0]
+                .reason
+                .contains("workflow contradiction"),
+            "{}",
+            report.skill_misfires[0].reason
+        );
+    }
+
+    #[test]
+    fn evaluate_field_with_recent_aggregates_newest_n_archives_plus_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let sessions_dir = hadron_dir.join("sessions");
+        std::fs::create_dir_all(sessions_dir.join("20261130_100000")).unwrap();
+        std::fs::create_dir_all(sessions_dir.join("20261201_100000")).unwrap();
+        std::fs::create_dir_all(sessions_dir.join("20261202_100000")).unwrap();
+
+        let write_one = |path: &Path, body: &str, err: bool| {
+            let h = Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: body.to_string(),
+                },
+            );
+            hadron_lattice::io::append_event(path, &h).unwrap();
+            if err {
+                let st = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    None,
+                    Kind::Status {
+                        state: QuarkState::Error,
+                    },
+                );
+                hadron_lattice::io::append_event(path, &st).unwrap();
+            }
+        };
+
+        // Oldest archive (excluded when --recent 2)
+        write_one(
+            &sessions_dir.join("20261130_100000").join("field.jsonl"),
+            "@team oldest ignored",
+            true,
+        );
+        // Two newest archives (included)
+        write_one(
+            &sessions_dir.join("20261201_100000").join("field.jsonl"),
+            "@opus recent one",
+            true,
+        );
+        write_one(
+            &sessions_dir.join("20261202_100000").join("field.jsonl"),
+            "@team recent two",
+            false,
+        );
+        // Active field (always included)
+        let active_field = hadron_dir.join("field.jsonl");
+        write_one(&active_field, "@opus active message", false);
+
+        let report = evaluate_field_with_recent(&active_field, None, 2).unwrap();
+        assert_eq!(report.human_messages, 3);
+        assert_eq!(report.broadcast_count, 1);
+        assert_eq!(report.reliability.turn_errors, 1);
+        assert_eq!(report.total_events, 4);
+
+        let zero_recent = evaluate_field_with_recent(&active_field, None, 0).unwrap();
+        assert_eq!(zero_recent.human_messages, 1);
+        assert_eq!(zero_recent.total_events, 1);
     }
 }

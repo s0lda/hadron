@@ -33,11 +33,9 @@ use hadron_lattice::Mode;
 
 mod parse;
 mod select;
-pub mod review_board;
 #[cfg(test)]
 mod tests;
 
-pub use review_board::*;
 pub use select::{
     description, index, is_implementation_gated_skill, plan_author, plan_ref, research_ref, render,
     select, select_for_target, select_for_turn, select_for_turn_with_explicit, Handoff, Match,

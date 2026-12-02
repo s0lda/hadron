@@ -5440,6 +5440,7 @@ mod tests {
                 passed: 3,
                 blocked: 1,
                 pass_rate: Some(0.75),
+                ..Default::default()
             },
             reliability: hadron_gluon::eval::RuntimeReliabilitySummary {
                 turn_errors: 2,

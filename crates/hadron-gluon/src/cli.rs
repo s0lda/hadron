@@ -252,6 +252,7 @@ pub(crate) fn is_eval_invocation<I: IntoIterator<Item = String>>(args: I) -> boo
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvalArgs {
     field_path: Option<PathBuf>,
+    recent: Option<usize>,
     json: bool,
     baseline: Option<PathBuf>,
     team_path: Option<PathBuf>,
@@ -259,12 +260,13 @@ pub(crate) struct EvalArgs {
 }
 
 const EVAL_USAGE: &str =
-    "usage: hadron-gluon eval [<field.jsonl> | --field <field.jsonl>] [--json] [--baseline <report.json>] [--team <team.json>]";
+    "usage: hadron-gluon eval [<field.jsonl> | --field <field.jsonl>] [--recent <N>] [--json] [--baseline <report.json>] [--team <team.json>]";
 
 pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result<EvalArgs, String> {
     let mut it = args.into_iter();
     let _subcmd = it.next();
     let mut field_path: Option<PathBuf> = None;
+    let mut recent: Option<usize> = None;
     let mut json = false;
     let mut baseline: Option<PathBuf> = None;
     let mut team_path: Option<PathBuf> = None;
@@ -273,6 +275,15 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--recent" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| "--recent requires a non-negative integer".to_string())?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --recent count `{raw}`"))?;
+                recent = Some(n);
+            }
             "--field" => {
                 let path = it.next().ok_or_else(|| "--field requires a file path".to_string())?;
                 if field_path.is_some() {
@@ -290,6 +301,16 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
             }
             "-h" | "--help" => {
                 help = true;
+            }
+            other if other.starts_with("--recent=") => {
+                let raw = &other["--recent=".len()..];
+                if raw.is_empty() {
+                    return Err("--recent requires a non-negative integer".to_string());
+                }
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --recent count `{raw}`"))?;
+                recent = Some(n);
             }
             other if other.starts_with("--field=") => {
                 let path = &other["--field=".len()..];
@@ -313,6 +334,7 @@ pub(crate) fn parse_eval_args<I: IntoIterator<Item = String>>(args: I) -> Result
 
     Ok(EvalArgs {
         field_path,
+        recent,
         json,
         baseline,
         team_path,
@@ -352,7 +374,12 @@ fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         resolve_default_eval_field_path(&cwd)
     });
-    let report = crate::eval::evaluate_field_file(&field_path, parsed.team_path.as_deref())?;
+    let report = match parsed.recent {
+        Some(n) => {
+            crate::eval::evaluate_field_with_recent(&field_path, parsed.team_path.as_deref(), n)?
+        }
+        None => crate::eval::evaluate_field_file(&field_path, parsed.team_path.as_deref())?,
+    };
     let delta = if let Some(baseline_path) = &parsed.baseline {
         let baseline_text = std::fs::read_to_string(baseline_path).map_err(|e| {
             anyhow::anyhow!("reading baseline report {}: {e}", baseline_path.display())
@@ -1287,15 +1314,28 @@ mod tests {
         let parsed = parse_eval_args([
             "eval".to_string(),
             "/tmp/field.jsonl".to_string(),
+            "--recent".to_string(),
+            "3".to_string(),
             "--json".to_string(),
             "--baseline".to_string(),
             "/tmp/base.json".to_string(),
         ])
         .unwrap();
         assert_eq!(parsed.field_path, Some(PathBuf::from("/tmp/field.jsonl")));
+        assert_eq!(parsed.recent, Some(3));
         assert!(parsed.json);
         assert_eq!(parsed.baseline, Some(PathBuf::from("/tmp/base.json")));
         assert!(!parsed.help);
+
+        let recent_eq = parse_eval_args([
+            "eval".to_string(),
+            "--recent=2".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(recent_eq.recent, Some(2));
+        assert!(parse_eval_args(["eval".to_string(), "--recent".to_string()]).is_err());
+        assert!(parse_eval_args(["eval".to_string(), "--recent=abc".to_string()]).is_err());
+        assert!(parse_eval_args(["eval".to_string(), "--recent=".to_string()]).is_err());
 
         let help = parse_eval_args(["eval".to_string(), "--help".to_string()]).unwrap();
         assert!(help.help);

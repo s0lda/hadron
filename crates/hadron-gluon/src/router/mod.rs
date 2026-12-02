@@ -770,9 +770,6 @@ fn is_mention_conjunction(between: &str) -> bool {
     cleaned.is_empty() || cleaned.eq_ignore_ascii_case("and") || cleaned.eq_ignore_ascii_case("or")
 }
 
-pub mod balancer;
-pub use balancer::*;
-
 #[cfg(test)]
 mod tests;
 

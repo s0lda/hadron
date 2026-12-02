@@ -27,18 +27,12 @@ use hadron_lattice::QuarkId;
 
 use crate::snapshot::{git, git_ok};
 
-pub mod pool;
-pub use pool::*;
-pub mod cow;
-pub use cow::*;
 pub mod port_mesh;
 pub use port_mesh::*;
 pub mod build_cache;
 pub use build_cache::*;
 pub mod sccache_guard;
 pub use sccache_guard::*;
-pub mod scratch_bus;
-pub use scratch_bus::*;
 
 /// Where a quark works. Stable per quark; the branch inside it changes per assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +463,26 @@ pub fn shared_build_env(cwd: &Path) -> Vec<(String, String)> {
     env
 }
 
+fn prepend_cargo_bin_if_missing(
+    home_dir: Option<&Path>,
+    current_path: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let home = home_dir?;
+    let cargo_bin = home.join(".cargo").join("bin");
+    if !cargo_bin.is_dir() {
+        return None;
+    }
+    let existing = current_path.unwrap_or_default();
+    if std::env::split_paths(existing).any(|p| p == cargo_bin) {
+        return None;
+    }
+    let mut paths = vec![cargo_bin];
+    paths.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
+    std::env::join_paths(paths)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
 /// Configures compiler environment for a specific quark worktree.
 /// When `sccache` is available, partitions the target directory under `target/quarks/<quark_id>`
 /// using [`SccacheGuard`], eliminating file lock serialization on `target/` between concurrent quarks
@@ -535,6 +549,14 @@ pub fn shared_build_env_for_quark(cwd: &Path, quark_id: &str) -> Vec<(String, St
             env.push(("GIT_AUTHOR_EMAIL".to_string(), email.to_string()));
             env.push(("GIT_COMMITTER_EMAIL".to_string(), email.to_string()));
         }
+    }
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let current_path = std::env::var_os("PATH");
+    if let Some(new_path) = prepend_cargo_bin_if_missing(home.as_deref(), current_path.as_deref()) {
+        env.push(("PATH".to_string(), new_path));
     }
 
     env
@@ -1854,6 +1876,43 @@ pub(crate) mod tests {
                 Some("4")
             );
         }
+    }
+
+    #[test]
+    fn prepend_cargo_bin_if_missing_injects_only_when_existing_and_absent() {
+        let home = tempfile::tempdir().unwrap();
+        // Missing `.cargo/bin` -> returns None.
+        assert_eq!(
+            prepend_cargo_bin_if_missing(Some(home.path()), Some(std::ffi::OsStr::new("/usr/bin"))),
+            None
+        );
+
+        let cargo_bin = home.path().join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+
+        // Present on disk and absent from PATH -> prepended first.
+        let updated = prepend_cargo_bin_if_missing(
+            Some(home.path()),
+            Some(std::ffi::OsStr::new("/usr/local/bin:/usr/bin")),
+        )
+        .expect("should prepend cargo bin");
+        let parsed: Vec<PathBuf> = std::env::split_paths(&updated).collect();
+        assert_eq!(parsed.first(), Some(&cargo_bin));
+        assert!(parsed.contains(&PathBuf::from("/usr/bin")));
+
+        // Empty PATH -> yields just `.cargo/bin`.
+        let from_empty =
+            prepend_cargo_bin_if_missing(Some(home.path()), None).expect("handles empty PATH");
+        assert_eq!(PathBuf::from(from_empty), cargo_bin);
+
+        // Already present in PATH -> returns None (no duplicate).
+        assert_eq!(
+            prepend_cargo_bin_if_missing(
+                Some(home.path()),
+                Some(std::ffi::OsString::from(&updated).as_os_str()),
+            ),
+            None
+        );
     }
 
     /// A merged branch is swept; an unmerged one SURVIVES. The second half is the

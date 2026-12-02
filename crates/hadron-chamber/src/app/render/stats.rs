@@ -1812,6 +1812,7 @@ mod tests {
                 passed: 0,
                 blocked: 0,
                 pass_rate: None,
+                ..Default::default()
             }),
             "n/a (0/0)"
         );
@@ -1820,6 +1821,7 @@ mod tests {
                 passed: 3,
                 blocked: 1,
                 pass_rate: Some(0.75),
+                ..Default::default()
             }),
             "75% (3/4)"
         );
