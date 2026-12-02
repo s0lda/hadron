@@ -20,6 +20,21 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.66",
+        date: Some("2026-12-02"),
+        added: &[
+            "Multi-Session hadron-gluon eval --recent <N>, Granular Gate Breakdown & Build Automation (hadron-gluon, hadron-forge-mcp): Added eval --recent <N> archive aggregation, #[serde(default)] granular GateSummary block counters (red-team, invariant lint, rebase, test) with independent non-worktree using-git-worktrees contradiction checks, automated $HOME/.cargo/bin PATH injection in shared_build_env_for_quark, modified-crate mtime refresh before cargo in hadron_forge_exec, and build_stamp on RPC engine/status",
+        ],
+        changed: &[
+            "Dead-Module Pruning & Vendor-Neutral Orchestrator Delegation (hadron-gluon, hadron-forge, hadron-chamber): Pruned zero-caller tia, worktree/{cow,pool,scratch_bus}, router/balancer, and skills/review_board modules, and extracted SSOT Flavor::Orchestrator build_delegation_alias_map and default_roster_quark_id replacing hardcoded vendor checks and cli-agy fallbacks",
+        ],
+        fixed: &[
+            "Routing Fidelity & field/poll Pagination (hadron-gluon): Isolated SELF_ALIAS (@self) clauses in extract_target_segment, removed bare 'git worktree' prose skill misfire, silenced disabled/depleted skips during @team broadcasts unless explicitly named, and fixed RPC field/poll count pagination next_offset via poll_field_page",
+            "Nucleus UTF-8 Safety, Slug Path-Traversal Guard & Atomic Persistence (hadron-lattice, hadron-gatekeeper, hadron-chamber): Added SSOT validate_nucleus_slug and char-boundary-safe truncate_hook across promoter, nucleus_distill, invariant_synthesis, and nucleus_graph, migrating raw fs::write persistence onto write_text_atomic",
+            "Off-Thread Chamber File Tree & PromoteToNucleus I/O and Hardened /baseline (hadron-chamber): Offloaded file-tree CRUD, refresh_file_tree, and PromoteToNucleus onto cx.background_executor() with monotonic file_tree_refresh_seq guards and error toasts, and fixed /baseline compile/spawn error reporting and WSL CARGO_TARGET_DIR translation",
+        ],
+    },
+    Release {
         version: "0.33.65",
         date: Some("2026-12-01"),
         added: &[

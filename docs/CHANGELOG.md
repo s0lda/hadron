@@ -5,6 +5,32 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.66] - 2026-12-02
+
+### Added
+- **Multi-Session `hadron-gluon eval --recent <N>`, Granular Gate Breakdown & Build Automation (`hadron-gluon`, `hadron-forge-mcp`)**:
+  - Added `--recent <N>` to `hadron-gluon eval` aggregating active `.hadron/field.jsonl` plus the newest `N` archived `.hadron/sessions/*/field.jsonl` sessions (`crates/hadron-gluon/src/cli.rs`, `crates/hadron-gluon/src/eval.rs`).
+  - Added `#[serde(default)]` granular `GateSummary` block breakdown counters (`red_team_blocks`, `invariant_lint_blocks`, `rebase_conflicts`, `test_failures`) with v1 JSON backwards compatibility and Markdown reporting, plus independent non-worktree `using-git-worktrees` workflow-contradiction detection (`crates/hadron-gluon/src/eval.rs`).
+  - Automated `$HOME/.cargo/bin` `PATH` injection in `shared_build_env_for_quark` (`crates/hadron-gluon/src/worktree.rs`) and cross-worktree modified-crate `src/{lib,main}.rs` mtime refresh (`refresh_modified_crate_entrypoints`) before `cargo` runs in `hadron_forge_exec` (`crates/hadron-forge-mcp/src/tools/exec.rs`).
+  - Exposed `"build_stamp"` (`daemon_build_stamp()`) on JSON-RPC `"engine/status"` responses (`crates/hadron-gluon/src/rpc_server/dispatcher.rs`).
+
+### Changed
+- **Dead-Module Pruning & Vendor-Neutral Orchestrator Delegation (`hadron-gluon`, `hadron-forge`, `hadron-chamber`)**:
+  - Pruned confirmed zero-caller modules `hadron_forge::tia`, `hadron_gluon::worktree::{cow,pool,scratch_bus}`, `hadron_gluon::router::balancer`, and `hadron_gluon::skills::review_board` along with their standalone tests (`crates/hadron-forge/src/lib.rs`, `crates/hadron-gluon/src/lib.rs`, `crates/hadron-gluon/src/worktree.rs`, `crates/hadron-gluon/src/router/mod.rs`, `crates/hadron-gluon/src/skills.rs`).
+  - Extracted SSOT vendor-neutral `build_delegation_alias_map` and `default_roster_quark_id` (`Flavor::Orchestrator`) in `app/mod.rs`, removing duplicated vendor substring checks in `app/reload.rs` and hardcoded `"cli-agy"` fallbacks in `actions.rs` and `diff_inspector.rs` (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/render/diff_inspector.rs`).
+
+### Fixed
+- **Routing Fidelity (`@self` Isolation, Worktree Trigger, Quiet `@team` Skips) & `field/poll` Pagination (`hadron-gluon`)**:
+  - Resolved `SELF_ALIAS` (`@self`) in `match_longest_mention` / `extract_target_segment` so multi-slice orchestrator messages (`@worker ...` + `@self ...`) split into isolated per-target clauses (`crates/hadron-gluon/src/router/mod.rs`).
+  - Removed the overly-broad bare `"git worktree"` prose keyword trigger from `using-git-worktrees` while retaining `/using-git-worktrees`, `"create a worktree"`, and `"isolated worktree"` (`crates/hadron-gluon/src/skills.rs`).
+  - Skipped disabled and depleted seats silently during `@team` broadcasts unless named explicitly, eliminating spurious `Status { Blocked }` and `quota_depleted_skips` noise while preserving direct-mention warnings (`crates/hadron-gluon/src/engine/run.rs`).
+  - Fixed JSON-RPC `"field/poll"` pagination via `poll_field_page` so `count` truncation advances `next_offset` strictly past the last returned event without dropping unread events or double-reading `offset = 0` (`crates/hadron-gluon/src/rpc_server/dispatcher.rs`).
+- **Nucleus UTF-8 Safety, Slug Path-Traversal Guard & Atomic Persistence (`hadron-lattice`, `hadron-gatekeeper`, `hadron-chamber`)**:
+  - Added SSOT `validate_nucleus_slug` (rejecting empty slugs, `..`, `/`, `\`, leading `.`, and NUL bytes) and char-boundary-safe `truncate_hook` in `promoter.rs`, fixing UTF-8 byte-slicing panics and path-traversal vectors across `promoter.rs`, `nucleus_distill.rs`, `invariant_synthesis.rs`, and `nucleus_graph.rs`, and migrated all raw `fs::write` calls in `promoter.rs`, `nucleus_distill.rs`, `schedules.rs`, `invariant_synthesis.rs`, and `nucleus_graph.rs` onto SSOT `write_text_atomic` (`crates/hadron-lattice/src/promoter.rs`, `crates/hadron-lattice/src/nucleus_distill.rs`, `crates/hadron-lattice/src/schedules.rs`, `crates/hadron-gatekeeper/src/invariant_synthesis.rs`, `crates/hadron-chamber/src/app/render/nucleus_graph.rs`).
+- **Off-Thread Chamber File Tree & `PromoteToNucleus` I/O and Hardened `/baseline` (`hadron-chamber`)**:
+  - Offloaded `PromoteToNucleus`, `PasteFileItem`, `DuplicateFileItem`, `DeleteFileItem`, `commit_file_tree_pending_op` (`NewFile`/`NewFolder`/`Rename`), and `refresh_file_tree` onto `cx.background_executor()` with monotonic `file_tree_refresh_seq` guards and `ToastKind::Error` surfacing (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/render/terminal.rs`).
+  - Fixed `/baseline` (`format_baseline_outcome` and `resolve_baseline_target_env`) to report explicit failures on spawn or non-zero compile/build exits instead of `"0 failing tests"` and to translate WSL UNC `CARGO_TARGET_DIR` with `WSLENV` forwarding (`crates/hadron-chamber/src/app/actions.rs`).
+
 ## [0.33.65] - 2026-12-01
 
 ### Added
