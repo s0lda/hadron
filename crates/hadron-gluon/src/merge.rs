@@ -913,51 +913,21 @@ impl DiffAudit {
     }
 }
 
-/// Run [`hadron_gatekeeper::RedTeamAuditor`] (Rule 7) and
-/// [`hadron_gatekeeper::lint_candidate_diff`] (Rules 2 & 3) over an already
-/// computed unified diff, surfacing structured, secret-redacted findings.
-fn audit_diff_text(diff: &str) -> DiffAudit {
-    if diff.is_empty() {
-        return DiffAudit::Clean;
-    }
-
-    let report = hadron_gatekeeper::RedTeamAuditor::new().audit_diff(diff);
-    if let hadron_gatekeeper::AuditVerdict::Rejected {
-        critical_count,
-        high_count,
-    } = report.verdict
-    {
-        return DiffAudit::Rejected(format!(
-            "Merge gate rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
-            report.to_markdown().trim()
-        ));
-    }
-
-    let violations = hadron_gatekeeper::lint_candidate_diff(diff);
-    if !violations.is_empty() {
-        let details = violations
-            .iter()
-            .map(|v| {
-                format!(
-                    "- Invariant `{}` violated in `{}:{}`: {}",
-                    v.rule_name, v.file_path, v.line_number, v.snippet
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return DiffAudit::Rejected(format!("Merge gate rejected by InvariantLinter:\n{details}"));
-    }
-
-    DiffAudit::Clean
-}
-
 /// The single static diff audit, shared by the pre-gate (before tests), every
 /// [`MergeStrategy`] land path, and `hadron-gluon audit-diff`: audits
-/// `git diff <base>...<head>` in `repo`, failing closed when the diff cannot be
-/// computed.
+/// `git diff <base>...<head>` in `repo` via [`hadron_gatekeeper::audit_diff_text`],
+/// failing closed when the diff cannot be computed — including when `base` or `head`
+/// is not a [`hadron_gatekeeper::is_safe_git_ref`] (`--output=<path>` would make
+/// `git diff` write a file instead of auditing anything).
 pub fn audit_branch_diff(repo: &Path, base: &str, head: &str) -> DiffAudit {
-    match git(repo, &["diff", &format!("{base}...{head}")]) {
-        Ok(diff) => audit_diff_text(&diff),
+    if let Some(bad) = [base, head].into_iter().find(|r| !hadron_gatekeeper::is_safe_git_ref(r)) {
+        return DiffAudit::Unavailable(format!("refusing to diff unsafe git ref {bad:?}"));
+    }
+    match git(repo, &["diff", &format!("{base}...{head}"), "--"]) {
+        Ok(diff) => match hadron_gatekeeper::audit_diff_text(&diff, "Merge gate") {
+            Ok(()) => DiffAudit::Clean,
+            Err(reason) => DiffAudit::Rejected(reason),
+        },
         Err(e) => DiffAudit::Unavailable(format!("git diff {base}...{head} failed: {e:#}")),
     }
 }
@@ -2104,6 +2074,20 @@ mod tests {
         assert!(tail_passed < 1854, "tail must undercount (got {tail_passed}); else the fixture is too small");
 
         assert_eq!(GateTestTally::from_output("compiling...\nno summary\n").totals(), None);
+    }
+
+    #[test]
+    fn audit_branch_diff_refuses_leading_dash_base_without_writing_a_file() {
+        let repo = git_repo();
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("escape");
+        let base = format!("--output={}", target.display());
+        let audit = audit_branch_diff(repo.path(), &base, "HEAD");
+        assert!(matches!(audit, DiffAudit::Unavailable(ref e) if e.contains("unsafe git ref")), "got {audit:?}");
+        assert!(audit.rejection().is_some(), "an injected base must fail closed");
+        assert!(!target.exists(), "git diff must never run with an option-shaped base");
+        assert!(!out.path().join("escape...HEAD").exists());
+        assert!(matches!(audit_branch_diff(repo.path(), "main", "--output=x"), DiffAudit::Unavailable(_)));
     }
 
     #[test]

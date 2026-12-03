@@ -113,17 +113,7 @@ impl ProcessManager {
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 
-        let mut std_cmd = hadron_lattice::wsl::wsl_aware_command(&cwd, prog.as_str());
-        std_cmd.args(&args_vec);
-        let mut cmd = tokio::process::Command::from(std_cmd);
-        cmd.env("GIT_TERMINAL_PROMPT", "0");
-
-        if let Some(envs) = env_vars {
-            for (k, v) in envs {
-                cmd.env(k, v);
-            }
-        }
-
+        let mut cmd = tokio::process::Command::from(build_process_command(&cwd, prog, &args_vec, env_vars));
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -378,10 +368,58 @@ impl ProcessManager {
     }
 }
 
+/// Build the jailed background command for `prog` in `cwd`. When `cwd` is a WSL UNC path
+/// the command runs through `wsl.exe`, which only forwards variables named in `WSLENV`,
+/// so `GIT_TERMINAL_PROMPT` and every caller-supplied variable are listed there —
+/// otherwise they would be dropped silently inside the distro.
+fn build_process_command(
+    cwd: &std::path::Path,
+    prog: Program,
+    args: &[String],
+    env_vars: Option<HashMap<String, String>>,
+) -> std::process::Command {
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, prog.as_str());
+    cmd.args(args);
+    let mut envs: Vec<(String, String)> = vec![("GIT_TERMINAL_PROMPT".into(), "0".into())];
+    envs.extend(env_vars.unwrap_or_default());
+    if hadron_lattice::wsl::parse_wsl_unc_path(cwd).is_some() {
+        let wslenv = hadron_lattice::wsl::wslenv_for_keys(envs.iter().map(|(k, _)| k.as_str()));
+        if !wslenv.is_empty() {
+            cmd.env("WSLENV", wslenv);
+        }
+    }
+    cmd.envs(envs);
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn env_of(cmd: &std::process::Command, key: &str) -> Option<String> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn wsl_unc_process_forwards_git_prompt_and_caller_env_through_wslenv() {
+        let unc = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\repo");
+        let caller = HashMap::from([("HADRON_PROBE".to_string(), "1".to_string())]);
+        let cmd = build_process_command(unc, Program::Git, &["status".into()], Some(caller));
+        assert_eq!(cmd.get_program(), "wsl.exe");
+        let wslenv = env_of(&cmd, "WSLENV").expect("WSLENV must be set for a WSL UNC cwd");
+        let entries: Vec<&str> = wslenv.split(':').collect();
+        assert!(entries.contains(&"GIT_TERMINAL_PROMPT/u"), "got {wslenv}");
+        assert!(entries.contains(&"HADRON_PROBE/u"), "got {wslenv}");
+        assert_eq!(env_of(&cmd, "HADRON_PROBE").as_deref(), Some("1"));
+        assert_eq!(env_of(&cmd, "GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+
+        let native = build_process_command(std::path::Path::new("/tmp"), Program::Git, &[], None);
+        assert_eq!(env_of(&native, "WSLENV"), None, "native paths must not touch WSLENV");
+        assert_eq!(env_of(&native, "GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+    }
 
     #[tokio::test]
     async fn process_manager_spawns_reads_logs_and_kills_group() {

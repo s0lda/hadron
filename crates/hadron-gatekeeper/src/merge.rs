@@ -93,6 +93,50 @@ pub fn lint_candidate_diff(
     linter.lint_diff(diff)
 }
 
+/// True when `r` may be handed to `git` as a revision without being read as an option or
+/// a range: non-empty, no leading `-` (`--output=<path>` turns `git diff` into a file
+/// write), no leading `/` or `\`, no `..` (range syntax), no `:` (`<rev>:<path>`), and no
+/// whitespace or control characters. Blunt on purpose: every real branch, tag, `HEAD~N`
+/// and SHA passes.
+pub fn is_safe_git_ref(r: &str) -> bool {
+    !r.is_empty()
+        && !r.starts_with(['-', '/', '\\'])
+        && !r.contains("..")
+        && !r.contains(':')
+        && !r.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The single static diff audit: [`crate::RedTeamAuditor`] (Rule 7), then
+/// [`lint_candidate_diff`], over an already computed unified diff. `Err` carries the
+/// rejection reason, opening with `"{gate_label} rejected by ..."`; an empty diff is clean.
+pub fn audit_diff_text(diff: &str, gate_label: &str) -> Result<(), String> {
+    if diff.is_empty() {
+        return Ok(());
+    }
+    let report = crate::RedTeamAuditor::new().audit_diff(diff);
+    if let crate::AuditVerdict::Rejected { critical_count, high_count } = report.verdict {
+        return Err(format!(
+            "{gate_label} rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
+            report.to_markdown().trim()
+        ));
+    }
+    let violations = lint_candidate_diff(diff);
+    if !violations.is_empty() {
+        let details = violations
+            .iter()
+            .map(|v| {
+                format!(
+                    "- Invariant `{}` violated in `{}:{}`: {}",
+                    v.rule_name, v.file_path, v.line_number, v.snippet
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("{gate_label} rejected by InvariantLinter:\n{details}"));
+    }
+    Ok(())
+}
+
 /// Distill and persist a failure recovery lesson into the nucleus if candidate matches failure pattern.
 pub fn distill_failure_recovery_lesson(
     repo_root: &std::path::Path,
@@ -139,6 +183,30 @@ pub fn merge_approved(events: &[Event], quark: &QuarkId, op: &str) -> bool {
 mod tests {
     use super::*;
     use hadron_lattice::Risk;
+
+    #[test]
+    fn is_safe_git_ref_accepts_real_refs_and_rejects_option_and_range_injection() {
+        for ok in ["main", "origin/main", "quark/cli-agy/01ABC", "HEAD~2", "v0.33.66", "cb3cf3e5", "HEAD"] {
+            assert!(is_safe_git_ref(ok), "{ok} must pass");
+        }
+        for bad in [
+            "", "--output=/tmp/x", "-p", "/etc/passwd", "\\\\host\\x", "a..b", "a...b", "HEAD:src",
+            "main x", "main\n", "ma\u{7}in", "\tmain",
+        ] {
+            assert!(!is_safe_git_ref(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn audit_diff_text_labels_rejections_and_passes_empty_or_clean_diffs() {
+        assert_eq!(audit_diff_text("", "Merge gate"), Ok(()));
+        let clean = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+pub fn answer() -> u32 { 42 }\n";
+        assert_eq!(audit_diff_text(clean, "Merge gate"), Ok(()));
+
+        let leaked = "diff --git a/.hadron/leaked.md b/.hadron/leaked.md\nnew file mode 100644\n--- /dev/null\n+++ b/.hadron/leaked.md\n@@ -0,0 +1 @@\n+oops\n";
+        let err = audit_diff_text(leaked, "Pre-flight gate").unwrap_err();
+        assert!(err.starts_with("Pre-flight gate rejected by InvariantLinter"), "got: {err}");
+    }
 
     fn q(id: &str) -> QuarkId {
         QuarkId::new(id)

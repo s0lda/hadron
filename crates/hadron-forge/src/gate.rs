@@ -12,7 +12,7 @@
 use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
-use crate::exec::{exec, Program, EXEC_DEADLINE};
+use crate::exec::{arg_is_jailed, build_exec_command, exec, run_bounded, Program, EXEC_DEADLINE};
 use crate::file::{ForgeError, Root};
 
 fn default_true() -> bool {
@@ -127,58 +127,40 @@ pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
     Ok(touched)
 }
 
-/// Run fail-closed `RedTeamAuditor` and `InvariantLinter` checks against
-/// `git diff <base_branch>...HEAD` using the full, untruncated diff bytes.
+/// Bound on the pre-flight `git diff`: it must never wedge the gate, but needs the
+/// whole diff, so it runs via [`run_bounded`] rather than the tail-capped [`exec`].
+const AUDIT_DIFF_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Refuse a base that `git` could read as an option or a range, or that would point
+/// outside the jail, before any git command sees it. Fail closed: an `exec` jail
+/// rejection that is swallowed downstream is how `--output=<path>` once escaped.
+fn validate_base_ref(base_branch: &str) -> Result<(), ForgeError> {
+    let range = format!("{base_branch}...HEAD");
+    if !hadron_gatekeeper::is_safe_git_ref(base_branch) || !arg_is_jailed(&range) {
+        return Err(ForgeError::Rejected(format!(
+            "base {base_branch:?} is not a safe git ref for the pre-flight gate"
+        )));
+    }
+    Ok(())
+}
+
+/// Run the shared fail-closed [`hadron_gatekeeper::audit_diff_text`] over
+/// `git diff <base_branch>...HEAD --` using the full, untruncated diff bytes.
 fn audit_preflight_diff(root: &Root, base_branch: &str) -> Result<(), String> {
     let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| format!("Pre-flight audit failed to resolve worktree root: {e}"))?;
     let range = format!("{base_branch}...HEAD");
-    let output = hadron_lattice::wsl::git_command(&cwd)
-        .args(["diff", &range])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+    let args = ["diff".to_string(), range.clone(), "--".to_string()];
+    let cmd = build_exec_command(&cwd, Program::Git, &args);
+    let out = run_bounded(cmd, AUDIT_DIFF_DEADLINE, &format!("git diff {range}"))
         .map_err(|e| format!("Pre-flight audit failed to execute `git diff {range}`: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if out.code != Some(0) {
         return Err(format!(
             "Pre-flight audit failed to compute `git diff {range}`: {}",
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let diff_text = String::from_utf8_lossy(&output.stdout);
-    if diff_text.is_empty() {
-        return Ok(());
-    }
-
-    let auditor = hadron_gatekeeper::RedTeamAuditor::new();
-    let report = auditor.audit_diff(&diff_text);
-    if let hadron_gatekeeper::AuditVerdict::Rejected {
-        critical_count,
-        high_count,
-    } = report.verdict
-    {
-        return Err(format!(
-            "Pre-flight gate rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
-            report.to_markdown().trim()
-        ));
-    }
-
-    let violations = hadron_gatekeeper::lint_candidate_diff(&diff_text);
-    if !violations.is_empty() {
-        let details = violations
-            .iter()
-            .map(|v| {
-                format!(
-                    "- Invariant `{}` violated in `{}:{}`: {}",
-                    v.rule_name, v.file_path, v.line_number, v.snippet
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(format!("Pre-flight gate rejected by InvariantLinter:\n{details}"));
-    }
-
-    Ok(())
+    hadron_gatekeeper::audit_diff_text(&String::from_utf8_lossy(&out.stdout), "Pre-flight gate")
 }
 
 /// Run the pre-flight gate check against `base` branch (defaults to "main").
@@ -188,6 +170,7 @@ pub fn run_preflight_gate(
     check_only: bool,
 ) -> Result<GatePreflightReport, ForgeError> {
     let base_branch = base.unwrap_or("main").trim();
+    validate_base_ref(base_branch)?;
 
     // 1. Get current branch name
     let branch_out = exec(root, Program::Git, &["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()], Duration::from_secs(10))?;
@@ -198,6 +181,7 @@ pub fn run_preflight_gate(
     let log_out = exec(root, Program::Git, &["log".into(), "--oneline".into(), log_range], Duration::from_secs(15));
     let commits_ahead = match log_out {
         Ok(ref out) if out.code == Some(0) => out.stdout.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(e @ ForgeError::Rejected(_)) => return Err(e),
         _ => 0,
     };
 
@@ -218,9 +202,11 @@ pub fn run_preflight_gate(
             );
             match merge_tree_out {
                 Ok(ref mt) if mt.code == Some(0) => !mt.stdout.contains("<<<<<<<"),
+                Err(e @ ForgeError::Rejected(_)) => return Err(e),
                 _ => true,
             }
         }
+        Err(e @ ForgeError::Rejected(_)) => return Err(e),
         _ => true,
     };
 
@@ -489,6 +475,26 @@ mod tests {
         assert!(report.touched_entrypoints.is_empty());
         let findings = report.audit_findings.as_deref().unwrap_or("");
         assert!(findings.contains("Pre-flight audit failed to compute"), "got: {findings}");
+    }
+
+    #[test]
+    fn preflight_gate_refuses_option_shaped_base_without_writing_a_file() {
+        let dir = fixture_repo();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn dirty() {}\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("escape");
+        let root = Root::new(dir.path());
+        for base in [
+            format!("--output={}", target.display()),
+            "--output=escape".to_string(),
+            "../main".to_string(),
+            "main..HEAD".to_string(),
+        ] {
+            let res = run_preflight_gate(&root, Some(&base), true);
+            assert!(matches!(res, Err(ForgeError::Rejected(_))), "{base:?} must be rejected, got {res:?}");
+        }
+        assert!(!target.exists() && !out.path().join("escape...HEAD").exists(), "no file outside the jail");
+        assert!(!dir.path().join("escape...HEAD").exists(), "no file inside the jail either");
     }
 
     #[test]

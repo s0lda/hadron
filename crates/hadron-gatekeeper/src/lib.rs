@@ -23,7 +23,8 @@ pub use matrix::{
     AllowRules, Decision, DenyRules,
 };
 pub use merge::{
-    distill_failure_recovery_lesson, lint_candidate_diff, merge_approved, merge_decision, merge_op,
+    audit_diff_text, distill_failure_recovery_lesson, is_safe_git_ref, lint_candidate_diff,
+    merge_approved, merge_decision, merge_op,
     BlockReason, BranchState, MergeVerdict,
 };
 pub use invariant_synthesis::*;

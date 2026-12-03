@@ -457,6 +457,10 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| format!("{flag} requires a value"))?;
                 if flag == "--base" {
+                    // Usage error (exit 2) up front; `audit_branch_diff` refuses it too (Rule 4).
+                    if !hadron_gatekeeper::is_safe_git_ref(&value) {
+                        return Err(format!("--base {value:?} is not a safe git ref"));
+                    }
                     parsed.base = value;
                 } else {
                     parsed.repo = Some(PathBuf::from(value));
@@ -1240,6 +1244,9 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base="])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--bogus"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "stray"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "--output=/tmp/x"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base=-p"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "a..b"])).is_err());
         assert!(AUDIT_DIFF_HELP.contains("Exit status"));
     }
 
