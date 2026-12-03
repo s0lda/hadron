@@ -5,6 +5,28 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.67] - 2026-12-03
+
+### Added
+- **`hadron-gluon audit-diff` CLI, Shared Gatekeeper Diff Audit SSOT & Forge Pre-Flight Audit Parity (`hadron-gluon`, `hadron-gatekeeper`, `hadron-forge`)**:
+  - Added `hadron-gluon audit-diff [--base <ref>] [--repo <path>]` running the exact merge-gate `RedTeamAuditor` + `InvariantLinter` check over `git diff <base>...HEAD --` with fail-closed exit codes (`0` clean, `1` rejected, `2` usage/unsafe-ref error, `3` uncomputable diff) (`crates/hadron-gluon/src/cli.rs`, `crates/hadron-gluon/src/merge.rs`).
+  - Added SSOT `hadron_gatekeeper::{is_safe_git_ref, audit_diff_text}` shared by both `hadron-gluon` and `hadron-forge`, and wired fail-closed, fail-fast diff auditing into `hadron-forge`'s `run_preflight_gate` prior to `cargo` execution (`crates/hadron-gatekeeper/src/merge.rs`, `crates/hadron-gatekeeper/src/lib.rs`, `crates/hadron-forge/src/gate.rs`, `crates/hadron-gluon/src/merge.rs`).
+
+### Changed
+- **Chamber Atomic Persistence, Shared Tokio Runtime & Dead Wrapper Cleanup (`hadron-chamber`, `hadron-forge`, `hadron-forge-mcp`)**:
+  - Migrated remaining raw `std::fs::write` and colliding `.tmp_{pid}` writes in `hadron-chamber` (`write_settle_adr`, `export_session_markdown`, `add_skill_to_repo`, `learn_into_nucleus`, `write_custom_skill_file`), `hadron-forge/src/file.rs`, and `hadron-forge-mcp/src/tools/scratch.rs` onto SSOT `hadron_lattice::json_store::write_text_atomic`.
+  - Unified `hadron_lattice::sys::paths::canonicalize` across `hadron-forge` (`file.rs`, `inspect.rs`, `browser_bridge.rs`, `process.rs`, `pty.rs`) and `hadron-forge-mcp/src/tools/inspect.rs`, routed `process.rs` / `pty.rs` spawning through `hadron_lattice::wsl::wsl_aware_command`, and forwarded `GIT_TERMINAL_PROMPT` + caller `env_vars` via `WSLENV` (`wslenv_for_keys`) on WSL UNC cwds (`crates/hadron-forge/src/process.rs`, `crates/hadron-forge/src/pty.rs`).
+  - Removed dead `#[cfg(test)] SCHEDULE_REGISTRY_CACHE` in `settings/overlay.rs`, gated test-only `text.rs` wrappers under `#[cfg(test)]`, and consolidated ad-hoc Tokio runtimes in `actions.rs` onto a shared runtime (`crates/hadron-chamber/src/app/settings/overlay.rs`, `crates/hadron-chamber/src/text.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+
+### Fixed
+- **Full-Workspace Streaming Gate Baseline Counts, Fail-Fast/Fail-Closed Merge Audit & Git Ref Option-Injection Guard (`hadron-gluon`, `hadron-forge`, `hadron-gatekeeper`)**:
+  - Accumulated `GateTestTally` across every streamed libtest summary line in `run_pre_gate` (preserving totals in `PreGateOutcome::Ready` and `ShadowGate` cache, keeping 4 KiB tail parsing as fallback only) so multi-crate workspace `GateBaselineEntry` counts report the true aggregate (`~2265`) instead of only the last binary in the tail (`crates/hadron-gluon/src/merge.rs`, `crates/hadron-gluon/src/engine/merge.rs`, `crates/hadron-gluon/src/engine/shadow_gate.rs`).
+  - Hardened `audit_branch_diff` to fail closed on `git diff` errors, invoked it in `run_pre_gate` before `tests_streaming` while preserving Rule 4 defence-in-depth in `land`/`land_squash`/`land_github_pr`, and blocked leading-dash `--base` option injection (e.g. `--output=/abs/path`) in both `hadron-forge/src/gate.rs` (via upfront `is_safe_git_ref` + `arg_is_jailed`, propagated `ForgeError::Rejected`, and bounded `run_bounded`) and `hadron-gluon` (`crates/hadron-gluon/src/merge.rs`, `crates/hadron-gluon/src/cli.rs`, `crates/hadron-forge/src/gate.rs`).
+- **Chamber UI-Thread I/O Elimination, Serialized Background Prefs Coordinator & Rule 8 Error Surfacing (`hadron-chamber`, `hadron-forge-mcp`)**:
+  - Added `PrefsSaveCoordinator` (monotonic generation sequence + mutex write serialization) and routed all remaining UI-thread `config::save` calls across `app/mod.rs`, `app/render/`, and `app/settings/` through `save_prefs_in_background` so stale snapshots can never overwrite newer preferences (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/mod.rs`, `crates/hadron-chamber/src/app/render/selector.rs`, `crates/hadron-chamber/src/app/render/overlays.rs`, `crates/hadron-chamber/src/app/settings/mod.rs`, `crates/hadron-chamber/src/app/settings/providers.rs`).
+  - Added `cached_custom_themes` on `Chamber` refreshed via `FieldPoll` and background tasks to eliminate render-thread and UI-handler `theme::load_custom_themes` / `save_custom_theme` disk I/O, offloaded `/status` and `/reset-energy` off the UI thread, and routed `/help` and custom-skill matching through pure `cached_skill_ids` helpers (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/settings/providers.rs`, `crates/hadron-chamber/src/text.rs`).
+  - Surfaced SQLite failures in `/reset-energy`, propagated and toasted pre-clear `append_event` failures in `perform_clear_field_with_events`, and returned `ToolResponse::error` on directory/write failures in `browser_screenshot` (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-forge-mcp/src/tools/browser.rs`).
+
 ## [0.33.66] - 2026-12-02
 
 ### Added

@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.67",
+        date: Some("2026-12-03"),
+        added: &[
+            "hadron-gluon audit-diff CLI, Shared Gatekeeper Diff Audit SSOT & Forge Pre-Flight Audit Parity (hadron-gluon, hadron-gatekeeper, hadron-forge): Added fail-closed hadron-gluon audit-diff [--base <ref>] [--repo <path>] CLI (exit 0/1/2/3), unified SSOT hadron_gatekeeper::{is_safe_git_ref, audit_diff_text} across gluon and forge, and added fail-fast pre-flight diff auditing to hadron-forge gate.rs before cargo execution",
+        ],
+        changed: &[
+            "Atomic Persistence, UNC Canonicalization, WSLENV Forwarding & Dead Code Cleanup (hadron-chamber, hadron-forge, hadron-forge-mcp): Migrated remaining raw/colliding file writes onto SSOT write_text_atomic, unified sys::paths::canonicalize and wsl_aware_command + WSLENV forwarding in forge process/pty, shared a single Chamber Tokio runtime, removed dead SCHEDULE_REGISTRY_CACHE, and gated test-only text.rs wrappers",
+        ],
+        fixed: &[
+            "Full-Workspace Streaming Gate Baseline Counts, Fail-Closed Pre-Gate Audit & Git Ref Option-Injection Guard (hadron-gluon, hadron-forge, hadron-gatekeeper): Accumulated GateTestTally across streamed multi-crate test runs (fixing 4 KiB tail undercounting), ran fail-closed diff audit in run_pre_gate before tests_streaming while preserving Rule 4 land-path checks, and blocked leading-dash --base option injection (--output=...) in forge and gluon",
+            "Chamber UI-Thread I/O Elimination, PrefsSaveCoordinator & Error Surfacing (hadron-chamber, hadron-forge-mcp): Routed all remaining UI config::save calls through generation-serialized PrefsSaveCoordinator, cached custom themes off the UI/render thread (cached_custom_themes), offloaded /status and /reset-energy, routed /help through cached_skill_ids, and surfaced SQLite /reset-energy, pre-clear append_event, and browser_screenshot write failures",
+        ],
+    },
+    Release {
         version: "0.33.66",
         date: Some("2026-12-02"),
         added: &[
