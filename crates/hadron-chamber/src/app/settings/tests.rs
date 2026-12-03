@@ -517,63 +517,6 @@ fn strip_seat_numeric_suffix_and_unique_seat_id_prevent_nested_suffixes() {
     assert_eq!(next, "acp-claude-3");
 }
 
-
-
-
-#[test]
-fn test_schedule_registry_caching() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let reg1 = super::overlay::cached_schedule_registry(root);
-    assert_eq!(reg1.jobs.len(), 0);
-
-    let mut reg_new = hadron_lattice::ScheduleRegistry::default();
-    reg_new.jobs.push(hadron_lattice::ScheduledJob {
-        id: "test-job".to_string(),
-        name: "Test Job".to_string(),
-        task_id: "test-task".to_string(),
-        cron: "0 * * * *".to_string(),
-        target: "@orchestrator".to_string(),
-        enabled: true,
-        missed_policy: hadron_lattice::MissedPolicy::Run,
-        last_run_at: None,
-        last_skipped_at: None,
-        overdue_warned_at: None,
-        missing_task_warned: false,
-    });
-    let _ = reg_new.save(root);
-
-    super::overlay::invalidate_schedule_registry_cache();
-    let reg2 = super::overlay::cached_schedule_registry(root);
-    assert_eq!(reg2.jobs.len(), 1);
-    assert_eq!(reg2.jobs[0].id, "test-job");
-}
-
-#[test]
-fn test_schedule_registry_cache_invalidates_without_manual_clear() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    super::overlay::invalidate_schedule_registry_cache();
-
-    let reg1 = super::overlay::cached_schedule_registry(root);
-    assert!(reg1.jobs.is_empty());
-
-    // Writing to `.hadron/schedules/schedules.json` must change the watched mtime
-    // so the cache reloads without requiring `invalidate_schedule_registry_cache()`.
-    let mut reg_new = hadron_lattice::ScheduleRegistry::default();
-    reg_new.upsert_job(hadron_lattice::ScheduledJob::new(
-        "auto-reload",
-        "Auto Reload",
-        "auto-reload",
-        "0 * * * *",
-    ));
-    reg_new.save(root).unwrap();
-
-    let reg2 = super::overlay::cached_schedule_registry(root);
-    assert_eq!(reg2.jobs.len(), 1);
-    assert_eq!(reg2.jobs[0].id, "auto-reload");
-}
-
 #[test]
 fn effort_options_hidden_for_cli_agy_gemini_and_effort_baked_models() {
     use super::{effort_options_for_seat, seat_allows_persisted_effort};

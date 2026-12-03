@@ -15,6 +15,27 @@ fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     f.write_all(line.as_bytes())
 }
 
+/// Execute an async gluon future on a shared chamber Tokio runtime from a background
+/// thread, avoiding per-command runtime construction/teardown.
+fn block_on_shared_tokio<F, T>(fut: F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("chamber-tokio")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt.block_on(fut)),
+        Err(msg) => Err(std::io::Error::other(msg.clone())),
+    }
+}
+
 impl Chamber {
     /// Where `/clear` and `/resume` park archived sessions. Derived from the field path
     /// so nothing has to be told twice.
@@ -772,7 +793,10 @@ pub(super) fn perform_clear_field_with_events(
             out_summary: format!("Archiving session to {session_id}"),
         },
     );
-    let _ = io::append_event(field_path, &pre_clear_ev);
+    if let Err(e) = io::append_event(field_path, &pre_clear_ev) {
+        eprintln!("chamber: failed to append pre-clear event: {e}");
+        return Err(e);
+    }
 
     let archive_path = session_dir.join("field.jsonl");
     std::fs::copy(field_path, &archive_path)?;
@@ -952,14 +976,21 @@ impl Chamber {
                             ok.then(|| crate::model::load_archives_and_sessions(&sessions_dir))
                         })
                         .await;
-                    if let Some((archived_messages, sessions)) = archived_and_sessions {
-                        let _ = this.update(cx, |chamber, cx| {
+                    let _ = this.update(cx, |chamber, cx| {
+                        if let Some((archived_messages, sessions)) = archived_and_sessions {
                             chamber.archived_messages = archived_messages;
                             chamber.sessions = sessions;
                             chamber.cached_stats.borrow_mut().clear();
-                            cx.notify();
-                        });
-                    }
+                        } else {
+                            chamber.show_toast(
+                                toasts::ToastKind::Error,
+                                "Failed to archive and clear field on disk",
+                                Some(5),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    });
                 })
                 .detach();
                 true
@@ -972,10 +1003,9 @@ impl Chamber {
             // other three address the named quark, or the orchestrator when the
             // human names nobody.
             "commands" | "help" => {
-                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.post_chat_message(
                     Actor::Gluon,
-                    crate::text::help_body_with_skills(Some(&repo_root)),
+                    crate::text::help_body_with_skill_ids(&self.cached_skill_ids),
                     cx,
                 );
                 true
@@ -1438,14 +1468,16 @@ impl Chamber {
                 self.spawn_background_command_notice(
                     move || {
                         let invocation = hadron_gluon::scout::ScoutInvocation::new(&query);
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build();
-                        match rt {
-                            Ok(runtime) => match runtime.block_on(hadron_gluon::scout::spawn_ephemeral_scout(&repo_root, &invocation)) {
-                                Ok(res) => format!("Ephemeral Scout Results: {}\nFindings:\n{}", res.summary, res.findings.join("\n")),
-                                Err(e) => format!("Ephemeral Scout failed: {e}"),
-                            },
+                        match block_on_shared_tokio(hadron_gluon::scout::spawn_ephemeral_scout(
+                            &repo_root,
+                            &invocation,
+                        )) {
+                            Ok(Ok(res)) => format!(
+                                "Ephemeral Scout Results: {}\nFindings:\n{}",
+                                res.summary,
+                                res.findings.join("\n")
+                            ),
+                            Ok(Err(e)) => format!("Ephemeral Scout failed: {e}"),
                             Err(e) => format!("Ephemeral Scout runtime error: {e}"),
                         }
                     },
@@ -1473,10 +1505,7 @@ impl Chamber {
                 || cmd == "deprecate"
                 || cmd == "benchmark"
                 || self.skill_corpus().iter().any(|s| s.id == cmd)
-                || crate::text::is_custom_skill_in(
-                    cmd,
-                    Some(crate::vcs::repo_root_of(&self.path)),
-                ) =>
+                || crate::text::is_custom_skill_in_list(cmd, &self.cached_skill_ids) =>
             {
                 let skill_id = match cmd {
                     "brainstorm" => "brainstorming",
@@ -2089,20 +2118,11 @@ impl Chamber {
                         .unwrap_or_else(|| target.to_string());
                     (format!("`{real_id}`"), Some(real_id))
                 };
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Ok(conn) = rusqlite::Connection::open(&ledger_path) {
-                            if let Some(real_id) = target_quark_id {
-                                let _ = conn.execute("DELETE FROM usage WHERE quark_id = ?1", [&real_id]);
-                            } else {
-                                let _ = conn.execute("DELETE FROM usage", []);
-                            }
-                        }
-                    })
-                    .detach();
-                self.post_chat_message(
-                    Actor::Gluon,
-                    format!("Reset token usage ledger for {reset_label}."),
+                self.spawn_background_command_notice(
+                    move || {
+                        reset_energy_ledger(&ledger_path, target_quark_id.as_deref(), &reset_label)
+                            .unwrap_or_else(|e| e)
+                    },
                     cx,
                 );
                 true
@@ -2151,14 +2171,24 @@ impl Chamber {
             }
             "status" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let target = if args.trim().is_empty() { None } else { Some(args.trim()) };
-                let body = crate::text::status_body(
-                    &self.view.roster,
-                    self.view.global_mode,
-                    target,
-                    &repo_root,
+                let target = if args.trim().is_empty() {
+                    None
+                } else {
+                    Some(args.trim().to_string())
+                };
+                let roster = self.view.roster.clone();
+                let global_mode = self.view.global_mode;
+                self.spawn_background_command_notice(
+                    move || {
+                        crate::text::status_body(
+                            &roster,
+                            global_mode,
+                            target.as_deref(),
+                            &repo_root,
+                        )
+                    },
+                    cx,
                 );
-                self.post_chat_message(Actor::Gluon, body, cx);
                 true
             }
             "mode" => {
@@ -2202,10 +2232,21 @@ impl Chamber {
             }
             "theme" => {
                 let current = self.prefs.theme_preset.unwrap_or_default();
+                let active_custom = self.prefs.custom_theme.clone();
                 let trimmed = args.trim();
                 if trimmed.is_empty() {
-                    let body = crate::text::theme_body("", current);
-                    self.post_chat_message(Actor::Gluon, body, cx);
+                    self.spawn_background_command_notice(
+                        move || {
+                            let custom_themes = theme::load_custom_themes();
+                            crate::text::theme_body_with_custom_themes(
+                                "",
+                                current,
+                                active_custom.as_ref().map(|c| (c.id.as_str(), c.name.as_str())),
+                                &custom_themes,
+                            )
+                        },
+                        cx,
+                    );
                 } else if let Some(preset) = crate::config::ThemePreset::from_str(trimmed) {
                     self.prefs.theme_preset = Some(preset);
                     self.prefs.custom_theme = None;
@@ -2219,19 +2260,24 @@ impl Chamber {
                     );
                     cx.refresh_windows();
                     cx.notify();
-                    let body = crate::text::theme_body(trimmed, preset);
+                    let body = crate::text::theme_body_with_custom_themes(trimmed, preset, None, &[]);
                     self.post_chat_message(Actor::Gluon, body, cx);
                 } else {
                     let trimmed_owned = trimmed.to_string();
                     cx.spawn(async move |this, cx| {
                         let query = trimmed_owned.clone();
-                        let matched = cx
+                        let (matched, custom_themes) = cx
                             .background_executor()
                             .spawn(async move {
-                                theme::load_custom_themes().into_iter().find(|t| {
-                                    t.id.eq_ignore_ascii_case(&query)
-                                        || t.name.eq_ignore_ascii_case(&query)
-                                })
+                                let all = theme::load_custom_themes();
+                                let matched = all
+                                    .iter()
+                                    .find(|t| {
+                                        t.id.eq_ignore_ascii_case(&query)
+                                            || t.name.eq_ignore_ascii_case(&query)
+                                    })
+                                    .cloned();
+                                (matched, all)
                             })
                             .await;
                         let _ = this.update(cx, |chamber, cx| {
@@ -2252,7 +2298,16 @@ impl Chamber {
                                 let body = format!("Theme set to custom **{name}**.");
                                 chamber.post_chat_message(Actor::Gluon, body, cx);
                             } else {
-                                let body = crate::text::theme_body(&trimmed_owned, current);
+                                let body = crate::text::theme_body_with_custom_themes(
+                                    &trimmed_owned,
+                                    current,
+                                    chamber
+                                        .prefs
+                                        .custom_theme
+                                        .as_ref()
+                                        .map(|c| (c.id.as_str(), c.name.as_str())),
+                                    &custom_themes,
+                                );
                                 chamber.post_chat_message(Actor::Gluon, body, cx);
                             }
                         });
@@ -2384,13 +2439,16 @@ impl Chamber {
                         }
                         if let Some(slug) = trimmed.strip_prefix("note ") {
                             let slug = slug.trim();
-                            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                            return match rt {
-                                Ok(runtime) => match runtime.block_on(hadron_gluon::engine::nucleus::read_nucleus_lesson(&repo_root, slug)) {
-                                    Ok(content) => content,
-                                    Err(e) => format!("Nucleus note `{slug}` could not be read: {e}"),
-                                },
-                                Err(e) => format!("Nucleus note `{slug}` could not be read: {e}"),
+                            return match block_on_shared_tokio(
+                                hadron_gluon::engine::nucleus::read_nucleus_lesson(&repo_root, slug),
+                            ) {
+                                Ok(Ok(content)) => content,
+                                Ok(Err(e)) => {
+                                    format!("Nucleus note `{slug}` could not be read: {e}")
+                                }
+                                Err(e) => {
+                                    format!("Nucleus note `{slug}` could not be read: {e}")
+                                }
                             };
                         }
                         crate::text::nucleus_body(&repo_root, budget_bytes)
@@ -2931,8 +2989,8 @@ impl Chamber {
         }
     }
 
-    /// Persist user preferences on GPUI's background executor so `/theme` never blocks on disk.
-    fn save_prefs_in_background(&self, cx: &mut Context<Self>) {
+    /// Persist user preferences on GPUI's background executor so UI interactions never block on disk.
+    pub(super) fn save_prefs_in_background(&self, cx: &mut Context<Self>) {
         let prefs = self.prefs.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -3528,7 +3586,7 @@ impl Chamber {
                     self.file_tree_open = Some((clean_path.to_string(), content));
                     self.right_rail_tab = RightRailTab::FileTree;
                     self.prefs.inspector_collapsed = false;
-                    let _ = config::save(&self.prefs);
+                    self.save_prefs_in_background(cx);
                     cx.notify();
                 } else {
                     eprintln!(
@@ -4185,7 +4243,7 @@ impl Chamber {
     /// Set the sandbox confinement mode explicitly, updating preferences and repo team.
     pub(super) fn set_sandbox_mode(&mut self, mode: SandboxMode, cx: &mut Context<Self>) {
         self.prefs.sandbox_mode = mode;
-        let _ = config::save(&self.prefs);
+        self.save_prefs_in_background(cx);
         self.team.sandbox_mode = Some(mode);
         self.save_repo_team(cx);
         cx.notify();
@@ -4535,7 +4593,7 @@ impl Chamber {
             Rail::Roster => self.prefs.roster_collapsed = !self.prefs.roster_collapsed,
             Rail::Inspector => self.prefs.inspector_collapsed = !self.prefs.inspector_collapsed,
         }
-        let _ = config::save(&self.prefs);
+        self.save_prefs_in_background(cx);
         cx.notify();
     }
 
@@ -6383,6 +6441,77 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         assert_eq!(native_val, "/home/dev/hadron/target");
         assert_eq!(native_wslenv, None);
     }
+
+    #[test]
+    fn reset_energy_ledger_clears_rows_and_surfaces_sqlite_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir_db = tmp.path().join("nonexistent-dir").join("ledger.db");
+        let open_err = reset_energy_ledger(&missing_dir_db, None, "all seats").unwrap_err();
+        assert!(
+            open_err.contains("Failed to open token usage ledger"),
+            "open failure must be surfaced: {open_err}"
+        );
+
+        let no_table_db = tmp.path().join("empty.db");
+        {
+            let _conn = rusqlite::Connection::open(&no_table_db).unwrap();
+        }
+        let exec_err = reset_energy_ledger(&no_table_db, Some("acp-agy"), "`acp-agy`").unwrap_err();
+        assert!(
+            exec_err.contains("Failed to reset token usage ledger"),
+            "missing table error must be surfaced: {exec_err}"
+        );
+
+        let db_path = tmp.path().join("ledger.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE usage (quark_id TEXT PRIMARY KEY, used_tokens INTEGER NOT NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage (quark_id, used_tokens) VALUES (?1, ?2), (?3, ?4)",
+            rusqlite::params!["acp-agy", 1000_i64, "cli-claude", 2000_i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let single_ok = reset_energy_ledger(&db_path, Some("acp-agy"), "`acp-agy`").unwrap();
+        assert!(single_ok.contains("Reset token usage ledger for `acp-agy`"));
+        assert!(single_ok.contains("1 record(s) cleared"));
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+        drop(conn);
+
+        let all_ok = reset_energy_ledger(&db_path, None, "all seats").unwrap();
+        assert!(all_ok.contains("Reset token usage ledger for all seats"));
+        assert!(all_ok.contains("1 record(s) cleared"));
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_after, 0);
+    }
+
+    #[test]
+    fn perform_clear_field_with_events_surfaces_pre_clear_append_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_parent_field = tmp.path().join("missing").join("field.jsonl");
+        let session_dir = tmp.path().join("sessions").join("20261203_000000");
+        let err = perform_clear_field_with_events(
+            &missing_parent_field,
+            &session_dir,
+            "20261203_000000",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }
 
 /// Notification classification for a newly appended chat row in [`Chamber::sync_view`].
@@ -6439,6 +6568,31 @@ fn classify_chat_alert(
     }
 }
 
+/// Clear token usage rows from the SQLite energy ledger for one quark or all seats.
+/// Surfacing open/execute errors prevents `/reset-energy` from reporting false success.
+pub(super) fn reset_energy_ledger(
+    ledger_path: &std::path::Path,
+    target_quark_id: Option<&str>,
+    reset_label: &str,
+) -> Result<String, String> {
+    let conn = rusqlite::Connection::open(ledger_path).map_err(|e| {
+        format!(
+            "Failed to open token usage ledger `{}` for {reset_label}: {e}",
+            ledger_path.display()
+        )
+    })?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2500));
+    let deleted = if let Some(real_id) = target_quark_id {
+        conn.execute("DELETE FROM usage WHERE quark_id = ?1", [real_id])
+    } else {
+        conn.execute("DELETE FROM usage", [])
+    }
+    .map_err(|e| format!("Failed to reset token usage ledger for {reset_label}: {e}"))?;
+    Ok(format!(
+        "Reset token usage ledger for {reset_label} ({deleted} record(s) cleared)."
+    ))
+}
+
 /// Write an Architectural Decision Record to `<repo_root>/.hadron/docs/adr/<today>-<slug>.md`.
 ///
 /// Returns `(Actor::Human, settled_message)` only when directory creation and file writing
@@ -6466,7 +6620,7 @@ pub(super) fn write_settle_adr(
          - Architectural alignment established across participating quarks.\n\
          - Ready for spec authoring via `/brainstorm` or implementation planning via `/writing-plans`.\n"
     );
-    if let Err(e) = std::fs::create_dir_all(&adr_dir).and_then(|()| std::fs::write(&filepath, adr_content)) {
+    if let Err(e) = hadron_lattice::json_store::write_text_atomic(&filepath, &adr_content) {
         return (
             Actor::Gluon,
             format!(
@@ -6588,7 +6742,7 @@ fn export_session_markdown(
     let markdown = crate::text::render_session_markdown(messages);
     let filename = format!("{label}-{timestamp}.md");
     let dest = exports_dir.join(&filename);
-    std::fs::write(&dest, markdown)
+    hadron_lattice::json_store::write_text_atomic(&dest, &markdown)
         .map_err(|e| format!("Failed to write export `{}`: {e}", dest.display()))?;
     Ok(crate::text::export_body(&dest, count))
 }
@@ -6666,7 +6820,7 @@ fn add_skill_to_repo(
         front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "tools").is_some());
     let has_name =
         front.is_some_and(|f| hadron_gluon::skills::front_matter_value(f, "name").is_some());
-    std::fs::write(&dest, &content)
+    hadron_lattice::json_store::write_text_atomic(&dest, &content)
         .map_err(|e| format!("Failed to write skill `{}`: {e}", dest.display()))?;
     Ok(crate::text::add_skill_written_body(&dest, has_tools, has_name))
 }
@@ -6724,8 +6878,7 @@ fn learn_into_nucleus(
         );
         let notes = nucleus.join("notes");
         let note_path = notes.join(format!("{slug}.md"));
-        std::fs::create_dir_all(&notes)
-            .and_then(|()| std::fs::write(&note_path, note))
+        hadron_lattice::json_store::write_text_atomic(&note_path, &note)
             .map_err(|e| format!("Failed to write note `{}`: {e}", note_path.display()))?;
         append_line(&index_path, &index_line)
             .map_err(|e| format!("Failed to update `{}`: {e}", index_path.display()))?;

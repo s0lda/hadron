@@ -70,11 +70,11 @@ impl Render for Chamber {
                         cx.background_executor()
                             .timer(Duration::from_millis(500))
                             .await;
-                        let _ = this.update(cx, |this, _cx| {
+                        let _ = this.update(cx, |this, cx| {
                             this.bounds_save_pending = false;
                             // Saves whatever the geometry settled on, not the value
                             // that happened to trip the timer.
-                            let _ = config::save(&this.prefs);
+                            this.save_prefs_in_background(cx);
                         });
                     })
                     .detach();
@@ -315,14 +315,14 @@ impl Chamber {
                     cx.notify();
                 } else {
                     this.inspector_resize_drag = None;
-                    let _ = config::save(&this.prefs);
+                    this.save_prefs_in_background(cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
                     if this.inspector_resize_drag.take().is_some() {
-                        let _ = config::save(&this.prefs);
+                        this.save_prefs_in_background(cx);
                         cx.notify();
                     }
                 }),
@@ -331,7 +331,7 @@ impl Chamber {
                 MouseButton::Left,
                 cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
                     if this.inspector_resize_drag.take().is_some() {
-                        let _ = config::save(&this.prefs);
+                        this.save_prefs_in_background(cx);
                         cx.notify();
                     }
                 }),

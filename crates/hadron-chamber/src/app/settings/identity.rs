@@ -96,7 +96,7 @@ pub(super) fn write_custom_skill_file(
     let content = format!(
         "---\nname: {clean}\n---\n\n# Skill: {clean}\nCustom skill procedure and instructions.\n"
     );
-    std::fs::write(&skill_file, content)
+    hadron_lattice::json_store::write_text_atomic(&skill_file, &content)
         .map_err(|e| format!("write {}: {e}", skill_file.display()))?;
     Ok(skill_file)
 }
@@ -150,7 +150,7 @@ impl super::Chamber {
         self.commit_settings_inputs(cx);
         if let Some(id) = self.settings_identity_mut() {
             id.color = Some(format!("#{hex:06x}"));
-            let _ = config::save(&self.prefs);
+            self.save_prefs_in_background(cx);
             cx.notify();
         }
     }
@@ -161,7 +161,7 @@ impl super::Chamber {
             identity.image_path = None;
             self.settings_path
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            let _ = config::save(&self.prefs);
+            self.save_prefs_in_background(cx);
             cx.notify();
         }
     }
