@@ -186,37 +186,11 @@ pub fn tail_within_budget(s: &str, budget: usize) -> String {
 
 /// Signal the child's whole process **group**.
 ///
-/// The single home for this: `cargo` and `git` are both launchers, so killing the
-/// leader alone leaves its children running with nobody waiting on them.
-#[cfg(unix)]
+/// Delegates to [`hadron_lattice::sys::kill_process_group`] as the single source of truth
+/// (`cargo` and `git` are both launchers, so killing the leader alone orphans children).
 pub fn kill_process_group(pid: u32) {
-    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    hadron_lattice::sys::kill_process_group(pid);
 }
-
-#[cfg(windows)]
-pub fn kill_process_group(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            TerminateProcess(handle, 1);
-            CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn kill_process_group(_pid: u32) {}
 
 /// Parse a `HADRON_TEST_LOW_PRIORITY` environment flag string (defaults to `true` when absent).
 pub fn parse_low_priority_flag(val: Option<&str>) -> bool {
@@ -242,20 +216,8 @@ pub fn run_bounded(
     label: &str,
 ) -> std::io::Result<BoundedOutput> {
     let low_priority = low_priority_enabled();
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut flags = 0x00000200; // CREATE_NEW_PROCESS_GROUP
-        if low_priority {
-            flags |= 0x00004000; // BELOW_NORMAL_PRIORITY_CLASS
-        }
-        cmd.creation_flags(flags);
-    }
+    use hadron_lattice::sys::ConfigureProcessGroup;
+    cmd.set_process_group_with_priority(low_priority);
 
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -263,12 +225,8 @@ pub fn run_bounded(
     let child = cmd.spawn()?;
     let pid = child.id();
 
-    #[cfg(unix)]
-    if low_priority && pid > 0 {
-        unsafe {
-            let _ = libc::setpriority(libc::PRIO_PGRP, pid as libc::id_t, 10);
-            let _ = libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 10);
-        }
+    if low_priority {
+        hadron_lattice::sys::lower_process_group_priority(pid);
     }
 
 
@@ -361,7 +319,7 @@ pub fn build_exec_command(cwd: &Path, program: Program, args: &[String]) -> Comm
             "--exec",
             "sh",
             "-c",
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$PATH\"; exec \"$@\"",
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$PATH\"; if [ \"${HADRON_TEST_LOW_PRIORITY:-1}\" != \"0\" ] && [ \"${HADRON_TEST_LOW_PRIORITY:-1}\" != \"false\" ]; then if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then exec ionice -c3 nice -n 10 \"$@\"; elif command -v nice >/dev/null 2>&1; then exec nice -n 10 \"$@\"; fi; fi; exec \"$@\"",
             "sh",
             program.as_str(),
         ]);
@@ -515,6 +473,8 @@ mod tests {
         assert_eq!(args[3], "/home/user/project");
         assert_eq!(args[4], "--exec");
         assert_eq!(args[5], "sh");
+        assert!(args[7].contains("nice -n 10"));
+        assert!(args[7].contains("HADRON_TEST_LOW_PRIORITY"));
         assert!(args.contains(&"cargo".to_string()));
         assert!(args.contains(&"check".to_string()));
     }

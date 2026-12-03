@@ -909,11 +909,8 @@ pub fn copy_to_system_clipboard(text: &str) {
                     }
                 }
                 if !copied {
-                    if let Ok(mut child) = Command::new("powershell.exe")
-                        .args(["-NoProfile", "-Command", "$Input | Set-Clipboard"])
+                    if let Ok(mut child) = hidden_powershell_command("$Input | Set-Clipboard")
                         .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
                         .spawn()
                     {
                         if let Some(mut stdin) = child.stdin.take() {
@@ -989,7 +986,9 @@ pub fn copy_to_system_clipboard(text: &str) {
 
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
             if let Ok(mut child) = Command::new("clip.exe")
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1040,11 +1039,8 @@ pub fn open_path_or_url(target: &str) {
             // If it's a web URL (http:// or https://), launch via Windows PowerShell or wslview
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
                 let escaped = trimmed.replace('\'', "''");
-                if let Ok(mut child) = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-Command", &format!("Start-Process '{escaped}'")])
+                if let Ok(mut child) = hidden_powershell_command(&format!("Start-Process '{escaped}'"))
                     .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
                     .spawn()
                 {
                     let _ = child.wait();
@@ -1063,11 +1059,8 @@ pub fn open_path_or_url(target: &str) {
 
                 if let Some(wp) = win_path {
                     let escaped_wp = wp.replace('\'', "''");
-                    if let Ok(mut child) = Command::new("powershell.exe")
-                        .args(["-NoProfile", "-Command", &format!("Start-Process '{escaped_wp}'")])
+                    if let Ok(mut child) = hidden_powershell_command(&format!("Start-Process '{escaped_wp}'"))
                         .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
                         .spawn()
                     {
                         let _ = child.wait();
@@ -1431,6 +1424,49 @@ pub fn detect_display_environment() -> DisplayEnvironment {
     }
 }
 
+/// Build a background `powershell.exe` command configured so it never flashes a console
+/// window or steals focus from fullscreen apps (both via `-WindowStyle Hidden` and Windows
+/// `CREATE_NO_WINDOW`).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn hidden_powershell_command(script: &str) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// Format the PowerShell toast notification script with single-quote escaping.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn powershell_toast_script(title: &str, body: &str) -> String {
+    format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+         $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+         $textNodes = $template.GetElementsByTagName('text'); \
+         $textNodes.Item(0).AppendChild($template.CreateTextNode('{}')) > $null; \
+         $textNodes.Item(1).AppendChild($template.CreateTextNode('{}')) > $null; \
+         $toast = [Windows.UI.Notifications.ToastNotification]::new($template); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Hadron Swarm').Show($toast);",
+        title.replace('\'', "''"),
+        body.replace('\'', "''")
+    )
+}
+
+/// Format the PowerShell `[Console]::Beep` script with clamped frequency and duration bounds.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn powershell_beep_script(freq_hz: u32, duration_ms: u32) -> String {
+    format!(
+        "[Console]::Beep({}, {})",
+        freq_hz.clamp(37, 32767),
+        duration_ms.clamp(10, 5000)
+    )
+}
+
 /// Send a native desktop OS notification asynchronously (Linux notify-send, WSL PowerShell toast, macOS osascript, Windows PowerShell).
 pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
     if title.is_empty() && body.is_empty() {
@@ -1445,21 +1481,9 @@ pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
                 // WSL: send via PowerShell toast on Windows host.
                 // Deliberately do NOT run Linux notify-send here: WSLg does not implement
                 // the zwlr_layer_shell_v1 protocol, causing xfce4-notifyd to crash and timeout.
-                let ps_script = format!(
-                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-                     $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-                     $textNodes = $template.GetElementsByTagName('text'); \
-                     $textNodes.Item(0).AppendChild($template.CreateTextNode('{}')) > $null; \
-                     $textNodes.Item(1).AppendChild($template.CreateTextNode('{}')) > $null; \
-                     $toast = [Windows.UI.Notifications.ToastNotification]::new($template); \
-                     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Hadron Swarm').Show($toast);",
-                    title.replace('\'', "''"),
-                    body.replace('\'', "''")
-                );
-                if let Ok(mut child) = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-Command", &ps_script])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
+                let ps_script = powershell_toast_script(&title, &body);
+                if let Ok(mut child) = hidden_powershell_command(&ps_script)
+                    .stdin(std::process::Stdio::null())
                     .spawn()
                 {
                     let _ = child.wait();
@@ -1497,21 +1521,9 @@ pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
 
         #[cfg(target_os = "windows")]
         {
-            let ps_script = format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-                 $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-                 $textNodes = $template.GetElementsByTagName('text'); \
-                 $textNodes.Item(0).AppendChild($template.CreateTextNode('{}')) > $null; \
-                 $textNodes.Item(1).AppendChild($template.CreateTextNode('{}')) > $null; \
-                 $toast = [Windows.UI.Notifications.ToastNotification]::new($template); \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Hadron Swarm').Show($toast);",
-                title.replace('\'', "''"),
-                body.replace('\'', "''")
-            );
-            if let Ok(mut child) = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", &ps_script])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+            let ps_script = powershell_toast_script(&title, &body);
+            if let Ok(mut child) = hidden_powershell_command(&ps_script)
+                .stdin(std::process::Stdio::null())
                 .spawn()
             {
                 let _ = child.wait();
@@ -1529,11 +1541,9 @@ pub fn play_audio_tone(freq_hz: u32, duration_ms: u32, volume: f32) {
         #[cfg(target_os = "linux")]
         {
             if is_wsl() {
-                let script = format!("[Console]::Beep({}, {})", freq_hz.clamp(37, 32767), duration_ms.clamp(10, 5000));
-                if let Ok(mut child) = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-Command", &script])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
+                let script = powershell_beep_script(freq_hz, duration_ms);
+                if let Ok(mut child) = hidden_powershell_command(&script)
+                    .stdin(std::process::Stdio::null())
                     .spawn()
                 {
                     let _ = child.wait();
@@ -1559,11 +1569,9 @@ pub fn play_audio_tone(freq_hz: u32, duration_ms: u32, volume: f32) {
 
         #[cfg(target_os = "windows")]
         {
-            let script = format!("[Console]::Beep({}, {})", freq_hz.clamp(37, 32767), duration_ms.clamp(10, 5000));
-            if let Ok(mut child) = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", &script])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+            let script = powershell_beep_script(freq_hz, duration_ms);
+            if let Ok(mut child) = hidden_powershell_command(&script)
+                .stdin(std::process::Stdio::null())
                 .spawn()
             {
                 let _ = child.wait();
@@ -1999,10 +2007,22 @@ mod tests {
     }
 
     #[test]
-    fn test_send_desktop_notification_no_panic() {
+    fn test_send_desktop_notification_empty_is_noop_and_script_escapes_quotes() {
+        // Empty title + body must early-return without spawning host powershell.exe / notify-send.
         send_desktop_notification("", "", true);
-        send_desktop_notification("Hadron Swarm", "Test Notification", true);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let script = powershell_toast_script("Hadron's Swarm", "Don't steal focus");
+        assert!(script.contains("Hadron''s Swarm"));
+        assert!(script.contains("Don''t steal focus"));
+        let cmd = hidden_powershell_command(&script);
+        assert_eq!(cmd.get_program(), "powershell.exe");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..4],
+            &["-NoProfile", "-WindowStyle", "Hidden", "-Command"]
+        );
     }
 
     #[test]
@@ -2014,19 +2034,25 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_to_system_clipboard_handles_empty_and_text() {
+    fn test_copy_to_system_clipboard_empty_is_noop() {
+        // Empty input must early-return without spawning clip.exe / powershell.exe
+        // or overwriting the user's host clipboard during cargo test.
         copy_to_system_clipboard("");
-        copy_to_system_clipboard("test clipboard text");
-        copy_to_system_clipboard("Unexposed Adjustable Settings\n1. Audio & Haptics 👥\n2. Swarm Watchdog 🧠");
-        // Give background thread a short tick
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     #[test]
-    fn test_play_audio_tone_no_panic() {
+    fn test_play_audio_tone_early_returns_and_beep_script_clamps() {
+        // Zero volume, frequency, or duration must early-return without spawning host powershell.exe.
         play_audio_tone(0, 0, 0.0);
-        play_audio_tone(880, 50, 0.5);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        play_audio_tone(880, 50, 0.0);
+        play_audio_tone(0, 50, 0.5);
+        play_audio_tone(880, 0, 0.5);
+        assert_eq!(powershell_beep_script(10, 1), "[Console]::Beep(37, 10)");
+        assert_eq!(powershell_beep_script(880, 50), "[Console]::Beep(880, 50)");
+        assert_eq!(
+            powershell_beep_script(99999, 99999),
+            "[Console]::Beep(32767, 5000)"
+        );
     }
 
     #[test]
