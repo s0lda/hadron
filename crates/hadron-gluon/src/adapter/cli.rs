@@ -466,10 +466,22 @@ pub fn is_hard_quota_error(msg: &str) -> bool {
         || lower.contains("rate limit resets")
 }
 
+/// Returns `true` if an error string indicates server-side model capacity or
+/// overload exhaustion (`"no capacity available"`, `"503"` + `"unavailable"`,
+/// or `"overloaded"`). Distinct from [`is_hard_quota_error`] so it never writes
+/// multi-day `cooldowns.json` benches, yet excluded from retries so dead capacity
+/// loops fail fast.
+pub fn is_model_capacity_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no capacity available")
+        || (lower.contains("503") && lower.contains("unavailable"))
+        || lower.contains("overloaded")
+}
+
 /// Returns true if an error string from a CLI subprocess execution represents
-/// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM, 503).
+/// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM).
 pub fn is_retryable_cli_error(msg: &str) -> bool {
-    if is_hard_quota_error(msg) {
+    if is_hard_quota_error(msg) || is_model_capacity_error(msg) {
         return false;
     }
     let lower = msg.to_lowercase();
@@ -481,7 +493,6 @@ pub fn is_retryable_cli_error(msg: &str) -> bool {
         || lower.contains("silence deadline")
         || lower.contains("429 too many requests")
         || lower.contains("resource_exhausted")
-        || lower.contains("503 service unavailable")
         || lower.contains("connection reset by peer")
         || lower.contains("broken pipe")
         || lower.contains("the stream was interrupted")
@@ -2154,10 +2165,61 @@ mod tests {
         assert!(is_retryable_cli_error(agy_err));
 
         assert!(is_retryable_cli_error("429 Too Many Requests"));
-        assert!(is_retryable_cli_error("503 Service Unavailable"));
         assert!(is_retryable_cli_error("connection reset by peer"));
         assert!(is_retryable_cli_error("Error: The stream was interrupted. Please continue the task you were working on."));
         assert!(!is_retryable_cli_error("command not found: foobar"));
+    }
+
+    #[test]
+    fn detects_model_capacity_errors_and_excludes_from_retries_and_hard_quota() {
+        for cap in [
+            "API error (attempt 3): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high on the server: UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server",
+            "503 Service Unavailable",
+            "HTTP 503: upstream unavailable",
+            "model is overloaded, please try again",
+        ] {
+            assert!(is_model_capacity_error(cap), "expected capacity match for: {cap}");
+            assert!(!is_hard_quota_error(cap), "capacity error must not trigger hard quota bench: {cap}");
+            assert!(!is_retryable_cli_error(cap), "capacity error must not retry: {cap}");
+        }
+        assert!(!is_model_capacity_error("429 Too Many Requests"));
+        assert!(!is_model_capacity_error("silence deadline"));
+        assert!(!is_model_capacity_error("connection reset by peer"));
+    }
+
+    #[tokio::test]
+    async fn cli_quark_does_not_retry_model_capacity_error() {
+        use crate::adapter::runner::CliResult;
+
+        struct CapacityFakeRunner {
+            attempts: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CliRunner for CapacityFakeRunner {
+            async fn run(&self, _inv: CliInvocation) -> anyhow::Result<CliResult> {
+                self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("API error (attempt 3): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high");
+            }
+            async fn run_streaming(&self, inv: CliInvocation, _on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send)) -> anyhow::Result<CliResult> {
+                self.run(inv).await
+            }
+        }
+
+        let runner = CapacityFakeRunner { attempts: std::sync::atomic::AtomicUsize::new(0) };
+        let mut spec = CliSpec::agy();
+        spec.stream = None;
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-neon-high",
+            spec,
+            runner,
+        );
+
+        let err = quark.excite(projection("do task")).await.unwrap_err();
+        assert!(is_model_capacity_error(&err.to_string()));
+        assert_eq!(quark.runner.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

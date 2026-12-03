@@ -141,14 +141,19 @@ pub struct TurnPosture<'a> {
     /// turn inherits the broadcast's think-not-do posture, so the workers' audit
     /// prose ("brainstorm", "write a plan") cannot select an implementation skill.
     pub broadcast_fan_in: bool,
+    /// The orchestrator is handling a reply/report from another quark (`Actor::Quark(sender)`
+    /// where `sender != target`). Worker completion prose (e.g. `"security audit"`,
+    /// `"reviewing work"`) must not select a skill unless `explicit_skill` is set.
+    pub from_worker_reply: bool,
 }
 
 /// [`select_for_turn`] with the engine-resolved [`TurnPosture`].
 ///
 /// Order of precedence:
 /// 1. `explicit_skill`, when it names a skill in `skills` — the human typed the command.
-/// 2. Casual human greetings receive no skill.
-/// 3. Prose triggers ([`select_for_target`]).
+/// 2. Worker replies to the orchestrator (`from_worker_reply`) receive no prose-matched skill.
+/// 3. Casual human greetings receive no skill.
+/// 4. Prose triggers ([`select_for_target`]).
 ///
 /// On a broadcast or broadcast fan-in, implementation-gated skills are suppressed
 /// whichever way they were reached — except that `brainstorming` becomes the read-only
@@ -174,6 +179,9 @@ pub fn select_for_turn_with_explicit(
             min_mode: skill.min_mode,
         },
         None => {
+            if posture.from_worker_reply {
+                return None;
+            }
             if posture.from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
                 return None;
             }

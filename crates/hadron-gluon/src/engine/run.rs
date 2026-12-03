@@ -163,10 +163,24 @@ const MAX_TURN_AUTO_RETRIES: usize = 2;
 
 /// A retried attempt that fails again with the SAME normalized reason inside this
 /// window is deterministic, not transient: retrying it again only burns another
-/// session and floods the field. Measured: a CLI seat failed 3 assignments with an
-/// identical stream error, each retried twice ~14s apart, all 9 attempts lost.
-/// Genuine stalls take minutes (silence deadline), so they stay retryable.
-const IDENTICAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// session and floods the field. Widened to 180s to span `agy`'s internal 45–90s
+/// retry backoff so slow identical `503`/stream failures still abort via
+/// [`AutoRetryDecision::RapidIdentical`]. Genuine stalls take longer than 180s
+/// (or hit a different reason), so they stay retryable.
+const IDENTICAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Whether a failed turn on a worktree is eligible for engine auto-retry.
+/// Excludes hard subscription quota exhaustion and model capacity exhaustion
+/// (even when wrapped inside `"quark stream failed with error steps"`).
+fn should_auto_retry_turn_error(has_tree: bool, err_str: &str) -> bool {
+    has_tree
+        && !crate::adapter::cli::is_hard_quota_error(err_str)
+        && !crate::adapter::cli::is_model_capacity_error(err_str)
+        && (crate::adapter::cli::is_retryable_cli_error(err_str)
+            || err_str
+                .to_lowercase()
+                .contains("quark stream failed with error steps"))
+}
 
 /// Auto-retry bookkeeping for one `(quark, assignment)`.
 #[derive(Debug, Default)]
@@ -1775,13 +1789,7 @@ impl super::Engine {
                             quark.lock().await.reset_session();
                         }
                         let err_str = format!("{err:#}");
-                        if tree.is_some()
-                            && !crate::adapter::cli::is_hard_quota_error(&err_str)
-                            && (crate::adapter::cli::is_retryable_cli_error(&err_str)
-                                || err_str
-                                    .to_lowercase()
-                                    .contains("quark stream failed with error steps"))
-                        {
+                        if should_auto_retry_turn_error(tree.is_some(), &err_str) {
                             let decision = turn_auto_retries
                                 .entry((target.clone(), assignment))
                                 .or_default()
@@ -2635,6 +2643,92 @@ mod tests {
     }
 
     #[test]
+    fn worker_completion_prose_cannot_hijack_orchestrator_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let orch = QuarkId::new("orch");
+        let worker = QuarkId::new("worker");
+        let engine = Engine::new(
+            dir.path().join("field.jsonl"),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "ok",
+                )),
+                Box::new(crate::mock::MockQuark::repeating(
+                    worker.clone(),
+                    Flavor::Worker,
+                    "ok",
+                )),
+            ],
+            8,
+        );
+        let dispatch = Event::new(
+            Actor::Quark(orch.clone()),
+            Some(worker.clone()),
+            Kind::Message {
+                body: "@worker execute Task 1".into(),
+            },
+        );
+        let report = Event::new(
+            Actor::Quark(worker.clone()),
+            Some(orch.clone()),
+            Kind::Message {
+                body: "@orchestrator **Done**: fixed gate.\n- **Risks**: closes fail-open path in security audit; ready for reviewing work.".into(),
+            },
+        )
+        .with_answers(dispatch.id);
+        let events = vec![dispatch.clone(), report.clone()];
+        let driver = Driver {
+            assignment: report.id,
+            task: match &report.kind {
+                Kind::Message { body } => body.clone(),
+                _ => unreachable!(),
+            },
+            invariants: vec![],
+        };
+        let facts = engine.turn_facts(&events, &orch, Some(&driver));
+        assert!(
+            crate::skills::select_for_turn_with_explicit(
+                &driver.task,
+                &orch,
+                &engine.roster,
+                &crate::skills::builtins(),
+                false,
+                facts.posture(),
+            )
+            .is_none(),
+            "worker completion report prose must not select a skill for @orchestrator"
+        );
+
+        // Orchestrator -> worker dispatch still selects the requested skill normally.
+        let worker_dispatch = Event::new(
+            Actor::Quark(orch.clone()),
+            Some(worker.clone()),
+            Kind::Message {
+                body: "@worker perform a security audit on auth.rs".into(),
+            },
+        );
+        let w_events = vec![worker_dispatch.clone()];
+        let w_driver = Driver {
+            assignment: worker_dispatch.id,
+            task: "@worker perform a security audit on auth.rs".into(),
+            invariants: vec![],
+        };
+        let w_facts = engine.turn_facts(&w_events, &worker, Some(&w_driver));
+        let w_skill = crate::skills::select_for_turn_with_explicit(
+            &w_driver.task,
+            &worker,
+            &engine.roster,
+            &crate::skills::builtins(),
+            true,
+            w_facts.posture(),
+        )
+        .expect("worker dispatch selects skill normally");
+        assert_eq!(w_skill.id, "security-review");
+    }
+
+    #[test]
     fn orchestrator_is_not_woken_twice_for_a_broadcast_it_already_synthesized() {
         let (engine, mut events, broadcast, report) = broadcast_fan_in_fixture(None);
         let orch = QuarkId::new("orch");
@@ -3025,6 +3119,27 @@ mod tests {
         assert_eq!(s.decide(err1, t0), AutoRetryDecision::Retry(1));
         let t1 = t0 + std::time::Duration::from_secs(9);
         assert_eq!(s.decide(err2, t1), AutoRetryDecision::RapidIdentical);
+
+        // Slow-backoff identical errors (e.g. agy's internal 45-90s retry cycle) within
+        // the widened 180s window must also abort via RapidIdentical.
+        let mut slow = AutoRetryState::default();
+        assert_eq!(slow.decide(err1, t0), AutoRetryDecision::Retry(1));
+        let t_slow = t0 + std::time::Duration::from_secs(90);
+        assert_eq!(slow.decide(err2, t_slow), AutoRetryDecision::RapidIdentical);
+    }
+
+    #[test]
+    fn should_auto_retry_turn_error_excludes_model_capacity_errors() {
+        let cap_stream_err = "quark stream failed with error steps: API error (attempt 3): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high on the server: UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server";
+        assert!(!should_auto_retry_turn_error(true, cap_stream_err));
+        assert!(!should_auto_retry_turn_error(true, "model overloaded"));
+        assert!(!should_auto_retry_turn_error(true, "Quota exceeded for model"));
+        assert!(should_auto_retry_turn_error(
+            true,
+            "quark stream failed with error steps: gRPC EOF"
+        ));
+        assert!(should_auto_retry_turn_error(true, "429 Too Many Requests"));
+        assert!(!should_auto_retry_turn_error(false, "429 Too Many Requests"));
     }
 
     #[test]

@@ -1015,6 +1015,43 @@ fn an_explicit_skill_beats_prose_and_quotes_the_command() {
 }
 
 #[test]
+fn worker_reply_posture_blocks_prose_triggers_but_preserves_explicit_skill() {
+    let builtins = builtins();
+    let me = QuarkId::new("orch");
+    let worker_reply = TurnPosture {
+        from_worker_reply: true,
+        ..TurnPosture::default()
+    };
+    assert!(
+        select_for_turn_with_explicit(
+            "@orchestrator Done. Fixed security audit and ready for reviewing work or write a plan.",
+            &me,
+            &[],
+            &builtins,
+            false,
+            worker_reply,
+        )
+        .is_none()
+    );
+    let with_explicit = TurnPosture {
+        explicit_skill: Some("team-brainstorm"),
+        broadcast_fan_in: true,
+        from_worker_reply: true,
+        ..TurnPosture::default()
+    };
+    let m = select_for_turn_with_explicit(
+        "@orchestrator Done. Fixed security audit.",
+        &me,
+        &[],
+        &builtins,
+        false,
+        with_explicit,
+    )
+    .expect("explicit skill still applies on worker reply");
+    assert_eq!(m.id, "team-brainstorm");
+}
+
+#[test]
 fn team_brainstorm_and_grill_me_are_read_only_built_ins() {
     let builtins = builtins();
     for id in ["team-brainstorm", "grill-me"] {

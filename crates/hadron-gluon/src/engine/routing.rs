@@ -22,6 +22,7 @@ pub(super) struct TurnFacts {
     pub(super) from_human_directly: bool,
     pub(super) explicit_skill: Option<String>,
     pub(super) broadcast_fan_in: bool,
+    pub(super) from_worker_reply: bool,
 }
 
 impl TurnFacts {
@@ -30,6 +31,7 @@ impl TurnFacts {
             from_human_directly: self.from_human_directly,
             explicit_skill: self.explicit_skill.as_deref(),
             broadcast_fan_in: self.broadcast_fan_in,
+            from_worker_reply: self.from_worker_reply,
         }
     }
 }
@@ -390,6 +392,8 @@ impl super::Engine {
     pub(super) fn turn_facts(&self, events: &[Event], target: &QuarkId, driver: Option<&Driver>) -> TurnFacts {
         let driving = driver.and_then(|d| events.iter().find(|e| e.id == d.assignment));
         let from_human_directly = driving.is_some_and(|e| e.from == Actor::Human);
+        let from_worker_reply = self.is_orchestrator(target)
+            && driving.is_some_and(|e| matches!(&e.from, Actor::Quark(sender) if sender != target));
         // A worker's reply to a human `@team` broadcast, driving the orchestrator.
         let parent_broadcast = driving
             .filter(|_| self.is_orchestrator(target))
@@ -406,6 +410,7 @@ impl super::Engine {
                 .and_then(|e| e.skill.clone())
                 .or_else(|| parent_broadcast.and_then(|p| p.skill.clone())),
             broadcast_fan_in: parent_broadcast.is_some(),
+            from_worker_reply,
         }
     }
 

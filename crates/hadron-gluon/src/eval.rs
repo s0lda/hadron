@@ -1003,6 +1003,9 @@ fn evaluate_skills(
             _ => None,
         });
         let from_human_directly = trigger_ev.is_some_and(|t| t.from == Actor::Human);
+        let from_worker_reply = is_orchestrator_in_roster(&target, roster)
+            && trigger_ev
+                .is_some_and(|t| matches!(&t.from, Actor::Quark(sender) if sender != &target));
         let parent_broadcast = trigger_ev
             .filter(|_| is_orchestrator_in_roster(&target, roster))
             .filter(|t| matches!(t.from, Actor::Quark(_)))
@@ -1017,6 +1020,7 @@ fn evaluate_skills(
             from_human_directly,
             explicit_skill,
             broadcast_fan_in,
+            from_worker_reply,
         };
         let card = roster.iter().find(|c| c.id == target);
         let named_specifically =
@@ -2343,5 +2347,66 @@ mod tests {
         let zero_recent = evaluate_field_with_recent(&active_field, None, 0).unwrap();
         assert_eq!(zero_recent.human_messages, 1);
         assert_eq!(zero_recent.total_events, 1);
+    }
+
+    #[test]
+    fn evaluate_skills_flags_worker_reply_skill_hijack_and_allows_clean_reply() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let dispatch = Event::new(
+            Actor::Quark(QuarkId::new("orch")),
+            Some(QuarkId::new("opus")),
+            Kind::Message {
+                body: "@opus execute Task 1".to_string(),
+            },
+        );
+        let worker_report = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            Some(QuarkId::new("orch")),
+            Kind::Message {
+                body: "@orchestrator Done.\n- **Risks**: fixed merge gate security audit bug.".to_string(),
+            },
+        )
+        .with_answers(dispatch.id);
+
+        // Historical hijacked Assign (recorded `security-review` from worker prose) must be flagged as misfire.
+        let hijacked_assign = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@orchestrator Done.\n- **Risks**: fixed merge gate security audit bug.".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(worker_report.id)
+        .with_skill("security-review");
+
+        let hijacked_report = evaluate_field_events(
+            &[dispatch.clone(), worker_report.clone(), hijacked_assign],
+            &roster,
+            &skills,
+        );
+        assert_eq!(hijacked_report.skill_misfires.len(), 1);
+        assert_eq!(hijacked_report.skill_misfires[0].skill_id, "security-review");
+
+        // Clean Assign (no skill) on the same worker report must yield 0 misfires and 0 skills selected.
+        let clean_assign = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("orch")),
+            Kind::Assign {
+                task: "@orchestrator Done.\n- **Risks**: fixed merge gate security audit bug.".to_string(),
+                invariants: vec![],
+            },
+        )
+        .with_answers(worker_report.id);
+
+        let clean_report = evaluate_field_events(
+            &[dispatch, worker_report, clean_assign],
+            &roster,
+            &skills,
+        );
+        assert!(clean_report.skill_misfires.is_empty(), "{:?}", clean_report.skill_misfires);
+        assert!(clean_report.skill_histogram.is_empty(), "{:?}", clean_report.skill_histogram);
     }
 }
