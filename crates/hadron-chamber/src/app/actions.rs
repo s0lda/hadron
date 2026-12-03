@@ -36,6 +36,48 @@ where
     }
 }
 
+/// Serializes and coalesces background `ChamberPrefs` writes via a monotonic generation
+/// sequence + mutex so superseded or out-of-order snapshots never overwrite newer state.
+struct PrefsSaveCoordinator {
+    latest_gen: std::sync::atomic::AtomicU64,
+    write_lock: std::sync::Mutex<u64>,
+}
+
+impl PrefsSaveCoordinator {
+    const fn new() -> Self {
+        Self {
+            latest_gen: std::sync::atomic::AtomicU64::new(0),
+            write_lock: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.latest_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    fn save_if_latest<F>(&self, generation: u64, write_fn: F) -> std::io::Result<bool>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        use std::sync::atomic::Ordering;
+        if generation < self.latest_gen.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mut last_written = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = self.latest_gen.load(Ordering::SeqCst);
+        if generation < latest || generation <= *last_written {
+            return Ok(false);
+        }
+        write_fn()?;
+        *last_written = generation;
+        Ok(true)
+    }
+}
+
+static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
+
 impl Chamber {
     /// Where `/clear` and `/resume` park archived sessions. Derived from the field path
     /// so nothing has to be told twice.
@@ -2990,12 +3032,18 @@ impl Chamber {
     }
 
     /// Persist user preferences on GPUI's background executor so UI interactions never block on disk.
+    ///
+    /// Monotonic generation sequencing and mutex serialization coalesce superseded snapshots and
+    /// prevent an older background write from finishing last and overwriting newer preferences.
     pub(super) fn save_prefs_in_background(&self, cx: &mut Context<Self>) {
         let prefs = self.prefs.clone();
+        let generation = PREFS_SAVE_COORDINATOR.next_generation();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { config::save(&prefs) })
+                .spawn(async move {
+                    PREFS_SAVE_COORDINATOR.save_if_latest(generation, || config::save(&prefs))
+                })
                 .await;
             if let Err(e) = res {
                 let _ = this.update(cx, |chamber, cx| {
@@ -6511,6 +6559,83 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn prefs_save_coordinator_skips_stale_generations_and_coalesces_concurrent_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefs_path = tmp.path().join("chamber.json");
+        let coord = PrefsSaveCoordinator::new();
+
+        // Out-of-order execution: newer generation finishes first; older generation must skip.
+        let mut stale = ChamberPrefs::default();
+        stale.roster_width = 200.0;
+        let mut newer = ChamberPrefs::default();
+        newer.roster_width = 340.0;
+
+        let gen1 = coord.next_generation();
+        let gen2 = coord.next_generation();
+        assert!(coord
+            .save_if_latest(gen2, || config::save_to(&prefs_path, &newer))
+            .unwrap());
+
+        let mut stale_invoked = false;
+        let stale_wrote = coord
+            .save_if_latest(gen1, || {
+                stale_invoked = true;
+                config::save_to(&prefs_path, &stale)
+            })
+            .unwrap();
+        assert!(!stale_wrote);
+        assert!(!stale_invoked, "superseded generation must be skipped before touching disk");
+        assert_eq!(config::load_from(&prefs_path).roster_width, 340.0);
+
+        // Concurrent serialization & coalescing: gen3 holds write_lock while gen4 and gen5 arrive.
+        let coord = std::sync::Arc::new(PrefsSaveCoordinator::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let mut p3 = ChamberPrefs::default();
+        p3.roster_width = 210.0;
+        let mut p4 = ChamberPrefs::default();
+        p4.roster_width = 220.0;
+        let mut p5 = ChamberPrefs::default();
+        p5.roster_width = 390.0;
+
+        let gen3 = coord.next_generation();
+        let c3 = std::sync::Arc::clone(&coord);
+        let path3 = prefs_path.clone();
+        let t3 = std::thread::spawn(move || {
+            c3.save_if_latest(gen3, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                config::save_to(&path3, &p3)
+            })
+            .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+
+        let gen4 = coord.next_generation();
+        let gen5 = coord.next_generation();
+        let c4 = std::sync::Arc::clone(&coord);
+        let path4 = prefs_path.clone();
+        let t4 = std::thread::spawn(move || {
+            c4.save_if_latest(gen4, || config::save_to(&path4, &p4))
+                .unwrap()
+        });
+        let c5 = std::sync::Arc::clone(&coord);
+        let path5 = prefs_path.clone();
+        let t5 = std::thread::spawn(move || {
+            c5.save_if_latest(gen5, || config::save_to(&path5, &p5))
+                .unwrap()
+        });
+
+        release_tx.send(()).unwrap();
+        assert!(t3.join().unwrap(), "gen3 was latest when it acquired the write lock");
+        assert!(!t4.join().unwrap(), "gen4 was superseded by gen5 and must coalesce");
+        assert!(t5.join().unwrap(), "gen5 must serialize after gen3 and persist last");
+        assert_eq!(config::load_from(&prefs_path).roster_width, 390.0);
     }
 }
 

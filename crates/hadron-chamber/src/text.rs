@@ -331,6 +331,7 @@ pub(crate) fn note_body(
 }
 
 /// Look a command up by the name typed after the slash.
+#[cfg(test)]
 pub fn command(name: &str) -> Option<&'static Command> {
     command_in(name, None)
 }
@@ -461,6 +462,7 @@ pub fn command_with_skills(name: &str, custom_skills: &[String]) -> Option<&'sta
 
 /// Look a command up by the name typed after the slash, including custom skills
 /// resolved from `<repo_root>/.hadron/skills/*.md` and `~/.hadron/skills/*.md`.
+#[cfg(test)]
 pub fn command_in(name: &str, repo_root: Option<&std::path::Path>) -> Option<&'static Command> {
     if let Some(cmd) = COMMANDS.iter().find(|c| c.name == name) {
         return Some(cmd);
@@ -537,6 +539,7 @@ pub fn is_custom_skill_in_list(name: &str, custom_skills: &[String]) -> bool {
     custom_skills.iter().any(|s| s == name)
 }
 
+#[cfg(test)]
 pub fn is_custom_skill_in(name: &str, repo_root: Option<&std::path::Path>) -> bool {
     if name.is_empty() || contains_path_escape(name) {
         return false;
@@ -556,6 +559,7 @@ pub fn is_custom_skill_in(name: &str, repo_root: Option<&std::path::Path>) -> bo
 /// posted by `Actor::Gluon`, and the only way such an event reaches a seat is an
 /// addressee parsed out of the body — so a stray leading mention would turn the
 /// help text into a dispatch.
+#[cfg(test)]
 pub fn help_body() -> String {
     help_body_with_skill_ids(&[])
 }
@@ -594,6 +598,7 @@ pub fn help_body_with_skill_ids(custom_skills: &[String]) -> String {
 
 /// The markdown `/help` prints, including any custom skills discovered in `repo_root`
 /// or `~/.hadron/skills/`.
+#[cfg(test)]
 pub fn help_body_with_skills(repo_root: Option<&std::path::Path>) -> String {
     let custom = custom_skill_names(repo_root);
     help_body_with_skill_ids(&custom)
@@ -1301,6 +1306,7 @@ pub fn theme_body_with_custom_themes(
 }
 
 /// The markdown `/theme` prints.
+#[cfg(test)]
 pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
     let active_custom = crate::theme::active_custom_theme();
     let active_pair = active_custom
