@@ -13,6 +13,9 @@ pub struct SpeculativeTestResult {
     pub head_sha: String,
     pub passed: bool,
     pub tail: String,
+    /// Full-run libtest tally, so a cached green result still records accurate
+    /// baseline counts (the `tail` alone holds only the last test binary's summary).
+    pub tally: Option<crate::merge::GateTestTally>,
     pub timestamp: u64,
 }
 
@@ -71,7 +74,14 @@ impl ShadowGate {
         self.states.get(branch) == Some(&ShadowState::Passed)
     }
 
-    pub fn record_speculative_result(&mut self, branch: &str, head_sha: &str, passed: bool, tail: &str) {
+    pub fn record_speculative_result(
+        &mut self,
+        branch: &str,
+        head_sha: &str,
+        passed: bool,
+        tail: &str,
+        tally: Option<crate::merge::GateTestTally>,
+    ) {
         let key = (branch.to_string(), head_sha.to_string());
         if passed {
             let result = SpeculativeTestResult {
@@ -79,6 +89,7 @@ impl ShadowGate {
                 head_sha: head_sha.to_string(),
                 passed: true,
                 tail: tail.to_string(),
+                tally,
                 timestamp: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -117,7 +128,7 @@ mod tests {
     #[test]
     fn test_speculative_cache_recording() {
         let mut gate = ShadowGate::new("main");
-        gate.record_speculative_result("quark/feature-x", "commit123", true, "all tests pass");
+        gate.record_speculative_result("quark/feature-x", "commit123", true, "all tests pass", None);
 
         let cached = gate.get_speculative_result("quark/feature-x", "commit123");
         assert!(cached.is_some());
@@ -130,8 +141,8 @@ mod tests {
     #[tokio::test]
     async fn test_shadow_gate_cache_hit_and_eviction() {
         let mut gate = ShadowGate::new("main");
-        gate.record_speculative_result("quark/feat-1", "sha1", true, "tests passed 10/10");
-        gate.record_speculative_result("quark/feat-2", "sha2", false, "tests failed at test_x");
+        gate.record_speculative_result("quark/feat-1", "sha1", true, "tests passed 10/10", None);
+        gate.record_speculative_result("quark/feat-2", "sha2", false, "tests failed at test_x", None);
 
         let res1 = gate.get_speculative_result("quark/feat-1", "sha1").unwrap();
         assert!(res1.passed);
@@ -142,7 +153,7 @@ mod tests {
         assert!(gate.get_speculative_result("quark/feat-2", "sha2").is_none());
         assert!(!gate.is_eligible_for_fast_forward("quark/feat-2"));
 
-        gate.record_speculative_result("quark/feat-1", "sha1", false, "flaky fail");
+        gate.record_speculative_result("quark/feat-1", "sha1", false, "flaky fail", None);
         assert!(gate.get_speculative_result("quark/feat-1", "sha1").is_none());
         assert!(!gate.is_eligible_for_fast_forward("quark/feat-1"));
 

@@ -66,6 +66,10 @@ pub(super) enum PreGateOutcome {
         state: hadron_gatekeeper::BranchState,
         passed: bool,
         tail: String,
+        /// Libtest tally over the FULL streamed output (or the cached run's). `None`
+        /// when no lines were streamed (fast path, non-streaming runners), in which
+        /// case baseline counts fall back to parsing `tail`.
+        tally: Option<crate::merge::GateTestTally>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     },
 }
@@ -368,6 +372,20 @@ const GATE_STREAM_THROTTLE: std::time::Duration = std::time::Duration::from_mill
 /// to at most once per [`GATE_STREAM_THROTTLE`]. Parses running pass/fail totals via
 /// [`hadron_lattice::wire::parse_cargo_test_line`] (SSOT Rule 3) and broadcasts
 /// [`hadron_lattice::wire::RpcPushEvent::GateOutput`].
+/// Wrap `inner` (the optional RPC push sink) so every streamed gate line is also
+/// folded into `tally` — the only place that sees the whole run, not the 4 KB tail.
+fn tallying_gate_sink(
+    tally: Arc<std::sync::Mutex<crate::merge::GateTestTally>>,
+    inner: Option<crate::merge::GateLineSink>,
+) -> crate::merge::GateLineSink {
+    Arc::new(move |stream: &str, line: &str| {
+        tally.lock().unwrap_or_else(|e| e.into_inner()).observe_line(line);
+        if let Some(inner) = &inner {
+            inner(stream, line);
+        }
+    })
+}
+
 pub(super) fn build_gate_line_sink(
     quark: String,
     dispatcher: Arc<crate::rpc_server::RpcDispatcher>,
@@ -512,50 +530,24 @@ pub(super) async fn record_quark_turn_outcome(
     }
 }
 
-/// Parse aggregate cargo test summary counts and failing test names from gate tail output
-/// using the workspace SSOT parser (`hadron_lattice::wire::parse_cargo_test_line`).
-fn parse_gate_summary_counts(tail: &str) -> (Option<usize>, Option<usize>, Option<usize>, Vec<String>) {
-    use hadron_lattice::wire::{parse_cargo_test_line, GateTestEvent, GateTestOutcome};
-    let mut saw_summary = false;
-    let mut passed_total = 0usize;
-    let mut failed_total = 0usize;
-    let mut ignored_total = 0usize;
-    let mut failures: Vec<String> = Vec::new();
-    for line in tail.lines() {
-        if let Some(ev) = parse_cargo_test_line(line) {
-            match ev {
-                GateTestEvent::Summary {
-                    passed,
-                    failed,
-                    ignored,
-                } => {
-                    saw_summary = true;
-                    passed_total += passed;
-                    failed_total += failed;
-                    ignored_total += ignored;
-                }
-                GateTestEvent::Case {
-                    name,
-                    outcome: GateTestOutcome::Failed,
-                } => {
-                    if !failures.contains(&name) {
-                        failures.push(name);
-                    }
-                }
-                GateTestEvent::Case { .. } => {}
-            }
-        }
-    }
-    if saw_summary {
-        (
-            Some(passed_total),
-            Some(failed_total),
-            Some(ignored_total),
-            failures,
-        )
-    } else {
-        (None, None, None, failures)
-    }
+/// Baseline counts for a green gate run: the full-run streamed `tally` when one
+/// saw a `test result:` line, else (fast path / non-streaming runner / old cache
+/// entry) whatever the bounded `tail` holds.
+fn gate_baseline_counts(
+    tally: Option<&crate::merge::GateTestTally>,
+    tail: &str,
+) -> (Option<usize>, Option<usize>, Option<usize>, Vec<String>) {
+    let tally = match tally {
+        Some(t) if t.totals().is_some() => t.clone(),
+        _ => crate::merge::GateTestTally::from_output(tail),
+    };
+    let totals = tally.totals();
+    (
+        totals.map(|t| t.passed),
+        totals.map(|t| t.failed),
+        totals.map(|t| t.ignored),
+        tally.failures().to_vec(),
+    )
 }
 
 /// Format non-blocking Rule 1 Liveness & Evidence Claim advisories for a merge-gate run.
@@ -788,6 +780,13 @@ impl super::Engine {
             return Ok(PreGateOutcome::Emptied);
         }
 
+        // Fail fast: the static diff audit takes milliseconds, the suite takes minutes.
+        // `land` audits again (Rule 4) in case `base` moves before landing.
+        heartbeat.set_stage("auditing branch diff");
+        if let Some(reason) = crate::merge::audit_pre_land_diff(&t.wt, &t.base) {
+            return Ok(PreGateOutcome::Conflicted(reason));
+        }
+
         let head_sha = crate::worktree::head(&t.wt.path).unwrap_or_default();
         let cached_result = {
             let gate = shadow_gate.lock().await;
@@ -795,9 +794,9 @@ impl super::Engine {
         };
 
         // Defence in depth (Rule 4): only short-circuit on cached green results (`spec.passed`).
-        let (passed, tail) = if let Some(spec) = cached_result.filter(|s| s.passed) {
+        let (passed, tail, tally) = if let Some(spec) = cached_result.filter(|s| s.passed) {
             heartbeat.set_stage("using cached speculative test result");
-            (spec.passed, spec.tail)
+            (spec.passed, spec.tail, spec.tally)
         } else if fast_path_docs_only
             && matches!(
                 crate::worktree::changed_files(&t.wt.path, &t.base),
@@ -809,13 +808,18 @@ impl super::Engine {
                 true,
                 "fast-path: documentation/asset-only changes verified without full test suite"
                     .to_string(),
+                None,
             )
         } else {
             heartbeat.set_stage("running test suite");
-            let sink = rpc_dispatcher
+            let rpc_sink = rpc_dispatcher
                 .as_ref()
                 .map(|disp| build_gate_line_sink(t.wt.quark.as_str().to_string(), Arc::clone(disp)));
-            let (passed, tail) = runner.tests_streaming(&t.wt, sink).await?;
+            let streamed = Arc::new(std::sync::Mutex::new(crate::merge::GateTestTally::default()));
+            let sink = tallying_gate_sink(Arc::clone(&streamed), rpc_sink);
+            let (passed, tail) = runner.tests_streaming(&t.wt, Some(sink)).await?;
+            let tally = Some(streamed.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .filter(|t| t.totals().is_some());
             if let Some(ref disp) = rpc_dispatcher {
                 disp.publish(hadron_lattice::wire::RpcPushEvent::GateUpdated {
                     quark: t.wt.quark.as_str().to_string(),
@@ -823,14 +827,15 @@ impl super::Engine {
                 });
             }
             let mut gate = shadow_gate.lock().await;
-            gate.record_speculative_result(&t.wt.branch, &head_sha, passed, &tail);
-            (passed, tail)
+            gate.record_speculative_result(&t.wt.branch, &head_sha, passed, &tail, tally.clone());
+            (passed, tail, tally)
         };
 
         Ok(PreGateOutcome::Ready {
             state,
             passed,
             tail,
+            tally,
             permit,
         })
     }
@@ -874,7 +879,7 @@ impl super::Engine {
         };
 
         let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
-        let (state, tests_passed, tail, _gate_permit) = match outcome {
+        let (state, tests_passed, tail, tally, _gate_permit) = match outcome {
             // Nothing to land (a pure-conversation turn): quiesce normally, silently.
             PreGateOutcome::NoCommits => return Ok(false),
             PreGateOutcome::Conflicted(err) => {
@@ -939,8 +944,9 @@ impl super::Engine {
                 state,
                 passed,
                 tail,
+                tally,
                 permit,
-            } => (state, passed, tail, permit),
+            } => (state, passed, tail, tally, permit),
         };
 
         if crate::bakeoff::BakeOffManager::active_path(&hadron_dir).is_file() {
@@ -1278,7 +1284,7 @@ impl super::Engine {
                 if tests_passed && !tail.starts_with("fast-path:") {
                     if let Some(ref commit_sha) = landed_head {
                         let (passed_count, failed_count, ignored_count, pre_existing_failures) =
-                            parse_gate_summary_counts(&tail);
+                            gate_baseline_counts(tally.as_ref(), &tail);
                         let now_secs = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
@@ -2110,6 +2116,127 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
         assert!(matches!(out3, PreGateOutcome::Ready { passed: true, .. }));
         drop(out3);
         assert_eq!(runner.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    fn test_heartbeat(repo: &std::path::Path, wt: &crate::worktree::Worktree) -> GateHeartbeat {
+        let hb_dir = repo.join(".hadron").join("live").join("gates");
+        std::fs::create_dir_all(&hb_dir).unwrap();
+        GateHeartbeat {
+            dir: hb_dir,
+            branch: wt.branch.clone(),
+            quark: wt.quark.clone(),
+            started: chrono::Utc::now(),
+            stage: Arc::new(std::sync::Mutex::new(String::new())),
+            handle: tokio::spawn(async {}),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_pre_gate_rejects_an_audit_violation_before_running_the_suite() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01AUDFAST").unwrap();
+        let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
+        std::fs::write(wt.path.join("key.rs"), format!("pub const K: &str = \"{fake_secret}\";\n")).unwrap();
+        crate::worktree::commit_turn(&wt, "opus: secret").unwrap();
+
+        let tree = TurnTree { wt: wt.clone(), base: "main".into(), head_before: None, assignment: ulid::Ulid::new() };
+        let runner = Arc::new(CountingRunner { calls: std::sync::atomic::AtomicUsize::new(0), pass_on_call: 1 });
+        let shadow = tokio::sync::Mutex::new(crate::engine::shadow_gate::ShadowGate::new("main"));
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let hb = test_heartbeat(repo.path(), &wt);
+
+        let out = Engine::run_pre_gate(runner.clone(), &tree, &hb, &shadow, &sem, false, None)
+            .await
+            .unwrap();
+        match out {
+            PreGateOutcome::Conflicted(reason) => {
+                assert!(reason.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {reason}")
+            }
+            _ => panic!("an audit violation must reject at the pre-gate"),
+        }
+        assert_eq!(
+            runner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the audit must fail fast, before paying for a test run"
+        );
+    }
+
+    /// Streams a multi-crate run line by line, then (like the real runner) returns
+    /// only a short tail holding the LAST crate's summary.
+    struct StreamingRunner {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::merge::MergeRunner for StreamingRunner {
+        async fn tests(&self, _wt: &crate::worktree::Worktree) -> anyhow::Result<(bool, String)> {
+            unreachable!("the gate always streams")
+        }
+        async fn tests_streaming(
+            &self,
+            _wt: &crate::worktree::Worktree,
+            sink: Option<crate::merge::GateLineSink>,
+        ) -> anyhow::Result<(bool, String)> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let sink = sink.expect("run_pre_gate must always pass a tallying sink");
+            for (passed, ignored) in [(724usize, 1usize), (871, 15), (304, 0)] {
+                for i in 0..passed {
+                    sink("stdout", &format!("test case_{i} ... ok"));
+                }
+                sink(
+                    "stdout",
+                    &format!("test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out"),
+                );
+            }
+            Ok((true, "test result: ok. 304 passed; 0 failed; 0 ignored; 0 measured".into()))
+        }
+        fn land(
+            &self,
+            _repo_root: &std::path::Path,
+            _wt: &crate::worktree::Worktree,
+            _base: &str,
+        ) -> anyhow::Result<crate::merge::Landed> {
+            Ok(crate::merge::Landed::FastForward)
+        }
+    }
+
+    #[tokio::test]
+    async fn run_pre_gate_tallies_the_full_stream_and_keeps_it_through_the_cache() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01TALLY").unwrap();
+        std::fs::write(wt.path.join("work.txt"), "v1\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: work").unwrap();
+
+        let tree = TurnTree { wt: wt.clone(), base: "main".into(), head_before: None, assignment: ulid::Ulid::new() };
+        let runner = Arc::new(StreamingRunner { calls: std::sync::atomic::AtomicUsize::new(0) });
+        let shadow = tokio::sync::Mutex::new(crate::engine::shadow_gate::ShadowGate::new("main"));
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let hb = test_heartbeat(repo.path(), &wt);
+
+        for run in 1..=2 {
+            let out = Engine::run_pre_gate(runner.clone(), &tree, &hb, &shadow, &sem, false, None)
+                .await
+                .unwrap();
+            let PreGateOutcome::Ready { passed: true, tail, tally, .. } = out else {
+                panic!("run {run}: expected a green Ready");
+            };
+            assert_eq!(
+                gate_baseline_counts(tally.as_ref(), &tail),
+                (Some(1899), Some(0), Some(16), vec![]),
+                "run {run}: counts must cover every crate, not the 304-test tail"
+            );
+        }
+        assert_eq!(runner.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "2nd run is the cache");
+    }
+
+    #[test]
+    fn gate_baseline_counts_falls_back_to_the_tail_without_a_streamed_summary() {
+        let tail = "test bad ... FAILED\ntest result: FAILED. 3 passed; 1 failed; 2 ignored; 0 measured";
+        let expected = (Some(3), Some(1), Some(2), vec!["bad".to_string()]);
+        assert_eq!(gate_baseline_counts(None, tail), expected);
+        let empty = crate::merge::GateTestTally::default();
+        assert_eq!(gate_baseline_counts(Some(&empty), tail), expected);
+        assert_eq!(gate_baseline_counts(None, "no summary"), (None, None, None, vec![]));
     }
 }
 

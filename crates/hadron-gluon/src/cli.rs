@@ -418,6 +418,91 @@ fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> 
     Ok(0)
 }
 
+pub(crate) fn is_audit_diff_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().next().as_deref() == Some("audit-diff")
+}
+
+const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref>] [--repo <path>]";
+
+const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter) over\n\
+`git diff <base>...HEAD` in <path>, exactly as the gate does before testing and landing.\n\
+  --base <ref>   base ref to diff against (default: main)\n\
+  --repo <path>  repository or worktree to audit (default: current directory)\n\
+Exit status: 0 clean, 1 rejected, 2 usage error, 3 the diff could not be computed\n\
+(fail-closed: an un-auditable branch is never reported clean).";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditDiffArgs {
+    base: String,
+    repo: Option<PathBuf>,
+    help: bool,
+}
+
+pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<AuditDiffArgs, String> {
+    let mut it = args.into_iter();
+    let _subcmd = it.next();
+    let mut parsed = AuditDiffArgs { base: "main".to_string(), repo: None, help: false };
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" => parsed.help = true,
+            "--base" | "--repo" => {
+                let value = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                if flag == "--base" {
+                    parsed.base = value;
+                } else {
+                    parsed.repo = Some(PathBuf::from(value));
+                }
+            }
+            other => return Err(format!("unexpected argument for audit-diff: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+/// Map an audit verdict to `(exit code, report)` for `hadron-gluon audit-diff`.
+pub(crate) fn audit_diff_outcome(audit: crate::merge::DiffAudit, base: &str) -> (i32, String) {
+    use crate::merge::DiffAudit;
+    match audit {
+        DiffAudit::Clean => (
+            0,
+            format!("audit-diff: clean — RedTeamAuditor and InvariantLinter found nothing blocking in `{base}...HEAD`."),
+        ),
+        DiffAudit::Rejected(reason) => (1, reason),
+        unavailable @ DiffAudit::Unavailable(_) => (3, unavailable.rejection().unwrap_or_default()),
+    }
+}
+
+fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
+    let parsed = match parse_audit_diff_args(args) {
+        Ok(p) => p,
+        Err(err) => {
+            term::error(Source::Gluon, &format!("audit-diff: {err}"));
+            term::error(Source::Gluon, AUDIT_DIFF_USAGE);
+            return 2;
+        }
+    };
+    if parsed.help {
+        println!("{AUDIT_DIFF_USAGE}\n{AUDIT_DIFF_HELP}");
+        return 0;
+    }
+    let repo = parsed
+        .repo
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let (code, report) =
+        audit_diff_outcome(crate::merge::audit_branch_diff(&repo, &parsed.base, "HEAD"), &parsed.base);
+    println!("{report}");
+    code
+}
+
 pub(crate) fn parse_mcp_field_path<I: IntoIterator<Item = String>>(
     args: I,
     cwd: &Path,
@@ -476,6 +561,14 @@ pub async fn run() {
         }
     }
 
+    if is_audit_diff_invocation(std::env::args().skip(1)) {
+        let code = run_audit_diff_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     let _shutdown_guard = crate::proc::ShutdownGuard::new();
 
     let Some(args) = parse_args() else {
@@ -486,6 +579,13 @@ pub async fn run() {
             &format!(
                 "       {}",
                 EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE)
+            ),
+        );
+        term::error(
+            Source::Gluon,
+            &format!(
+                "       {}",
+                AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE)
             ),
         );
         term::error(Source::Gluon, "Team resolution: --team, else a team.json next to the field");
@@ -1119,6 +1219,52 @@ mod tests {
     use super::*;
     use hadron_lattice::{Flavor, QuarkId};
     use tempfile::tempdir;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn audit_diff_args_parse_defaults_flags_and_errors() {
+        assert!(is_audit_diff_invocation(argv(&["audit-diff"])));
+        assert!(!is_audit_diff_invocation(argv(&["eval", "audit-diff"])));
+
+        let d = parse_audit_diff_args(argv(&["audit-diff"])).unwrap();
+        assert_eq!(d, AuditDiffArgs { base: "main".into(), repo: None, help: false });
+
+        let p = parse_audit_diff_args(argv(&["audit-diff", "--base", "dev", "--repo=/tmp/r"])).unwrap();
+        assert_eq!(p, AuditDiffArgs { base: "dev".into(), repo: Some(PathBuf::from("/tmp/r")), help: false });
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "-h"])).unwrap().help);
+
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base="])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--bogus"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "stray"])).is_err());
+        assert!(AUDIT_DIFF_HELP.contains("Exit status"));
+    }
+
+    #[test]
+    fn audit_diff_verdicts_map_clean_rejected_and_unavailable_to_exit_codes() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLIAUD").unwrap();
+        std::fs::write(wt.path.join("ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: clean").unwrap();
+        let (code, report) = audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        assert_eq!(code, 0, "{report}");
+        assert!(report.contains("clean"));
+
+        let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
+        std::fs::write(wt.path.join("key.rs"), format!("pub const K: &str = \"{fake_secret}\";\n")).unwrap();
+        crate::worktree::commit_turn(&wt, "opus: secret").unwrap();
+        let (code, report) = audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        assert_eq!(code, 1, "{report}");
+        assert!(report.starts_with("Merge gate rejected by RedTeamAuditor"), "{report}");
+
+        let (code, report) =
+            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "no-such-ref", "HEAD"), "no-such-ref");
+        assert_eq!(code, 3, "fail closed: {report}");
+        assert!(report.contains("fail-closed"), "{report}");
+    }
 
     #[test]
     fn explicit_team_wins() {
