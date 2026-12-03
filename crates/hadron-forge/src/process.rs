@@ -108,16 +108,14 @@ impl ProcessManager {
         }
 
         // Canonicalise working directory
-        let cwd = self
-            .root
-            .path()
-            .canonicalize()
+        let cwd = hadron_lattice::sys::paths::canonicalize(self.root.path())
             .map_err(|e| ForgeError::Io(e.to_string()))?;
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 
-        let mut cmd = tokio::process::Command::new(prog.as_str());
-        cmd.args(&args_vec).current_dir(&cwd);
+        let mut std_cmd = hadron_lattice::wsl::wsl_aware_command(&cwd, prog.as_str());
+        std_cmd.args(&args_vec);
+        let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.env("GIT_TERMINAL_PROMPT", "0");
 
         if let Some(envs) = env_vars {

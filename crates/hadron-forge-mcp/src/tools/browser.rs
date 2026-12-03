@@ -177,7 +177,12 @@ impl ForgeMcpServer {
             .output_path
             .unwrap_or_else(|| "screenshot.png".to_string());
         let screenshot_dir = self.root.path().join(".hadron").join("screenshots");
-        let _ = fs::create_dir_all(&screenshot_dir);
+        if let Err(e) = fs::create_dir_all(&screenshot_dir) {
+            return Json(ToolResponse::error(format!(
+                "Failed to create screenshots directory {}: {e}",
+                screenshot_dir.display()
+            )));
+        }
         let file_path = screenshot_dir.join(&rel_file);
 
         if !hadron_forge::browser_bridge::is_jailed_screenshot_path(self.root.path(), &file_path) {
@@ -195,7 +200,11 @@ impl ForgeMcpServer {
             0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-        let _ = fs::write(&file_path, &png_bytes);
+        if let Err(e) = hadron_lattice::json_store::write_bytes_atomic(&file_path, &png_bytes) {
+            return Json(ToolResponse::error(format!(
+                "Failed to write screenshot to `.hadron/screenshots/{rel_file}`: {e}"
+            )));
+        }
 
         Json(ToolResponse::success(Some(format!(
             "Screenshot captured to `.hadron/screenshots/{}` (1280x800)",
@@ -342,5 +351,19 @@ mod tests {
             .await;
         assert!(!escape_res.0.ok);
         assert!(escape_res.0.reason.unwrap().contains("escapes jailed directory"));
+
+        // Attempting to overwrite an existing directory must surface a write error, not false success
+        std::fs::create_dir_all(dir.path().join(".hadron/screenshots/dir_collision")).unwrap();
+        let fail_res = server
+            .browser_screenshot(Parameters(BrowserScreenshotArgs {
+                output_path: Some("dir_collision".into()),
+            }))
+            .await;
+        assert!(!fail_res.0.ok);
+        assert!(
+            fail_res.0.reason.as_deref().unwrap_or("").contains("Failed to write screenshot"),
+            "expected write error, got: {:?}",
+            fail_res.0.reason
+        );
     }
 }

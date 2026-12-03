@@ -29,9 +29,7 @@ pub struct ExternalRoot {
 
 impl ExternalRoot {
     pub fn new(path: impl AsRef<Path>, access: ExternalAccess) -> Result<Self, ForgeError> {
-        let canonical = path
-            .as_ref()
-            .canonicalize()
+        let canonical = hadron_lattice::sys::paths::canonicalize(path.as_ref())
             .map_err(|e| ForgeError::Io(format!("external root {:?}: {e}", path.as_ref())))?;
         Ok(Self { canonical, access })
     }
@@ -121,7 +119,8 @@ pub struct EditReport {
 /// two copies of this walk is exactly how a symlink escape gets reintroduced.
 fn canonicalize_allowing_missing(full_path: &Path) -> Result<(PathBuf, PathBuf), ForgeError> {
     if full_path.exists() {
-        let canonical = full_path.canonicalize().map_err(|e| ForgeError::Io(e.to_string()))?;
+        let canonical = hadron_lattice::sys::paths::canonicalize(full_path)
+            .map_err(|e| ForgeError::Io(e.to_string()))?;
         return Ok((canonical.clone(), canonical));
     }
     let mut existing_ancestor = full_path;
@@ -130,8 +129,8 @@ fn canonicalize_allowing_missing(full_path: &Path) -> Result<(PathBuf, PathBuf),
         missing_suffix.push(existing_ancestor.file_name().ok_or(ForgeError::OutsideRoot)?);
         existing_ancestor = existing_ancestor.parent().ok_or(ForgeError::OutsideRoot)?;
     }
-    let canonical_existing =
-        existing_ancestor.canonicalize().map_err(|e| ForgeError::Io(e.to_string()))?;
+    let canonical_existing = hadron_lattice::sys::paths::canonicalize(existing_ancestor)
+        .map_err(|e| ForgeError::Io(e.to_string()))?;
     let mut resolved = canonical_existing.clone();
     for segment in missing_suffix.into_iter().rev() {
         resolved.push(segment);
@@ -173,7 +172,8 @@ fn resolve(root: &Root, rel_path: &str, need_write: bool) -> Result<PathBuf, For
             return Err(ForgeError::OutsideRoot);
         }
     }
-    let canonical_root = root.path().canonicalize().map_err(|e| ForgeError::Io(e.to_string()))?;
+    let canonical_root = hadron_lattice::sys::paths::canonicalize(root.path())
+        .map_err(|e| ForgeError::Io(e.to_string()))?;
     let full_path = root.path().join(rel_path);
     let (canonical_existing, resolved) = canonicalize_allowing_missing(&full_path)?;
     if !canonical_existing.starts_with(&canonical_root) {
@@ -183,13 +183,7 @@ fn resolve(root: &Root, rel_path: &str, need_write: bool) -> Result<PathBuf, For
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), ForgeError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
-    }
-    let tmp_path = path.with_extension(format!("tmp_{}", std::process::id()));
-    std::fs::write(&tmp_path, content).map_err(|e| ForgeError::Io(e.to_string()))?;
-    std::fs::rename(&tmp_path, path).map_err(|e| ForgeError::Io(e.to_string()))?;
-    Ok(())
+    hadron_lattice::json_store::write_text_atomic(path, content).map_err(ForgeError::Io)
 }
 
 pub fn apply_block_edit(
@@ -467,5 +461,36 @@ mod tests {
         ));
         assert!(delete_file_cas(&root, "test.py", Some(&cur_hash)).is_ok());
         assert!(!dir.path().join("test.py").exists());
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_do_not_collide_on_temp_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::sync::Arc::new(Root::new(dir.path()));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let root = std::sync::Arc::clone(&root);
+                std::thread::spawn(move || {
+                    for iter in 0..16 {
+                        let name = format!("worker_{i}.txt");
+                        let body = format!("worker {i} iter {iter}\n");
+                        write_file_cas(&root, &name, &body, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for i in 0..8 {
+            let content = std::fs::read_to_string(dir.path().join(format!("worker_{i}.txt"))).unwrap();
+            assert_eq!(content, format!("worker {i} iter 15\n"));
+        }
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "stray temp files left behind: {leftover_tmps:?}");
     }
 }

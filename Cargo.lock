@@ -2962,6 +2962,7 @@ name = "hadron-forge"
 version = "0.33.66"
 dependencies = [
  "blake3",
+ "hadron-gatekeeper",
  "hadron-lattice",
  "libc",
  "rusqlite",

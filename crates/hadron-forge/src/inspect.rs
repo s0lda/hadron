@@ -79,7 +79,8 @@ pub struct GrepMatch {
 /// mid-walk must never be followed, or the walk escapes root one hop at a time.
 pub fn grep(root: &Root, pattern: &str, rel_path: Option<&str>) -> Result<Vec<GrepMatch>, ForgeError> {
     let start = resolve_jailed_path(root, rel_path.unwrap_or(""))?;
-    let canonical_root = root.path().canonicalize().map_err(|e| ForgeError::Io(e.to_string()))?;
+    let canonical_root = hadron_lattice::sys::paths::canonicalize(root.path())
+        .map_err(|e| ForgeError::Io(e.to_string()))?;
     let mut matches = Vec::new();
     grep_walk(&start, &canonical_root, pattern, &mut matches)?;
     Ok(matches)

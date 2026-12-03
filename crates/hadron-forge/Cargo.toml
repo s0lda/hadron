@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 hadron-lattice = { path = "../hadron-lattice" }
+hadron-gatekeeper = { path = "../hadron-gatekeeper" }
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.23"

@@ -51,11 +51,8 @@ impl ForgeMcpServer {
         let file_path = dir.join(clean_name);
 
         let res = tokio::task::spawn_blocking(move || {
-            if let Some(parent) = file_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&file_path, args.content)?;
-            Ok::<PathBuf, std::io::Error>(file_path)
+            hadron_lattice::json_store::write_text_atomic(&file_path, &args.content)?;
+            Ok::<PathBuf, String>(file_path)
         })
         .await;
 

@@ -2,17 +2,17 @@ use std::path::{Path, PathBuf};
 
 pub fn is_jailed_screenshot_path(repo_root: &Path, candidate: &Path) -> bool {
     let allowed_dir = repo_root.join(".hadron/screenshots");
-    let canon_allowed = match std::fs::canonicalize(&allowed_dir) {
+    let canon_allowed = match hadron_lattice::sys::paths::canonicalize(&allowed_dir) {
         Ok(p) => p,
         Err(_) => allowed_dir.clone(),
     };
     let canon_cand = if candidate.exists() {
-        match std::fs::canonicalize(candidate) {
+        match hadron_lattice::sys::paths::canonicalize(candidate) {
             Ok(p) => p,
             Err(_) => return false,
         }
     } else if let Some(parent) = candidate.parent() {
-        match std::fs::canonicalize(parent) {
+        match hadron_lattice::sys::paths::canonicalize(parent) {
             Ok(p) => {
                 if let Some(file_name) = candidate.file_name() {
                     p.join(file_name)

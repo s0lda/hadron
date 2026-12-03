@@ -393,9 +393,7 @@ pub fn exec(
         )));
     }
     // Canonicalise: `current_dir` must be the real root, not a symlink to it.
-    let cwd = root
-        .path()
-        .canonicalize()
+    let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| ForgeError::Io(e.to_string()))?;
 
     let cmd = build_exec_command(&cwd, program, args);

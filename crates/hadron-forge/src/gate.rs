@@ -3,15 +3,21 @@
 //! Replicates the daemon's merge gate checks within the worktree sandbox:
 //! 1. Checks commits ahead of base branch and dirty worktree status.
 //! 2. Performs rebase merge-tree conflict check against base.
-//! 3. Touches crate entrypoints (`src/lib.rs`, `src/main.rs`) to invalidate stale
+//! 3. Runs fail-closed `RedTeamAuditor` and `InvariantLinter` audits on
+//!    `git diff <base>...HEAD` before compiling or testing.
+//! 4. Touches crate entrypoints (`src/lib.rs`, `src/main.rs`) to invalidate stale
 //!    `.rlib` artifacts in the shared target directory.
-//! 4. Executes cargo check or test within the jailed execution boundary.
+//! 5. Executes cargo check or test within the jailed execution boundary.
 
 use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::{exec, Program, EXEC_DEADLINE};
 use crate::file::{ForgeError, Root};
+
+fn default_true() -> bool {
+    true
+}
 
 /// Summary report emitted by the pre-flight merge gate runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +28,10 @@ pub struct GatePreflightReport {
     pub commits_ahead: usize,
     pub is_dirty: bool,
     pub rebase_clean: bool,
+    #[serde(default = "default_true")]
+    pub audit_passed: bool,
+    #[serde(default)]
+    pub audit_findings: Option<String>,
     pub touched_entrypoints: Vec<String>,
     pub test_passed: bool,
     pub summary: String,
@@ -117,6 +127,60 @@ pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
     Ok(touched)
 }
 
+/// Run fail-closed `RedTeamAuditor` and `InvariantLinter` checks against
+/// `git diff <base_branch>...HEAD` using the full, untruncated diff bytes.
+fn audit_preflight_diff(root: &Root, base_branch: &str) -> Result<(), String> {
+    let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
+        .map_err(|e| format!("Pre-flight audit failed to resolve worktree root: {e}"))?;
+    let range = format!("{base_branch}...HEAD");
+    let output = hadron_lattice::wsl::git_command(&cwd)
+        .args(["diff", &range])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("Pre-flight audit failed to execute `git diff {range}`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Pre-flight audit failed to compute `git diff {range}`: {}",
+            stderr.trim()
+        ));
+    }
+    let diff_text = String::from_utf8_lossy(&output.stdout);
+    if diff_text.is_empty() {
+        return Ok(());
+    }
+
+    let auditor = hadron_gatekeeper::RedTeamAuditor::new();
+    let report = auditor.audit_diff(&diff_text);
+    if let hadron_gatekeeper::AuditVerdict::Rejected {
+        critical_count,
+        high_count,
+    } = report.verdict
+    {
+        return Err(format!(
+            "Pre-flight gate rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
+            report.to_markdown().trim()
+        ));
+    }
+
+    let violations = hadron_gatekeeper::lint_candidate_diff(&diff_text);
+    if !violations.is_empty() {
+        let details = violations
+            .iter()
+            .map(|v| {
+                format!(
+                    "- Invariant `{}` violated in `{}:{}`: {}",
+                    v.rule_name, v.file_path, v.line_number, v.snippet
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("Pre-flight gate rejected by InvariantLinter:\n{details}"));
+    }
+
+    Ok(())
+}
+
 /// Run the pre-flight gate check against `base` branch (defaults to "main").
 pub fn run_preflight_gate(
     root: &Root,
@@ -160,10 +224,28 @@ pub fn run_preflight_gate(
         _ => true,
     };
 
-    // 5. Invalidate stale .rlib by touching crate entrypoints
+    // 5. Fail-fast, fail-closed RedTeam + InvariantLinter audit before compiling or testing
+    if let Err(findings) = audit_preflight_diff(root, base_branch) {
+        return Ok(GatePreflightReport {
+            ok: false,
+            branch,
+            base: base_branch.to_string(),
+            commits_ahead,
+            is_dirty,
+            rebase_clean,
+            audit_passed: false,
+            audit_findings: Some(findings.clone()),
+            touched_entrypoints: Vec::new(),
+            test_passed: false,
+            summary: "Pre-flight gate FAILED: diff audit rejected changes before running tests".to_string(),
+            output_tail: findings,
+        });
+    }
+
+    // 6. Invalidate stale .rlib by touching crate entrypoints
     let touched_entrypoints = touch_crate_entrypoints(root)?;
 
-    // 6. Run test or check command
+    // 7. Run test or check command
     let cargo_args = if check_only {
         vec!["check".to_string(), "--workspace".to_string()]
     } else {
@@ -181,7 +263,7 @@ pub fn run_preflight_gate(
     } else if !rebase_clean {
         format!("Pre-flight gate WARNING: merge conflict detected when rebasing onto '{base_branch}'")
     } else {
-        format!("Pre-flight gate PASSED: {commits_ahead} commit(s) ahead of '{base_branch}', suite green")
+        format!("Pre-flight gate PASSED: {commits_ahead} commit(s) ahead of '{base_branch}', audit & suite green")
     };
 
     let output_tail = if !cargo_out.stderr.trim().is_empty() {
@@ -197,6 +279,8 @@ pub fn run_preflight_gate(
         commits_ahead,
         is_dirty,
         rebase_clean,
+        audit_passed: true,
+        audit_findings: None,
         touched_entrypoints,
         test_passed,
         summary,
@@ -217,7 +301,7 @@ pub fn run_acceptance_suite(
     let preflight = run_preflight_gate(root, config.base.as_deref(), true)?;
     stages.push(AcceptanceStageResult {
         stage_name: "Preflight Rebase & Worktree Integrity".to_string(),
-        passed: preflight.rebase_clean && !preflight.is_dirty,
+        passed: preflight.audit_passed && preflight.rebase_clean && !preflight.is_dirty,
         duration_ms: t0.elapsed().as_millis() as u64,
         details: preflight.summary.clone(),
     });
@@ -330,28 +414,27 @@ pub fn run_acceptance_suite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let status = hadron_lattice::wsl::git_command(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
 
     fn fixture_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let run = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        };
-        run(&["init", "-q"]);
-        run(&["branch", "-M", "main"]);
-        run(&["config", "user.email", "test@example.com"]);
-        run(&["config", "user.name", "Test"]);
+        run_git(dir.path(), &["init", "-q"]);
+        run_git(dir.path(), &["branch", "-M", "main"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
         std::fs::write(dir.path().join(".gitignore"), ".hadron/\n").unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "initial commit"]);
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-q", "-m", "initial commit"]);
         dir
     }
 
@@ -368,7 +451,44 @@ mod tests {
         let dir = fixture_repo();
         let root = Root::new(dir.path());
         let report = run_preflight_gate(&root, Some("main"), true).unwrap();
+        assert!(report.audit_passed);
+        assert!(report.audit_findings.is_none());
         assert!(report.touched_entrypoints.contains(&"src/lib.rs".to_string()));
+    }
+
+    #[test]
+    fn preflight_gate_rejects_invariant_violation_before_running_cargo() {
+        let dir = fixture_repo();
+        run_git(dir.path(), &["checkout", "-q", "-b", "feat/bad"]);
+        std::fs::create_dir_all(dir.path().join(".hadron")).unwrap();
+        std::fs::write(dir.path().join(".hadron/leaked.md"), "oops\n").unwrap();
+        run_git(dir.path(), &["add", "-f", ".hadron/leaked.md"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "commit untracked hadron doc"]);
+
+        let root = Root::new(dir.path());
+        let report = run_preflight_gate(&root, Some("main"), false).unwrap();
+        assert!(!report.ok);
+        assert!(!report.audit_passed);
+        assert!(!report.test_passed);
+        assert!(
+            report.touched_entrypoints.is_empty(),
+            "audit rejection should fail fast before touching entrypoints or invoking cargo"
+        );
+        let findings = report.audit_findings.as_deref().unwrap_or("");
+        assert!(findings.contains("InvariantLinter"), "got: {findings}");
+        assert!(findings.contains("Untracked .hadron/ Guard"), "got: {findings}");
+    }
+
+    #[test]
+    fn preflight_gate_fails_closed_when_base_ref_is_invalid() {
+        let dir = fixture_repo();
+        let root = Root::new(dir.path());
+        let report = run_preflight_gate(&root, Some("nonexistent-base-ref-xyz"), true).unwrap();
+        assert!(!report.ok);
+        assert!(!report.audit_passed);
+        assert!(report.touched_entrypoints.is_empty());
+        let findings = report.audit_findings.as_deref().unwrap_or("");
+        assert!(findings.contains("Pre-flight audit failed to compute"), "got: {findings}");
     }
 
     #[test]

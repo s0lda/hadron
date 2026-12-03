@@ -107,10 +107,7 @@ impl PtyManager {
             )));
         }
 
-        let cwd = self
-            .root
-            .path()
-            .canonicalize()
+        let cwd = hadron_lattice::sys::paths::canonicalize(self.root.path())
             .map_err(|e| ForgeError::Io(e.to_string()))?;
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -156,8 +153,8 @@ impl PtyManager {
                 .map_err(|e| ForgeError::Io(e.to_string()))?;
             let slave_stderr = slave_file;
 
-            let mut cmd = std::process::Command::new(prog.as_str());
-            cmd.args(&args_vec).current_dir(&cwd);
+            let mut cmd = hadron_lattice::wsl::wsl_aware_command(&cwd, prog.as_str());
+            cmd.args(&args_vec);
             cmd.env("TERM", "xterm-256color");
             cmd.env("GIT_TERMINAL_PROMPT", "0");
 

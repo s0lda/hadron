@@ -57,8 +57,8 @@ impl ForgeMcpServer {
     /// this server's nucleus `notes/` dir — not merely any `notes/*.md` in the tree.
     fn nucleus_note_slug(&self, path: &str) -> Option<String> {
         let slug = hadron_lattice::nucleus_usage::extract_note_slug_from_path(path)?;
-        let read = std::fs::canonicalize(self.root.path().join(path)).ok()?;
-        let notes = std::fs::canonicalize(self.nucleus_root.path().join("notes")).ok()?;
+        let read = hadron_lattice::sys::paths::canonicalize(self.root.path().join(path)).ok()?;
+        let notes = hadron_lattice::sys::paths::canonicalize(self.nucleus_root.path().join("notes")).ok()?;
         (read.parent() == Some(notes.as_path())).then_some(slug)
     }
 }
