@@ -645,6 +645,142 @@ pub fn wrap_wsl_command(
     ("wsl.exe".to_string(), wsl_args)
 }
 
+/// Build the in-distro argv for `program args…`, prefixed with `nice -n 10` and
+/// `ionice -c3` for whichever of the two is available (`None` = not installed).
+///
+/// Both tools `exec` the next argument, so the target inherits the lowered CPU and I/O
+/// priority and so does every child it spawns (`cargo` → `rustc`, test binaries).
+pub fn prepend_linux_low_priority_args(
+    nice: Option<&str>,
+    ionice: Option<&str>,
+    program: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 6);
+    if let Some(nice) = nice {
+        argv.extend([nice.to_string(), "-n".to_string(), "10".to_string()]);
+    }
+    if let Some(ionice) = ionice {
+        argv.extend([ionice.to_string(), "-c3".to_string()]);
+    }
+    argv.push(program.to_string());
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+/// [`wrap_wsl_command`], optionally running the target at lowered Linux priority.
+///
+/// Needed because a Windows-host spawn of `wsl.exe` can only lower the priority of
+/// `wsl.exe` itself (`BELOW_NORMAL_PRIORITY_CLASS`); the Linux process tree inside the VM
+/// never sees it. With `low_priority`, `nice`/`ionice` run *inside* the distro instead.
+/// The target is resolved to its full path first, since `nice` searches only the
+/// distro's default `PATH`, which lacks `~/.cargo/bin`.
+pub fn wrap_wsl_command_with_priority(
+    distro: &str,
+    linux_cwd: &Path,
+    program: &str,
+    args: &[String],
+    low_priority: bool,
+) -> (String, Vec<String>) {
+    if !low_priority {
+        return wrap_wsl_command(distro, linux_cwd, program, args);
+    }
+    let resolved_prog = resolve_wsl_program_path(distro, program).unwrap_or_else(|| program.to_string());
+    let nice = resolve_wsl_program_path(distro, "nice");
+    let ionice = resolve_wsl_program_path(distro, "ionice");
+    let argv = prepend_linux_low_priority_args(nice.as_deref(), ionice.as_deref(), &resolved_prog, args);
+    wrap_wsl_command(distro, linux_cwd, &argv[0], &argv[1..])
+}
+
+/// Whether `.wslconfig` caps the WSL2 VM's vCPUs (`[wsl2] processors=`).
+///
+/// Without that cap the VM may claim every logical CPU, and the host schedules its vCPUs
+/// at normal priority no matter how the guest `nice`s its builds — so a full-parallel
+/// `cargo test` competes head-on with foreground Windows apps (games stutter).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WslConfigAdvisory {
+    /// `[wsl2] processors=<n>` is set.
+    Capped { processors: usize },
+    /// No `processors=` cap (or no `.wslconfig` at all).
+    Uncapped { logical_cpus: usize, suggested_processors: usize },
+}
+
+impl WslConfigAdvisory {
+    /// Human-facing hint for the uncapped case; `None` when already capped.
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::Capped { .. } => None,
+            Self::Uncapped { logical_cpus, suggested_processors } => Some(format!(
+                "WSL2 may use all {logical_cpus} logical CPUs. To keep headroom for Windows apps, \
+                 add `processors={suggested_processors}` under `[wsl2]` in %USERPROFILE%\\.wslconfig \
+                 and run `wsl --shutdown`."
+            )),
+        }
+    }
+}
+
+/// Parse `.wslconfig` text (`None` = file absent) into a [`WslConfigAdvisory`].
+/// Only `processors` inside the `[wsl2]` section counts; `#`/`;` comments are ignored.
+pub fn parse_wslconfig_advisory(content: Option<&str>, logical_cpus: usize) -> WslConfigAdvisory {
+    let mut in_wsl2 = false;
+    for raw in content.unwrap_or_default().lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or_default().trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_wsl2 = section.trim().eq_ignore_ascii_case("wsl2");
+            continue;
+        }
+        if !in_wsl2 {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("processors") {
+                if let Ok(processors @ 1..) = value.trim().parse::<usize>() {
+                    return WslConfigAdvisory::Capped { processors };
+                }
+            }
+        }
+    }
+    let logical_cpus = logical_cpus.max(1);
+    WslConfigAdvisory::Uncapped {
+        logical_cpus,
+        suggested_processors: (logical_cpus * 3 / 4).max(1),
+    }
+}
+
+/// Read-only `.wslconfig` check for a workspace whose builds run inside WSL2: a WSL UNC
+/// `repo_root` on Windows (`%USERPROFILE%\.wslconfig`), or any repo when running inside
+/// WSL (`/mnt/c/Users/*/.wslconfig`). Returns `None` when builds don't run in WSL or the
+/// Windows profile can't be located. Pure filesystem reads: never spawns, never writes.
+pub fn detect_wslconfig_advisory(repo_root: &Path) -> Option<WslConfigAdvisory> {
+    let logical_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[cfg(windows)]
+    {
+        if !is_wsl_unc_path(repo_root) {
+            return None;
+        }
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
+        let content = std::fs::read_to_string(profile.join(".wslconfig")).ok();
+        Some(parse_wslconfig_advisory(content.as_deref(), logical_cpus))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = repo_root;
+        let in_wsl = std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"));
+        if !in_wsl {
+            return None;
+        }
+        // Multi-user hosts: any profile that caps counts, else report the uncapped state.
+        let capped = std::fs::read_dir("/mnt/c/Users")
+            .ok()?
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join(".wslconfig")).ok())
+            .map(|content| parse_wslconfig_advisory(Some(&content), logical_cpus))
+            .find(|a| matches!(a, WslConfigAdvisory::Capped { .. }));
+        Some(capped.unwrap_or_else(|| parse_wslconfig_advisory(None, logical_cpus)))
+    }
+}
+
 /// Construct a `std::process::Command` for `program` in `cwd` that automatically routes
 /// through `wsl.exe -d <distro> --cd <linux_cwd> --exec <program>` when `cwd` is a Windows
 /// WSL UNC path (`\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`).
@@ -733,6 +869,70 @@ pub fn probe_wsl_gluon_binary(distro: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepend_linux_low_priority_args_handles_each_tool_combination() {
+        let args = vec!["test".to_string(), "--workspace".to_string()];
+        assert_eq!(
+            prepend_linux_low_priority_args(Some("/usr/bin/nice"), Some("/usr/bin/ionice"), "/c/cargo", &args),
+            ["/usr/bin/nice", "-n", "10", "/usr/bin/ionice", "-c3", "/c/cargo", "test", "--workspace"]
+        );
+        assert_eq!(
+            prepend_linux_low_priority_args(Some("nice"), None, "cargo", &args),
+            ["nice", "-n", "10", "cargo", "test", "--workspace"]
+        );
+        assert_eq!(
+            prepend_linux_low_priority_args(None, Some("ionice"), "cargo", &[]),
+            ["ionice", "-c3", "cargo"]
+        );
+        assert_eq!(prepend_linux_low_priority_args(None, None, "cargo", &args), ["cargo", "test", "--workspace"]);
+    }
+
+    #[test]
+    #[cfg(not(windows))] // on Windows `nice`/`ionice` are probed in a real distro
+    fn wrap_wsl_command_with_priority_prefixes_only_when_low_priority() {
+        let cwd = Path::new("/home/u/repo");
+        let args = vec!["test".to_string()];
+        let (prog, plain) = wrap_wsl_command_with_priority("Ubuntu", cwd, "/bin/cargo", &args, false);
+        assert_eq!(prog, "wsl.exe");
+        assert_eq!(plain, wrap_wsl_command("Ubuntu", cwd, "/bin/cargo", &args).1);
+
+        let (prog, low) = wrap_wsl_command_with_priority("Ubuntu", cwd, "/bin/cargo", &args, true);
+        assert_eq!(prog, "wsl.exe");
+        let exec_at = low.iter().position(|a| a == "--exec").expect("--exec present");
+        let tail = &low[exec_at + 1..];
+        assert!(tail[0].ends_with("nice"), "nice runs first: {low:?}");
+        assert_eq!(&tail[1..3], ["-n", "10"]);
+        assert!(tail[3].ends_with("ionice"), "then ionice: {low:?}");
+        assert_eq!(&tail[4..], ["-c3", "/bin/cargo", "test"]);
+    }
+
+    #[test]
+    fn parse_wslconfig_advisory_reads_wsl2_processors_only() {
+        assert_eq!(
+            parse_wslconfig_advisory(Some("[wsl2]\nmemory=24GB\nprocessors = 12 # cap\n"), 32),
+            WslConfigAdvisory::Capped { processors: 12 }
+        );
+        assert_eq!(
+            parse_wslconfig_advisory(Some("[WSL2]\r\nProcessors=4\r\n"), 32),
+            WslConfigAdvisory::Capped { processors: 4 }
+        );
+        let uncapped = WslConfigAdvisory::Uncapped { logical_cpus: 32, suggested_processors: 24 };
+        // The real host config this was found on: memory/swap only.
+        assert_eq!(
+            parse_wslconfig_advisory(Some("[wsl2]\nmemory=24GB\nswap=8GB\n\n[experimental]\nhostAddressLoopback=true\n"), 32),
+            uncapped
+        );
+        assert_eq!(parse_wslconfig_advisory(None, 32), uncapped);
+        assert_eq!(parse_wslconfig_advisory(Some("[experimental]\nprocessors=4\n"), 32), uncapped);
+        assert_eq!(parse_wslconfig_advisory(Some("[wsl2]\n# processors=4\nprocessors=0\n"), 32), uncapped);
+        assert_eq!(
+            parse_wslconfig_advisory(None, 0),
+            WslConfigAdvisory::Uncapped { logical_cpus: 1, suggested_processors: 1 }
+        );
+        assert!(uncapped.hint().is_some_and(|h| h.contains("processors=24")));
+        assert_eq!(WslConfigAdvisory::Capped { processors: 4 }.hint(), None);
+    }
 
     #[test]
     fn test_parse_wsl_unc_path_localhost() {

@@ -1407,13 +1407,28 @@ fn hadron_lab_config_serde_and_effective_helpers() {
 }
 
 #[test]
+fn effective_test_max_threads_for_cores_bounds_auto_and_honours_explicit() {
+    assert_eq!(effective_test_max_threads_for_cores(None, 32), Some(8), "Auto clamps at 8");
+    assert_eq!(effective_test_max_threads_for_cores(None, 12), Some(6));
+    assert_eq!(effective_test_max_threads_for_cores(None, 1), Some(1), "Auto never drops to 0");
+    assert_eq!(effective_test_max_threads_for_cores(None, 0), Some(1));
+    assert_eq!(effective_test_max_threads_for_cores(Some(16), 32), Some(16), "explicit beats Auto");
+    assert_eq!(effective_test_max_threads_for_cores(Some(0), 32), None, "Some(0) = uncapped");
+    assert!((1..=8).contains(&default_auto_test_max_threads()));
+}
+
+#[test]
 fn test_cpu_resource_controls_serde_and_resolve() {
     let mut team = Team::default();
     assert!(team.effective_test_low_priority());
-    assert_eq!(team.effective_test_max_threads(), None);
+    assert_eq!(
+        team.effective_test_max_threads(),
+        Some(default_auto_test_max_threads()),
+        "Auto (None) is a bounded cap, not uncapped"
+    );
 
     team.test_max_threads = Some(0);
-    assert_eq!(team.effective_test_max_threads(), None, "0 is treated as uncapped");
+    assert_eq!(team.effective_test_max_threads(), None, "0 is explicitly uncapped");
 
     team.test_low_priority = Some(false);
     team.test_max_threads = Some(4);

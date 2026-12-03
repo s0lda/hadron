@@ -109,6 +109,21 @@ pub fn lower_process_group_priority(pid: u32) {
     let _ = pid;
 }
 
+/// Push the team's test/build resource limits onto a spawn env: `HADRON_TEST_LOW_PRIORITY`
+/// (`"1"`/`"0"`) always, and `CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` /
+/// `RAYON_NUM_THREADS` whenever [`crate::Team::effective_test_max_threads`] is capped.
+/// The one home for this, shared by the merge gate, quark runners, and `/baseline`.
+pub fn apply_team_resource_limits(team: &crate::Team, env: &mut Vec<(String, String)>) {
+    let low_prio = if team.effective_test_low_priority() { "1" } else { "0" };
+    env.push(("HADRON_TEST_LOW_PRIORITY".to_string(), low_prio.to_string()));
+    if let Some(threads) = team.effective_test_max_threads() {
+        let val = threads.to_string();
+        for key in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "RAYON_NUM_THREADS"] {
+            env.push((key.to_string(), val.clone()));
+        }
+    }
+}
+
 /// Extension trait to configure process group creation cross-platform.
 pub trait ConfigureProcessGroup {
     fn set_process_group(&mut self) -> &mut Self;
@@ -139,5 +154,39 @@ impl ConfigureProcessGroup for Command {
             self.creation_flags(flags);
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn apply_team_resource_limits_auto_explicit_and_uncapped() {
+        let mut team = crate::Team::default();
+        let mut env = Vec::new();
+        apply_team_resource_limits(&team, &mut env);
+        assert_eq!(get(&env, "HADRON_TEST_LOW_PRIORITY"), Some("1"));
+        let auto = crate::default_auto_test_max_threads().to_string();
+        for key in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "RAYON_NUM_THREADS"] {
+            assert_eq!(get(&env, key), Some(auto.as_str()), "Auto caps {key}");
+        }
+
+        team.test_low_priority = Some(false);
+        team.test_max_threads = Some(3);
+        let mut env = Vec::new();
+        apply_team_resource_limits(&team, &mut env);
+        assert_eq!(get(&env, "HADRON_TEST_LOW_PRIORITY"), Some("0"));
+        assert_eq!(get(&env, "CARGO_BUILD_JOBS"), Some("3"));
+        assert_eq!(get(&env, "RAYON_NUM_THREADS"), Some("3"));
+
+        team.test_max_threads = Some(0);
+        let mut env = Vec::new();
+        apply_team_resource_limits(&team, &mut env);
+        assert_eq!(env.len(), 1, "Some(0) is explicitly uncapped: {env:?}");
     }
 }

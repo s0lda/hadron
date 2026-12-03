@@ -117,7 +117,8 @@ pub struct Team {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_low_priority: Option<bool>,
     /// Optional cap on per-invocation test and build worker threads (`CARGO_BUILD_JOBS`,
-    /// `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`). `None` or `Some(0)` = auto/uncapped.
+    /// `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`). `None` = Auto (bounded default, see
+    /// [`default_auto_test_max_threads`]), `Some(0)` = explicitly uncapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_max_threads: Option<usize>,
 }
@@ -280,10 +281,37 @@ impl Team {
         self.test_low_priority.unwrap_or(true)
     }
 
-    /// Effective per-invocation thread cap for test and build commands (`None` = auto/uncapped).
+    /// Effective per-invocation thread cap for test and build commands (`None` = uncapped).
     pub fn effective_test_max_threads(&self) -> Option<usize> {
-        self.test_max_threads.filter(|&n| n > 0)
+        effective_test_max_threads_for_cores(self.test_max_threads, logical_cpus())
     }
+}
+
+fn logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Resolve a configured `test_max_threads` against `cores` logical CPUs.
+///
+/// `None` (Auto) is a bounded default rather than uncapped: under WSL2 every build runs
+/// inside the VM, whose vCPUs the host schedules at normal priority regardless of guest
+/// `nice` or `BELOW_NORMAL_PRIORITY_CLASS` on `wsl.exe` — parallelism is the only lever
+/// that leaves the host (and a game on it) headroom. `Some(0)` opts out explicitly.
+pub fn effective_test_max_threads_for_cores(configured: Option<usize>, cores: usize) -> Option<usize> {
+    match configured {
+        None => Some(auto_test_max_threads_for_cores(cores)),
+        Some(0) => None,
+        Some(n) => Some(n),
+    }
+}
+
+fn auto_test_max_threads_for_cores(cores: usize) -> usize {
+    (cores / 2).clamp(1, 8)
+}
+
+/// The thread cap `test_max_threads: None` (Auto) resolves to on this machine.
+pub fn default_auto_test_max_threads() -> usize {
+    auto_test_max_threads_for_cores(logical_cpus())
 }
 
 /// Fold a repo team together with the global catalogue into the concrete team the
