@@ -5,6 +5,28 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.68] - 2026-12-03
+
+### Added
+- **Read-Only WSL2 `.wslconfig` Host vCPU Advisory & Bounded Auto Test Thread Defaults (`hadron-lattice`, `hadron-chamber`)**:
+  - Added read-only `WslConfigAdvisory` (`Capped` / `Uncapped`, `hint()`, `parse_wslconfig_advisory`, and `OnceLock`-cached Linux `detect_wslconfig_advisory`) in `hadron-lattice/src/wsl.rs`, polled strictly off the UI thread in `WorkspaceScan::gather` into `Chamber::cached_wslconfig_advisory` and surfaced via a read-only `#wslconfig-advisory-banner` in `Settings > Executions` when WSL2 has no `[wsl2] processors=` host limit (`crates/hadron-lattice/src/wsl.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/settings/providers.rs`).
+  - Added `wrap_wsl_command_with_priority` and `prepend_linux_low_priority_args` in `hadron-lattice/src/wsl.rs` to resolve target binaries and run WSL-bound builds/tests under `nice -n 10` / `ionice -c3` inside the Linux distro (`crates/hadron-lattice/src/wsl.rs`).
+  - Added `is_model_capacity_error` (`adapter/cli.rs`) and `should_auto_retry_turn_error` (`engine/run.rs`) to fail fast on server-side `503 No capacity` / `overloaded` responses without benching seats in `cooldowns.json` (`crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+
+### Changed
+- **Bounded Default Test Parallelism, SSOT Resource Limits & Unified WSL/Quark Low-Priority Execution (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`, `hadron-forge`)**:
+  - Changed `Team::effective_test_max_threads()` (`effective_test_max_threads_for_cores`, `default_auto_test_max_threads`, `OnceLock`-cached `logical_cpus()`) so `None` (`Auto`) defaults to `(cores / 2).clamp(1, 8)` rather than saturating every logical core, while explicit `Some(0)` (`Max`) opts out to uncapped while preserving `TEAM_SCHEMA_VERSION = 2` compatibility (`crates/hadron-lattice/src/team/mod.rs`, `crates/hadron-lattice/src/team/tests.rs`).
+  - Promoted `hadron_lattice::sys::apply_team_resource_limits` as the single source of truth shared across `hadron-gluon` (`worktree.rs`), `hadron-chamber` (`/baseline` in `actions.rs`), and `Settings > Executions` (`providers.rs`, with `Auto (≤N)` / `1`–`16` / `Max` pills backed by off-thread `cached_auto_test_max_threads` so render never reads `/proc` or `/sys/fs/cgroup`) (`crates/hadron-lattice/src/sys/process.rs`, `crates/hadron-lattice/src/sys/mod.rs`, `crates/hadron-gluon/src/worktree.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/settings/providers.rs`, `crates/hadron-chamber/src/app/reload.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+  - Wired `wrap_wsl_command_with_priority`, `CliInvocation::low_priority()` (`env_low_priority` reusing `parse_low_priority_flag`), `set_process_group_with_priority`, and `lower_process_group_priority` across merge gates (`merge::gate_command`), quark CLI runners (`ProcessRunner::run` / `run_streaming`), `/baseline` (`build_baseline_command_spec` / `run_baseline_tests` with `CARGO_INCREMENTAL=0` and full `WSLENV` forwarding), and `hadron-forge` (`exec.rs`) (`crates/hadron-gluon/src/merge.rs`, `crates/hadron-gluon/src/adapter/runner.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-forge/src/exec.rs`).
+
+### Fixed
+- **Eliminated Window Focus Stealing & Clipboard Clobbering During `cargo test` (`hadron-chamber`, `hadron-forge`)**:
+  - Stopped `crates/hadron-chamber/src/sys.rs` unit tests from invoking live OS notification, clipboard, and audio beep spawners (which previously spawned Windows `powershell.exe` and `clip.exe` via WSL interop on every test run, stealing foreground window focus and overwriting the clipboard), testing early-return guards and pure PowerShell script formatters instead (`crates/hadron-chamber/src/sys.rs`).
+  - Added `hidden_powershell_command` (`-WindowStyle Hidden` + Windows `CREATE_NO_WINDOW`) across background PowerShell/clipboard spawns in `sys.rs` and delegated `hadron-forge/src/exec.rs` `run_bounded` and `kill_process_group` to `hadron_lattice::sys` SSOT (`CREATE_NO_WINDOW`) (`crates/hadron-chamber/src/sys.rs`, `crates/hadron-forge/src/exec.rs`).
+- **Blocked Worker Completion Prose From Hijacking Orchestrator Skills & Widened Slow-Backoff Retry Window (`hadron-gluon`)**:
+  - Added `TurnPosture.from_worker_reply` (set in `Engine::turn_facts` and mirrored in `eval.rs`) so worker completion reports (`**Done**`/`**Risks**` prose mentioning e.g. `"security audit"` or `"reviewing work"`) no longer hijack `@orchestrator`'s selected skill while preserving explicit `/skill`, human prompts, `@self`, and orchestrator→worker dispatches (`crates/hadron-gluon/src/skills/select.rs`, `crates/hadron-gluon/src/engine/routing.rs`, `crates/hadron-gluon/src/eval.rs`, `crates/hadron-gluon/src/skills/tests.rs`).
+  - Widened `IDENTICAL_FAILURE_WINDOW` in `engine/run.rs` from `30s` to `180s` so repeated identical failures across slow CLI retry backoffs trigger `AutoRetryDecision::RapidIdentical` instead of looping for minutes (`crates/hadron-gluon/src/engine/run.rs`).
+
 ## [0.33.67] - 2026-12-03
 
 ### Added

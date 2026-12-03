@@ -102,7 +102,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/revert` | `/revert` | Revert the last landed commit on `main` via `git revert`. | `/revert` |
 | `/prune` | `/prune [dry-run]` | Safely clean up merged and stale quark worktrees and branches. | `/prune` |
 | `/radar` | `/radar [@Quark]` | Run human intent drift radar against in-flight git diff to detect goal divergence. | `/radar @Quark` |
-| `/baseline` | `/baseline` | Snapshot pre-turn baseline test health via real `cargo test --workspace -- --test-threads=4` execution and quarantine pre-existing failures (Rule 5). | `/baseline` |
+| `/baseline` | `/baseline` | Snapshot pre-turn baseline test health via real `cargo test --workspace` with team thread caps, `CARGO_INCREMENTAL=0`, and lowered OS/WSL priority (Rule 5). | `/baseline` |
 | `/preview-rebase` | `/preview-rebase [@Quark]` | Dry-run rebase inspection of a quark branch onto main to preview incoming conflicts. | `/preview-rebase @Quark` |
 
 ---

@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.68",
+        date: Some("2026-12-03"),
+        added: &[
+            "Read-Only WSL2 .wslconfig Advisory, WSL Priority Wrapper & Capacity Error Short-Circuit (hadron-lattice, hadron-chamber, hadron-gluon): Added read-only WslConfigAdvisory (OnceLock-cached off-thread polling + #wslconfig-advisory-banner in Settings > Executions), wrap_wsl_command_with_priority (nice -n 10 / ionice -c3 inside WSL), and is_model_capacity_error + should_auto_retry_turn_error to fail fast on 503 No capacity/overloaded errors without cooldowns.json benching",
+        ],
+        changed: &[
+            "Bounded Auto Test Thread Cap, SSOT Resource Limits & Unified WSL/Quark Low-Priority Execution (hadron-lattice, hadron-gluon, hadron-chamber, hadron-forge): Bounded Auto test_max_threads to (cores/2).clamp(1, 8) (OnceLock-cached logical_cpus, explicit Some(0) Max uncapped), moved apply_team_resource_limits SSOT into hadron-lattice, updated Settings > Executions thread pills using off-thread cached_auto_test_max_threads, and wired WSL/process-group low priority + CARGO_INCREMENTAL=0 + WSLENV across merge gates, quark CLI runners, /baseline, and hadron-forge",
+        ],
+        fixed: &[
+            "Eliminated Window Focus Stealing & Clipboard Clobbering During Tests (hadron-chamber, hadron-forge): Stopped sys.rs unit tests from spawning host Windows powershell.exe/clip.exe via WSL interop on every cargo test, added -WindowStyle Hidden + CREATE_NO_WINDOW via hidden_powershell_command, and delegated hadron-forge exec.rs process-group/priority setup to hadron_lattice::sys SSOT",
+            "Worker-Reply Skill Hijack Guard & 180s Identical-Failure Window (hadron-gluon): Added TurnPosture.from_worker_reply (mirrored in eval.rs) so worker report prose cannot hijack orchestrator skills while preserving explicit /skill and worker dispatches, and widened IDENTICAL_FAILURE_WINDOW from 30s to 180s",
+        ],
+    },
+    Release {
         version: "0.33.67",
         date: Some("2026-12-03"),
         added: &[
