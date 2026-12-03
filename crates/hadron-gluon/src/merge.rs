@@ -727,6 +727,23 @@ fn configure_gate_test_env(
     }
 }
 
+/// The gate's argv. A WSL UNC tree runs inside its distro via `wsl.exe`, under
+/// `nice`/`ionice` when `low_priority` — the host-side `BELOW_NORMAL` on `wsl.exe`
+/// never reaches the Linux processes doing the work.
+fn gate_command(path: &Path, program: &str, args: &[&str], low_priority: bool) -> (String, Vec<String>) {
+    let string_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    match hadron_lattice::wsl::parse_wsl_unc_path(path) {
+        Some((distro, linux_cwd)) => hadron_lattice::wsl::wrap_wsl_command_with_priority(
+            &distro,
+            &linux_cwd,
+            program,
+            &string_args,
+            low_priority,
+        ),
+        None => (program.to_string(), string_args),
+    }
+}
+
 /// Line-streaming variant of [`run_tests_within`]. Streams stdout and stderr lines
 /// incrementally to `sink` while preserving bounded tail accumulation, process-group
 /// isolation, `kill_on_drop`, `QuarkProbe` timeout dumps, and hard deadline killing.
@@ -737,12 +754,13 @@ pub async fn run_tests_within_streaming(
     deadline: std::time::Duration,
     sink: Option<GateLineSink>,
 ) -> anyhow::Result<(bool, String)> {
-    let (actual_prog, actual_args) = if let Some((distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(&wt.path) {
-        let string_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        hadron_lattice::wsl::wrap_wsl_command(&distro, &linux_cwd, program, &string_args)
-    } else {
-        (program.to_string(), args.iter().map(|s| s.to_string()).collect())
-    };
+    // **The gate's cost lives or dies on this line** — and so does the disk. See
+    // `worktree::shared_build_env` for why; the quark's own subprocess gets the very
+    // same env, which is the point of it living in one place. Resolved before the
+    // argv, which needs `low_priority` to wrap WSL runs in `nice`/`ionice`.
+    let build_env = crate::worktree::shared_build_env(&wt.path);
+    let low_priority = crate::adapter::runner::env_low_priority(&build_env);
+    let (actual_prog, actual_args) = gate_command(&wt.path, program, args, low_priority);
     let is_wsl = hadron_lattice::wsl::is_wsl_unc_path(&wt.path);
 
     if is_cargo_program(program) {
@@ -772,15 +790,6 @@ pub async fn run_tests_within_streaming(
         cmd.env(k, v);
     }
 
-    // **The gate's cost lives or dies on this line** — and so does the disk. See
-    // `worktree::shared_build_env` for why; the quark's own subprocess gets the very
-    // same env, which is the point of it living in one place.
-    let build_env = crate::worktree::shared_build_env(&wt.path);
-    let low_priority = build_env
-        .iter()
-        .find(|(k, _)| k == "HADRON_TEST_LOW_PRIORITY")
-        .map(|(_, v)| v != "0" && v != "false")
-        .unwrap_or(true);
     let isolate_cache = should_inject_cache_isolation(program, &build_env);
     configure_gate_test_env(cmd.as_std_mut(), &wt.path, program, build_env, isolate_cache);
 
@@ -1623,6 +1632,25 @@ mod tests {
             first, second,
             "the grandchild outlived the deadline — killing only the launcher orphans it"
         );
+    }
+
+    #[test]
+    fn gate_command_wraps_wsl_trees_in_nice_ionice_only_when_low_priority() {
+        let wsl = Path::new(r"\\wsl.localhost\Ubuntu\home\u\repo");
+        let (prog, low) = gate_command(wsl, "/bin/cargo", &["test", "--workspace"], true);
+        assert_eq!(prog, "wsl.exe");
+        // Off-Windows `resolve_wsl_program_path` echoes its input, so both tools "resolve".
+        assert_eq!(
+            &low[4..],
+            ["--exec", "nice", "-n", "10", "ionice", "-c3", "/bin/cargo", "test", "--workspace"]
+        );
+
+        let (_, plain) = gate_command(wsl, "/bin/cargo", &["test", "--workspace"], false);
+        assert_eq!(&plain[4..], ["--exec", "/bin/cargo", "test", "--workspace"]);
+
+        // A native tree is never wrapped; its priority is lowered at spawn instead.
+        let (prog, args) = gate_command(Path::new("/tmp/repo"), "cargo", &["test"], true);
+        assert_eq!((prog.as_str(), args), ("cargo", vec!["test".to_string()]));
     }
 
     #[tokio::test]

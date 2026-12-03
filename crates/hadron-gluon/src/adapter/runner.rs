@@ -79,15 +79,42 @@ impl CliInvocation {
     /// using [`hadron_lattice::wsl::wrap_wsl_command`]. If the binary is only installed on
     /// the Windows host (e.g. Windows `agy.exe`), runs the host binary directly against the
     /// UNC workspace path.
+    ///
+    /// Inside WSL the target runs under `nice`/`ionice` when [`Self::low_priority`]:
+    /// lowering `wsl.exe` on the host never reaches the Linux tree in the VM.
     pub fn resolve_execution_command(&self) -> (String, Vec<String>) {
         if let Some((distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(&self.cwd) {
             if hadron_lattice::wsl::should_run_in_wsl(&distro, &self.program) {
                 let (prog, args) = self.resolve_sandboxed_command();
-                return hadron_lattice::wsl::wrap_wsl_command(&distro, &linux_cwd, &prog, &args);
+                return hadron_lattice::wsl::wrap_wsl_command_with_priority(
+                    &distro,
+                    &linux_cwd,
+                    &prog,
+                    &args,
+                    self.low_priority(),
+                );
             }
         }
         self.resolve_sandboxed_command()
     }
+
+    /// Whether this invocation runs at lowered OS priority, so the builds and tests a
+    /// quark spawns inherit the team's setting. Read from `env` (see [`env_low_priority`]).
+    pub fn low_priority(&self) -> bool {
+        env_low_priority(&self.env)
+    }
+}
+
+/// `HADRON_TEST_LOW_PRIORITY` from a spawn env — the value
+/// `hadron_lattice::sys::apply_team_resource_limits` wrote. Absent means `true`. The
+/// last occurrence wins, matching `Command::envs`.
+pub(crate) fn env_low_priority(env: &[(String, String)]) -> bool {
+    hadron_forge::exec::parse_low_priority_flag(
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == "HADRON_TEST_LOW_PRIORITY")
+            .map(|(_, v)| v.as_str()),
+    )
 }
 
 /// The result of one invocation. Kept CLI-agnostic: session ids and other
@@ -273,8 +300,9 @@ impl CliRunner for ProcessRunner {
             None
         };
 
+        let low_priority = inv.low_priority();
         child_cmd.kill_on_drop(true);
-        child_cmd.as_std_mut().set_process_group();
+        child_cmd.as_std_mut().set_process_group_with_priority(low_priority);
 
         let mut child = child_cmd
             .spawn()
@@ -294,6 +322,9 @@ impl CliRunner for ProcessRunner {
                 }
             })?;
 
+        if let (true, Some(pid)) = (low_priority, child.id()) {
+            hadron_lattice::sys::lower_process_group_priority(pid);
+        }
         let mut child_guard = ChildProcessGuard::new(child.id(), wsl_kill_target);
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -483,8 +514,9 @@ impl CliRunner for ProcessRunner {
             None
         };
 
+        let low_priority = inv.low_priority();
         child_cmd.kill_on_drop(true);
-        child_cmd.as_std_mut().set_process_group();
+        child_cmd.as_std_mut().set_process_group_with_priority(low_priority);
 
         let mut child = child_cmd
             .spawn()
@@ -500,6 +532,9 @@ impl CliRunner for ProcessRunner {
                 }
             })?;
 
+        if let (true, Some(pid)) = (low_priority, child.id()) {
+            hadron_lattice::sys::lower_process_group_priority(pid);
+        }
         let mut child_guard = ChildProcessGuard::new(child.id(), wsl_kill_target);
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -954,13 +989,51 @@ mod tests {
     }
 
     #[test]
+    fn env_low_priority_defaults_true_and_last_value_wins() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        assert!(env_low_priority(&[]));
+        assert!(env_low_priority(&env(&[("HADRON_TEST_LOW_PRIORITY", "1")])));
+        assert!(!env_low_priority(&env(&[("HADRON_TEST_LOW_PRIORITY", "0")])));
+        assert!(!env_low_priority(&env(&[("HADRON_TEST_LOW_PRIORITY", "false")])));
+        assert!(!env_low_priority(&env(&[
+            ("HADRON_TEST_LOW_PRIORITY", "1"),
+            ("HADRON_TEST_LOW_PRIORITY", "0"),
+        ])));
+    }
+
+    /// The spawned CLI's group really is reniced. `read` holds `sh` until stdin is
+    /// written, which happens after the renice, so `nice` (prints its niceness) never
+    /// races it. `setpriority` is absolute (10), and the gate itself may already run at
+    /// 10, so assert a floor rather than a delta.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_runner_lowers_priority_unless_env_disables_it() {
+        let run = |flag: &str| {
+            ProcessRunner.run(CliInvocation {
+                program: "sh".into(),
+                args: vec!["-c".into(), "read _; nice".into()],
+                stdin: "go\n".into(),
+                cwd: std::env::temp_dir(),
+                env: vec![("HADRON_TEST_LOW_PRIORITY".to_string(), flag.to_string())].into(),
+                stream: None,
+                sandbox: hadron_gatekeeper::SandboxMode::Off,
+            })
+        };
+        let base: i32 = run("0").await.unwrap().stdout.trim().parse().unwrap();
+        let low: i32 = run("1").await.unwrap().stdout.trim().parse().unwrap();
+        assert!(low >= 10 && low >= base, "expected reniced child: base={base} low={low}");
+    }
+
+    #[test]
     fn test_cli_invocation_wsl_wrapping() {
         let inv = CliInvocation {
             program: "cargo".to_string(),
             args: vec!["check".to_string(), "--workspace".to_string()],
             stdin: String::new(),
             cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu-22.04\home\user\project"),
-            env: RedactedEnv::default(),
+            env: vec![("HADRON_TEST_LOW_PRIORITY".to_string(), "0".to_string())].into(),
             stream: None,
             sandbox: hadron_gatekeeper::SandboxMode::Off,
         };
@@ -976,6 +1049,16 @@ mod tests {
             "check",
             "--workspace",
         ]);
+
+        // Low priority (the default when the env says nothing) runs the target under
+        // `nice`/`ionice` inside the distro, so the quark's builds inherit it.
+        let low = CliInvocation { env: RedactedEnv::default(), ..inv.clone() };
+        assert!(low.low_priority());
+        let (_, low_args) = low.resolve_execution_command();
+        assert_eq!(
+            &low_args[4..],
+            ["--exec", "nice", "-n", "10", "ionice", "-c3", "cargo", "check", "--workspace"]
+        );
 
         // With WorktreeOnly (the default when sandbox_mode is omitted in team.json),
         // WSL execution must use Linux bwrap (or direct WSL fallback) and NEVER powershell.exe.
