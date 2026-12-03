@@ -760,6 +760,7 @@ struct Chamber {
     pub(super) field_write_queue: reload::FieldWriteQueue,
     pub(super) cached_skill_ids: Vec<String>,
     pub(super) cached_custom_skills: Vec<settings::SkillInfo>,
+    pub(super) cached_custom_themes: Vec<config::ThemeDefinition>,
     pub(super) cached_plan_paths: Vec<(std::time::SystemTime, String)>,
     pub(super) cached_active_plan_content: Option<(String, String)>,
     pub(super) cached_plan_landed_commits: std::collections::HashSet<String>,
@@ -1187,17 +1188,37 @@ impl Chamber {
                 let SelectEvent::Confirm(selected) = event;
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(custom_name) = val.strip_prefix("Custom: ") {
+                    if let Some(found) = this
+                        .cached_custom_themes
+                        .iter()
+                        .find(|t| t.name == custom_name)
+                        .cloned()
+                    {
+                        let label = format!("Custom Theme ({})", found.name);
+                        this.prefs.custom_theme = Some(found);
+                        this.prefs.theme_preset = None;
+                        this.save_prefs_in_background(cx);
+                        Self::apply_theme_and_typography(cx, &this.prefs);
+                        this.show_toast(
+                            toasts::ToastKind::Success,
+                            format!("Theme set to {label}"),
+                            Some(3),
+                            cx,
+                        );
+                        cx.refresh_windows();
+                        cx.notify();
+                        return;
+                    }
                     let custom_name = custom_name.to_string();
+                    let field_path = this.path.clone();
                     cx.spawn(async move |this, cx| {
-                        let found = cx
+                        let all_themes = cx
                             .background_executor()
-                            .spawn(async move {
-                                theme::load_custom_themes()
-                                    .into_iter()
-                                    .find(|t| t.name == custom_name)
-                            })
+                            .spawn(async move { theme::load_custom_themes_for_field(Some(&field_path)) })
                             .await;
+                        let found = all_themes.iter().find(|t| t.name == custom_name).cloned();
                         let _ = this.update(cx, |this, cx| {
+                            this.apply_cached_custom_themes(all_themes);
                             if let Some(found) = found {
                                 let label = format!("Custom Theme ({})", found.name);
                                 this.prefs.custom_theme = Some(found);
@@ -1793,6 +1814,11 @@ impl Chamber {
         } else {
             crate::text::custom_skill_names(Some(&repo_root))
         };
+        let cached_custom_themes = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            Vec::new()
+        } else {
+            theme::load_custom_themes_for_field(Some(&path))
+        };
         let (
             cached_plan_paths,
             cached_active_plan_content,
@@ -2202,6 +2228,7 @@ impl Chamber {
             field_write_queue: reload::FieldWriteQueue::new(),
             cached_skill_ids,
             cached_custom_skills: Vec::new(),
+            cached_custom_themes,
             cached_plan_paths,
             cached_active_plan_content,
             cached_plan_landed_commits,
@@ -2230,6 +2257,9 @@ impl Chamber {
         }
         if workspace_mode != WorkspaceMode::Selector && is_wsl {
             chamber.reload_archives_in_background(cx);
+        }
+        if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            chamber.refresh_custom_themes_in_background(cx);
         }
         chamber.check_for_updates(cx);
         chamber

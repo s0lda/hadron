@@ -33,6 +33,7 @@ impl Chamber {
         self.settings_target = SettingsTarget::Appearance;
         self.load_settings_inputs(window, cx);
         self.refresh_custom_skills_in_background(cx);
+        self.refresh_custom_themes_in_background(cx);
         cx.notify();
     }
 
@@ -270,6 +271,7 @@ impl Chamber {
         // `load_settings_inputs` still re-syncs the input from `self.team` unconditionally
         // (every target, including the external-reload path via `reload_if_changed` ->
         // ... -> next `load_settings_inputs` call) — only the *write* is gated.
+        let mut prefs_dirty = false;
         if matches!(self.settings_target, SettingsTarget::General | SettingsTarget::Execution) {
             let max_exchanges_val = self.settings_max_exchanges.read(cx).value().trim().to_string();
             let new_max_exchanges = parse_max_exchanges(&max_exchanges_val);
@@ -284,7 +286,7 @@ impl Chamber {
                 self.team.git_author_name = new_author_name.clone();
                 self.prefs.git_author_name = new_author_name;
                 self.save_repo_team(cx);
-                let _ = config::save(&self.prefs);
+                prefs_dirty = true;
             }
 
             let git_author_email_val = self.settings_git_author_email.read(cx).value().trim().to_string();
@@ -293,7 +295,7 @@ impl Chamber {
                 self.team.git_author_email = new_author_email.clone();
                 self.prefs.git_author_email = new_author_email;
                 self.save_repo_team(cx);
-                let _ = config::save(&self.prefs);
+                prefs_dirty = true;
             }
         }
 
@@ -302,7 +304,7 @@ impl Chamber {
             let new_shell = if terminal_shell_val.is_empty() { None } else { Some(terminal_shell_val) };
             if new_shell != self.prefs.terminal_shell {
                 self.prefs.terminal_shell = new_shell;
-                let _ = config::save(&self.prefs);
+                prefs_dirty = true;
             }
         }
 
@@ -406,7 +408,10 @@ impl Chamber {
                 id.display_name = (!name.is_empty()).then_some(name);
             }
             id.image_path = (!path.is_empty()).then_some(path);
-            let _ = config::save(&self.prefs);
+            prefs_dirty = true;
+        }
+        if prefs_dirty {
+            self.save_prefs_in_background(cx);
         }
     }
 
@@ -517,6 +522,12 @@ impl Chamber {
                 self.http_model_probe = None;
                 self.refresh_schedules_in_background(cx);
             }
+            SettingsTarget::Appearance => {
+                self.acp_model_probe = None;
+                self.agy_bridge_probe = None;
+                self.http_model_probe = None;
+                self.refresh_custom_themes_in_background(cx);
+            }
             _ => {
                 self.acp_model_probe = None;
                 self.agy_bridge_probe = None;
@@ -542,7 +553,7 @@ impl Chamber {
             | SettingsTarget::Schedules => {}
         }
         self.load_settings_inputs(window, cx);
-        let _ = config::save(&self.prefs);
+        self.save_prefs_in_background(cx);
         cx.notify();
     }
 

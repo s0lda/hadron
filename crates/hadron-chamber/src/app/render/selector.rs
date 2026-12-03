@@ -201,7 +201,7 @@ impl super::Chamber {
                                                                 move |this, _, _window, cx| {
                                                                     cx.stop_propagation();
                                                                     this.prefs.remove_project(&path_to_del);
-                                                                    let _ = config::save(&this.prefs);
+                                                                    this.save_prefs_in_background(cx);
                                                                     cx.notify();
                                                                 }
                                                             }))

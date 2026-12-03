@@ -78,6 +78,24 @@ impl PrefsSaveCoordinator {
 
 static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
 
+/// Insert or update a custom theme in the in-memory UI cache, keeping entries sorted by name.
+/// Returns `true` when the cache contents changed.
+pub(super) fn upsert_custom_theme_in_cache(
+    cache: &mut Vec<config::ThemeDefinition>,
+    theme_def: config::ThemeDefinition,
+) -> bool {
+    if let Some(slot) = cache.iter_mut().find(|t| t.id == theme_def.id) {
+        if *slot == theme_def {
+            return false;
+        }
+        *slot = theme_def;
+    } else {
+        cache.push(theme_def);
+    }
+    cache.sort_by(|a, b| a.name.cmp(&b.name));
+    true
+}
+
 impl Chamber {
     /// Where `/clear` and `/resume` park archived sessions. Derived from the field path
     /// so nothing has to be told twice.
@@ -3056,6 +3074,78 @@ impl Chamber {
             }
         })
         .detach();
+    }
+
+    pub(super) fn apply_cached_custom_themes(
+        &mut self,
+        themes: Vec<config::ThemeDefinition>,
+    ) -> bool {
+        if self.cached_custom_themes == themes {
+            return false;
+        }
+        self.cached_custom_themes = themes;
+        self.theme_preset_select_key = None;
+        true
+    }
+
+    pub(super) fn upsert_cached_custom_theme(&mut self, theme_def: config::ThemeDefinition) {
+        if upsert_custom_theme_in_cache(&mut self.cached_custom_themes, theme_def) {
+            self.theme_preset_select_key = None;
+        }
+    }
+
+    pub(super) fn refresh_custom_themes_in_background(&self, cx: &mut Context<Self>) {
+        let field_path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let themes = cx
+                .background_executor()
+                .spawn(async move { theme::load_custom_themes_for_field(Some(&field_path)) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.apply_cached_custom_themes(themes) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_custom_theme_in_background(
+        &self,
+        theme_def: config::ThemeDefinition,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { theme::save_custom_theme(&theme_def) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |chamber, cx| {
+                    chamber.post_chat_message(
+                        Actor::Gluon,
+                        format!("Failed to save custom theme: {e}"),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn create_custom_theme_from(
+        &mut self,
+        mut new_theme: config::ThemeDefinition,
+        base_name: &str,
+        cx: &mut Context<Self>,
+    ) -> config::ThemeDefinition {
+        new_theme.id = format!("custom-{}", chrono::Utc::now().timestamp());
+        new_theme.name = theme::next_available_theme_name(base_name, &self.cached_custom_themes);
+        self.upsert_cached_custom_theme(new_theme.clone());
+        self.save_custom_theme_in_background(new_theme.clone(), cx);
+        self.prefs.custom_theme = Some(new_theme.clone());
+        self.prefs.theme_preset = None;
+        new_theme
     }
 
     /// Manage scheduled tasks defined in `.hadron/schedules/schedules.json`.
@@ -6636,6 +6726,30 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         assert!(!t4.join().unwrap(), "gen4 was superseded by gen5 and must coalesce");
         assert!(t5.join().unwrap(), "gen5 must serialize after gen3 and persist last");
         assert_eq!(config::load_from(&prefs_path).roster_width, 390.0);
+    }
+
+    #[test]
+    fn upsert_custom_theme_in_cache_disambiguates_and_updates_without_disk_io() {
+        let mut cache = Vec::new();
+        let mut t1 = config::ThemeDefinition::preset_obsidian();
+        t1.id = "custom-1".to_string();
+        t1.name = theme::next_available_theme_name("Custom Obsidian Neutral", &cache);
+        assert_eq!(t1.name, "Custom Obsidian Neutral");
+        assert!(upsert_custom_theme_in_cache(&mut cache, t1.clone()));
+        assert!(!upsert_custom_theme_in_cache(&mut cache, t1.clone()));
+
+        let mut t2 = config::ThemeDefinition::preset_obsidian();
+        t2.id = "custom-2".to_string();
+        t2.name = theme::next_available_theme_name("Custom Obsidian Neutral", &cache);
+        assert_eq!(t2.name, "Custom Obsidian Neutral 2");
+        assert!(upsert_custom_theme_in_cache(&mut cache, t2));
+        assert_eq!(cache.len(), 2);
+
+        let mut renamed = t1;
+        renamed.name = "Alpha Theme".to_string();
+        assert!(upsert_custom_theme_in_cache(&mut cache, renamed));
+        assert_eq!(cache[0].name, "Alpha Theme");
+        assert_eq!(cache[1].name, "Custom Obsidian Neutral 2");
     }
 }
 

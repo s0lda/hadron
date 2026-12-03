@@ -418,6 +418,7 @@ pub(super) struct FieldPoll {
     pub(super) global_team: Option<Team>,
     pub(super) is_over_budget: bool,
     pub(super) custom_skill_ids: Vec<String>,
+    pub(super) custom_themes: Option<Vec<crate::config::ThemeDefinition>>,
     pub(super) scan: Option<WorkspaceScan>,
     pub(super) live_activities: Vec<(String, Option<hadron_lattice::live::Activity>)>,
     pub(super) gate_activities: Vec<hadron_lattice::live::Activity>,
@@ -480,6 +481,8 @@ impl FieldPoll {
             hadron_gluon::nucleus_status::resolve_budget_bytes(budget_team),
         );
         let custom_skill_ids = crate::text::custom_skill_names(Some(root));
+        let custom_themes = do_workspace_scan
+            .then(|| crate::theme::load_custom_themes_for_field(Some(path)));
 
         let scan = if do_workspace_scan {
             WorkspaceScan::gather(
@@ -543,6 +546,7 @@ impl FieldPoll {
             global_team,
             is_over_budget,
             custom_skill_ids,
+            custom_themes,
             scan,
             live_activities,
             gate_activities,
@@ -875,6 +879,11 @@ impl super::Chamber {
         if poll.custom_skill_ids != self.cached_skill_ids {
             self.cached_skill_ids = poll.custom_skill_ids;
             changed = true;
+        }
+        if let Some(custom_themes) = poll.custom_themes {
+            if self.apply_cached_custom_themes(custom_themes) {
+                changed = true;
+            }
         }
 
         // Only reproject on a successful, fresh read — a transient read error or an
