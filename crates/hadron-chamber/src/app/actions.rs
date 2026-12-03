@@ -1487,31 +1487,10 @@ impl Chamber {
             }
             "baseline" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+                let team = self.team.clone();
                 self.spawn_background_command_notice(
                     move || {
-                        let mut cmd = hadron_lattice::wsl::wsl_aware_command(&repo_root, "cargo");
-                        cmd.args(["test", "--workspace", "--", "--test-threads=4"]);
-                        let target_dir = repo_root.join("target");
-                        if target_dir.is_dir() {
-                            let (cargo_target_dir, wslenv) =
-                                resolve_baseline_target_env(&repo_root, &target_dir);
-                            cmd.env("CARGO_TARGET_DIR", cargo_target_dir);
-                            if let Some(wslenv) = wslenv {
-                                cmd.env("WSLENV", wslenv);
-                            }
-                        }
-                        let outcome = match cmd.output() {
-                            Ok(o) => Ok((
-                                o.status.success(),
-                                o.status.code(),
-                                format!(
-                                    "{}\n{}",
-                                    String::from_utf8_lossy(&o.stdout),
-                                    String::from_utf8_lossy(&o.stderr)
-                                ),
-                            )),
-                            Err(e) => Err(e.to_string()),
-                        };
+                        let outcome = run_baseline_tests(&repo_root, &team);
                         format_baseline_outcome(outcome)
                     },
                     cx,
@@ -6562,22 +6541,84 @@ error: could not compile `hadron` (lib test) due to 1 previous error
     }
 
     #[test]
-    fn resolve_baseline_target_env_translates_wsl_unc_and_sets_wslenv() {
+    fn build_baseline_command_spec_applies_limits_wsl_wrapping_and_test_threads() {
+        let env_val = |spec: &BaselineCommandSpec, key: &str| -> Option<String> {
+            spec.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+
         let wsl_repo = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\hadron");
         let wsl_target = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\hadron\target");
-        let (target_val, wslenv) = resolve_baseline_target_env(wsl_repo, wsl_target);
-        assert_eq!(target_val, "/home/dev/hadron/target");
-        let wslenv = wslenv.expect("WSLENV must be set when running under WSL");
-        assert!(
-            wslenv.contains("CARGO_TARGET_DIR/u"),
-            "WSLENV must forward CARGO_TARGET_DIR/u, got: {wslenv}"
+        let auto_team = Team::default();
+        let auto_threads = hadron_lattice::default_auto_test_max_threads().to_string();
+        let wsl_spec = build_baseline_command_spec(wsl_repo, Some(wsl_target), &auto_team);
+        assert_eq!(wsl_spec.program, "wsl.exe");
+        assert!(wsl_spec.low_priority);
+        assert!(wsl_spec.args.contains(&"--exec".to_string()));
+        assert!(wsl_spec.args.contains(&format!("--test-threads={auto_threads}")));
+        assert_eq!(env_val(&wsl_spec, "CARGO_INCREMENTAL").as_deref(), Some("0"));
+        assert_eq!(
+            env_val(&wsl_spec, "HADRON_TEST_LOW_PRIORITY").as_deref(),
+            Some("1")
         );
+        assert_eq!(
+            env_val(&wsl_spec, "CARGO_BUILD_JOBS").as_deref(),
+            Some(auto_threads.as_str())
+        );
+        assert_eq!(
+            env_val(&wsl_spec, "RUST_TEST_THREADS").as_deref(),
+            Some(auto_threads.as_str())
+        );
+        assert_eq!(
+            env_val(&wsl_spec, "RAYON_NUM_THREADS").as_deref(),
+            Some(auto_threads.as_str())
+        );
+        assert_eq!(
+            env_val(&wsl_spec, "CARGO_TARGET_DIR").as_deref(),
+            Some("/home/dev/hadron/target")
+        );
+        let wslenv = wsl_spec
+            .wslenv
+            .expect("WSLENV must be set when running under WSL");
+        for key in [
+            "CARGO_INCREMENTAL/u",
+            "HADRON_TEST_LOW_PRIORITY/u",
+            "CARGO_BUILD_JOBS/u",
+            "RUST_TEST_THREADS/u",
+            "RAYON_NUM_THREADS/u",
+            "CARGO_TARGET_DIR/u",
+        ] {
+            assert!(wslenv.contains(key), "WSLENV missing {key}: {wslenv}");
+        }
 
         let native_repo = std::path::Path::new("/home/dev/hadron");
         let native_target = std::path::Path::new("/home/dev/hadron/target");
-        let (native_val, native_wslenv) = resolve_baseline_target_env(native_repo, native_target);
-        assert_eq!(native_val, "/home/dev/hadron/target");
-        assert_eq!(native_wslenv, None);
+        let mut uncapped_team = Team::default();
+        uncapped_team.test_low_priority = Some(false);
+        uncapped_team.test_max_threads = Some(0);
+        let uncapped_spec =
+            build_baseline_command_spec(native_repo, Some(native_target), &uncapped_team);
+        assert_eq!(uncapped_spec.program, "cargo");
+        assert!(!uncapped_spec.low_priority);
+        assert_eq!(uncapped_spec.wslenv, None);
+        assert_eq!(uncapped_spec.args, vec!["test", "--workspace"]);
+        assert_eq!(
+            env_val(&uncapped_spec, "CARGO_INCREMENTAL").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            env_val(&uncapped_spec, "HADRON_TEST_LOW_PRIORITY").as_deref(),
+            Some("0")
+        );
+        assert_eq!(env_val(&uncapped_spec, "CARGO_BUILD_JOBS"), None);
+        assert_eq!(env_val(&uncapped_spec, "RUST_TEST_THREADS"), None);
+        assert_eq!(env_val(&uncapped_spec, "RAYON_NUM_THREADS"), None);
+        assert_eq!(
+            env_val(&uncapped_spec, "CARGO_TARGET_DIR").as_deref(),
+            Some("/home/dev/hadron/target")
+        );
     }
 
     #[test]
@@ -7703,24 +7744,116 @@ fn scan_file_tree_snapshot(
     (paths, statuses)
 }
 
-/// Resolve `CARGO_TARGET_DIR` (and optional `WSLENV`) for `/baseline`: when `repo_root` is a
-/// Windows WSL UNC path, translate `target_dir` into its in-distro Linux path and build a
-/// `WSLENV` forwarding `CARGO_TARGET_DIR/u` into `wsl.exe`.
-fn resolve_baseline_target_env(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaselineCommandSpec {
+    program: String,
+    args: Vec<String>,
+    current_dir: std::path::PathBuf,
+    env: Vec<(String, String)>,
+    wslenv: Option<String>,
+    low_priority: bool,
+}
+
+/// Build the command, arguments, working directory, and environment for `/baseline`.
+/// Aligns `--test-threads` and `CARGO_BUILD_JOBS`/`RUST_TEST_THREADS`/`RAYON_NUM_THREADS`
+/// with `team.effective_test_max_threads()`, sets `CARGO_INCREMENTAL=0`, forwards all env
+/// keys via `WSLENV` on WSL UNC paths, and wraps WSL commands with `nice`/`ionice` when
+/// `team.effective_test_low_priority()` is enabled.
+fn build_baseline_command_spec(
     repo_root: &std::path::Path,
-    target_dir: &std::path::Path,
-) -> (String, Option<String>) {
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
-        let translated = hadron_lattice::wsl::translate_arg_for_wsl(
-            &distro,
-            &target_dir.to_string_lossy(),
-        );
-        let wslenv = hadron_lattice::wsl::wslenv_for_keys(["CARGO_TARGET_DIR"]);
-        let wslenv_opt = (!wslenv.is_empty()).then_some(wslenv);
-        (translated, wslenv_opt)
-    } else {
-        (target_dir.to_string_lossy().into_owned(), None)
+    target_dir: Option<&std::path::Path>,
+    team: &Team,
+) -> BaselineCommandSpec {
+    let mut args = vec!["test".to_string(), "--workspace".to_string()];
+    if let Some(threads) = team.effective_test_max_threads() {
+        args.push("--".to_string());
+        args.push(format!("--test-threads={threads}"));
     }
+
+    let low_priority = team.effective_test_low_priority();
+    let mut env = vec![("CARGO_INCREMENTAL".to_string(), "0".to_string())];
+    hadron_lattice::sys::apply_team_resource_limits(team, &mut env);
+    if let Some(td) = target_dir {
+        env.push((
+            "CARGO_TARGET_DIR".to_string(),
+            td.to_string_lossy().into_owned(),
+        ));
+    }
+
+    if let Some((distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
+        let (program, wrapped_args) = hadron_lattice::wsl::wrap_wsl_command_with_priority(
+            &distro,
+            &linux_cwd,
+            "cargo",
+            &args,
+            low_priority,
+        );
+        let mut keys = Vec::with_capacity(env.len());
+        for (k, v) in &mut env {
+            *v = hadron_lattice::wsl::translate_arg_for_wsl(&distro, v);
+            keys.push(k.as_str());
+        }
+        let wslenv = hadron_lattice::wsl::wslenv_for_keys(keys);
+        BaselineCommandSpec {
+            program,
+            args: wrapped_args,
+            current_dir: std::env::temp_dir(),
+            env,
+            wslenv: (!wslenv.is_empty()).then_some(wslenv),
+            low_priority,
+        }
+    } else {
+        BaselineCommandSpec {
+            program: "cargo".to_string(),
+            args,
+            current_dir: repo_root.to_path_buf(),
+            env,
+            wslenv: None,
+            low_priority,
+        }
+    }
+}
+
+fn run_baseline_tests(
+    repo_root: &std::path::Path,
+    team: &Team,
+) -> Result<(bool, Option<i32>, String), String> {
+    use hadron_lattice::sys::ConfigureProcessGroup;
+
+    let target_dir = repo_root.join("target");
+    let spec = build_baseline_command_spec(
+        repo_root,
+        target_dir.is_dir().then_some(target_dir.as_path()),
+        team,
+    );
+    let mut cmd = std::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(&spec.current_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    if let Some(wslenv) = &spec.wslenv {
+        cmd.env("WSLENV", wslenv);
+    }
+    cmd.set_process_group_with_priority(spec.low_priority);
+
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    if spec.low_priority {
+        hadron_lattice::sys::lower_process_group_priority(child.id());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    Ok((
+        output.status.success(),
+        output.status.code(),
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    ))
 }
 
 /// Format `/baseline` command execution outcome truthfully: spawn errors and non-zero exits

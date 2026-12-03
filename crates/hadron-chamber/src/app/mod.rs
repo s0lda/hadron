@@ -447,6 +447,8 @@ struct Chamber {
     eval_computing: std::cell::Cell<bool>,
     /// Latest `DreamDaemon` summary loaded off-thread from `.hadron/nucleus/dream_summary.json`.
     cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
+    /// Read-only `.wslconfig` host vCPU cap advisory polled off-thread in `WorkspaceScan::gather`.
+    pub(super) cached_wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
     /// A debounced window-bounds save is already in flight, so a drag (which
     /// re-renders every frame) coalesces into one write instead of one per frame.
     bounds_save_pending: bool,
@@ -2241,6 +2243,7 @@ impl Chamber {
             cached_schedule_due_statuses,
             cached_artifacts,
             cached_dream_summary,
+            cached_wslconfig_advisory: None,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,

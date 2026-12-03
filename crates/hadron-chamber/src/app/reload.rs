@@ -30,6 +30,7 @@ pub(super) struct WorkspaceScan {
     pub(super) nucleus_docs: (Option<String>, Option<String>, Option<String>),
     pub(super) nucleus_fingerprint: u64,
     pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
+    pub(super) wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
 }
 
 /// Resolve which commit hashes referenced by an active plan have landed in `main`.
@@ -190,6 +191,7 @@ impl WorkspaceScan {
         let nucleus_fingerprint =
             crate::app::render::visualizer::compute_nucleus_graph_fingerprint(repo_root);
         let dream_summary = gather_dream_summary(repo_root);
+        let wslconfig_advisory = hadron_lattice::wsl::detect_wslconfig_advisory(repo_root);
         Some(Self {
             files,
             git_ready,
@@ -211,6 +213,7 @@ impl WorkspaceScan {
             nucleus_docs,
             nucleus_fingerprint,
             dream_summary,
+            wslconfig_advisory,
         })
     }
 }
@@ -987,6 +990,11 @@ impl super::Chamber {
 
                 if scan.dream_summary != self.cached_dream_summary {
                     self.cached_dream_summary = scan.dream_summary;
+                    changed = true;
+                }
+
+                if scan.wslconfig_advisory != self.cached_wslconfig_advisory {
+                    self.cached_wslconfig_advisory = scan.wslconfig_advisory;
                     changed = true;
                 }
 

@@ -1132,15 +1132,15 @@ impl super::Chamber {
         let active_batch_size = self.team.effective_gate_batch_size();
         let fast_path_docs = self.team.effective_fast_path_docs_only();
         let test_low_priority = self.team.effective_test_low_priority();
-        let active_test_threads = self.team.effective_test_max_threads();
+        let configured_test_threads = self.team.test_max_threads;
+        let wslconfig_advisory_hint = self
+            .cached_wslconfig_advisory
+            .as_ref()
+            .and_then(hadron_lattice::wsl::WslConfigAdvisory::hint);
 
-        let mut test_threads_pills = h_flex().gap_1p5().items_center();
-        for preset in [None, Some(1usize), Some(2), Some(4), Some(8), Some(16)] {
-            let is_active = active_test_threads == preset;
-            let (id_suffix, label) = match preset {
-                None => ("auto".to_string(), "Auto".to_string()),
-                Some(n) => (n.to_string(), n.to_string()),
-            };
+        let mut test_threads_pills = h_flex().flex_wrap().justify_end().gap_1p5().items_center();
+        for (preset, id_suffix, label) in cpu_test_threads_presets() {
+            let is_active = configured_test_threads == preset;
             test_threads_pills = test_threads_pills.child(
                 div()
                     .id(SharedString::from(format!("cpu-test-threads-{id_suffix}")))
@@ -1195,7 +1195,7 @@ impl super::Chamber {
                 .gap_3()
                 .child(settings_field(
                     "Lower test & build process priority",
-                    Some("Run cargo test/build and Merge Gate subprocesses at lowered OS scheduling priority (nice +10 on Unix/WSL, BELOW_NORMAL_PRIORITY_CLASS on Windows) so your desktop stays responsive."),
+                    Some("Run cargo test/build, /baseline, and quark subprocesses at lowered OS priority (WSL guest nice +10 / ionice -c3, or Windows BELOW_NORMAL_PRIORITY_CLASS). Note: WSL2 guest priority cannot throttle WSL2 VM vCPUs on the Windows host—use thread caps or [wsl2] processors= in .wslconfig."),
                     Switch::new("test-low-priority-toggle")
                         .checked(test_low_priority)
                         .on_click(cx.listener(|this, checked, _window, cx| {
@@ -1207,14 +1207,52 @@ impl super::Chamber {
                 ))
                 .child(settings_field(
                     "Max test & build threads",
-                    Some("Cap CARGO_BUILD_JOBS, RUST_TEST_THREADS, and RAYON_NUM_THREADS per test/build invocation (Auto = uncapped default)."),
+                    Some("Cap CARGO_BUILD_JOBS, RUST_TEST_THREADS, and RAYON_NUM_THREADS per test/build invocation (Auto caps to half your cores, ≤8; Max removes the cap)."),
                     test_threads_pills.into_any_element(),
                 ))
                 .child(settings_field(
                     "Max concurrent merge gates",
                     Some("Maximum number of Merge Gate test runs allowed in parallel (set to 1 to serialize gate verification and prevent multi-gate CPU spikes)."),
                     cpu_gates_pills.into_any_element(),
-                )),
+                ))
+                .when_some(wslconfig_advisory_hint, |v, hint| {
+                    v.child(
+                        h_flex()
+                            .id("wslconfig-advisory-banner")
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(theme::warning().opacity(0.10))
+                            .border_1()
+                            .border_color(theme::warning().opacity(0.35))
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .small()
+                                    .text_color(theme::warning()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::warning())
+                                            .child("WSL2 Host CPU Cap Recommended (.wslconfig)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(hint),
+                                    ),
+                            ),
+                    )
+                }),
         );
 
         let mut turns_pills = h_flex().gap_1p5().items_center();
@@ -3662,5 +3700,64 @@ impl ThemeTokenKey {
                     | ThemeTokenKey::SyntaxPunctuation
             ),
         }
+    }
+}
+
+/// Presets for the `Max test & build threads` pill row: `(raw Team::test_max_threads, id suffix, label)`.
+/// `None` (`Auto (≤N)`) resolves via `default_auto_test_max_threads()`; `Some(0)` (`Max`) removes the cap.
+fn cpu_test_threads_presets() -> Vec<(Option<usize>, &'static str, String)> {
+    let auto_cap = hadron_lattice::default_auto_test_max_threads();
+    vec![
+        (None, "auto", format!("Auto (≤{auto_cap})")),
+        (Some(1), "1", "1".to_string()),
+        (Some(2), "2", "2".to_string()),
+        (Some(4), "4", "4".to_string()),
+        (Some(8), "8", "8".to_string()),
+        (Some(16), "16", "16".to_string()),
+        (Some(0), "max", "Max".to_string()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_test_threads_presets_cover_auto_caps_and_max_with_raw_team_values() {
+        let presets = cpu_test_threads_presets();
+        let auto_cap = hadron_lattice::default_auto_test_max_threads();
+        assert_eq!(presets.len(), 7);
+        assert_eq!(presets[0], (None, "auto", format!("Auto (≤{auto_cap})")));
+        assert_eq!(presets[6], (Some(0), "max", "Max".to_string()));
+
+        // Selecting Auto (None) must match raw `Team::default().test_max_threads == None`
+        // even though `effective_test_max_threads()` returns `Some(auto_cap)`.
+        let default_team = Team::default();
+        assert_eq!(default_team.test_max_threads, None);
+        assert!(presets.iter().any(|(raw, _, _)| *raw == default_team.test_max_threads));
+
+        // Selecting Max (Some(0)) matches raw `Some(0)` without colliding with Auto.
+        let mut uncapped_team = Team::default();
+        uncapped_team.test_max_threads = Some(0);
+        let active: Vec<&str> = presets
+            .iter()
+            .filter(|(raw, _, _)| *raw == uncapped_team.test_max_threads)
+            .map(|(_, id, _)| *id)
+            .collect();
+        assert_eq!(active, vec!["max"]);
+    }
+
+    #[test]
+    fn wslconfig_advisory_hint_only_renders_for_uncapped_state() {
+        let capped = hadron_lattice::wsl::WslConfigAdvisory::Capped { processors: 16 };
+        assert_eq!(capped.hint(), None);
+
+        let uncapped = hadron_lattice::wsl::WslConfigAdvisory::Uncapped {
+            logical_cpus: 32,
+            suggested_processors: 24,
+        };
+        let hint = uncapped.hint().expect("uncapped WSL2 should emit hint");
+        assert!(hint.contains("processors=24"));
+        assert!(hint.contains(".wslconfig"));
     }
 }
