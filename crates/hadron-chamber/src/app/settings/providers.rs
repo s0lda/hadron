@@ -1139,7 +1139,7 @@ impl super::Chamber {
             .and_then(hadron_lattice::wsl::WslConfigAdvisory::hint);
 
         let mut test_threads_pills = h_flex().flex_wrap().justify_end().gap_1p5().items_center();
-        for (preset, id_suffix, label) in cpu_test_threads_presets() {
+        for (preset, id_suffix, label) in cpu_test_threads_presets(self.cached_auto_test_max_threads) {
             let is_active = configured_test_threads == preset;
             test_threads_pills = test_threads_pills.child(
                 div()
@@ -3704,11 +3704,15 @@ impl ThemeTokenKey {
 }
 
 /// Presets for the `Max test & build threads` pill row: `(raw Team::test_max_threads, id suffix, label)`.
-/// `None` (`Auto (≤N)`) resolves via `default_auto_test_max_threads()`; `Some(0)` (`Max`) removes the cap.
-fn cpu_test_threads_presets() -> Vec<(Option<usize>, &'static str, String)> {
-    let auto_cap = hadron_lattice::default_auto_test_max_threads();
+/// `None` (`Auto (≤N)` / `Auto`) uses the off-thread cached `default_auto_test_max_threads()` value so
+/// render never reads Linux `/proc` or `/sys/fs/cgroup`; `Some(0)` (`Max`) removes the cap.
+fn cpu_test_threads_presets(auto_cap: Option<usize>) -> Vec<(Option<usize>, &'static str, String)> {
+    let auto_label = match auto_cap {
+        Some(n) => format!("Auto (≤{n})"),
+        None => "Auto".to_string(),
+    };
     vec![
-        (None, "auto", format!("Auto (≤{auto_cap})")),
+        (None, "auto", auto_label),
         (Some(1), "1", "1".to_string()),
         (Some(2), "2", "2".to_string()),
         (Some(4), "4", "4".to_string()),
@@ -3724,10 +3728,12 @@ mod tests {
 
     #[test]
     fn cpu_test_threads_presets_cover_auto_caps_and_max_with_raw_team_values() {
-        let presets = cpu_test_threads_presets();
-        let auto_cap = hadron_lattice::default_auto_test_max_threads();
+        let uncached = cpu_test_threads_presets(None);
+        assert_eq!(uncached[0], (None, "auto", "Auto".to_string()));
+
+        let presets = cpu_test_threads_presets(Some(8));
         assert_eq!(presets.len(), 7);
-        assert_eq!(presets[0], (None, "auto", format!("Auto (≤{auto_cap})")));
+        assert_eq!(presets[0], (None, "auto", "Auto (≤8)".to_string()));
         assert_eq!(presets[6], (Some(0), "max", "Max".to_string()));
 
         // Selecting Auto (None) must match raw `Team::default().test_max_threads == None`

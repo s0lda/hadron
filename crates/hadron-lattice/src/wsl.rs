@@ -765,19 +765,26 @@ pub fn detect_wslconfig_advisory(repo_root: &Path) -> Option<WslConfigAdvisory> 
     #[cfg(not(windows))]
     {
         let _ = repo_root;
-        let in_wsl = std::env::var_os("WSL_DISTRO_NAME").is_some()
-            || std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"));
-        if !in_wsl {
-            return None;
-        }
-        // Multi-user hosts: any profile that caps counts, else report the uncapped state.
-        let capped = std::fs::read_dir("/mnt/c/Users")
-            .ok()?
-            .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join(".wslconfig")).ok())
-            .map(|content| parse_wslconfig_advisory(Some(&content), logical_cpus))
-            .find(|a| matches!(a, WslConfigAdvisory::Capped { .. }));
-        Some(capped.unwrap_or_else(|| parse_wslconfig_advisory(None, logical_cpus)))
+        static CACHED: std::sync::OnceLock<Option<WslConfigAdvisory>> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                let in_wsl = std::env::var_os("WSL_DISTRO_NAME").is_some()
+                    || std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                        .is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"));
+                if !in_wsl {
+                    return None;
+                }
+                // Multi-user hosts: any profile that caps counts, else report the uncapped state.
+                // Changing `.wslconfig` requires `wsl --shutdown`, so caching once per process
+                // avoids repeated slow `/mnt/c/Users/*` 9P directory scans.
+                let capped = std::fs::read_dir("/mnt/c/Users")
+                    .ok()?
+                    .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join(".wslconfig")).ok())
+                    .map(|content| parse_wslconfig_advisory(Some(&content), logical_cpus))
+                    .find(|a| matches!(a, WslConfigAdvisory::Capped { .. }));
+                Some(capped.unwrap_or_else(|| parse_wslconfig_advisory(None, logical_cpus)))
+            })
+            .clone()
     }
 }
 

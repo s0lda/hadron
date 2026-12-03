@@ -449,6 +449,9 @@ struct Chamber {
     cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     /// Read-only `.wslconfig` host vCPU cap advisory polled off-thread in `WorkspaceScan::gather`.
     pub(super) cached_wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
+    /// Bounded default Auto thread cap (`default_auto_test_max_threads()`) computed off-thread in `WorkspaceScan::gather`
+    /// so `settings/providers.rs` never triggers Linux `/proc` & `/sys/fs/cgroup` reads on the render thread.
+    pub(super) cached_auto_test_max_threads: Option<usize>,
     /// A debounced window-bounds save is already in flight, so a drag (which
     /// re-renders every frame) coalesces into one write instead of one per frame.
     bounds_save_pending: bool,
@@ -2244,6 +2247,7 @@ impl Chamber {
             cached_artifacts,
             cached_dream_summary,
             cached_wslconfig_advisory: None,
+            cached_auto_test_max_threads: None,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,

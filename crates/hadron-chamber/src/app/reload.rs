@@ -31,6 +31,7 @@ pub(super) struct WorkspaceScan {
     pub(super) nucleus_fingerprint: u64,
     pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     pub(super) wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
+    pub(super) auto_test_max_threads: usize,
 }
 
 /// Resolve which commit hashes referenced by an active plan have landed in `main`.
@@ -192,6 +193,7 @@ impl WorkspaceScan {
             crate::app::render::visualizer::compute_nucleus_graph_fingerprint(repo_root);
         let dream_summary = gather_dream_summary(repo_root);
         let wslconfig_advisory = hadron_lattice::wsl::detect_wslconfig_advisory(repo_root);
+        let auto_test_max_threads = hadron_lattice::default_auto_test_max_threads();
         Some(Self {
             files,
             git_ready,
@@ -214,6 +216,7 @@ impl WorkspaceScan {
             nucleus_fingerprint,
             dream_summary,
             wslconfig_advisory,
+            auto_test_max_threads,
         })
     }
 }
@@ -995,6 +998,11 @@ impl super::Chamber {
 
                 if scan.wslconfig_advisory != self.cached_wslconfig_advisory {
                     self.cached_wslconfig_advisory = scan.wslconfig_advisory;
+                    changed = true;
+                }
+
+                if self.cached_auto_test_max_threads != Some(scan.auto_test_max_threads) {
+                    self.cached_auto_test_max_threads = Some(scan.auto_test_max_threads);
                     changed = true;
                 }
 
