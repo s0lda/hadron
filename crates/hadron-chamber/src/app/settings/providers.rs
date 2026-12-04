@@ -375,11 +375,12 @@ impl super::Chamber {
         };
         let new_qid = hadron_lattice::QuarkId::new(&new_id);
 
-        for var in &source_seat.secret_env {
-            if let Ok(Some(val)) = self.secret_store.get(&src_qid, var) {
-                let _ = self.secret_store.set(&new_qid, var, &val);
-            }
-        }
+        let secret_failures = copy_seat_secrets(
+            self.secret_store.as_ref(),
+            &src_qid,
+            &new_qid,
+            &source_seat.secret_env,
+        );
 
         self.providers.push(ConfiguredQuark {
             id: new_id.clone(),
@@ -395,12 +396,23 @@ impl super::Chamber {
         new_seat.normalize_vendor();
 
         self.add_configured_quark(new_seat, cx);
-        self.show_toast(
-            toasts::ToastKind::Success,
-            format!("Duplicated {source_id} as {new_id}"),
-            Some(3),
-            cx,
-        );
+        if secret_failures.is_empty() {
+            self.show_toast(
+                toasts::ToastKind::Success,
+                format!("Duplicated {source_id} as {new_id}"),
+                Some(3),
+                cx,
+            );
+        } else {
+            let summary = secret_failures.join("; ");
+            eprintln!("chamber: failed to copy secrets from {source_id} to {new_id}: {summary}");
+            self.show_toast(
+                toasts::ToastKind::Warning,
+                format!("Duplicated {source_id} as {new_id}, but failed to copy secret(s): {summary}"),
+                Some(5),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -3703,6 +3715,29 @@ impl ThemeTokenKey {
     }
 }
 
+/// Copy stored secret env values from `src` to `dst`, collecting any read/write
+/// backend errors so callers surface them instead of discarding failures.
+fn copy_seat_secrets(
+    store: &dyn hadron_lattice::secrets::SecretStore,
+    src: &hadron_lattice::QuarkId,
+    dst: &hadron_lattice::QuarkId,
+    vars: &[String],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for var in vars {
+        match store.get(src, var) {
+            Ok(Some(val)) => {
+                if let Err(e) = store.set(dst, var, &val) {
+                    failures.push(format!("{var}: {e}"));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => failures.push(format!("{var} (read): {e}")),
+        }
+    }
+    failures
+}
+
 /// Presets for the `Max test & build threads` pill row: `(raw Team::test_max_threads, id suffix, label)`.
 /// `None` (`Auto (≤N)` / `Auto`) uses the off-thread cached `default_auto_test_max_threads()` value so
 /// render never reads Linux `/proc` or `/sys/fs/cgroup`; `Some(0)` (`Max`) removes the cap.
@@ -3765,5 +3800,44 @@ mod tests {
         let hint = uncapped.hint().expect("uncapped WSL2 should emit hint");
         assert!(hint.contains("processors=24"));
         assert!(hint.contains(".wslconfig"));
+    }
+
+    #[test]
+    fn copy_seat_secrets_copies_values_and_surfaces_backend_errors() {
+        use hadron_lattice::secrets::{MemoryStore, SecretStore};
+        use hadron_lattice::QuarkId;
+
+        struct FailingWriteStore;
+        impl SecretStore for FailingWriteStore {
+            fn get(&self, _seat: &QuarkId, var: &str) -> anyhow::Result<Option<String>> {
+                if var == "BROKEN_READ" {
+                    anyhow::bail!("read failed");
+                }
+                Ok(Some("secret-val".to_string()))
+            }
+            fn set(&self, _seat: &QuarkId, var: &str, _value: &str) -> anyhow::Result<()> {
+                anyhow::bail!("write failed for {var}")
+            }
+            fn delete(&self, _seat: &QuarkId, _var: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let src = QuarkId::new("src-quark");
+        let dst = QuarkId::new("dst-quark");
+        let store = MemoryStore::new();
+        store.set(&src, "API_KEY", "sk-live").unwrap();
+
+        let vars = vec!["API_KEY".to_string(), "UNSET_VAR".to_string()];
+        let failures = copy_seat_secrets(&store, &src, &dst, &vars);
+        assert!(failures.is_empty());
+        assert_eq!(store.get(&dst, "API_KEY").unwrap().as_deref(), Some("sk-live"));
+        assert_eq!(store.get(&dst, "UNSET_VAR").unwrap(), None);
+
+        let err_vars = vec!["API_KEY".to_string(), "BROKEN_READ".to_string()];
+        let errs = copy_seat_secrets(&FailingWriteStore, &src, &dst, &err_vars);
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("API_KEY") && errs[0].contains("write failed"));
+        assert!(errs[1].contains("BROKEN_READ") && errs[1].contains("read failed"));
     }
 }

@@ -4707,6 +4707,7 @@ impl Chamber {
     /// repo team configuration (`.hadron/team.json`), and configured providers list.
     pub(super) fn remove_quark(&mut self, id: &str, cx: &mut Context<Self>) {
         let qid = QuarkId::new(id);
+        let secret_env = collect_seat_secret_env(&self.team, &self.global, &qid);
 
         remove_quark_from_teams(&mut self.team, &mut self.global, &qid);
         let repo_path = self.repo_team_path();
@@ -4719,10 +4720,16 @@ impl Chamber {
                 }
             }
         }
-        if let Some(seat) = self.global.get(&qid).or_else(|| self.team.get(&qid)) {
-            for var in &seat.secret_env {
-                let _ = self.secret_store.delete(&qid, var);
-            }
+        let failed_deletes = delete_seat_secrets(self.secret_store.as_ref(), &qid, &secret_env);
+        if !failed_deletes.is_empty() {
+            let summary = failed_deletes.join("; ");
+            eprintln!("chamber: failed to delete secrets for {id}: {summary}");
+            self.show_toast(
+                ToastKind::Warning,
+                format!("Removed {id}, but failed to delete stored secret(s): {summary}"),
+                Some(5),
+                cx,
+            );
         }
         if let Some(panel_id) = &self.info_panel {
             if panel_id == id {
@@ -4862,30 +4869,57 @@ impl Chamber {
         cx.notify();
     }
 
-    /// Initialize Git repository + `.gitignore` + initial commit from the NUX Onboarding Card.
+    /// Initialize Git repository + `.gitignore` + initial commit from the NUX Onboarding Card
+    /// without blocking the GPUI UI thread (offloaded to `background_executor`).
     pub(super) fn init_git_from_onboarding(&mut self, cx: &mut Context<Self>) {
-        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-        match crate::vcs::init_repository(&repo_root) {
-            Ok(msg) => {
-                self.git_ready = true;
-                self.git_ready_verified = true;
-                self.git_branches = Some(crate::vcs::list_branches(&repo_root, "main"));
-                self.git_remote_branches =
-                    Some(crate::vcs::list_remote_branches(&repo_root, "main"));
-                self.git_worktrees = Some(crate::vcs::list_worktrees(&repo_root));
-                self.git_log_graph = crate::vcs::commit_graph(&repo_root);
-                self.rebuild_graph_rows();
-                self.show_toast(ToastKind::Success, msg, Some(4), cx);
-            }
-            Err(e) => {
-                self.show_toast(
-                    ToastKind::Error,
-                    format!("Failed to initialize Git repository: {e}"),
-                    Some(5),
-                    cx,
-                );
-            }
+        if self.git_initializing {
+            return;
         }
+        self.git_initializing = true;
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let expected_root = repo_root.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let msg = crate::vcs::init_repository(&repo_root).map_err(|e| e.to_string())?;
+                    let branches = crate::vcs::list_branches(&repo_root, "main");
+                    let remote_branches = crate::vcs::list_remote_branches(&repo_root, "main");
+                    let worktrees = crate::vcs::list_worktrees(&repo_root);
+                    let graph = crate::vcs::commit_graph(&repo_root);
+                    Ok::<_, String>((msg, branches, remote_branches, worktrees, graph))
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.git_initializing = false;
+                if crate::vcs::repo_root_of(&chamber.path) != expected_root.as_path() {
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                        chamber.git_ready = true;
+                        chamber.git_ready_verified = true;
+                        chamber.git_branches = Some(branches);
+                        chamber.git_remote_branches = Some(remote_branches);
+                        chamber.git_worktrees = Some(worktrees);
+                        chamber.git_log_graph = graph;
+                        chamber.rebuild_graph_rows();
+                        chamber.show_toast(ToastKind::Success, msg, Some(4), cx);
+                    }
+                    Err(e) => {
+                        chamber.show_toast(
+                            ToastKind::Error,
+                            format!("Failed to initialize Git repository: {e}"),
+                            Some(5),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4943,36 +4977,52 @@ impl Chamber {
             .quarks
             .iter()
             .any(|s| s.flavor == hadron_lattice::Flavor::Orchestrator);
-        let env_vars: Vec<(String, String)> = std::env::vars().collect();
-        let discovered = build_onboarding_seats(&which_binary_exists, &env_vars, has_orchestrator);
+        let expected_path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let discovered = cx
+                .background_executor()
+                .spawn(async move {
+                    let env_vars: Vec<(String, String)> = std::env::vars().collect();
+                    build_onboarding_seats(&which_binary_exists, &env_vars, has_orchestrator)
+                })
+                .await;
+            let _ = this.update_in(cx, |chamber, window, cx| {
+                if chamber.path != expected_path {
+                    return;
+                }
+                let mut added = 0usize;
+                for seat in discovered {
+                    let already_exists = chamber.global.quarks.iter().any(|s| s.id == seat.id)
+                        || chamber.team.quarks.iter().any(|s| s.id == seat.id)
+                        || chamber.team.roster.iter().any(|o| o.id == seat.id);
+                    if !already_exists {
+                        chamber.add_configured_quark(seat, cx);
+                        added += 1;
+                    }
+                }
 
-        let mut added = 0usize;
-        for seat in discovered {
-            let already_exists = self.global.quarks.iter().any(|s| s.id == seat.id)
-                || self.team.quarks.iter().any(|s| s.id == seat.id)
-                || self.team.roster.iter().any(|o| o.id == seat.id);
-            if !already_exists {
-                self.add_configured_quark(seat, cx);
-                added += 1;
-            }
-        }
-
-        if added > 0 {
-            self.show_toast(
-                ToastKind::Success,
-                format!("Auto-detected and seated {added} Quark(s) (first Quark set as @orchestrator)."),
-                Some(4),
-                cx,
-            );
-        } else {
-            self.show_toast(
-                ToastKind::Info,
-                "No new local CLI agents found on PATH — opening Provider Wizard.".to_string(),
-                Some(4),
-                cx,
-            );
-            self.open_provider_wizard(window, cx);
-        }
+                if added > 0 {
+                    chamber.show_toast(
+                        ToastKind::Success,
+                        format!(
+                            "Auto-detected and seated {added} Quark(s) (first Quark set as @orchestrator)."
+                        ),
+                        Some(4),
+                        cx,
+                    );
+                } else {
+                    chamber.show_toast(
+                        ToastKind::Info,
+                        "No new local CLI agents found on PATH — opening Provider Wizard."
+                            .to_string(),
+                        Some(4),
+                        cx,
+                    );
+                    chamber.open_provider_wizard(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -5095,6 +5145,40 @@ pub(super) fn toggle_or_adopt_quark_in_team(
         });
     }
     Some(true)
+}
+
+/// Collect deduplicated `secret_env` var names for `qid` across `global` and `team`
+/// BEFORE `remove_quark_from_teams` erases the seat from both teams.
+pub(super) fn collect_seat_secret_env(
+    team: &hadron_lattice::Team,
+    global: &hadron_lattice::Team,
+    qid: &QuarkId,
+) -> Vec<String> {
+    let mut vars = Vec::new();
+    for seat in [global.get(qid), team.get(qid)].into_iter().flatten() {
+        for var in &seat.secret_env {
+            if !vars.iter().any(|existing| existing == var) {
+                vars.push(var.clone());
+            }
+        }
+    }
+    vars
+}
+
+/// Delete every stored secret listed in `vars` for `qid`, returning human-readable
+/// failure descriptions instead of silently discarding backend errors.
+pub(super) fn delete_seat_secrets(
+    store: &dyn hadron_lattice::secrets::SecretStore,
+    qid: &QuarkId,
+    vars: &[String],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for var in vars {
+        if let Err(e) = store.delete(qid, var) {
+            failures.push(format!("{var}: {e}"));
+        }
+    }
+    failures
 }
 
 /// Purge a quark from both the repo team and the global catalogue.
@@ -5356,6 +5440,55 @@ mod tests {
         assert_eq!(after.quarks.len(), 1);
         assert!(after.get(&target_id).is_none());
         assert_eq!(after.quarks[0].id, other_id);
+    }
+
+    #[test]
+    fn remove_quark_secret_cleanup_captures_vars_before_erasure_and_surfaces_errors() {
+        use hadron_lattice::secrets::{MemoryStore, SecretStore};
+        use hadron_lattice::{Flavor, QuarkId, Seat, Team};
+
+        struct FailingDeleteStore;
+        impl SecretStore for FailingDeleteStore {
+            fn get(&self, _seat: &QuarkId, _var: &str) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+            fn set(&self, _seat: &QuarkId, _var: &str, _value: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _seat: &QuarkId, var: &str) -> anyhow::Result<()> {
+                anyhow::bail!("keyring locked for {var}")
+            }
+        }
+
+        let target_id = QuarkId::new("http-cloud");
+        let mut seat = Seat::cli(target_id.clone(), "claude", "opus", Flavor::Worker);
+        seat.secret_env = vec!["ANTHROPIC_API_KEY".to_string(), "EXTRA_TOKEN".to_string()];
+
+        let mut repo = Team::default();
+        let mut global = Team {
+            quarks: vec![seat],
+            ..Default::default()
+        };
+
+        let store = MemoryStore::new();
+        store.set(&target_id, "ANTHROPIC_API_KEY", "sk-secret").unwrap();
+        store.set(&target_id, "EXTRA_TOKEN", "tok-123").unwrap();
+
+        let vars = collect_seat_secret_env(&repo, &global, &target_id);
+        assert_eq!(vars, vec!["ANTHROPIC_API_KEY", "EXTRA_TOKEN"]);
+
+        remove_quark_from_teams(&mut repo, &mut global, &target_id);
+        assert!(collect_seat_secret_env(&repo, &global, &target_id).is_empty());
+
+        let errors = delete_seat_secrets(&store, &target_id, &vars);
+        assert!(errors.is_empty());
+        assert_eq!(store.get(&target_id, "ANTHROPIC_API_KEY").unwrap(), None);
+        assert_eq!(store.get(&target_id, "EXTRA_TOKEN").unwrap(), None);
+
+        let failing_errors = delete_seat_secrets(&FailingDeleteStore, &target_id, &vars);
+        assert_eq!(failing_errors.len(), 2);
+        assert!(failing_errors[0].contains("ANTHROPIC_API_KEY"));
+        assert!(failing_errors[0].contains("keyring locked"));
     }
 
     #[test]

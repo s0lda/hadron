@@ -1464,20 +1464,19 @@ impl super::Chamber {
                                                 let id = id_for_toggle.clone();
                                                 this.settings_schedule_status_msg = None;
                                                 cx.spawn(async move |this, cx| {
-                                                    let snap = cx
+                                                    let (outcome, snap) = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
-                                                                if let Some(j) = reg.get_mut(&id) {
-                                                                    j.enabled = !j.enabled;
-                                                                    let _ = reg.save(&root);
-                                                                }
-                                                            }
-                                                            super::super::reload::gather_schedule_snapshot(&root)
+                                                            let outcome = toggle_schedule_enabled(&root, &id);
+                                                            let snap = super::super::reload::gather_schedule_snapshot(&root);
+                                                            (outcome, snap)
                                                         })
                                                         .await;
                                                     let _ = this.update(cx, |chamber, cx| {
                                                         chamber.apply_schedule_snapshot(snap);
+                                                        if let Err(err) = outcome {
+                                                            chamber.settings_schedule_status_msg = Some((false, err));
+                                                        }
                                                         cx.notify();
                                                     });
                                                 })
@@ -1490,32 +1489,30 @@ impl super::Chamber {
                                                 SharedString::from(format!("edit-schedule-{idx}")),
                                                 "Edit Prompt",
                                             )
-                                            .on_click(cx.listener(move |_, _, _window, cx| {
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
                                                 let root = root_for_edit.clone();
                                                 let task = task_for_edit.clone();
+                                                this.settings_schedule_status_msg = None;
                                                 cx.spawn(async move |this, cx| {
-                                                    let path = cx
+                                                    let outcome = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            let path = hadron_lattice::ScheduleRegistry::task_markdown_path(&root, &task).ok()?;
-                                                            if !path.is_file() {
-                                                                let _ = hadron_lattice::ScheduleRegistry::save_task_markdown(
-                                                                    &root,
-                                                                    &task,
-                                                                    &format!("# Scheduled Task: {task}\n\nDescribe the recurring instructions here.\n"),
-                                                                );
-                                                            }
-                                                            Some(path)
+                                                            ensure_schedule_task_markdown(&root, &task)
                                                         })
                                                         .await;
-                                                    if let Some(path) = path {
-                                                        let _ = this.update(cx, |chamber, cx| {
-                                                            chamber.open_in_editor(&path, None);
-                                                            cx.notify();
-                                                        });
-                                                    }
+                                                    let _ = this.update(cx, |chamber, cx| {
+                                                        match outcome {
+                                                            Ok(path) => chamber.open_in_editor(&path, None),
+                                                            Err(err) => {
+                                                                chamber.settings_schedule_status_msg =
+                                                                    Some((false, err));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
                                                 })
                                                 .detach();
+                                                cx.notify();
                                             })),
                                         )
                                         .child(
@@ -1526,28 +1523,21 @@ impl super::Chamber {
                                             .on_click(cx.listener(move |_, _, _window, cx| {
                                                 let root = root_for_del.clone();
                                                 let id_bg = id_for_del.clone();
-                                                let id_ui = id_for_del.clone();
                                                 cx.spawn(async move |this, cx| {
-                                                    let (removed, snap) = cx
+                                                    let (outcome, snap) = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            let mut removed = false;
-                                                            if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
-                                                                reg.remove_job(&id_bg);
-                                                                let _ = reg.save(&root);
-                                                                removed = true;
-                                                            }
-                                                            (removed, super::super::reload::gather_schedule_snapshot(&root))
+                                                            let outcome = remove_schedule_job(&root, &id_bg);
+                                                            let snap = super::super::reload::gather_schedule_snapshot(&root);
+                                                            (outcome, snap)
                                                         })
                                                         .await;
                                                     let _ = this.update(cx, |chamber, cx| {
                                                         chamber.apply_schedule_snapshot(snap);
-                                                        if removed {
-                                                            chamber.settings_schedule_status_msg = Some((
-                                                                true,
-                                                                format!("Removed scheduled task '{id_ui}'."),
-                                                            ));
-                                                        }
+                                                        chamber.settings_schedule_status_msg = Some(match outcome {
+                                                            Ok(msg) => (true, msg),
+                                                            Err(err) => (false, err),
+                                                        });
                                                         cx.notify();
                                                     });
                                                 })
@@ -1594,28 +1584,29 @@ impl super::Chamber {
                                         .cursor_pointer()
                                         .hover(|s| s.border_color(theme::accent()).text_color(theme::text()))
                                         .child(format!("Missed: {} (click to cycle)", policy.label()))
-                                        .on_click(cx.listener(move |_, _, _window, cx| {
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
                                             let root = root_for_policy.clone();
                                             let id = id_for_policy.clone();
+                                            this.settings_schedule_status_msg = None;
                                             cx.spawn(async move |this, cx| {
-                                                let snap = cx
+                                                let (outcome, snap) = cx
                                                     .background_executor()
                                                     .spawn(async move {
-                                                        if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
-                                                            if let Some(j) = reg.get_mut(&id) {
-                                                                j.missed_policy = j.missed_policy.next();
-                                                                let _ = reg.save(&root);
-                                                            }
-                                                        }
-                                                        super::super::reload::gather_schedule_snapshot(&root)
+                                                        let outcome = cycle_schedule_missed_policy(&root, &id);
+                                                        let snap = super::super::reload::gather_schedule_snapshot(&root);
+                                                        (outcome, snap)
                                                     })
                                                     .await;
                                                 let _ = this.update(cx, |chamber, cx| {
                                                     chamber.apply_schedule_snapshot(snap);
+                                                    if let Err(err) = outcome {
+                                                        chamber.settings_schedule_status_msg = Some((false, err));
+                                                    }
                                                     cx.notify();
                                                 });
                                             })
                                             .detach();
+                                            cx.notify();
                                         })),
                                 )
                                 .child(
@@ -1864,6 +1855,64 @@ impl super::Chamber {
     }
 }
 
+/// Toggle `enabled` on scheduled job `id` and persist atomically, surfacing any load/save failure.
+fn toggle_schedule_enabled(root: &std::path::Path, id: &str) -> Result<bool, String> {
+    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
+        .map_err(|e| format!("Failed to load schedules: {e}"))?;
+    let job = reg
+        .get_mut(id)
+        .ok_or_else(|| format!("Scheduled task '{id}' not found."))?;
+    job.enabled = !job.enabled;
+    let enabled = job.enabled;
+    reg.save(root)
+        .map_err(|e| format!("Failed to save schedule change: {e}"))?;
+    Ok(enabled)
+}
+
+/// Ensure the markdown prompt file for `task` exists on disk before opening it in the editor.
+fn ensure_schedule_task_markdown(
+    root: &std::path::Path,
+    task: &str,
+) -> Result<std::path::PathBuf, String> {
+    let path = hadron_lattice::ScheduleRegistry::task_markdown_path(root, task)
+        .map_err(|e| format!("Invalid schedule task path '{task}': {e}"))?;
+    if !path.is_file() {
+        hadron_lattice::ScheduleRegistry::save_task_markdown(
+            root,
+            task,
+            &format!("# Scheduled Task: {task}\n\nDescribe the recurring instructions here.\n"),
+        )
+        .map_err(|e| format!("Failed to create task prompt file: {e}"))?;
+    }
+    Ok(path)
+}
+
+/// Remove scheduled job `id` and persist atomically, returning a confirmation message only on save success.
+fn remove_schedule_job(root: &std::path::Path, id: &str) -> Result<String, String> {
+    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
+        .map_err(|e| format!("Failed to load schedules: {e}"))?;
+    if reg.remove_job(id).is_none() {
+        return Err(format!("Scheduled task '{id}' not found."));
+    }
+    reg.save(root)
+        .map_err(|e| format!("Failed to save schedule removal: {e}"))?;
+    Ok(format!("Removed scheduled task '{id}'."))
+}
+
+/// Cycle `missed_policy` on scheduled job `id` and persist atomically, surfacing any load/save failure.
+fn cycle_schedule_missed_policy(root: &std::path::Path, id: &str) -> Result<&'static str, String> {
+    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
+        .map_err(|e| format!("Failed to load schedules: {e}"))?;
+    let job = reg
+        .get_mut(id)
+        .ok_or_else(|| format!("Scheduled task '{id}' not found."))?;
+    job.missed_policy = job.missed_policy.next();
+    let label = job.missed_policy.label();
+    reg.save(root)
+        .map_err(|e| format!("Failed to save missed-schedule policy: {e}"))?;
+    Ok(label)
+}
+
 /// Splits roster quarks into `(active_ids, catalogue_ids)` where active seats are
 /// `adopted && enabled`, sorting each bucket case-insensitively by resolved display
 /// name then quark ID.
@@ -1940,5 +1989,63 @@ mod overlay_tests {
         });
         assert_eq!(active, vec!["acp-alpha", "cli-zeta"]);
         assert_eq!(catalogue, vec!["acp-beta", "http-disabled"]);
+    }
+
+    #[test]
+    fn schedule_mutation_helpers_persist_and_propagate_write_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let mut reg = hadron_lattice::ScheduleRegistry::default();
+        reg.upsert_job(hadron_lattice::ScheduledJob::new(
+            "nightly",
+            "Nightly Audit",
+            "nightly-audit",
+            "0 2 * * *",
+        ));
+        reg.save(root).unwrap();
+
+        // Happy path: toggle, cycle policy, ensure prompt markdown, remove.
+        assert_eq!(toggle_schedule_enabled(root, "nightly").unwrap(), false);
+        assert!(!hadron_lattice::ScheduleRegistry::load(root)
+            .unwrap()
+            .get("nightly")
+            .unwrap()
+            .enabled);
+
+        let before_policy = hadron_lattice::ScheduleRegistry::load(root)
+            .unwrap()
+            .get("nightly")
+            .unwrap()
+            .missed_policy;
+        let next_label = cycle_schedule_missed_policy(root, "nightly").unwrap();
+        assert_eq!(next_label, before_policy.next().label());
+
+        let md_path = ensure_schedule_task_markdown(root, "nightly-audit").unwrap();
+        assert!(md_path.is_file());
+
+        let msg = remove_schedule_job(root, "nightly").unwrap();
+        assert!(msg.contains("nightly"));
+        assert!(hadron_lattice::ScheduleRegistry::load(root)
+            .unwrap()
+            .get("nightly")
+            .is_none());
+
+        // Missing ID returns Err instead of falsely reporting success.
+        assert!(remove_schedule_job(root, "nightly").is_err());
+
+        // Write failure: pass a regular file as `root` so `.hadron/schedules/` cannot be created.
+        let blocked_root = tmp.path().join("not-a-dir");
+        std::fs::write(&blocked_root, "blocker").unwrap();
+        assert!(ensure_schedule_task_markdown(&blocked_root, "nightly-audit").is_err());
+
+        // Corrupt schedules.json propagates load error instead of silently succeeding.
+        let corrupt_root = tmp.path().join("corrupt");
+        let sched_dir = corrupt_root.join(".hadron").join("schedules");
+        std::fs::create_dir_all(&sched_dir).unwrap();
+        std::fs::write(sched_dir.join("schedules.json"), "{invalid json").unwrap();
+        assert!(toggle_schedule_enabled(&corrupt_root, "nightly").is_err());
+        assert!(cycle_schedule_missed_policy(&corrupt_root, "nightly").is_err());
+        assert!(remove_schedule_job(&corrupt_root, "nightly").is_err());
     }
 }
