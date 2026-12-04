@@ -550,6 +550,32 @@ fn gate_baseline_counts(
     )
 }
 
+/// Find the latest chat message authored by `target` for `assignment` to audit for
+/// evidence claims. Matches explicitly answered replies (`e.answers == Some(assignment)`)
+/// or unaddressed messages that occurred strictly after `assignment` (preventing stale
+/// pre-assignment unaddressed messages from triggering false advisories on later turns).
+pub(super) fn find_turn_claim_message<'a>(
+    events: &'a [Event],
+    target: &QuarkId,
+    assignment: ulid::Ulid,
+) -> Option<&'a str> {
+    let assign_idx = events.iter().position(|e| e.id == assignment);
+    events.iter().enumerate().rev().find_map(|(idx, e)| {
+        if e.from != Actor::Quark(target.clone()) {
+            return None;
+        }
+        let matches_turn = e.answers == Some(assignment)
+            || (e.answers.is_none()
+                && assign_idx.map_or_else(|| e.id > assignment, |a_idx| idx > a_idx));
+        if matches_turn {
+            if let Kind::Message { body } = &e.kind {
+                return Some(body.as_str());
+            }
+        }
+        None
+    })
+}
+
 /// Format non-blocking Rule 1 Liveness & Evidence Claim advisories for a merge-gate run.
 /// Returns `None` when neither auditor found anything actionable.
 pub(super) fn format_gate_advisory(
@@ -1079,27 +1105,14 @@ impl super::Engine {
                 None
             }
         };
-        let claim_report = events
-            .iter()
-            .rev()
-            .find_map(|e| {
-                if e.from == Actor::Quark(target.clone())
-                    && (e.answers == Some(t.assignment) || e.answers.is_none())
-                {
-                    if let Kind::Message { body } = &e.kind {
-                        return Some(body.as_str());
-                    }
-                }
-                None
-            })
-            .map(|body| {
-                hadron_gatekeeper::audit_evidence_claims_with_ledger(
-                    body,
-                    tests_passed,
-                    &gate_cmd,
-                    &evidence_entries,
-                )
-            });
+        let claim_report = find_turn_claim_message(&events, target, t.assignment).map(|body| {
+            hadron_gatekeeper::audit_evidence_claims_with_ledger(
+                body,
+                tests_passed,
+                &gate_cmd,
+                &evidence_entries,
+            )
+        });
         if let Some(advisory) = format_gate_advisory(
             target.as_str(),
             liveness_report.as_ref(),
@@ -2237,6 +2250,66 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
         let empty = crate::merge::GateTestTally::default();
         assert_eq!(gate_baseline_counts(Some(&empty), tail), expected);
         assert_eq!(gate_baseline_counts(None, "no summary"), (None, None, None, vec![]));
+    }
+
+    #[test]
+    fn find_turn_claim_message_ignores_stale_unaddressed_messages_before_assignment() {
+        let q = QuarkId::new("opus");
+        let stale = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "old turn claimed cargo test passed".into(),
+            },
+        );
+        let assign = Event::new(
+            Actor::Gluon,
+            Some(q.clone()),
+            Kind::Assign {
+                task: "new turn".into(),
+                invariants: vec![],
+            },
+        );
+        // No post-assignment reply yet: stale unaddressed message must NOT be audited.
+        assert_eq!(
+            find_turn_claim_message(&[stale.clone(), assign.clone()], &q, assign.id),
+            None
+        );
+
+        // An unaddressed message AFTER the assignment still matches.
+        let post_unaddressed = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "post-assign unaddressed reply".into(),
+            },
+        );
+        assert_eq!(
+            find_turn_claim_message(
+                &[stale.clone(), assign.clone(), post_unaddressed.clone()],
+                &q,
+                assign.id
+            ),
+            Some("post-assign unaddressed reply")
+        );
+
+        // An explicitly answered message matches directly.
+        let answered = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "explicitly answered reply".into(),
+            },
+        )
+        .with_answers(assign.id);
+        assert_eq!(
+            find_turn_claim_message(
+                &[stale, assign.clone(), post_unaddressed, answered],
+                &q,
+                assign.id
+            ),
+            Some("explicitly answered reply")
+        );
     }
 }
 

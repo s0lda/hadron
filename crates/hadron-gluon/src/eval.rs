@@ -96,6 +96,8 @@ pub struct TrajectoryEvalReport {
     pub skill_histogram: BTreeMap<String, usize>,
     pub turns_without_skill: usize,
     pub skill_misfires: Vec<SkillMisfire>,
+    #[serde(default)]
+    pub selector_version_drift: Vec<SkillMisfire>,
     pub legacy_misfires_prevented: usize,
     pub spend: SpendTotals,
     pub cache_hit_ratio: Option<f64>,
@@ -113,6 +115,8 @@ pub struct EvalDelta {
     pub broadcast_count_delta: isize,
     pub double_wake_delta: isize,
     pub skill_misfires_delta: isize,
+    #[serde(default)]
+    pub selector_version_drift_delta: isize,
     pub legacy_misfires_prevented_delta: isize,
     pub input_tokens_delta: i64,
     pub output_tokens_delta: i64,
@@ -163,6 +167,10 @@ impl TrajectoryEvalReport {
         out.push_str(&format!("| `@team` broadcasts | {} |\n", self.broadcast_count));
         out.push_str(&format!("| Double-wake incidents | {} |\n", self.double_wake_incidents.len()));
         out.push_str(&format!("| Skill misfires | {} |\n", self.skill_misfires.len()));
+        out.push_str(&format!(
+            "| Selector version drift | {} |\n",
+            self.selector_version_drift.len()
+        ));
         out.push_str(&format!(
             "| Legacy broadcast misfires prevented | {} |\n",
             self.legacy_misfires_prevented
@@ -247,6 +255,19 @@ impl TrajectoryEvalReport {
             }
         }
 
+        if !self.selector_version_drift.is_empty() {
+            out.push_str("\n## Selector Version Drift\n\n");
+            for drift in &self.selector_version_drift {
+                out.push_str(&format!(
+                    "- `{}` (`{}`) recorded `{}`: {}\n",
+                    drift.actor.as_str(),
+                    drift.event_id,
+                    drift.skill_id,
+                    drift.reason
+                ));
+            }
+        }
+
         out
     }
 }
@@ -281,6 +302,8 @@ impl EvalDelta {
                 - baseline.double_wake_incidents.len() as isize,
             skill_misfires_delta: candidate.skill_misfires.len() as isize
                 - baseline.skill_misfires.len() as isize,
+            selector_version_drift_delta: candidate.selector_version_drift.len() as isize
+                - baseline.selector_version_drift.len() as isize,
             legacy_misfires_prevented_delta: candidate.legacy_misfires_prevented as isize
                 - baseline.legacy_misfires_prevented as isize,
             input_tokens_delta: candidate.spend.input_tokens as i64
@@ -325,6 +348,10 @@ impl EvalDelta {
         out.push_str(&format!("| Turns | {:+} |\n", self.total_turns_delta));
         out.push_str(&format!("| Double-wake incidents | {:+} |\n", self.double_wake_delta));
         out.push_str(&format!("| Skill misfires | {:+} |\n", self.skill_misfires_delta));
+        out.push_str(&format!(
+            "| Selector version drift | {:+} |\n",
+            self.selector_version_drift_delta
+        ));
         out.push_str(&format!(
             "| Legacy misfires prevented | {:+} |\n",
             self.legacy_misfires_prevented_delta
@@ -410,8 +437,13 @@ pub fn evaluate_field_events(
     };
 
     let double_wake_incidents = detect_double_wakes(events, &by_id, &broadcast_ids);
-    let (skill_histogram, turns_without_skill, skill_misfires, legacy_misfires_prevented) =
-        evaluate_skills(events, &by_id, &broadcast_ids, roster, skills);
+    let (
+        skill_histogram,
+        turns_without_skill,
+        skill_misfires,
+        selector_version_drift,
+        legacy_misfires_prevented,
+    ) = evaluate_skills(events, &by_id, &broadcast_ids, roster, skills);
     let spend = aggregate_spend(events);
     let cache_hit_ratio = if spend.turns_with_cache_telemetry > 0 {
         let denom = spend.input_tokens + spend.cache_read_tokens;
@@ -432,6 +464,7 @@ pub fn evaluate_field_events(
         skill_histogram,
         turns_without_skill,
         skill_misfires,
+        selector_version_drift,
         legacy_misfires_prevented,
         spend,
         cache_hit_ratio,
@@ -574,6 +607,7 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         skill_histogram: BTreeMap::new(),
         turns_without_skill: 0,
         skill_misfires: Vec::new(),
+        selector_version_drift: Vec::new(),
         legacy_misfires_prevented: 0,
         spend: SpendTotals::default(),
         cache_hit_ratio: None,
@@ -594,6 +628,9 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         }
         merged.turns_without_skill += r.turns_without_skill;
         merged.skill_misfires.extend(r.skill_misfires.iter().cloned());
+        merged
+            .selector_version_drift
+            .extend(r.selector_version_drift.iter().cloned());
         merged.legacy_misfires_prevented += r.legacy_misfires_prevented;
         merged.spend.input_tokens += r.spend.input_tokens;
         merged.spend.output_tokens += r.spend.output_tokens;
@@ -915,10 +952,17 @@ fn evaluate_skills(
     broadcast_ids: &HashSet<Ulid>,
     roster: &[QuarkCard],
     skills: &[ResolvedSkill],
-) -> (BTreeMap<String, usize>, usize, Vec<SkillMisfire>, usize) {
+) -> (
+    BTreeMap<String, usize>,
+    usize,
+    Vec<SkillMisfire>,
+    Vec<SkillMisfire>,
+    usize,
+) {
     let mut histogram: BTreeMap<String, usize> = BTreeMap::new();
     let mut turns_without_skill = 0usize;
     let mut misfires = Vec::new();
+    let mut selector_version_drift = Vec::new();
     let mut legacy_misfires_prevented = 0usize;
 
     let mut eval_cases: Vec<SkillEvalCase> = Vec::new();
@@ -1081,6 +1125,14 @@ fn evaluate_skills(
                     skill_id: recorded_id,
                     reason: "workflow contradiction: `using-git-worktrees` assigned on non-worktree turn without explicit `/using-git-worktrees`".to_string(),
                 });
+            } else if posture.from_worker_reply && explicit_skill.is_none() {
+                misfires.push(SkillMisfire {
+                    actor: target.clone(),
+                    event_id: ev_id,
+                    skill_id: recorded_id,
+                    reason: "recorded skill hijacked orchestrator turn from worker reply prose"
+                        .to_string(),
+                });
             } else if skills.iter().any(|s| s.id.eq_ignore_ascii_case(&recorded_id)) {
                 let deny = card.map(|c| c.deny_skills.as_slice()).unwrap_or(&[]);
                 let allowed_skills: Vec<ResolvedSkill> = skills
@@ -1104,7 +1156,7 @@ fn evaluate_skills(
                         .as_ref()
                         .map(|m| format!("`{}`", m.id))
                         .unwrap_or_else(|| "none".to_string());
-                    misfires.push(SkillMisfire {
+                    selector_version_drift.push(SkillMisfire {
                         actor: target.clone(),
                         event_id: ev_id,
                         skill_id: recorded_id,
@@ -1193,6 +1245,7 @@ fn evaluate_skills(
         histogram,
         turns_without_skill,
         misfires,
+        selector_version_drift,
         legacy_misfires_prevented,
     )
 }
@@ -1842,12 +1895,19 @@ mod tests {
         assert_eq!(report.skill_histogram.get("writing-plans"), Some(&1));
         assert_eq!(report.skill_histogram.get("release"), Some(&1));
         assert_eq!(report.skill_histogram.get("brainstorming"), Some(&1));
-        assert_eq!(report.skill_misfires.len(), 2);
-        assert_eq!(report.skill_misfires[0].skill_id, "release");
-        assert_eq!(report.skill_misfires[1].skill_id, "brainstorming");
-        assert!(report.skill_misfires[1]
+        assert_eq!(report.skill_misfires.len(), 1);
+        assert_eq!(report.skill_misfires[0].skill_id, "brainstorming");
+        assert!(report.skill_misfires[0]
             .reason
             .contains("explicit annotation `debate`"));
+        assert_eq!(report.selector_version_drift.len(), 1);
+        assert_eq!(report.selector_version_drift[0].skill_id, "release");
+        assert!(report.selector_version_drift[0]
+            .reason
+            .contains("differs from current selector"));
+        let md = report.to_markdown();
+        assert!(md.contains("| Selector version drift | 1 |"));
+        assert!(md.contains("## Selector Version Drift"));
     }
 
     #[test]

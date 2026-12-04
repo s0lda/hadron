@@ -1547,6 +1547,9 @@ pub fn checkpoint_atomic_step(
 /// (uncommitted changes) is empty once a turn ends on a commit, and under
 /// concurrency it could show a *sibling's* edits.
 pub fn branch_diff(wt: &Worktree, base: &str) -> anyhow::Result<String> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        anyhow::bail!("refusing unsafe git ref for branch_diff: {base:?}");
+    }
     if head(&wt.path).is_none() {
         return Ok(String::new());
     }
@@ -1557,6 +1560,9 @@ pub fn branch_diff(wt: &Worktree, base: &str) -> anyhow::Result<String> {
 /// How many commits this branch is ahead of `base` — the merge gate's "is there
 /// anything to land?" question.
 pub fn commits_ahead(wt: &Worktree, base: &str) -> anyhow::Result<usize> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        anyhow::bail!("refusing unsafe git ref for commits_ahead: {base:?}");
+    }
     let range = format!("{base}..HEAD");
     let out = git_ok(&wt.path, &["rev-list", "--count", &range])?.unwrap_or_default();
     Ok(out.trim().parse().unwrap_or(0))
@@ -1569,6 +1575,9 @@ pub fn changed_paths(wt: &Worktree, base: &str) -> anyhow::Result<Vec<String>> {
 
 /// The files touched by a working tree path relative to `base`.
 pub fn changed_files(path: &Path, base: &str) -> anyhow::Result<Vec<String>> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        anyhow::bail!("refusing unsafe git ref for changed_files: {base:?}");
+    }
     let range = format!("{base}...HEAD");
     let out = git_ok(path, &["diff", "--name-only", &range])?.unwrap_or_default();
     Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
@@ -1700,14 +1709,16 @@ pub fn collect_sibling_touched_files(
         }
 
         // 2. Unmerged committed files ahead of `base` on the sibling's active branch.
-        if let Some(branch) = current_branch(&peer_dir) {
-            if branch != base {
-                let range = format!("{base}...HEAD");
-                if let Ok(Some(diff_out)) = git_ok(&peer_dir, &["diff", "--name-only", &range]) {
-                    for line in diff_out.lines() {
-                        let path = line.trim();
-                        if !path.is_empty() && !path.starts_with(".hadron/") && path != ".hadron" {
-                            files.insert(path.to_string());
+        if hadron_gatekeeper::is_safe_git_ref(base) {
+            if let Some(branch) = current_branch(&peer_dir) {
+                if branch != base {
+                    let range = format!("{base}...HEAD");
+                    if let Ok(Some(diff_out)) = git_ok(&peer_dir, &["diff", "--name-only", &range]) {
+                        for line in diff_out.lines() {
+                            let path = line.trim();
+                            if !path.is_empty() && !path.starts_with(".hadron/") && path != ".hadron" {
+                                files.insert(path.to_string());
+                            }
                         }
                     }
                 }
@@ -2805,5 +2816,18 @@ pub(crate) mod tests {
             .expect("must create a named quark/agy/wip-* rescue branch");
         let saved_body = git(repo.path(), &["show", &format!("{wip_branch}:rescued_wip.txt")]).unwrap();
         assert_eq!(saved_body.trim(), "do not lose me");
+    }
+
+    #[test]
+    fn worktree_git_range_helpers_reject_unsafe_git_refs() {
+        let repo = git_repo();
+        let wt = ensure_with_base(repo.path(), &q("agy"), "01SAFE", "main").unwrap();
+        let marker = repo.path().join("pwned.txt");
+        let unsafe_ref = format!("--output={}", marker.display());
+
+        assert!(branch_diff(&wt, &unsafe_ref).is_err());
+        assert!(commits_ahead(&wt, &unsafe_ref).is_err());
+        assert!(changed_files(&wt.path, &unsafe_ref).is_err());
+        assert!(!marker.exists(), "unsafe git ref must never invoke git diff");
     }
 }

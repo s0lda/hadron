@@ -5788,6 +5788,7 @@ mod tests {
             skill_histogram,
             turns_without_skill: 2,
             skill_misfires: vec![],
+            selector_version_drift: vec![],
             legacy_misfires_prevented: 2,
             spend: hadron_gluon::eval::SpendTotals::default(),
             cache_hit_ratio: Some(0.75),

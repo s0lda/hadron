@@ -177,6 +177,9 @@ pub fn detect_affected_runner(worktree_path: &Path, base: &str) -> (&'static str
         let (p, args) = detect_runner(worktree_path);
         return (p, args.iter().map(|s| s.to_string()).collect());
     }
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        return ("cargo", vec!["test".to_string(), "--workspace".to_string()]);
+    }
     let diff_files = match git_ok(
         worktree_path,
         &["diff", "--name-only", &format!("{base}...HEAD")],
@@ -618,13 +621,15 @@ fn should_inject_cache_isolation(program: &str, build_env: &[(String, String)]) 
 /// leaves `git status` clean.
 fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
     let mut changed_files = Vec::new();
-    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", &format!("{base}...HEAD")]) {
-        changed_files.extend(
-            out.lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        );
+    if hadron_gatekeeper::is_safe_git_ref(base) {
+        if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", &format!("{base}...HEAD")]) {
+            changed_files.extend(
+                out.lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
+        }
     }
     if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", "HEAD"]) {
         changed_files.extend(
@@ -2347,6 +2352,18 @@ mod tests {
             assert_eq!(effective_gate_concurrency_for_repo(4, cargo_dir.path()), 1);
         }
         assert_eq!(effective_gate_concurrency_for_repo(4, non_cargo_dir.path()), 4);
+    }
+
+    #[test]
+    fn detect_affected_runner_fails_closed_on_unsafe_git_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let marker = dir.path().join("injected.txt");
+        let unsafe_base = format!("--output={}", marker.display());
+        let (prog, args) = detect_affected_runner(dir.path(), &unsafe_base);
+        assert_eq!(prog, "cargo");
+        assert_eq!(args, vec!["test".to_string(), "--workspace".to_string()]);
+        assert!(!marker.exists(), "unsafe git ref must never be handed to git diff");
     }
 }
 

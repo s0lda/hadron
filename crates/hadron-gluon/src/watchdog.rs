@@ -8,6 +8,38 @@
 /// Default number of consecutive identical tool/step signatures before [`LoopWatchdog`] fires.
 pub const DEFAULT_LOOP_THRESHOLD: usize = 4;
 
+/// Higher repetition ceiling for read-only background task status polling (e.g. `manage_task`
+/// `Action: "status"` while waiting on a long `cargo test` build lock), so productive polling
+/// does not falsely abort a turn while infinite status-polling spin loops still terminate.
+pub const STATUS_POLL_LOOP_THRESHOLD: usize = 16;
+
+/// Returns `true` when `signature` represents a read-only background task status poll
+/// (such as ACP `Other|Run manage_task||{"Action":"status",...}` or CLI
+/// `manage_task:{"Action":"status",...}`). Mutating actions (`kill`, `send_input`) return `false`.
+pub fn is_read_only_status_poll(signature: &str) -> bool {
+    let trimmed = signature.trim();
+    let Some(json_start) = trimmed.find('{') else {
+        return false;
+    };
+    let prefix = &trimmed[..json_start];
+    let is_status_tool = prefix.contains("manage_task") || prefix.contains("command_status");
+    if !is_status_tool {
+        return false;
+    }
+    let payload = &trimmed[json_start..];
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+        if prefix.contains("command_status") {
+            return true;
+        }
+        return val
+            .get("Action")
+            .or_else(|| val.get("action"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.eq_ignore_ascii_case("status"));
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct LoopWatchdog {
     threshold: usize,
@@ -51,7 +83,13 @@ impl LoopWatchdog {
             self.consecutive_count = 1;
         }
 
-        if self.consecutive_count >= self.threshold {
+        let effective_threshold = if is_read_only_status_poll(sig) {
+            self.threshold.max(STATUS_POLL_LOOP_THRESHOLD)
+        } else {
+            self.threshold
+        };
+
+        if self.consecutive_count >= effective_threshold {
             Some(format!(
                 "LoopWatchdog auto-diagnostic: detected {} consecutive identical operations (`{}`). \
                  Aborting repetitive loop to prevent energy exhaustion.",
@@ -119,5 +157,40 @@ mod tests {
         assert_eq!(watchdog.consecutive_count(), 2);
         assert!(watchdog.observe("edit_file:{\"path\":\"src/main.rs\"}").is_none());
         assert_eq!(watchdog.consecutive_count(), 1);
+    }
+
+    #[test]
+    fn loop_watchdog_tolerates_read_only_status_polling_up_to_status_threshold() {
+        let acp_poll =
+            r#"Other|Run manage_task||{"Action":"status","TaskId":"01TESTTASK"}"#;
+        let cli_poll = r#"manage_task:{"action":"status","TaskId":"01TESTTASK"}"#;
+        assert!(is_read_only_status_poll(acp_poll));
+        assert!(is_read_only_status_poll(cli_poll));
+        assert!(!is_read_only_status_poll(
+            r#"Other|Run manage_task||{"Action":"kill","TaskId":"01TESTTASK"}"#
+        ));
+        assert!(!is_read_only_status_poll(
+            r#"Other|Run manage_task||{"Action":"send_input","TaskId":"01TESTTASK","Input":"y"}"#
+        ));
+
+        let mut watchdog = LoopWatchdog::default();
+        for i in 1..STATUS_POLL_LOOP_THRESHOLD {
+            assert!(
+                watchdog.observe(acp_poll).is_none(),
+                "status poll #{i} must not abort below STATUS_POLL_LOOP_THRESHOLD"
+            );
+        }
+        let diag = watchdog
+            .observe(acp_poll)
+            .expect("16th identical status poll must still trigger watchdog");
+        assert!(diag.contains("16 consecutive identical operations"));
+
+        // Negative control: mutating manage_task still fires at DEFAULT_LOOP_THRESHOLD (4).
+        let mut kill_dog = LoopWatchdog::default();
+        let kill_sig = r#"Other|Run manage_task||{"Action":"kill","TaskId":"01TESTTASK"}"#;
+        for _ in 1..DEFAULT_LOOP_THRESHOLD {
+            assert!(kill_dog.observe(kill_sig).is_none());
+        }
+        assert!(kill_dog.observe(kill_sig).is_some());
     }
 }
