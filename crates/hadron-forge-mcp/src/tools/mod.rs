@@ -117,7 +117,7 @@ impl ForgeMcpServer {
         root_path: impl Into<std::path::PathBuf>,
         nucleus_root: impl Into<std::path::PathBuf>,
     ) -> Self {
-        Self::with_filter(root_path, nucleus_root, pruning::ToolFilter::all())
+        Self::with_filter(root_path, nucleus_root, pruning::ToolFilter::default_profile())
     }
 
     pub fn with_skill(
@@ -150,11 +150,20 @@ impl ForgeMcpServer {
             + Self::scratch_router()
             + Self::clipboard_router();
 
+        if filter.categories.contains(&pruning::ToolCategory::Core) {
+            tool_router = tool_router
+                + Self::process_router()
+                + Self::pty_router()
+                + Self::ast_rewrite_router()
+                + Self::tree_checkpoint_router();
+        }
         if filter.categories.contains(&pruning::ToolCategory::Nucleus) {
             tool_router = tool_router
                 + Self::nucleus_router()
                 + Self::nucleus_lint_router()
-                + Self::nucleus_graph_router();
+                + Self::nucleus_graph_router()
+                + Self::research_router()
+                + Self::sqlite_router();
         }
         if filter.categories.contains(&pruning::ToolCategory::Diagnostics) {
             tool_router = tool_router
@@ -162,12 +171,16 @@ impl ForgeMcpServer {
                 + Self::cargo_tree_router()
                 + Self::semantic_router()
                 + Self::symbols_router()
-                + Self::trace_slicer_router();
+                + Self::trace_slicer_router()
+                + Self::blast_radius_router()
+                + Self::security_audit_router()
+                + Self::secret_vault_router();
         }
         if filter.categories.contains(&pruning::ToolCategory::Debugger) {
             tool_router = tool_router
-                + Self::breakpoints_router()
-                + Self::vcr_router();
+                + Self::vcr_router()
+                + Self::mock_router()
+                + Self::git_bisect_router();
         }
         if filter.categories.contains(&pruning::ToolCategory::Profiling) {
             tool_router = tool_router
@@ -180,9 +193,12 @@ impl ForgeMcpServer {
             tool_router = tool_router
                 + Self::peers_router()
                 + Self::topology_router()
-                + Self::mesh_router()
                 + Self::gate_router()
-                + Self::task_scheduler_router();
+                + Self::task_scheduler_router()
+                + Self::spec_router()
+                + Self::scaffold_router()
+                + Self::watchdog_router()
+                + Self::release_sync_router();
         }
         if filter.categories.contains(&pruning::ToolCategory::Web) {
             tool_router = tool_router
@@ -191,30 +207,18 @@ impl ForgeMcpServer {
                 + Self::preview_router()
                 + Self::e2e_router();
         }
-
-        tool_router = tool_router
-            + Self::process_router()
-            + Self::pty_router()
-            + Self::mock_router()
-            + Self::sqlite_router()
-            + Self::spec_router()
-            + Self::scaffold_router()
-            + Self::security_audit_router()
-            + Self::watchdog_router()
-            + Self::blast_radius_router()
-            + Self::git_bisect_router()
-            + Self::wiretap_router()
-            + Self::ast_rewrite_router()
-            + Self::secret_vault_router()
-            + Self::fuzz_harness_router()
-            + Self::release_sync_router()
-            + Self::time_travel_router()
-            + Self::mutation_router()
-            + Self::preon_evolution_router()
-            + Self::prompt_distiller_router()
-            + Self::pty_pairing_router()
-            + Self::research_router()
-            + Self::tree_checkpoint_router();
+        if filter.categories.contains(&pruning::ToolCategory::Experimental) {
+            tool_router = tool_router
+                + Self::pty_pairing_router()
+                + Self::breakpoints_router()
+                + Self::mesh_router()
+                + Self::time_travel_router()
+                + Self::mutation_router()
+                + Self::preon_evolution_router()
+                + Self::prompt_distiller_router()
+                + Self::fuzz_harness_router()
+                + Self::wiretap_router();
+        }
 
         Self {
             tool_router,
