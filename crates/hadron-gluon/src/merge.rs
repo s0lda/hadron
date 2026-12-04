@@ -643,7 +643,6 @@ fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
         return;
     }
 
-    let now = std::time::SystemTime::now();
     let mut crate_roots = std::collections::BTreeSet::new();
     let mut files_to_touch = std::collections::BTreeSet::new();
 
@@ -670,19 +669,58 @@ fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
     }
 
     for crate_root in crate_roots {
-        for rel_entry in ["src/lib.rs", "src/main.rs", "build.rs"] {
-            let p = crate_root.join(rel_entry);
-            if p.is_file() {
-                files_to_touch.insert(p);
-            }
+        collect_crate_entrypoint_files(&crate_root, &mut files_to_touch);
+    }
+    touch_files_now(files_to_touch);
+}
+
+fn collect_crate_entrypoint_files(
+    crate_root: &Path,
+    files_to_touch: &mut std::collections::BTreeSet<std::path::PathBuf>,
+) {
+    for rel_entry in ["src/lib.rs", "src/main.rs", "build.rs"] {
+        let p = crate_root.join(rel_entry);
+        if p.is_file() {
+            files_to_touch.insert(p);
         }
     }
+}
 
+fn touch_files_now(files_to_touch: impl IntoIterator<Item = std::path::PathBuf>) {
+    let now = std::time::SystemTime::now();
     for path in files_to_touch {
         if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
             let _ = file.set_modified(now);
         }
     }
+}
+
+/// Returns `true` when Cargo or `rustdoc` failed because a concurrent run replaced
+/// a `.rlib` in the shared `target/` directory mid-build (`extern location for ... does not exist`).
+pub(crate) fn is_shared_target_extern_location_race(output: &str) -> bool {
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("extern location for ") && lower.contains("does not exist")
+    })
+}
+
+/// Refresh mtimes of all workspace crate entrypoints (`src/lib.rs`, `src/main.rs`,
+/// `build.rs` at the workspace root and under `crates/*`) without dirtying git.
+pub(crate) fn touch_workspace_crate_entrypoints(wt_path: &Path) {
+    let mut files_to_touch = std::collections::BTreeSet::new();
+    if wt_path.join("Cargo.toml").is_file() {
+        collect_crate_entrypoint_files(wt_path, &mut files_to_touch);
+    }
+    let crates_dir = wt_path.join("crates");
+    if let Ok(entries) = std::fs::read_dir(&crates_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_crate_entrypoint_files(&path, &mut files_to_touch);
+            }
+        }
+    }
+    touch_files_now(files_to_touch);
 }
 
 fn configure_gate_test_env(
@@ -759,6 +797,8 @@ pub async fn run_tests_within_streaming(
     deadline: std::time::Duration,
     sink: Option<GateLineSink>,
 ) -> anyhow::Result<(bool, String)> {
+    const EXTERN_RACE_MIN_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
     // **The gate's cost lives or dies on this line** — and so does the disk. See
     // `worktree::shared_build_env` for why; the quark's own subprocess gets the very
     // same env, which is the point of it living in one place. Resolved before the
@@ -775,8 +815,62 @@ pub async fn run_tests_within_streaming(
         touch_changed_crate_entrypoints(&wt.path, &base);
     }
 
-    let mut cmd = tokio::process::Command::new(&actual_prog);
-    cmd.args(&actual_args)
+    let started_at = std::time::Instant::now();
+    let (passed, out) = run_tests_once_streaming(
+        wt,
+        program,
+        &actual_prog,
+        &actual_args,
+        &build_env,
+        low_priority,
+        is_wsl,
+        deadline,
+        sink.as_ref(),
+    )
+    .await?;
+
+    if !passed && is_cargo_program(program) && is_shared_target_extern_location_race(&out) {
+        let remaining = deadline.saturating_sub(started_at.elapsed());
+        if remaining > EXTERN_RACE_MIN_RETRY_DEADLINE {
+            if let Some(ref cb) = sink {
+                cb(
+                    "stderr",
+                    "[hadron-gate] detected shared-target extern location race; refreshing workspace crate entrypoints and retrying once",
+                );
+            }
+            touch_workspace_crate_entrypoints(&wt.path);
+            return run_tests_once_streaming(
+                wt,
+                program,
+                &actual_prog,
+                &actual_args,
+                &build_env,
+                low_priority,
+                is_wsl,
+                remaining,
+                sink.as_ref(),
+            )
+            .await;
+        }
+    }
+
+    Ok((passed, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tests_once_streaming(
+    wt: &Worktree,
+    program: &str,
+    actual_prog: &str,
+    actual_args: &[String],
+    build_env: &[(String, String)],
+    low_priority: bool,
+    is_wsl: bool,
+    deadline: std::time::Duration,
+    sink: Option<&GateLineSink>,
+) -> anyhow::Result<(bool, String)> {
+    let mut cmd = tokio::process::Command::new(actual_prog);
+    cmd.args(actual_args)
         .current_dir(if is_wsl { std::env::temp_dir() } else { wt.path.clone() })
         // A test runner that reads stdin would otherwise block on the daemon's own
         // terminal, which is the same wedge by another route.
@@ -795,8 +889,8 @@ pub async fn run_tests_within_streaming(
         cmd.env(k, v);
     }
 
-    let isolate_cache = should_inject_cache_isolation(program, &build_env);
-    configure_gate_test_env(cmd.as_std_mut(), &wt.path, program, build_env, isolate_cache);
+    let isolate_cache = should_inject_cache_isolation(program, build_env);
+    configure_gate_test_env(cmd.as_std_mut(), &wt.path, program, build_env.to_vec(), isolate_cache);
 
     // Its own process group, so the deadline can kill the whole tree rather than just
     // the launcher. `cargo test` is a launcher: killing it orphans the test binary,
@@ -824,8 +918,8 @@ pub async fn run_tests_within_streaming(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_sink = sink.clone();
-    let stderr_sink = sink;
+    let stdout_sink = sink.cloned();
+    let stderr_sink = sink.cloned();
 
     let timed = tokio::time::timeout(deadline, async {
         let stdout_fut = async {
@@ -2335,6 +2429,143 @@ mod tests {
             git(&wt.path, &["status", "--porcelain"]).unwrap().trim().is_empty(),
             "touching mtimes must leave git status clean"
         );
+    }
+
+    #[test]
+    fn is_shared_target_extern_location_race_matches_rustdoc_and_rustc_errors() {
+        assert!(is_shared_target_extern_location_race(
+            "error: extern location for hadron_gluon does not exist: /home/Jake/dev/hadron/target/debug/deps/libhadron_gluon-abcdef123456.rlib"
+        ));
+        assert!(is_shared_target_extern_location_race(
+            "   Compiling hadron v0.33.69\nerror[E0463]: can't find crate\nerror: Extern location for hadron_lattice does not exist: target/debug/deps/libhadron_lattice.rmeta\n"
+        ));
+        assert!(!is_shared_target_extern_location_race(
+            "error[E0425]: cannot find value `foo` in this scope"
+        ));
+        assert!(!is_shared_target_extern_location_race(
+            "extern location for foo\nsome unrelated file does not exist"
+        ));
+    }
+
+    #[test]
+    fn touch_workspace_crate_entrypoints_refreshes_all_crates_without_dirtying_git() {
+        let repo = git_repo();
+        init_multi_crate_workspace(repo.path());
+        std::fs::write(repo.path().join("crates/hadron-lattice/src/lib.rs"), "pub fn base() {}\n").unwrap();
+        std::fs::write(repo.path().join("crates/hadron-chamber/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(repo.path().join("crates/hadron-leaf/src/lib.rs"), "pub fn leaf() {}\n").unwrap();
+        std::fs::write(repo.path().join("crates/hadron-leaf/build.rs"), "fn main() {}\n").unwrap();
+        git(repo.path(), &["add", "-A"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "add workspace entrypoints"]).unwrap();
+
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01WSP").unwrap();
+        let targets = [
+            wt.path.join("crates/hadron-lattice/src/lib.rs"),
+            wt.path.join("crates/hadron-chamber/src/main.rs"),
+            wt.path.join("crates/hadron-leaf/src/lib.rs"),
+            wt.path.join("crates/hadron-leaf/build.rs"),
+        ];
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for target in &targets {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(target)
+                .unwrap()
+                .set_modified(stale_time)
+                .unwrap();
+        }
+
+        touch_workspace_crate_entrypoints(&wt.path);
+
+        for target in &targets {
+            let mtime = std::fs::metadata(target).unwrap().modified().unwrap();
+            assert!(
+                mtime > stale_time,
+                "workspace crate entrypoint {} mtime must advance",
+                target.display()
+            );
+        }
+        assert!(
+            git(&wt.path, &["status", "--porcelain"]).unwrap().trim().is_empty(),
+            "touching workspace mtimes must leave git status clean"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_tests_within_streaming_retries_once_on_extern_location_race() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = git_repo();
+        init_multi_crate_workspace(repo.path());
+        std::fs::write(repo.path().join("crates/hadron-leaf/src/lib.rs"), "pub fn leaf() {}\n").unwrap();
+        git(repo.path(), &["add", "-A"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "add leaf"]).unwrap();
+
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01EXT").unwrap();
+        let leaf_lib = wt.path.join("crates/hadron-leaf/src/lib.rs");
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&leaf_lib)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let fake_cargo = bin_dir.path().join("cargo");
+        let count_file = bin_dir.path().join("count");
+        let script = format!(
+            "#!/bin/sh\nCOUNT=$(cat \"{count}\" 2>/dev/null || echo 0)\nCOUNT=$((COUNT + 1))\necho \"$COUNT\" > \"{count}\"\nif [ \"$COUNT\" -eq 1 ]; then\n  echo \"error: extern location for hadron_gluon does not exist: /tmp/target/debug/deps/libhadron_gluon-123.rlib\" >&2\n  exit 1\nfi\necho \"test result: ok. 1 passed; 0 failed\"\nexit 0\n",
+            count = count_file.display()
+        );
+        std::fs::write(&fake_cargo, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cargo).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cargo, perms).unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_sink = std::sync::Arc::clone(&captured);
+        let sink: GateLineSink = std::sync::Arc::new(move |_, line| {
+            captured_sink.lock().unwrap().push(line.to_string());
+        });
+
+        let (passed, out) = run_tests_within_streaming(
+            &wt,
+            fake_cargo.to_str().unwrap(),
+            &["test", "--workspace"],
+            std::time::Duration::from_secs(60),
+            Some(sink),
+        )
+        .await
+        .unwrap();
+
+        assert!(passed, "retry after extern location race should pass: {out}");
+        assert!(out.contains("test result: ok"), "{out}");
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+        assert!(std::fs::metadata(&leaf_lib).unwrap().modified().unwrap() > stale_time);
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("extern location race")),
+            "retry diagnostic line must reach sink"
+        );
+
+        // Short remaining deadline (<=30s) must NOT retry.
+        std::fs::remove_file(&count_file).unwrap();
+        let (short_passed, _) = run_tests_within_streaming(
+            &wt,
+            fake_cargo.to_str().unwrap(),
+            &["test", "--workspace"],
+            std::time::Duration::from_secs(20),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!short_passed);
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
     }
 
     #[test]

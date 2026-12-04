@@ -464,6 +464,12 @@ pub fn is_hard_quota_error(msg: &str) -> bool {
         || lower.contains("weekly limit")
         || lower.contains("out of quota")
         || lower.contains("rate limit resets")
+        || lower.contains("credits balance is too low")
+        || lower.contains("credit balance")
+        || lower.contains("insufficient credits")
+        || lower.contains("out of credits")
+        || lower.contains("check quota")
+        || lower.contains("billing limit")
 }
 
 /// Returns `true` if an error string indicates server-side model capacity or
@@ -485,6 +491,9 @@ pub fn is_retryable_cli_error(msg: &str) -> bool {
         return false;
     }
     let lower = msg.to_lowercase();
+    if lower.contains("\"retryable\":false") || lower.contains("\"retryable\": false") {
+        return false;
+    }
     lower.contains("\"retryable\":true")
         || lower.contains("\"retryable\": true")
         || lower.contains("there was a network issue connecting to the server")
@@ -2233,6 +2242,12 @@ mod tests {
             "Out of quota — please try again later",
             "Rate limit resets at 2026-12-02T15:00:00Z",
             "429 Too Many Requests: RESOURCE_EXHAUSTED: quota exceeded",
+            "Your AI credits balance is too low to continue.",
+            "Insufficient credit balance for this workspace",
+            "Insufficient credits to run request",
+            "Out of credits for current billing period",
+            "Resource has been exhausted (e.g. check quota).",
+            "Monthly billing limit reached",
         ] {
             assert!(is_hard_quota_error(hard), "expected hard quota match for: {hard}");
             assert!(!is_retryable_cli_error(hard), "hard quota must not retry: {hard}");
@@ -2243,6 +2258,62 @@ mod tests {
         assert!(!is_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"));
         assert!(is_retryable_cli_error("429 Too Many Requests"));
         assert!(is_retryable_cli_error("RESOURCE_EXHAUSTED: tokens per minute"));
+    }
+
+    #[test]
+    fn detects_agy_credit_exhaustion_and_explicit_non_retryable_envelopes() {
+        let agy_credit_envelope = "quark stream failed with error steps: agy exited with 3: error: Your AI credits balance is too low to continue.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"code_kind\":\"http\",\"retryable\":false,\"error_id\":\"23078bca-cb02-4644-8171-f64fade40ee7-1-2008\"}";
+        assert!(is_hard_quota_error(agy_credit_envelope));
+        assert!(!is_retryable_cli_error(agy_credit_envelope));
+
+        // Explicit `"retryable":false` / `"retryable": false` overrides `RESOURCE_EXHAUSTED`
+        // even without a hard-quota phrase.
+        let compact_non_retryable = r#"AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":false}"#;
+        let spaced_non_retryable = r#"AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable": false}"#;
+        assert!(!is_hard_quota_error(compact_non_retryable));
+        assert!(!is_hard_quota_error(spaced_non_retryable));
+        assert!(!is_retryable_cli_error(compact_non_retryable));
+        assert!(!is_retryable_cli_error(spaced_non_retryable));
+    }
+
+    #[tokio::test]
+    async fn cli_quark_does_not_retry_agy_credit_exhaustion_error() {
+        use crate::adapter::runner::CliResult;
+
+        struct CreditExhaustedRunner {
+            attempts: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CliRunner for CreditExhaustedRunner {
+            async fn run(&self, _inv: CliInvocation) -> anyhow::Result<CliResult> {
+                self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!(
+                    "agy exited with 3: error: Your AI credits balance is too low to continue.\n\
+                     AGY_ERROR: {{\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"code_kind\":\"http\",\"retryable\":false,\"error_id\":\"23078bca-cb02-4644-8171-f64fade40ee7-1-2008\"}}"
+                );
+            }
+            async fn run_streaming(&self, inv: CliInvocation, _on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send)) -> anyhow::Result<CliResult> {
+                self.run(inv).await
+            }
+        }
+
+        let runner = CreditExhaustedRunner { attempts: std::sync::atomic::AtomicUsize::new(0) };
+        let mut spec = CliSpec::agy();
+        spec.stream = None;
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-agy-2"),
+            Flavor::Worker,
+            "claude-opus-4-6-high",
+            spec,
+            runner,
+        );
+
+        let err = quark.excite(projection("do task")).await.unwrap_err();
+        let err_str = err.to_string();
+        assert!(is_hard_quota_error(&err_str), "expected hard quota error, got: {err_str}");
+        assert!(!is_retryable_cli_error(&err_str), "expected non-retryable error, got: {err_str}");
+        assert_eq!(quark.runner.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
