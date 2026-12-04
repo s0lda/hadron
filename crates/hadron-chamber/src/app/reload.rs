@@ -807,10 +807,6 @@ impl super::Chamber {
     /// Apply a background-gathered [`ScheduleSnapshot`] into in-memory Chamber state.
     pub(super) fn apply_schedule_snapshot(&mut self, snap: ScheduleSnapshot) -> bool {
         let mut changed = false;
-        if !self.startup_first_poll_applied {
-            self.startup_first_poll_applied = true;
-            changed = true;
-        }
         if snap.registry != self.cached_schedule_registry {
             self.cached_schedule_registry = snap.registry;
             changed = true;

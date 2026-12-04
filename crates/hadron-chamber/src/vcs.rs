@@ -147,6 +147,9 @@ pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<
 
 /// How many commits the branch/worktree at `wt_path` is ahead of `base`.
 pub fn commits_ahead(wt_path: &Path, base: &str) -> Option<usize> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        return None;
+    }
     let range = format!("{base}..HEAD");
     let out = hadron_lattice::wsl::git_command(wt_path)
         .args(["rev-list", "--count", &range])
@@ -163,6 +166,9 @@ pub fn commits_ahead(wt_path: &Path, base: &str) -> Option<usize> {
 
 /// The patch diff for a single commit (`git show --patch <commit>`).
 pub fn commit_diff(repo_root: &Path, commit: &str) -> Option<Vec<FileDiff>> {
+    if !hadron_gatekeeper::is_safe_git_ref(commit) {
+        return None;
+    }
     let out = hadron_lattice::wsl::git_command(repo_root)
         .args(["show", "--patch", commit])
         .output()
@@ -210,6 +216,11 @@ pub fn is_commit_merged(repo_root: &Path, commit: &str, target_branch: &str) -> 
 }
 
 fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: &str) -> bool {
+    if !hadron_gatekeeper::is_safe_git_ref(clean_commit)
+        || !hadron_gatekeeper::is_safe_git_ref(target_branch)
+    {
+        return false;
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -242,6 +253,9 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
 
 /// The full raw commit message for a single commit (`git show -s --format=%B <commit>`).
 pub fn commit_message(repo_root: &Path, commit: &str) -> Option<String> {
+    if !hadron_gatekeeper::is_safe_git_ref(commit) {
+        return None;
+    }
     let out = hadron_lattice::wsl::git_command(repo_root)
         .args(["show", "-s", "--format=%B", commit])
         .output()
@@ -254,6 +268,13 @@ pub fn commit_message(repo_root: &Path, commit: &str) -> Option<String> {
 
 /// Read a file's content at a specific git ref (`git show <ref>:<path>`).
 pub fn show_file_at_ref(repo_root: &Path, git_ref: &str, file_path: &str) -> Option<String> {
+    if !hadron_gatekeeper::is_safe_git_ref(git_ref)
+        || file_path.is_empty()
+        || file_path.starts_with('-')
+        || file_path.contains('\0')
+    {
+        return None;
+    }
     let spec = format!("{git_ref}:{file_path}");
     let out = hadron_lattice::wsl::git_command(repo_root)
         .args(["show", &spec])
@@ -3448,7 +3469,12 @@ index a1b2c3d..e4f5g6h 100644
         assert!(branch_diff(dir.path(), &unsafe_ref, "main").is_none());
         assert!(branch_diff(dir.path(), "main", &unsafe_ref).is_none());
         assert!(worktree_diff(dir.path(), &dir.path().to_string_lossy(), &unsafe_ref).is_none());
-        assert!(!marker.exists(), "unsafe git ref must never invoke git diff");
+        assert!(commits_ahead(dir.path(), &unsafe_ref).is_none());
+        assert!(commit_diff(dir.path(), &unsafe_ref).is_none());
+        assert!(commit_message(dir.path(), &unsafe_ref).is_none());
+        assert!(show_file_at_ref(dir.path(), &unsafe_ref, "Cargo.toml").is_none());
+        assert!(!is_commit_merged(dir.path(), "abcdef0", &unsafe_ref));
+        assert!(!marker.exists(), "unsafe git ref must never invoke git");
     }
 }
 

@@ -1136,6 +1136,12 @@ pub enum RebasePreview {
 /// Dry-run rebase inspection of `wt_path` against `base` using `git merge-tree`.
 /// Leaves zero repository state behind and produces no file modifications.
 pub fn preview_rebase(wt_path: &Path, base: &str) -> RebasePreview {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        return RebasePreview::Conflicts {
+            conflicting_files: Vec::new(),
+            details: format!("refusing unsafe git ref for preview_rebase: {base:?}"),
+        };
+    }
     // 1. Base is already an ancestor of HEAD
     if git(wt_path, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok() {
         return RebasePreview::AlreadyUpToDate;
@@ -2363,7 +2369,11 @@ mod tests {
         let (prog, args) = detect_affected_runner(dir.path(), &unsafe_base);
         assert_eq!(prog, "cargo");
         assert_eq!(args, vec!["test".to_string(), "--workspace".to_string()]);
-        assert!(!marker.exists(), "unsafe git ref must never be handed to git diff");
+        assert!(matches!(
+            preview_rebase(dir.path(), &unsafe_base),
+            RebasePreview::Conflicts { details, .. } if details.contains("refusing unsafe git ref")
+        ));
+        assert!(!marker.exists(), "unsafe git ref must never be handed to git");
     }
 }
 
