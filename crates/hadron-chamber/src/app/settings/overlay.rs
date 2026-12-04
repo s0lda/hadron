@@ -1856,7 +1856,7 @@ impl super::Chamber {
 }
 
 /// Toggle `enabled` on scheduled job `id` and persist atomically, surfacing any load/save failure.
-fn toggle_schedule_enabled(root: &std::path::Path, id: &str) -> Result<bool, String> {
+pub(in crate::app) fn toggle_schedule_enabled(root: &std::path::Path, id: &str) -> Result<bool, String> {
     let mut reg = hadron_lattice::ScheduleRegistry::load(root)
         .map_err(|e| format!("Failed to load schedules: {e}"))?;
     let job = reg

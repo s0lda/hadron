@@ -4973,6 +4973,10 @@ impl Chamber {
             return;
         }
 
+        if self.quarks_auto_detecting {
+            return;
+        }
+        self.quarks_auto_detecting = true;
         let has_orchestrator = resolved_before
             .quarks
             .iter()
@@ -4987,6 +4991,7 @@ impl Chamber {
                 })
                 .await;
             let _ = this.update_in(cx, |chamber, window, cx| {
+                chamber.quarks_auto_detecting = false;
                 if chamber.path != expected_path {
                     return;
                 }

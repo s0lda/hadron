@@ -1955,20 +1955,24 @@ impl super::Chamber {
                                                                     let root = tog_root.clone();
                                                                     let id = tog_id.clone();
                                                                     cx.spawn(async move |this, cx| {
-                                                                        let snap = cx
+                                                                        let (toggle_res, snap) = cx
                                                                             .background_executor()
                                                                             .spawn(async move {
-                                                                                if let Ok(mut reg) = hadron_lattice::ScheduleRegistry::load(&root) {
-                                                                                    if let Some(j) = reg.get_mut(&id) {
-                                                                                        j.enabled = !j.enabled;
-                                                                                        let _ = reg.save(&root);
-                                                                                    }
-                                                                                }
-                                                                                super::super::reload::gather_schedule_snapshot(&root)
+                                                                                let res = super::super::settings::overlay::toggle_schedule_enabled(&root, &id);
+                                                                                let snap = super::super::reload::gather_schedule_snapshot(&root);
+                                                                                (res, snap)
                                                                             })
                                                                             .await;
                                                                         let _ = this.update(cx, |chamber, cx| {
                                                                             chamber.apply_schedule_snapshot(snap);
+                                                                            if let Err(err) = toggle_res {
+                                                                                chamber.show_toast(
+                                                                                    ToastKind::Error,
+                                                                                    format!("Schedule toggle failed: {err}"),
+                                                                                    Some(5),
+                                                                                    cx,
+                                                                                );
+                                                                            }
                                                                             cx.notify();
                                                                         });
                                                                     })

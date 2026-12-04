@@ -369,6 +369,7 @@ struct Chamber {
     git_commit_diff_loading: bool,
     pub git_commit_open_ixs: std::collections::HashSet<usize>,
     git_initializing: bool,
+    quarks_auto_detecting: bool,
     pub git_show_snapshots: bool,
     /// The Graph subtab's rows, already parsed, snapshot-filtered and connector-collapsed,
     /// plus the lane count their rail gutter is sized from. Derived state, rebuilt by
@@ -2082,6 +2083,7 @@ impl Chamber {
             git_commit_diff_loading: false,
             git_commit_open_ixs: std::collections::HashSet::new(),
             git_initializing: false,
+            quarks_auto_detecting: false,
             git_show_snapshots: false,
             git_graph_rows: Vec::new(),
             git_graph_max_lanes: 1,
