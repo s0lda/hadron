@@ -637,8 +637,6 @@ impl super::Chamber {
         self.events = events.to_vec();
         let resolved = resolve_team(&self.team, &self.global);
         self.view = model::project_with_team(events, &resolved, &self.global);
-        let alias_map = super::build_delegation_alias_map(&self.view.roster);
-        self.delegations = delegation::parse_delegations(events, &alias_map);
         self.update_active_plan();
     }
 

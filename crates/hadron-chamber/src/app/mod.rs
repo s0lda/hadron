@@ -69,7 +69,6 @@ pub enum WorkspaceMode {
     Selector,
 }
 
-pub(super) mod delegation;
 pub(crate) mod toasts;
 use toasts::{ToastKind, ToastManager};
 
@@ -378,7 +377,6 @@ struct Chamber {
     /// is what made the tab lag.
     pub(super) git_graph_rows: Vec<crate::vcs::GraphRow>,
     pub(super) git_graph_max_lanes: usize,
-    pub(super) delegations: Vec<delegation::Delegation>,
     /// Virtual list state for the Graph subtab: without it every commit builds an element
     /// and a lane `canvas` on every frame, so an uncapped walk would be unaffordable.
     pub(super) git_graph_list: gpui::ListState,
@@ -1941,8 +1939,6 @@ impl Chamber {
                 render::visualizer::compute_nucleus_graph_fingerprint(&repo_root),
             )
         };
-        let alias_map = build_delegation_alias_map(&view.roster);
-        let delegations = delegation::parse_delegations(&events, &alias_map);
         let audio_manager = audio::AudioTelemetryManager::new(prefs.audio.clone());
         let rpc_endpoint = if workspace_mode == WorkspaceMode::Selector || is_wsl {
             None
@@ -2089,7 +2085,6 @@ impl Chamber {
             git_show_snapshots: false,
             git_graph_rows: Vec::new(),
             git_graph_max_lanes: 1,
-            delegations,
             git_graph_list,
             plan_scroll: ScrollHandle::new(),
             dag_waves_scroll: ScrollHandle::new(),
@@ -2951,38 +2946,6 @@ pub(super) fn default_roster_quark_id(roster: &[model::RosterRow]) -> Option<Str
         .map(|r| r.id.clone())
 }
 
-/// Build the SSOT delegation mention-alias table (`id`, `display_name`, and `"orchestrator"`)
-/// strictly from `RosterRow.flavor == Some(Flavor::Orchestrator)` with zero vendor-substring coupling.
-pub(super) fn build_delegation_alias_map(
-    roster: &[model::RosterRow],
-) -> std::collections::HashMap<String, hadron_lattice::QuarkId> {
-    let mut map = std::collections::HashMap::new();
-    for r in roster {
-        let qid = hadron_lattice::QuarkId::new(&r.id);
-        map.insert(r.id.clone(), qid.clone());
-        if let Some(ref dn) = r.display_name {
-            if !dn.is_empty() {
-                map.insert(dn.clone(), qid);
-            }
-        }
-    }
-    if let Some(orch) = roster
-        .iter()
-        .find(|r| r.enabled && r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
-        .or_else(|| {
-            roster
-                .iter()
-                .find(|r| r.flavor == Some(hadron_lattice::Flavor::Orchestrator))
-        })
-    {
-        map.insert(
-            "orchestrator".to_string(),
-            hadron_lattice::QuarkId::new(&orch.id),
-        );
-    }
-    map
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3258,59 +3221,6 @@ mod tests {
             tokens: 0,
             unknown_turns: 0,
         }
-    }
-
-    #[test]
-    fn build_delegation_alias_map_uses_orchestrator_flavor_not_vendor_name() {
-        let roster = vec![
-            roster_row_with_flavor(
-                "cli-agy",
-                Some("Agy"),
-                Some(hadron_lattice::Flavor::Worker),
-                true,
-                true,
-            ),
-            roster_row_with_flavor(
-                "cli-claude",
-                Some("Claude Lead"),
-                Some(hadron_lattice::Flavor::Orchestrator),
-                true,
-                true,
-            ),
-            roster_row_with_flavor(
-                "dormant-orch",
-                Some("Old Lead"),
-                Some(hadron_lattice::Flavor::Orchestrator),
-                false,
-                false,
-            ),
-        ];
-
-        let map = build_delegation_alias_map(&roster);
-        assert_eq!(
-            map.get("orchestrator"),
-            Some(&hadron_lattice::QuarkId::new("cli-claude")),
-            "non-agy orchestrator must map to 'orchestrator' without agy worker hijacking it"
-        );
-        assert_eq!(
-            map.get("Claude Lead"),
-            Some(&hadron_lattice::QuarkId::new("cli-claude"))
-        );
-        assert_eq!(
-            map.get("Agy"),
-            Some(&hadron_lattice::QuarkId::new("cli-agy"))
-        );
-
-        // A worker named `cli-agy` without Orchestrator flavor must never map `"orchestrator"`.
-        let worker_only = vec![roster_row_with_flavor(
-            "cli-agy",
-            Some("Agy"),
-            Some(hadron_lattice::Flavor::Worker),
-            true,
-            true,
-        )];
-        let worker_map = build_delegation_alias_map(&worker_only);
-        assert_eq!(worker_map.get("orchestrator"), None);
     }
 
     #[test]
