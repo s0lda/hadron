@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.71",
+        date: Some("2026-12-04"),
+        added: &[
+            "Silent Persistence Error-Drop Merge-Gate Guard (hadron-gatekeeper): Extended InvariantLinter::lint_diff with a CfgTestTracker-scoped production guard blocking let _ = discards on secret_store.{set,delete}, ScheduleRegistry::save_task_markdown, reg.save/registry.save, and save_team",
+        ],
+        changed: &[
+            "MCP Tool-Schema Pruning & Chamber Dead-Code Cleanup (hadron-forge-mcp, hadron-chamber, hadron-forge): Categorized 15 unconditional routers, gated 9 stateless/stub routers behind ToolCategory::Experimental excluded from ToolFilter::default_profile(), pruned unwired ToolFilter::matches_tool, deleted dead quark_theme.rs/delegation.rs/terminal scrubber/git_delegation_section/trigger_agy_bridge_upgrade (-1,051 lines), and cleaned unread VcrInstance fields",
+        ],
+        fixed: &[
+            "Quark-Removal Secret Cleanup, Off-Thread Onboarding, Schedule Error Propagation & Zero-Warning Windows Gate (hadron-chamber, hadron-lattice): Captured secret_env before seat erasure in remove_quark, surfaced secret_store errors on delete/duplicate, offloaded onboarding Git init and Quark auto-detect off the UI thread with concurrency guards, propagated schedule load/save/markdown errors across Settings and Mission rails, and cleared the final Windows cross-target test warning in inspect.rs",
+        ],
+    },
+    Release {
         version: "0.33.70",
         date: Some("2026-12-04"),
         added: &[

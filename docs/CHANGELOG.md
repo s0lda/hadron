@@ -5,6 +5,24 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.71] - 2026-12-04
+
+### Added
+- **Silent Persistence Error-Drop Merge-Gate Guard (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter::lint_diff` with a `CfgTestTracker`-scoped `Silent Persistence Error Drop Guard` catching production `let _ =` discards on `secret_store.{set,delete}`, `ScheduleRegistry::save_task_markdown`, `reg.save`/`registry.save`, and `save_team` with positive/negative unit tests (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **MCP Tool-Schema Pruning & Chamber Dead-Code Cleanup (`hadron-forge-mcp`, `hadron-chamber`, `hadron-forge`)**:
+  - Categorized all 15 previously unconditional real routers in `ForgeMcpServer::with_filter` into `Core`, `Diagnostics`, `Nucleus`, `Swarm`, and `Debugger`, gated 9 stateless/stub routers (`pty_pairing`, `breakpoints`, `mesh`, `time_travel`, `mutation`, `preon_evolution`, `prompt_distiller`, `fuzz_harness`, `wiretap`) behind `ToolCategory::Experimental`, introduced `ToolFilter::default_profile()` for `ForgeMcpServer::new`/`with_nucleus` and unknown-skill fallback (preserving 100% of advertised forge tools and `ToolFilter::all()` opt-in), and removed unwired `ToolFilter::matches_tool` (`crates/hadron-forge-mcp/src/tools/mod.rs`, `crates/hadron-forge-mcp/src/tools/pruning.rs`).
+  - Pruned zero-caller Chamber UI modules and dead paths (`quark_theme.rs`, `delegation.rs`, retired `terminal.rs` task timeline scrubber / `TerminalTabState`, `git_delegation_section`, per-reload `Chamber.delegations` / `build_delegation_alias_map` work, and `acp_probe.rs::trigger_agy_bridge_upgrade`), `#[cfg(test)]`-gated `ToastManager::len`, and removed 4 unread `VcrInstance` fields in `hadron-forge` (`crates/hadron-chamber/src/app/`, `crates/hadron-forge/src/vcr.rs`).
+
+### Fixed
+- **Quark-Removal Secret Cleanup, Off-Thread Onboarding, Schedule Error Propagation & Zero-Warning Windows Cross-Target Gate (`hadron-chamber`, `hadron-lattice`)**:
+  - Fixed `actions.rs::remove_quark` secret-leak bug by capturing deduplicated `secret_env` via `collect_seat_secret_env` *before* `remove_quark_from_teams` erases the seat, and surfaced `secret_store` read/write/delete failures via `delete_seat_secrets` and `copy_seat_secrets` warning toasts (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/settings/providers.rs`).
+  - Offloaded onboarding `init_git_from_onboarding` (`vcs::init_repository` + git snapshots) and `auto_detect_and_seed_quarks` (`which_binary_exists` + env scan) onto `cx.background_executor()` with workspace-root checks and `git_initializing` / `quarks_auto_detecting` concurrency guards (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+  - Extracted SSOT schedule-mutation helpers (`toggle_schedule_enabled`, `ensure_schedule_task_markdown`, `remove_schedule_job`, `cycle_schedule_missed_policy`) propagating all load/save/markdown failures into UI status/toasts across `Settings > Schedules` and `Mission > Swarm Tasks` (`crates/hadron-chamber/src/app/settings/overlay.rs`, `crates/hadron-chamber/src/app/render/terminal.rs`).
+  - Scoped `current_pid` inside `#[cfg(unix)]` in `hadron-lattice/src/sys/inspect.rs` so `cargo check --workspace --target x86_64-pc-windows-msvc --all-targets --features gui` passes with 0 warnings (`crates/hadron-lattice/src/sys/inspect.rs`).
+
 ## [0.33.70] - 2026-12-04
 
 ### Added
