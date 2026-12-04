@@ -683,9 +683,8 @@ pub fn perform_binary_install(target_version: &str, exe_path: &Path) -> UpdateSt
     prepare_windows_bin_overwrite_in(parent);
 
     let mut cmd = if is_windows {
-        let mut c = Command::new("powershell.exe");
+        let mut c = crate::sys::hidden_powershell_base_command();
         c.args([
-            "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
             "-File",

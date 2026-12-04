@@ -67,6 +67,18 @@ fn is_chamber_ui_path(path: &str) -> bool {
             || path.ends_with("crates/hadron-chamber/src/app/mod.rs"))
 }
 
+fn is_chamber_render_path(path: &str) -> bool {
+    path.ends_with(".rs") && path.contains("crates/hadron-chamber/src/app/render/")
+}
+
+fn is_chamber_source_path(path: &str) -> bool {
+    path.ends_with(".rs") && path.contains("crates/hadron-chamber/src/")
+}
+
+fn is_chamber_sys_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-chamber/src/sys.rs") || path == "sys.rs"
+}
+
 fn is_chamber_ui_method_path(path: &str) -> bool {
     is_chamber_ui_path(path)
         || path.ends_with("crates/hadron-chamber/src/app/reload.rs")
@@ -94,6 +106,51 @@ fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
 fn has_raw_command_new(trimmed: &str) -> bool {
     const CMD_NEW: &str = concat!("Command::", "new(");
     trimmed.contains(CMD_NEW)
+}
+
+fn has_raw_powershell_command(trimmed: &str) -> bool {
+    const RAW_PS_LOWER: &str = concat!("command::new(\"", "powershell");
+    trimmed.to_ascii_lowercase().contains(RAW_PS_LOWER)
+}
+
+fn has_available_parallelism(trimmed: &str) -> bool {
+    contains_ident_token(trimmed, "available_parallelism(")
+}
+
+fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) -> bool {
+    let mut triggered = false;
+    let mut i = 0;
+    let bytes = trimmed.as_bytes();
+    while i < bytes.len() {
+        let rest = &trimmed[i..];
+        if rest.starts_with(".absolute()") {
+            *in_absolute_chain = true;
+            i += ".absolute()".len();
+            continue;
+        }
+        if rest.starts_with(".relative()") {
+            if *in_absolute_chain {
+                triggered = true;
+            }
+            *in_absolute_chain = false;
+            i += ".relative()".len();
+            continue;
+        }
+        if rest.starts_with(".child(")
+            || rest.starts_with(".children(")
+            || rest.starts_with("div(")
+            || rest.starts_with("h_flex(")
+            || rest.starts_with("v_flex(")
+            || rest.starts_with("let ")
+            || rest.starts_with("return ")
+        {
+            *in_absolute_chain = false;
+        } else if matches!(bytes[i], b';' | b'{' | b'}') || (i == 0 && bytes[i] == b')') {
+            *in_absolute_chain = false;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    triggered
 }
 
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
@@ -198,6 +255,7 @@ impl InvariantLinter {
         let mut event_handler_pending = false;
         let mut event_handler_depth: usize = 0;
         let mut seen_tmp_path_in_fn = false;
+        let mut in_absolute_chain = false;
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
@@ -209,6 +267,7 @@ impl InvariantLinter {
                 event_handler_pending = false;
                 event_handler_depth = 0;
                 seen_tmp_path_in_fn = false;
+                in_absolute_chain = false;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
                     violations.push(InvariantViolation {
                         rule_name: "Untracked .hadron/ Guard".to_string(),
@@ -233,6 +292,7 @@ impl InvariantLinter {
                 event_handler_pending = false;
                 event_handler_depth = 0;
                 seen_tmp_path_in_fn = false;
+                in_absolute_chain = false;
                 continue;
             }
 
@@ -262,12 +322,14 @@ impl InvariantLinter {
                     event_handler_pending = false;
                     event_handler_depth = 0;
                     seen_tmp_path_in_fn = false;
+                    in_absolute_chain = false;
                 } else if is_fn_boundary(trimmed) {
                     in_ui_render_fn = false;
                     in_background_exec = false;
                     event_handler_pending = false;
                     event_handler_depth = 0;
                     seen_tmp_path_in_fn = false;
+                    in_absolute_chain = false;
                 }
                 if is_background_offload_marker(trimmed) {
                     in_background_exec = true;
@@ -283,11 +345,15 @@ impl InvariantLinter {
                 seen_tmp_path_in_fn = true;
             }
             let in_event_handler = event_handler_depth > 0 || opened_event_handler_on_line;
+            let is_prod_rs = current_file.ends_with(".rs")
+                && !is_test_or_build_path(&current_file)
+                && !in_cfg_test;
+            let absolute_overridden_by_relative = is_prod_rs
+                && is_chamber_render_path(&current_file)
+                && !is_comment_or_string_line(trimmed)
+                && update_absolute_chain_on_line(trimmed, &mut in_absolute_chain);
 
             if is_added {
-                let is_prod_rs = current_file.ends_with(".rs")
-                    && !is_test_or_build_path(&current_file)
-                    && !in_cfg_test;
 
                 // 1. Ban Allow Dead Code: Only in Rust production source files (.rs, not in tests/, benches/, or examples/)
                 if is_prod_rs {
@@ -338,18 +404,49 @@ impl InvariantLinter {
 
                 // 4. UI Render-Thread I/O Guard (`always.md`): Chamber UI paths (`app/render/`,
                 // `app/settings/`, `app/widgets.rs`, `app/mod.rs`) must never spawn subprocesses
-                // and must not perform synchronous `std::fs::` / aliased `fs::` I/O inside UI
-                // methods (also enforced on UI-thread methods in `app/reload.rs` & `app/actions.rs`).
+                // or call `available_parallelism()`, and must not perform synchronous `std::fs::` /
+                // aliased `fs::` I/O inside UI methods (also enforced on UI-thread methods in
+                // `app/reload.rs` & `app/actions.rs`).
                 if is_prod_rs
                     && is_chamber_ui_method_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
-                    && ((is_chamber_ui_path(&current_file) && has_raw_command_new(trimmed))
+                    && ((is_chamber_ui_path(&current_file)
+                        && (has_raw_command_new(trimmed) || has_available_parallelism(trimmed)))
                         || (in_ui_render_fn
                             && !in_background_exec
-                            && (has_sync_fs_io(trimmed) || has_raw_command_new(trimmed))))
+                            && (has_sync_fs_io(trimmed)
+                                || has_raw_command_new(trimmed)
+                                || has_available_parallelism(trimmed))))
                 {
                     violations.push(InvariantViolation {
                         rule_name: "UI Render-Thread I/O Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 5. GPUI Absolute-Overridden-By-Relative Guard: calling `.relative()` after
+                // `.absolute()` on the same element resets positioning back to relative.
+                if absolute_overridden_by_relative {
+                    violations.push(InvariantViolation {
+                        rule_name: "GPUI Absolute-Overridden-By-Relative Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 6. Hidden PowerShell Wrapper Guard: production Chamber code outside `sys.rs`
+                // must route `powershell.exe` through `crate::sys::hidden_powershell_*`.
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_chamber_sys_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_raw_powershell_command(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Hidden PowerShell Wrapper Guard".to_string(),
                         file_path: current_file.clone(),
                         line_number: current_line,
                         snippet: trimmed.to_string(),
@@ -813,5 +910,118 @@ diff --git a/crates/hadron-gluon/src/foo.rs b/crates/hadron-gluon/src/foo.rs
         assert_eq!(violations.len(), 1, "only prod_after_cfg_test should trigger, got: {violations:?}");
         assert_eq!(violations[0].rule_name, "SSOT Atomic Write Guard");
         assert_eq!(violations[0].file_path, "crates/hadron-gluon/src/foo.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_flags_available_parallelism_in_chamber_ui_and_allows_non_ui_and_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/stats.rs b/crates/hadron-chamber/src/app/render/stats.rs
++++ b/crates/hadron-chamber/src/app/render/stats.rs
+@@ -10,1 +10,7 @@ fn render_stats(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
++    let ok_alias = cached_available_parallelism();
++    // std::thread::available_parallelism() in comment is fine
++#[cfg(test)]
++mod tests {
++    fn helper() { let _ = std::thread::available_parallelism(); }
++}
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -15,1 +15,2 @@ fn helper()
++    let _ = available_parallelism();
+diff --git a/crates/hadron-lattice/src/team/mod.rs b/crates/hadron-lattice/src/team/mod.rs
++++ b/crates/hadron-lattice/src/team/mod.rs
+@@ -290,1 +290,2 @@ pub(crate) fn logical_cpus()
++    std::thread::available_parallelism().map_or(1, |n| n.get())
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 2, "expected 2 available_parallelism UI violations, got: {violations:?}");
+        assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/render/stats.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/widgets.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_absolute_overridden_by_relative_and_allows_separate_elements() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/overlays.rs b/crates/hadron-chamber/src/app/render/overlays.rs
++++ b/crates/hadron-chamber/src/app/render/overlays.rs
+@@ -10,1 +10,27 @@ fn render_overlay(&mut self)
++    let bad_single = div().absolute().top_0().relative();
++    let bad_multi = div()
++        .absolute()
++        .left(gpui::relative(0.5))
++        .relative();
++    let ok_dot = div()
++        .absolute()
++        .bottom_0();
++    let ok_parent = div()
++        .relative()
++        .child(ok_dot);
++    let ok_nested = div()
++        .absolute()
++        .child(
++            div()
++                .relative()
++        );
++    let ok_outer = div()
++        .child(
++            div()
++                .absolute()
++        )
++        .relative();
++#[cfg(test)]
++mod tests {
++    fn test_ui() { let _ = div().absolute().relative(); }
++}
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -1,1 +1,2 @@ fn non_render()
++    let _ = div().absolute().relative();
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 2, "expected 2 absolute-then-relative violations, got: {violations:?}");
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "GPUI Absolute-Overridden-By-Relative Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_raw_powershell_outside_sys_and_allows_sys_and_tests() {
+        let linter = InvariantLinter::new();
+        let raw_ps = concat!("Command::new(\"", "powershell.exe", "\")");
+        let raw_ps_title = concat!("std::process::Command::new(\"", "PowerShell", "\")");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-chamber/src/app/update.rs b/crates/hadron-chamber/src/app/update.rs\n\
+             +++ b/crates/hadron-chamber/src/app/update.rs\n\
+             @@ -680,1 +680,3 @@ fn run_installer()\n\
+             +    let mut c = {raw_ps};\n\
+             +    // Never call {raw_ps}\n\
+             diff --git a/crates/hadron-chamber/src/headless_runner.rs b/crates/hadron-chamber/src/headless_runner.rs\n\
+             +++ b/crates/hadron-chamber/src/headless_runner.rs\n\
+             @@ -148,1 +148,5 @@ fn run_self_update()\n\
+             +    let mut c = {raw_ps_title};\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn test_ps() {{ let _ = {raw_ps}; }}\n\
+             +}}\n\
+             diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs\n\
+             +++ b/crates/hadron-chamber/src/sys.rs\n\
+             @@ -1431,1 +1431,2 @@ pub(crate) fn hidden_powershell_base_command()\n\
+             +    let mut cmd = {raw_ps};\n\
+             diff --git a/crates/hadron-chamber/tests/smoke.rs b/crates/hadron-chamber/tests/smoke.rs\n\
+             +++ b/crates/hadron-chamber/tests/smoke.rs\n\
+             @@ -1,1 +1,2 @@\n\
+             +    let _ = {raw_ps};\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(violations.len(), 2, "expected 2 Hidden PowerShell Wrapper Guard violations, got: {violations:?}");
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Hidden PowerShell Wrapper Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/update.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/headless_runner.rs");
     }
 }

@@ -752,7 +752,7 @@ pub fn parse_wslconfig_advisory(content: Option<&str>, logical_cpus: usize) -> W
 /// WSL (`/mnt/c/Users/*/.wslconfig`). Returns `None` when builds don't run in WSL or the
 /// Windows profile can't be located. Pure filesystem reads: never spawns, never writes.
 pub fn detect_wslconfig_advisory(repo_root: &Path) -> Option<WslConfigAdvisory> {
-    let logical_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let logical_cpus = crate::team::logical_cpus();
     #[cfg(windows)]
     {
         if !is_wsl_unc_path(repo_root) {

@@ -287,7 +287,7 @@ impl Team {
     }
 }
 
-fn logical_cpus() -> usize {
+pub(crate) fn logical_cpus() -> usize {
     static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }

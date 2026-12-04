@@ -948,13 +948,8 @@ pub(super) fn fallback_pick_image() -> Option<String> {
          $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp|All files|*.*'; \
          if ($d.ShowDialog() -eq 'OK') { $d.FileName }".to_string()
     };
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-Sta", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    let mut cmd = crate::sys::hidden_powershell_base_command();
+    cmd.args(["-Sta", "-Command", &script]);
     let win = cmd
         .output()
         .ok()
@@ -1052,13 +1047,8 @@ pub(super) fn pick_directory_at(initial_dir: Option<&std::path::Path>) -> Option
          $d.Description = 'Select Hadron Workspace Folder'; \
          if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }".to_string()
     };
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-Sta", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    let mut cmd = crate::sys::hidden_powershell_base_command();
+    cmd.args(["-Sta", "-Command", &script]);
     let win = cmd
         .output()
         .ok()

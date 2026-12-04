@@ -146,9 +146,8 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
         }
 
         let mut cmd = if is_windows {
-            let mut c = std::process::Command::new("powershell.exe");
+            let mut c = crate::sys::hidden_powershell_base_command();
             c.args([
-                "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",

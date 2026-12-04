@@ -1424,20 +1424,29 @@ pub fn detect_display_environment() -> DisplayEnvironment {
     }
 }
 
-/// Build a background `powershell.exe` command configured so it never flashes a console
-/// window or steals focus from fullscreen apps (both via `-WindowStyle Hidden` and Windows
-/// `CREATE_NO_WINDOW`).
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn hidden_powershell_command(script: &str) -> Command {
+/// Build a `powershell.exe` `Command` preconfigured with `-NoProfile -WindowStyle Hidden`
+/// and Windows `CREATE_NO_WINDOW` so callers appending custom flags (`-Sta`, `-File`)
+/// never flash a console window or steal focus.
+pub(crate) fn hidden_powershell_base_command() -> Command {
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden"]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    cmd
+}
+
+/// Build a background `powershell.exe` command configured so it never flashes a console
+/// window or steals focus from fullscreen apps (both via `-WindowStyle Hidden` and Windows
+/// `CREATE_NO_WINDOW`).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) fn hidden_powershell_command(script: &str) -> Command {
+    let mut cmd = hidden_powershell_base_command();
+    cmd.args(["-Command", script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     cmd
 }
 

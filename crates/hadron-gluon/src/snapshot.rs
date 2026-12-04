@@ -146,8 +146,8 @@ pub fn git_with_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> a
         c
     } else {
         let clean_root = hadron_lattice::sys::paths::simplified(repo_root);
-        let mut c = Command::new("git");
-        c.arg("-C").arg(clean_root);
+        let mut c = hadron_lattice::wsl::git_command(&clean_root);
+        c.arg("-C").arg(&clean_root);
         let clean_args: Vec<String> = args
             .iter()
             .map(|a| hadron_lattice::sys::paths::strip_unc_prefix(a))
