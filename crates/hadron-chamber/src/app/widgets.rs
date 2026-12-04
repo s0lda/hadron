@@ -321,22 +321,6 @@ pub(super) fn effective_presence_state(
     }
 }
 
-/// The dot and the words must agree: when the dot renders blue (a turn is in
-/// flight) but the adapter has published no live detail — a CLI quark, or the
-/// gap between publishes — the subtitle shows a "working…" placeholder rather
-/// than the seat's static vendor · model caption.
-pub(super) fn needs_activity_placeholder(
-    effective: QuarkState,
-    adopted: bool,
-    enabled: bool,
-    has_activity: bool,
-) -> bool {
-    !has_activity
-        && adopted
-        && enabled
-        && matches!(effective, QuarkState::Excited | QuarkState::Thinking)
-}
-
 /// Every mid-turn quark, not just the first: an adopted, enabled seat with fresh
 /// live detail (an ACP seat) gets its raw stream text — the thought, tool title, or
 /// plan step, with no "working"/"thinking" label glued in front, since that text
@@ -485,31 +469,6 @@ pub(super) fn active_quarks_rich_with_tasks(
         .collect()
 }
 
-#[allow(dead_code)]
-pub(super) fn active_quarks(
-    roster: &[RosterRow],
-    live: impl Fn(&str) -> Option<hadron_lattice::live::Activity>,
-) -> Vec<(String, String)> {
-    roster
-        .iter()
-        .filter(|r| r.adopted && r.enabled)
-        .filter_map(|r| {
-            if let Some(act) = live(&r.id) {
-                let text = if act.detail.is_empty() {
-                    act.doing.label().to_string()
-                } else {
-                    act.detail
-                };
-                Some((act.quark.as_str().to_string(), text))
-            } else if matches!(r.state, QuarkState::Excited | QuarkState::Thinking) {
-                Some((r.id.clone(), "working…".to_string()))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 /// How much of a streaming reply the draft bubble shows, in **characters**.
 ///
 /// The bubble is pinned above the input, so it cannot be allowed to grow without
@@ -518,7 +477,7 @@ pub(super) fn active_quarks(
 pub(super) const DRAFT_TAIL_CHARS: usize = 1200;
 
 /// Every quark whose reply is currently streaming in: `(quark id, text so far)`,
-/// from the same live files [`active_quarks`] reads.
+/// from the same live files [`active_quarks_rich_with_tasks`] reads.
 ///
 /// The draft rides `Activity::full`. The publisher carries it on every activity for as
 /// long as the turn lasts — a tool call that dropped it would take the bubble down with
@@ -529,8 +488,8 @@ pub(super) const DRAFT_TAIL_CHARS: usize = 1200;
 ///
 /// Shows the **tail** when a reply outgrows [`DRAFT_TAIL_CHARS`]: text is arriving at
 /// the end, so the end is what a human is reading. `live` is injected for the same
-/// reason [`active_quarks`] injects it — this stays a pure function, testable without
-/// touching disk.
+/// reason [`active_quarks_rich_with_tasks`] injects it — this stays a pure function,
+/// testable without touching disk.
 pub(super) fn streaming_drafts(
     roster: &[RosterRow],
     live: impl Fn(&str) -> Option<hadron_lattice::live::Activity>,
@@ -559,161 +518,6 @@ fn draft_tail(text: &str) -> String {
     }
     let tail: String = text.chars().skip(count - DRAFT_TAIL_CHARS).collect();
     format!("…{tail}")
-}
-
-/// One roster entry, styled as a presence list-item: the resolved avatar with a
-/// status [`Badge`] dot, a display name, and a one-word presence subtitle, with a
-/// tooltip on hover.
-#[allow(dead_code)]
-pub(super) fn roster_row(
-    id: &ResolvedIdentity,
-    r: &RosterRow,
-    activity: Option<hadron_lattice::live::Activity>,
-    controls: gpui::AnyElement,
-) -> impl IntoElement {
-    let name = id.name.clone();
-    let effective_state = effective_presence_state(r.state, r.adopted, r.enabled, activity.is_some());
-    // Not adopted here → "available" (in the catalogue, off in this repo); adopted but
-    // switched off → "disabled"; otherwise the live presence word.
-    let label = if !r.adopted {
-        "available"
-    } else if r.enabled {
-        theme::presence_label(effective_state)
-    } else {
-        "disabled"
-    };
-    let tip: SharedString = format!("{name} — {label}").into();
-
-    // Legibility line: "transport · vendor · model" when the seat is in team.json, else
-    // the presence label alone.
-    let cap = |s: &str| {
-        let mut c = s.chars();
-        match c.next() {
-            None => String::new(),
-            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        }
-    };
-    let transport_label = r.transport.code();
-
-    let tokens_str = format_num(r.tokens as u64);
-
-    let flavor_str = match &r.flavor {
-        Some(hadron_lattice::Flavor::Orchestrator) => "Orchestrator",
-        Some(hadron_lattice::Flavor::Worker) => "Worker",
-        None => "",
-    };
-
-    let has_activity = activity.is_some();
-    // A streaming reply publishes an EMPTY detail on purpose (the text belongs in the
-    // chat bubble, not here), so the label stands alone rather than trailing a colon
-    // over nothing: "speaking", not "speaking: ".
-    let detail_1: SharedString = if let Some(act) = activity {
-        if act.detail.is_empty() {
-            act.doing.label().into()
-        } else {
-            format!("{}: {}", act.doing.label(), act.detail).into()
-        }
-    } else if needs_activity_placeholder(effective_state, r.adopted, r.enabled, has_activity) {
-        "working…".into()
-    } else if r.vendor.is_empty() && r.model_label().is_empty() {
-        label.into()
-    } else if r.model_label().is_empty() {
-        format!("{} · {}", transport_label, cap(&r.vendor)).into()
-    } else {
-        format!("{} · {} · {}", transport_label, cap(&r.vendor), cap(&r.model_label())).into()
-    };
-
-    let unknown_str = if r.unknown_turns > 0 {
-        format!(" (+{} turns of unknown spend)", r.unknown_turns)
-    } else {
-        "".to_string()
-    };
-
-    let detail_2: gpui::AnyElement = if flavor_str.is_empty() {
-        div().font_family(crate::fonts::MONO_FAMILY).child(format!("{} tokens{}", tokens_str, unknown_str)).into_any_element()
-    } else {
-        h_flex().gap_1()
-            .child(flavor_str)
-            .child("·")
-            .child(div().font_family(crate::fonts::MONO_FAMILY).child(format!("{} tokens{}", tokens_str, unknown_str)))
-            .into_any_element()
-    };
-
-    // Grey dot for both a disabled seat and an available-but-not-adopted quark — the
-    // same "there to use, but off" signal the user asked for.
-    let dot_color = if r.adopted && r.enabled {
-        theme::presence(effective_state)
-    } else {
-        theme::presence_disabled()
-    };
-
-    // A single static presence dot: the colour alone carries the state (blue = working,
-    // green = available, amber = waiting, red = unavailable), so every quark's dot reads
-    // the same way. No per-state ring and no animation — the chamber software-renders
-    // (WSL/llvmpipe, no GPU), and any live animation forces a full-window repaint every
-    // frame, historically the app's worst CPU sink.
-    let dot = div()
-        .absolute()
-        .bottom_0()
-        .right_0()
-        .size(px(10.0))
-        .rounded_full()
-        .bg(dot_color)
-        .border_2()
-        .border_color(theme::bg_elevated());
-
-    h_flex()
-        .id(SharedString::from(format!("quark-{}", r.id)))
-        .items_start()
-        .gap_2p5()
-        .px_2()
-        .py_1p5()
-        .rounded_md()
-        .hover(|s| s.bg(theme::bg_surface()))
-        .child(
-            div()
-                .relative()
-                .mt_1()
-                .child(
-                    div()
-                        .child(identity_avatar(id, 28.0))
-                        .map(|el| if r.enabled { el } else { el.opacity(0.6) })
-                )
-                .child(dot),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(if r.enabled { theme::text() } else { theme::text_muted() })
-                        .truncate()
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text())
-                        .opacity(if r.enabled { 0.8 } else { 0.5 })
-                        .truncate()
-                        .child(detail_1),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text())
-                        .opacity(if r.enabled { 0.7 } else { 0.4 })
-                        .truncate()
-                        .child(detail_2),
-                ),
-        )
-        // Effort + permission-mode tags, trailing (top-right) as before. Kept `xsmall`
-        // so they stay clear of the name/model column instead of squishing it.
-        .child(controls)
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
 /// A labeled block in the Settings card: Title and option/control on the top row,
@@ -1679,18 +1483,6 @@ pub(super) fn log_kind_color(kind: &str) -> gpui::Rgba {
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn tool_kind_icon(kind: &str) -> IconName {
-    match kind {
-        "bash" => IconName::SquareTerminal,
-        "read" => IconName::File,
-        "edit" => IconName::Folder,
-        "command" => IconName::SquareTerminal,
-        "snapshot" => IconName::CircleCheck,
-        _ => IconName::Asterisk,
-    }
-}
-
 fn rgba_hex(c: gpui::Rgba) -> String {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2111,23 +1903,6 @@ mod tests {
         );
     }
 
-    /// A blue dot must never sit next to a static vendor·model caption: an
-    /// excited quark with no published live detail gets the placeholder, and
-    /// every other combination does not.
-    #[test]
-    fn a_blue_dot_without_live_detail_gets_the_placeholder() {
-        // Excited (blue dot), no live file — a CLI quark mid-turn → placeholder.
-        assert!(needs_activity_placeholder(QuarkState::Excited, true, true, false));
-        assert!(needs_activity_placeholder(QuarkState::Thinking, true, true, false));
-        // Live detail present → the real activity line renders instead.
-        assert!(!needs_activity_placeholder(QuarkState::Excited, true, true, true));
-        // Idle (green dot) → the static caption is correct, no placeholder.
-        assert!(!needs_activity_placeholder(QuarkState::Ground, true, true, false));
-        // Not adopted / disabled seats never fake activity.
-        assert!(!needs_activity_placeholder(QuarkState::Excited, false, true, false));
-        assert!(!needs_activity_placeholder(QuarkState::Excited, true, false, false));
-    }
-
     fn roster_row_fixture(id: &str, state: QuarkState, adopted: bool, enabled: bool) -> RosterRow {
         RosterRow {
             id: id.to_string(),
@@ -2159,23 +1934,6 @@ mod tests {
             roster_row_fixture("acp-claude-2", QuarkState::Ground, true, true),
             roster_row_fixture("acp-codex", QuarkState::Excited, false, true),
         ];
-
-        let active = active_quarks(&roster, |id| match id {
-            "acp-claude" => Some(hadron_lattice::live::Activity::new(
-                hadron_lattice::QuarkId::new("acp-claude"),
-                hadron_lattice::live::Doing::Working,
-                "Terminal",
-            )),
-            _ => None,
-        });
-
-        assert_eq!(
-            active,
-            vec![
-                ("acp-claude".to_string(), "Terminal".to_string()),
-                ("cli-agy".to_string(), "working…".to_string()),
-            ]
-        );
 
         let now = chrono::Utc::now();
         let rich = active_quarks_rich(&roster, |id| match id {
@@ -2371,10 +2129,11 @@ mod draft_tests {
     fn the_live_card_shows_the_label_not_the_streaming_text() {
         let roster = vec![row("opus")];
         let speaking = |_: &str| Some(Activity::speaking(QuarkId::new("opus"), "Half a sentence"));
-        assert_eq!(
-            active_quarks(&roster, speaking),
-            vec![("opus".to_string(), "speaking".to_string())]
-        );
+        let rich = active_quarks_rich(&roster, speaking, chrono::Utc::now());
+        assert_eq!(rich.len(), 1);
+        assert_eq!(rich[0].quark_id, "opus");
+        assert_eq!(rich[0].doing, hadron_lattice::live::Doing::Speaking);
+        assert_eq!(rich[0].detail, "speaking");
     }
 
     /// The bubble is pinned above the input, so an unbounded reply would push the

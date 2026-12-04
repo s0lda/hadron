@@ -134,16 +134,6 @@ pub fn swarm_tasks(events: &[Event]) -> Vec<SwarmTask> {
     tasks
 }
 
-/// Filter `tasks` to those that were in flight at `at`: `asked_at <= at` and
-/// (`done_at.is_none() || done_at > at`).
-#[allow(dead_code)]
-pub fn tasks_at(tasks: &[SwarmTask], at: DateTime<Utc>) -> Vec<&SwarmTask> {
-    tasks
-        .iter()
-        .filter(|t| t.asked_at <= at && t.done_at.map_or(true, |ended| ended > at))
-        .collect()
-}
-
 /// Merge-gate heartbeats, projected into the same row shape `swarm_tasks` yields so the
 /// Tasks tab can render both through one `task_row`. Unlike the rest of this module,
 /// NOT pure over `&[Event]`: a gate publishes to `live::gates_dir`, never to the field
@@ -169,37 +159,6 @@ pub fn live_rows_from_activities(gate_activities: &[hadron_lattice::live::Activi
 #[cfg(test)]
 pub fn live_rows(gates_dir: &std::path::Path, now: DateTime<Utc>) -> Vec<SwarmTask> {
     live_rows_from_activities(&hadron_lattice::live::gates(gates_dir, now))
-}
-
-/// The timeline boundaries spanning `tasks`: earliest `asked_at` to latest of (`done_at` or `now`).
-/// Returns `None` when `tasks` is empty.
-#[allow(dead_code)]
-pub fn span(tasks: &[SwarmTask], now: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    if tasks.is_empty() {
-        return None;
-    }
-    let start = tasks.iter().map(|t| t.asked_at).min()?;
-    let end = tasks
-        .iter()
-        .map(|t| t.done_at.unwrap_or(now))
-        .chain(std::iter::once(now))
-        .max()?;
-    Some((start, end.max(start)))
-}
-
-/// The instant `fraction` of the way along a track spanning `start`..`end`.
-///
-/// The scrubber's only geometry rule, kept here so the click path and the drag path
-/// cannot disagree about where a pixel lands. `fraction` is clamped, so a drag that
-/// leaves the track sideways pins to an end rather than naming a time off the timeline.
-#[allow(dead_code)]
-pub fn instant_at_fraction(
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    fraction: f64,
-) -> DateTime<Utc> {
-    let span_ms = (end - start).num_milliseconds().max(0) as f64;
-    start + chrono::Duration::milliseconds((fraction.clamp(0.0, 1.0) * span_ms) as i64)
 }
 
 /// What the completing event says the turn's outcome was. A `Message` is a reply, so
@@ -628,91 +587,6 @@ mod tests {
         assert!(swarm_tasks(&evs)[0].title.chars().count() <= 81);
     }
 
-    #[test]
-    fn tasks_at_filters_to_in_flight_tasks_at_timestamp() {
-        let t0 = Utc::now();
-        let t1 = t0 + chrono::Duration::seconds(10);
-        let t2 = t0 + chrono::Duration::seconds(20);
-        let t3 = t0 + chrono::Duration::seconds(30);
-
-        let ended_before = SwarmTask {
-            to: "a".into(),
-            from: "human".into(),
-            title: "ended before".into(),
-            body: "".into(),
-            state: TaskState::Done,
-            asked_at: t0,
-            done_at: Some(t1),
-        };
-        let straddling = SwarmTask {
-            to: "b".into(),
-            from: "human".into(),
-            title: "straddling".into(),
-            body: "".into(),
-            state: TaskState::Done,
-            asked_at: t1,
-            done_at: Some(t3),
-        };
-        let started_after = SwarmTask {
-            to: "c".into(),
-            from: "human".into(),
-            title: "started after".into(),
-            body: "".into(),
-            state: TaskState::Working,
-            asked_at: t3,
-            done_at: None,
-        };
-
-        let tasks = vec![ended_before, straddling, started_after];
-
-        // At t2: ended_before is finished (t1 < t2), started_after is in future (t3 > t2).
-        let in_flight = tasks_at(&tasks, t2);
-        assert_eq!(in_flight.len(), 1);
-        assert_eq!(in_flight[0].title, "straddling");
-
-        // Boundary: asked_at == at (t1) -> straddling is in_flight (t1 <= t1 and t3 > t1)
-        let at_start = tasks_at(&tasks, t1);
-        assert!(at_start.iter().any(|t| t.title == "straddling"));
-        assert!(
-            !at_start.iter().any(|t| t.title == "ended before"),
-            "done_at == at is not in_flight"
-        );
-
-        // Boundary: done_at == at (t1 for ended_before) -> not in_flight
-        assert_eq!(tasks_at(&[tasks[0].clone()], t1).len(), 0);
-    }
-
-    #[test]
-    fn span_returns_timeline_bounds_or_none() {
-        let now = Utc::now();
-        assert_eq!(span(&[], now), None);
-
-        let t0 = now - chrono::Duration::seconds(100);
-        let t1 = now - chrono::Duration::seconds(50);
-        let task1 = SwarmTask {
-            to: "a".into(),
-            from: "human".into(),
-            title: "t1".into(),
-            body: "".into(),
-            state: TaskState::Done,
-            asked_at: t0,
-            done_at: Some(t1),
-        };
-        let task2 = SwarmTask {
-            to: "b".into(),
-            from: "human".into(),
-            title: "t2".into(),
-            body: "".into(),
-            state: TaskState::Working,
-            asked_at: t1,
-            done_at: None,
-        };
-
-        let (start, end) = span(&[task1, task2], now).unwrap();
-        assert_eq!(start, t0);
-        assert_eq!(end, now);
-    }
-
     fn gates_tmp() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(
             "hadron-chamber-tasks-live-rows-{}",
@@ -759,37 +633,6 @@ mod tests {
     fn an_empty_gates_dir_is_no_rows() {
         let dir = gates_tmp();
         assert!(live_rows(&dir, Utc::now()).is_empty());
-    }
-
-    #[test]
-    fn a_fraction_of_the_track_names_an_instant_on_it() {
-        let start = Utc::now() - chrono::Duration::seconds(100);
-        let end = start + chrono::Duration::seconds(100);
-
-        // (fraction, expected offset from `start`, in seconds)
-        let cases = [
-            (0.0, 0),
-            (0.5, 50),
-            (1.0, 100),
-            // A drag that leaves the track sideways pins to an end, never past it.
-            (-2.0, 0),
-            (7.5, 100),
-        ];
-        for (fraction, want_secs) in cases {
-            assert_eq!(
-                instant_at_fraction(start, end, fraction),
-                start + chrono::Duration::seconds(want_secs),
-                "fraction {fraction}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_zero_width_span_names_its_own_instant() {
-        // A single task that has not finished yet can make `span` degenerate. Dividing by
-        // that width is what a naive mapping would do; this must not panic or drift.
-        let t = Utc::now();
-        assert_eq!(instant_at_fraction(t, t, 0.7), t);
     }
 
     #[test]

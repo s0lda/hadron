@@ -722,6 +722,7 @@ struct Chamber {
     pub(super) repl_overlay_open: bool,
     pub(super) repl_input: Entity<InputState>,
     pub(super) repl_output: Option<String>,
+    pub(super) repl_query_seq: u64,
     file_tree_scroll: ScrollHandle,
     file_tree_open_scroll: ScrollHandle,
     completion_scroll: ScrollHandle,
@@ -2274,6 +2275,7 @@ impl Chamber {
             repl_overlay_open: false,
             repl_input,
             repl_output: None,
+            repl_query_seq: 0,
             file_tree_scroll: ScrollHandle::new(),
             file_tree_open_scroll: ScrollHandle::new(),
             completion_scroll: ScrollHandle::new(),
@@ -2787,7 +2789,9 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         // per-quark identity onto the new keys so a rename doesn't reset a quark's
         // appearance. Idempotent — safe on every launch.
         migrate_legacy_ids(rp, gp, &mut prefs);
-        let _ = config::save(&prefs);
+        if let Err(e) = config::save(&prefs) {
+            eprintln!("chamber: failed to save migrated preferences: {e}");
+        }
     }
 
     // Load the SAME repo team the daemon seated for this field, plus the catalogue.

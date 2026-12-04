@@ -357,16 +357,6 @@ impl SoundTheme {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn id(self) -> &'static str {
-        match self {
-            SoundTheme::Classic => "classic",
-            SoundTheme::Synth => "synth",
-            SoundTheme::Minimal => "minimal",
-            SoundTheme::Retro8Bit => "retro-8bit",
-        }
-    }
-
     pub fn from_str(s: &str) -> Option<Self> {
         let clean = s.trim().to_ascii_lowercase();
         if clean.starts_with("classic") || clean.contains("harmonic") || clean == "default" {
@@ -393,7 +383,7 @@ pub enum TerminalCursorStyle {
     Underline,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl TerminalCursorStyle {
     pub const ALL: [TerminalCursorStyle; 3] = [
         TerminalCursorStyle::Beam,
@@ -432,7 +422,7 @@ pub enum ChatDensity {
     Compact,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl ChatDensity {
     pub const ALL: [ChatDensity; 2] = [
         ChatDensity::Comfortable,
@@ -468,7 +458,7 @@ pub enum TimestampFormat {
     Relative,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl TimestampFormat {
     pub const ALL: [TimestampFormat; 3] = [
         TimestampFormat::Clock24h,
@@ -592,18 +582,6 @@ impl AccentChoice {
             AccentChoice::Amber => "Amber",
             AccentChoice::Rose => "Rose",
             AccentChoice::Coral => "Coral",
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn id(self) -> &'static str {
-        match self {
-            AccentChoice::Amethyst => "amethyst",
-            AccentChoice::Sapphire => "sapphire",
-            AccentChoice::Emerald => "emerald",
-            AccentChoice::Amber => "amber",
-            AccentChoice::Rose => "rose",
-            AccentChoice::Coral => "coral",
         }
     }
 
@@ -1276,15 +1254,6 @@ pub fn parse_hex_color(s: &str) -> Option<gpui::Rgba> {
     }
 }
 
-/// Helper to format GPUI `Rgba` back to `#rrggbb` string.
-#[allow(dead_code)]
-pub fn format_rgba_hex(color: gpui::Rgba) -> String {
-    let r = (color.r * 255.0).round() as u8;
-    let g = (color.g * 255.0).round() as u8;
-    let b = (color.b * 255.0).round() as u8;
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
 /// An `editor` value we do not understand resolves to the default instead of
 /// poisoning the rest of the file. See [`ChamberPrefs::editor`].
 fn lenient_editor<'de, D>(d: D) -> Result<crate::sys::EditorChoice, D::Error>
@@ -1535,7 +1504,12 @@ pub fn load_from(path: &Path) -> ChamberPrefs {
         Ok(text) => match ChamberPrefs::from_versioned_json(&text) {
             Ok((prefs, migrated)) => {
                 if migrated {
-                    let _ = save_to(path, &prefs);
+                    if let Err(e) = save_to(path, &prefs) {
+                        eprintln!(
+                            "chamber: failed to save migrated preferences to {}: {e}",
+                            path.display()
+                        );
+                    }
                 }
                 prefs
             }
@@ -1862,9 +1836,6 @@ mod tests {
 
         let c2 = parse_hex_color("050505").unwrap();
         assert_eq!((c2.r * 255.0).round() as u8, 0x05);
-
-        let formatted = format_rgba_hex(c1);
-        assert_eq!(formatted, "#c084fc");
 
         assert_eq!(parse_hex_color("invalid"), None);
     }

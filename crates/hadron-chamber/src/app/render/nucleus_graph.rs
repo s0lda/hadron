@@ -387,7 +387,9 @@ impl CachedNucleusGraph {
             let mut disk_cache = super::visualizer::VisualizerGraphsDiskCache::load(repo_root);
             disk_cache.nucleus_fingerprint = Some(fp);
             disk_cache.nucleus_graph = Some(built.clone());
-            let _ = disk_cache.save(repo_root);
+            if let Err(e) = disk_cache.save(repo_root) {
+                eprintln!("chamber: failed to save nucleus graph cache: {e}");
+            }
         }
         built
     }

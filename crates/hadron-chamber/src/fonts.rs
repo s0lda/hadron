@@ -32,7 +32,7 @@ pub const FIRA_CODE_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraCode-Bold.
 pub const NOTO_COLOR_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
 
 /// The bundled color emoji font family for Linux/WSL and cross-platform fallback.
-#[allow(dead_code)]
+#[cfg(feature = "gui")]
 pub const EMOJI_FAMILY: &str = "Noto Color Emoji";
 
 /// Returns standard fallback font list ensuring color emoji rendering.

@@ -19,18 +19,6 @@ pub use repl::{evaluate_repl_input, ReplResult};
 pub use stats::{downsample_context_points, downsample_spend_points, downsample_turn_spend};
 pub use tasks::{SwarmTask, TaskState};
 
-/// Wall-clock of an event, to the second (24h format).
-///
-/// Generic over the timezone so the *conversion* stays at the render site
-/// (which uses `Local`) and this stays deterministic under test.
-#[allow(dead_code)]
-pub fn format_clock<Tz: TimeZone>(ts: DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    format_timestamp(ts, crate::config::TimestampFormat::Clock24h)
-}
-
 /// Formats timestamp according to the user's selected format (24h, 12h, or Relative).
 pub fn format_timestamp<Tz: TimeZone>(ts: DateTime<Tz>, fmt: crate::config::TimestampFormat) -> String
 where

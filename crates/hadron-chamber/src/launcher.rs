@@ -479,7 +479,9 @@ pub fn resolve_field_path(args: &[String]) -> Option<String> {
         }
         let mut prefs = crate::config::load();
         prefs.record_project(recent);
-        let _ = crate::config::save(&prefs);
+        if let Err(e) = crate::config::save(&prefs) {
+            eprintln!("chamber: failed to save recent project preferences: {e}");
+        }
     }
     res
 }

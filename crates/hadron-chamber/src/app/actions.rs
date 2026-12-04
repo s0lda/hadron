@@ -36,14 +36,14 @@ where
     }
 }
 
-/// Serializes and coalesces background `ChamberPrefs` writes via a monotonic generation
-/// sequence + mutex so superseded or out-of-order snapshots never overwrite newer state.
-struct PrefsSaveCoordinator {
+/// Monotonic generation-sequenced save lane that coalesces superseded snapshots
+/// and serializes disk writes so out-of-order background tasks never clobber newer state.
+struct SaveLane {
     latest_gen: std::sync::atomic::AtomicU64,
     write_lock: std::sync::Mutex<u64>,
 }
 
-impl PrefsSaveCoordinator {
+impl SaveLane {
     const fn new() -> Self {
         Self {
             latest_gen: std::sync::atomic::AtomicU64::new(0),
@@ -76,7 +76,57 @@ impl PrefsSaveCoordinator {
     }
 }
 
+type PrefsSaveCoordinator = SaveLane;
+
 static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeamSaveLane {
+    Repo,
+    Global,
+}
+
+/// Two-lane (`repo` / `global`) generation-serialized coordinator for `team.json`
+/// persistence so UI-thread mutations project optimistically while background disk
+/// writes never interleave or allow older snapshots to overwrite newer ones.
+struct TeamSaveCoordinator {
+    repo: SaveLane,
+    global: SaveLane,
+}
+
+impl TeamSaveCoordinator {
+    const fn new() -> Self {
+        Self {
+            repo: SaveLane::new(),
+            global: SaveLane::new(),
+        }
+    }
+
+    fn lane(&self, lane: TeamSaveLane) -> &SaveLane {
+        match lane {
+            TeamSaveLane::Repo => &self.repo,
+            TeamSaveLane::Global => &self.global,
+        }
+    }
+
+    fn next_generation(&self, lane: TeamSaveLane) -> u64 {
+        self.lane(lane).next_generation()
+    }
+
+    fn save_if_latest<F>(
+        &self,
+        lane: TeamSaveLane,
+        generation: u64,
+        write_fn: F,
+    ) -> std::io::Result<bool>
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        self.lane(lane).save_if_latest(generation, write_fn)
+    }
+}
+
+static TEAM_SAVE_COORDINATOR: TeamSaveCoordinator = TeamSaveCoordinator::new();
 
 /// Insert or update a custom theme in the in-memory UI cache, keeping entries sorted by name.
 /// Returns `true` when the cache contents changed.
@@ -94,6 +144,24 @@ pub(super) fn upsert_custom_theme_in_cache(
     }
     cache.sort_by(|a, b| a.name.cmp(&b.name));
     true
+}
+
+/// Format an evaluated Quick REPL result for display inside the scratchpad overlay.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn format_repl_result(res: crate::model::ReplResult) -> Option<String> {
+    match res {
+        crate::model::ReplResult::SlashCommand(s) => Some(s),
+        crate::model::ReplResult::NucleusQuery(notes) => {
+            if notes.is_empty() {
+                Some("No matching nucleus notes found.".to_string())
+            } else {
+                Some(format!("Matching notes ({}):\n{}", notes.len(), notes.join("\n")))
+            }
+        }
+        crate::model::ReplResult::ToolCall { tool, output } => Some(format!("[{tool}]: {output}")),
+        crate::model::ReplResult::Unknown(msg) => Some(msg),
+        crate::model::ReplResult::Empty => None,
+    }
 }
 
 impl Chamber {
@@ -3756,7 +3824,7 @@ impl Chamber {
             }
             ContextMenuAction::OpenInEditor(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                self.open_in_editor(&repo_root.join(path), None);
+                self.open_in_editor(&repo_root.join(path), None, cx);
             }
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
@@ -4285,7 +4353,12 @@ impl Chamber {
     /// choice — or a `Custom` command that is blank — resolves to `None` from
     /// [`crate::sys::editor_argv`] and falls through to the platform opener, which is
     /// exactly the behaviour that existed before the setting did.
-    pub(super) fn open_in_editor(&self, path: &std::path::Path, line: Option<u32>) {
+    pub(super) fn open_in_editor(
+        &mut self,
+        path: &std::path::Path,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
         let resolved = crate::sys::resolve_file_url_for_workspace(
             &format!("file://{}", path.display()),
             Some(&self.path),
@@ -4295,7 +4368,9 @@ impl Chamber {
         // Rule 8: an editor that is configured but not installed is the likeliest
         // failure here, and silently doing nothing reads to the human as a dead click.
         if let Err(e) = crate::sys::spawn_editor(&self.prefs.editor, &resolved, line) {
-            eprintln!("chamber: could not open {}: {e}", resolved.display());
+            let msg = format!("Could not open {}: {e}", resolved.display());
+            eprintln!("chamber: {msg}");
+            self.show_toast(ToastKind::Error, msg, Some(5), cx);
         }
     }
 
@@ -4592,18 +4667,63 @@ impl Chamber {
             .unwrap_or_else(|| repo_root.join(".hadron").join("team.json"))
     }
 
-    /// Persist `self.team` to the repo file and re-project. The one write path for
-    /// every repo-team mutation, so save+reproject never drift.
-    pub(super) fn save_repo_team(&mut self, cx: &mut Context<Self>) {
-        let path = self.repo_team_path();
-        if let Err(e) = hadron_lattice::save_team(&path, &self.team) {
-            eprintln!("chamber: failed to save team.json: {e}");
-            return;
-        }
+    fn reproject_team(&mut self, cx: &mut Context<Self>) {
         self.providers = configured_providers(&resolve_team(&self.team, &self.global));
         let events = self.events.clone();
         self.sync_view(&events);
         cx.notify();
+    }
+
+    fn spawn_team_saves_ordered(
+        &self,
+        writes: impl IntoIterator<Item = (TeamSaveLane, PathBuf, hadron_lattice::Team, &'static str)>,
+        cx: &mut Context<Self>,
+    ) {
+        let jobs: Vec<_> = writes
+            .into_iter()
+            .map(|(lane, path, team, label)| {
+                let generation = TEAM_SAVE_COORDINATOR.next_generation(lane);
+                (lane, generation, path, team, label)
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let errors = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut errs = Vec::new();
+                    for (lane, generation, path, team, label) in jobs {
+                        if let Err(e) = TEAM_SAVE_COORDINATOR.save_if_latest(lane, generation, || {
+                            hadron_lattice::save_team(&path, &team)
+                        }) {
+                            errs.push(format!("Failed to save {label}: {e}"));
+                        }
+                    }
+                    errs
+                })
+                .await;
+            if !errors.is_empty() {
+                let combined = errors.join("; ");
+                eprintln!("chamber: {combined}");
+                let _ = this.update(cx, |chamber, cx| {
+                    chamber.show_toast(ToastKind::Error, combined, Some(6), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Persist `self.team` to the repo file and re-project. The one write path for
+    /// every repo-team mutation, so save+reproject never drift.
+    pub(super) fn save_repo_team(&mut self, cx: &mut Context<Self>) {
+        let path = self.repo_team_path();
+        self.spawn_team_saves_ordered(
+            [(TeamSaveLane::Repo, path, self.team.clone(), "team.json")],
+            cx,
+        );
+        self.reproject_team(cx);
     }
 
     /// Persist the **global catalogue** (`~/.hadron/team.json`). The catalogue holds the
@@ -4612,17 +4732,21 @@ impl Chamber {
     /// thing). Mirrors [`Self::save_repo_team`] but writes the catalogue file.
     pub(super) fn save_global_team(&mut self, cx: &mut Context<Self>) {
         let Some(path) = hadron_lattice::team_config_path() else {
-            eprintln!("chamber: no global catalogue path — cannot save shared defaults");
+            let msg = "No global catalogue path — cannot save shared defaults".to_string();
+            eprintln!("chamber: {msg}");
+            self.show_toast(ToastKind::Error, msg, Some(5), cx);
             return;
         };
-        if let Err(e) = hadron_lattice::save_team(&path, &self.global) {
-            eprintln!("chamber: failed to save catalogue: {e}");
-            return;
-        }
-        self.providers = configured_providers(&resolve_team(&self.team, &self.global));
-        let events = self.events.clone();
-        self.sync_view(&events);
-        cx.notify();
+        self.spawn_team_saves_ordered(
+            [(
+                TeamSaveLane::Global,
+                path,
+                self.global.clone(),
+                "global catalogue",
+            )],
+            cx,
+        );
+        self.reproject_team(cx);
     }
 
     /// Toggle a quark's participation. A legacy full seat flips its own `enabled`; a
@@ -4713,13 +4837,6 @@ impl Chamber {
         let repo_path = self.repo_team_path();
         let global_path = hadron_lattice::team_config_path();
         let separate = global_path.as_deref().is_some_and(|g| g != repo_path);
-        if separate {
-            if let Some(gp) = global_path {
-                if let Err(e) = hadron_lattice::save_team(&gp, &self.global) {
-                    eprintln!("chamber: failed to save catalogue on removal: {e}");
-                }
-            }
-        }
         let failed_deletes = delete_seat_secrets(self.secret_store.as_ref(), &qid, &secret_env);
         if !failed_deletes.is_empty() {
             let summary = failed_deletes.join("; ");
@@ -4747,6 +4864,24 @@ impl Chamber {
             }
         }
 
+        if separate {
+            if let Some(gp) = global_path {
+                self.spawn_team_saves_ordered(
+                    [
+                        (TeamSaveLane::Repo, repo_path, self.team.clone(), "team.json"),
+                        (
+                            TeamSaveLane::Global,
+                            gp,
+                            self.global.clone(),
+                            "global catalogue",
+                        ),
+                    ],
+                    cx,
+                );
+                self.reproject_team(cx);
+                return;
+            }
+        }
         self.save_repo_team(cx);
     }
 
@@ -4771,6 +4906,7 @@ impl Chamber {
         let global_path = hadron_lattice::team_config_path();
         let separate = global_path.as_deref().is_some_and(|g| g != repo_path);
         let id = seat.id.clone();
+        let mut wrote_global = None;
         if separate {
             // The catalogue holds the shared **default** for an id. The first add of an
             // id establishes that default; a later add of the SAME id in another repo
@@ -4780,11 +4916,7 @@ impl Chamber {
             let adopt = match self.global.quarks.iter().find(|s| s.id == id).cloned() {
                 None => {
                     self.global.quarks.push(seat.clone());
-                    if let Some(gp) = global_path {
-                        if let Err(e) = hadron_lattice::save_team(&gp, &self.global) {
-                            eprintln!("chamber: failed to save catalogue: {e}");
-                        }
-                    }
+                    wrote_global = global_path;
                     SeatOverride {
                         enabled: Some(true),
                         flavor: (seat.flavor == hadron_lattice::Flavor::Orchestrator)
@@ -4810,7 +4942,25 @@ impl Chamber {
             // No separate catalogue: keep it self-contained as a legacy seat.
             self.team.quarks.push(seat);
         }
-        self.save_repo_team(cx);
+        if let Some(gp) = wrote_global {
+            // Write global catalogue FIRST so any daemon polling mid-update never sees
+            // a repo SeatOverride referencing a seat absent from the catalogue.
+            self.spawn_team_saves_ordered(
+                [
+                    (
+                        TeamSaveLane::Global,
+                        gp,
+                        self.global.clone(),
+                        "global catalogue",
+                    ),
+                    (TeamSaveLane::Repo, repo_path, self.team.clone(), "team.json"),
+                ],
+                cx,
+            );
+            self.reproject_team(cx);
+        } else {
+            self.save_repo_team(cx);
+        }
     }
 
     /// **Adopt** a catalogue quark into this repo: add an enabled override so the daemon
@@ -4849,23 +4999,47 @@ impl Chamber {
     }
 
     /// Evaluate input in the Quick REPL scratchpad without writing to the persistent field.
+    ///
+    /// `?query` / `note:` scans `.hadron/nucleus/notes/` on GPUI's background executor and
+    /// verifies both the monotonic query sequence and active workspace root before updating UI state.
     pub(super) fn execute_repl_query(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.repl_input.read(cx).value().to_string();
-        let repo = crate::vcs::repo_root_of(&self.path);
-        let res = crate::model::evaluate_repl_input(&query, repo);
-        self.repl_output = match res {
-            crate::model::ReplResult::SlashCommand(s) => Some(s),
-            crate::model::ReplResult::NucleusQuery(notes) => {
-                if notes.is_empty() {
-                    Some("No matching nucleus notes found.".to_string())
-                } else {
-                    Some(format!("Matching notes ({}):\n{}", notes.len(), notes.join("\n")))
-                }
-            }
-            crate::model::ReplResult::ToolCall { tool, output } => Some(format!("[{tool}]: {output}")),
-            crate::model::ReplResult::Unknown(msg) => Some(msg),
-            crate::model::ReplResult::Empty => None,
-        };
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.repl_query_seq = self.repl_query_seq.wrapping_add(1);
+            self.repl_output = None;
+            cx.notify();
+            return;
+        }
+        let repo = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        if trimmed.starts_with('?') || trimmed.starts_with("note:") {
+            self.repl_query_seq = self.repl_query_seq.wrapping_add(1);
+            let seq = self.repl_query_seq;
+            let expected_root = repo.clone();
+            self.repl_output = Some("Searching nucleus notes…".to_string());
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { crate::model::evaluate_repl_input(&query, &repo) })
+                    .await;
+                let formatted = format_repl_result(res);
+                let _ = this.update(cx, |chamber, cx| {
+                    if chamber.repl_query_seq != seq
+                        || crate::vcs::repo_root_of(&chamber.path) != expected_root.as_path()
+                    {
+                        return;
+                    }
+                    chamber.repl_output = formatted;
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        self.repl_query_seq = self.repl_query_seq.wrapping_add(1);
+        let res = crate::model::evaluate_repl_input(&query, &repo);
+        self.repl_output = format_repl_result(res);
         cx.notify();
     }
 
@@ -6946,6 +7120,189 @@ error: could not compile `hadron` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn team_save_coordinator_isolates_lanes_coalesces_and_propagates_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_path = tmp.path().join("repo-team.json");
+        let global_path = tmp.path().join("global-team.json");
+        let coord = std::sync::Arc::new(TeamSaveCoordinator::new());
+
+        let mut repo_stale = hadron_lattice::Team::default();
+        repo_stale.quarks.push(hadron_lattice::Seat::cli(
+            QuarkId::new("stale-worker"),
+            "claude",
+            "claude-sonnet-4-6",
+            hadron_lattice::Flavor::Worker,
+        ));
+        let mut repo_newer = hadron_lattice::Team::default();
+        repo_newer.quarks.push(hadron_lattice::Seat::cli(
+            QuarkId::new("newer-worker"),
+            "claude",
+            "claude-opus-4-6",
+            hadron_lattice::Flavor::Worker,
+        ));
+        let mut global_team = hadron_lattice::Team::default();
+        global_team.quarks.push(hadron_lattice::Seat::cli(
+            QuarkId::new("global-worker"),
+            "agy",
+            "gemini-4-carbon",
+            hadron_lattice::Flavor::Worker,
+        ));
+
+        // Advancing repo lane must not skip or block global lane, and stale repo gen must skip.
+        let r_gen1 = coord.next_generation(TeamSaveLane::Repo);
+        let r_gen2 = coord.next_generation(TeamSaveLane::Repo);
+        let g_gen1 = coord.next_generation(TeamSaveLane::Global);
+
+        assert!(coord
+            .save_if_latest(TeamSaveLane::Repo, r_gen2, || {
+                hadron_lattice::save_team(&repo_path, &repo_newer)
+            })
+            .unwrap());
+        let mut r_stale_invoked = false;
+        assert!(!coord
+            .save_if_latest(TeamSaveLane::Repo, r_gen1, || {
+                r_stale_invoked = true;
+                hadron_lattice::save_team(&repo_path, &repo_stale)
+            })
+            .unwrap());
+        assert!(!r_stale_invoked, "superseded repo write must be skipped");
+        assert!(coord
+            .save_if_latest(TeamSaveLane::Global, g_gen1, || {
+                hadron_lattice::save_team(&global_path, &global_team)
+            })
+            .unwrap());
+
+        assert_eq!(
+            hadron_lattice::load_team(&repo_path).quarks[0].id.as_str(),
+            "newer-worker"
+        );
+        assert_eq!(
+            hadron_lattice::load_team(&global_path).quarks[0].id.as_str(),
+            "global-worker"
+        );
+
+        // Concurrent coalescing while repo lane write lock is held (global lane stays unblocked).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let r_gen3 = coord.next_generation(TeamSaveLane::Repo);
+        let c3 = std::sync::Arc::clone(&coord);
+        let p3 = repo_path.clone();
+        let t3_team = repo_stale.clone();
+        let t3 = std::thread::spawn(move || {
+            c3.save_if_latest(TeamSaveLane::Repo, r_gen3, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                hadron_lattice::save_team(&p3, &t3_team)
+            })
+            .unwrap()
+        });
+        entered_rx.recv().unwrap();
+
+        let r_gen4 = coord.next_generation(TeamSaveLane::Repo);
+        let r_gen5 = coord.next_generation(TeamSaveLane::Repo);
+        let c4 = std::sync::Arc::clone(&coord);
+        let p4 = repo_path.clone();
+        let t4_team = repo_stale;
+        let t4 = std::thread::spawn(move || {
+            c4.save_if_latest(TeamSaveLane::Repo, r_gen4, || {
+                hadron_lattice::save_team(&p4, &t4_team)
+            })
+            .unwrap()
+        });
+        let c5 = std::sync::Arc::clone(&coord);
+        let p5 = repo_path.clone();
+        let t5_team = repo_newer.clone();
+        let t5 = std::thread::spawn(move || {
+            c5.save_if_latest(TeamSaveLane::Repo, r_gen5, || {
+                hadron_lattice::save_team(&p5, &t5_team)
+            })
+            .unwrap()
+        });
+        // Independent global lane writes immediately even while repo lane holds write_lock.
+        let g_gen2 = coord.next_generation(TeamSaveLane::Global);
+        assert!(coord
+            .save_if_latest(TeamSaveLane::Global, g_gen2, || {
+                hadron_lattice::save_team(&global_path, &global_team)
+            })
+            .unwrap());
+
+        release_tx.send(()).unwrap();
+        assert!(t3.join().unwrap());
+        assert!(!t4.join().unwrap(), "r_gen4 superseded by r_gen5");
+        assert!(t5.join().unwrap());
+        assert_eq!(
+            hadron_lattice::load_team(&repo_path).quarks[0].id.as_str(),
+            "newer-worker"
+        );
+
+        // Error propagation: failing write returns Err and does not consume later retries.
+        let err_gen = coord.next_generation(TeamSaveLane::Repo);
+        let err = coord
+            .save_if_latest(TeamSaveLane::Repo, err_gen, || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "disk full",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let retry_gen = coord.next_generation(TeamSaveLane::Repo);
+        assert!(coord
+            .save_if_latest(TeamSaveLane::Repo, retry_gen, || {
+                hadron_lattice::save_team(&repo_path, &repo_newer)
+            })
+            .unwrap());
+    }
+
+    #[test]
+    fn schedule_add_command_refuses_to_overwrite_corrupt_schedules_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sched_dir = tmp.path().join(".hadron").join("schedules");
+        std::fs::create_dir_all(&sched_dir).unwrap();
+        let corrupt = "{not valid json";
+        let sched_file = sched_dir.join("schedules.json");
+        std::fs::write(&sched_file, corrupt).unwrap();
+
+        let msg = execute_schedule_command(
+            tmp.path(),
+            "add daily \"0 9 * * *\" \"Run daily audit\"",
+        );
+        assert!(
+            msg.contains("Failed to load schedules.json"),
+            "unexpected message: {msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&sched_file).unwrap(), corrupt);
+        assert!(
+            !sched_dir.join("tasks").join("daily").join("TASK.md").exists(),
+            "corrupt schedules.json must abort before writing TASK.md"
+        );
+    }
+
+    #[test]
+    fn format_repl_result_renders_each_variant_concisely() {
+        assert_eq!(format_repl_result(crate::model::ReplResult::Empty), None);
+        assert_eq!(
+            format_repl_result(crate::model::ReplResult::NucleusQuery(vec![])),
+            Some("No matching nucleus notes found.".to_string())
+        );
+        assert_eq!(
+            format_repl_result(crate::model::ReplResult::NucleusQuery(vec![
+                "a.md".into(),
+                "b.md".into(),
+            ])),
+            Some("Matching notes (2):\na.md\nb.md".to_string())
+        );
+        assert_eq!(
+            format_repl_result(crate::model::ReplResult::ToolCall {
+                tool: "grep".into(),
+                output: "OK".into(),
+            }),
+            Some("[grep]: OK".to_string())
+        );
+    }
+
+    #[test]
     fn upsert_custom_theme_in_cache_disambiguates_and_updates_without_disk_io() {
         let mut cache = Vec::new();
         let mut t1 = config::ThemeDefinition::preset_obsidian();
@@ -7652,6 +8009,10 @@ fn execute_schedule_command(repo_root: &std::path::Path, args: &str) -> String {
                     if let Err(e) = hadron_lattice::validate_cron(&cron) {
                         return format!("Invalid cron expression `{cron}`: {e}");
                     }
+                    let mut reg = match hadron_lattice::ScheduleRegistry::load(repo_root) {
+                        Ok(reg) => reg,
+                        Err(e) => return format!("Failed to load schedules.json: {e:#}"),
+                    };
                     let prompt_body = if prompt.trim().is_empty() {
                         format!("# Scheduled Task: {id}\n\nExecute recurring task `{id}`.")
                     } else {
@@ -7660,7 +8021,6 @@ fn execute_schedule_command(repo_root: &std::path::Path, args: &str) -> String {
                     if let Err(e) = hadron_lattice::ScheduleRegistry::save_task_markdown(repo_root, &id, &prompt_body) {
                         return format!("Failed to write TASK.md for `{id}`: {e:#}");
                     }
-                    let mut reg = hadron_lattice::ScheduleRegistry::load(repo_root).unwrap_or_default();
                     reg.upsert_job(hadron_lattice::ScheduledJob::new(&id, &id, &id, &cron));
                     match reg.save(repo_root) {
                         Ok(()) => {

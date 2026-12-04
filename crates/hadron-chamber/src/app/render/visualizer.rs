@@ -1769,7 +1769,9 @@ impl VisualizerGraphsDiskCache {
                 self.nucleus_graph = Some(ng.clone());
             }
             if repo_root.join(".hadron").is_dir() {
-                let _ = self.save(repo_root);
+                if let Err(e) = self.save(repo_root) {
+                    eprintln!("chamber: failed to save visualizer graphs cache: {e}");
+                }
             }
         }
 

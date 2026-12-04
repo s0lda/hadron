@@ -318,7 +318,13 @@ pub fn load_custom_themes_from_dir(dir: &std::path::Path) -> Vec<crate::config::
     let names_modified = disambiguate_theme_names(&mut themes);
     for theme in &themes {
         if names_modified || migrated_ids.contains(&theme.id) {
-            let _ = save_custom_theme_to_dir(dir, theme);
+            if let Err(e) = save_custom_theme_to_dir(dir, theme) {
+                eprintln!(
+                    "chamber: failed to persist migrated theme '{}' in {}: {e}",
+                    theme.id,
+                    dir.display()
+                );
+            }
         }
     }
 

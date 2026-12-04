@@ -232,7 +232,7 @@ impl super::Chamber {
                 chamber.cached_custom_skills = refreshed;
                 match result {
                     Ok(path) => {
-                        chamber.open_in_editor(&path, None);
+                        chamber.open_in_editor(&path, None, cx);
                     }
                     Err(err) => {
                         chamber.toast_manager.push(

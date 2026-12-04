@@ -68,29 +68,6 @@ impl BreadcrumbSummary {
         self.items.is_empty()
     }
 
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn format_hud(&self) -> String {
-        if self.items.is_empty() {
-            return String::new();
-        }
-        self.items
-            .iter()
-            .map(|item| {
-                if let Some(detail) = &item.detail {
-                    format!("{}: {} ({})", item.kind.label(), item.label, detail)
-                } else {
-                    format!("{}: {}", item.kind.label(), item.label)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" › ")
-    }
-
     /// Extract dynamic, contextual breadcrumb items from the currently active plan and its content.
     pub fn from_plan(
         plan_rel_path: &str,
@@ -405,11 +382,10 @@ mod tests {
             Some(".hadron/nucleus/notes/compiled-is-not-running.md".to_string()),
         );
 
-        assert_eq!(summary.len(), 4);
-        assert_eq!(
-            summary.format_hud(),
-            "Plan: 01-phase-1-nucleus-quick-dx.md › Feature: Chamber GUI (Active) › Invariant: Vulkan / Lavapipe Software Fallback › Lesson: compiled-is-not-running"
-        );
+        assert!(!summary.is_empty());
+        assert_eq!(summary.items.len(), 4);
+        assert_eq!(summary.items[0].kind.label(), "Plan");
+        assert_eq!(summary.items[1].detail.as_deref(), Some("Active"));
     }
 
     #[test]

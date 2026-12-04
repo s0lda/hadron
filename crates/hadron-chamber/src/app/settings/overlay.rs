@@ -1173,7 +1173,7 @@ impl super::Chamber {
                                 .child(
                                     text_button(SharedString::from(format!("edit-skill-{idx}")), "Edit")
                                         .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.open_in_editor(&path_to_open, None);
+                                            this.open_in_editor(&path_to_open, None, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -1502,7 +1502,7 @@ impl super::Chamber {
                                                         .await;
                                                     let _ = this.update(cx, |chamber, cx| {
                                                         match outcome {
-                                                            Ok(path) => chamber.open_in_editor(&path, None),
+                                                            Ok(path) => chamber.open_in_editor(&path, None, cx),
                                                             Err(err) => {
                                                                 chamber.settings_schedule_status_msg =
                                                                     Some((false, err));
@@ -1810,21 +1810,14 @@ impl super::Chamber {
                             let (outcome, snap) = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    if let Err(e) = hadron_lattice::ScheduleRegistry::save_task_markdown(&root, &raw_id, &prompt_body) {
-                                        return (
-                                            Err(format!("Failed to write TASK.md: {e}")),
-                                            super::super::reload::gather_schedule_snapshot(&root),
-                                        );
-                                    }
-                                    let mut reg = hadron_lattice::ScheduleRegistry::load(&root).unwrap_or_default();
-                                    let mut job = hadron_lattice::ScheduledJob::new(&raw_id, &raw_id, &raw_id, &raw_cron);
-                                    job.target = target;
-                                    job.missed_policy = missed_policy;
-                                    reg.upsert_job(job);
-                                    let res = reg
-                                        .save(&root)
-                                        .map(|()| format!("Saved scheduled task '{raw_id}' ({raw_cron})."))
-                                        .map_err(|e| format!("Failed to save schedules.json: {e}"));
+                                    let res = upsert_schedule_job(
+                                        &root,
+                                        &raw_id,
+                                        &raw_cron,
+                                        target,
+                                        missed_policy,
+                                        &prompt_body,
+                                    );
                                     (res, super::super::reload::gather_schedule_snapshot(&root))
                                 })
                                 .await;
@@ -1853,6 +1846,29 @@ impl super::Chamber {
             .child(configured_section)
             .child(create_section)
     }
+}
+
+/// Load `schedules.json`, write `TASK.md`, and upsert a scheduled job atomically.
+/// Refuses to proceed if `schedules.json` exists and cannot be loaded/parsed.
+fn upsert_schedule_job(
+    root: &std::path::Path,
+    id: &str,
+    cron: &str,
+    target: String,
+    missed_policy: hadron_lattice::MissedPolicy,
+    prompt_body: &str,
+) -> Result<String, String> {
+    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
+        .map_err(|e| format!("Failed to load schedules.json: {e}"))?;
+    hadron_lattice::ScheduleRegistry::save_task_markdown(root, id, prompt_body)
+        .map_err(|e| format!("Failed to write TASK.md: {e}"))?;
+    let mut job = hadron_lattice::ScheduledJob::new(id, id, id, cron);
+    job.target = target;
+    job.missed_policy = missed_policy;
+    reg.upsert_job(job);
+    reg.save(root)
+        .map_err(|e| format!("Failed to save schedules.json: {e}"))?;
+    Ok(format!("Saved scheduled task '{id}' ({cron})."))
 }
 
 /// Toggle `enabled` on scheduled job `id` and persist atomically, surfacing any load/save failure.
@@ -2039,7 +2055,7 @@ mod overlay_tests {
         std::fs::write(&blocked_root, "blocker").unwrap();
         assert!(ensure_schedule_task_markdown(&blocked_root, "nightly-audit").is_err());
 
-        // Corrupt schedules.json propagates load error instead of silently succeeding.
+        // Corrupt schedules.json propagates load error instead of silently succeeding or overwriting.
         let corrupt_root = tmp.path().join("corrupt");
         let sched_dir = corrupt_root.join(".hadron").join("schedules");
         std::fs::create_dir_all(&sched_dir).unwrap();
@@ -2047,5 +2063,22 @@ mod overlay_tests {
         assert!(toggle_schedule_enabled(&corrupt_root, "nightly").is_err());
         assert!(cycle_schedule_missed_policy(&corrupt_root, "nightly").is_err());
         assert!(remove_schedule_job(&corrupt_root, "nightly").is_err());
+        assert!(upsert_schedule_job(
+            &corrupt_root,
+            "daily",
+            "0 9 * * *",
+            "@orchestrator".to_string(),
+            hadron_lattice::MissedPolicy::default(),
+            "Run daily check",
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(sched_dir.join("schedules.json")).unwrap(),
+            "{invalid json"
+        );
+        assert!(
+            !sched_dir.join("tasks").join("daily").join("TASK.md").exists(),
+            "corrupt schedules.json must abort before writing TASK.md"
+        );
     }
 }
