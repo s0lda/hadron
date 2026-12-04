@@ -153,7 +153,8 @@ impl super::Chamber {
                         .child(avatars),
                 )
                 .child(self.processes_button(cx, true))
-                .child(self.settings_button(cx, true));
+                .child(self.settings_button(cx, true))
+                .child(self.startup_readiness_indicator(true));
         }
         // The p_2 gutter: same inset as the expanded panels, so collapsing a rail keeps the
         // edge gap and the height instead of snapping flush and taller.
@@ -184,6 +185,72 @@ impl super::Chamber {
             .child(Icon::new(IconName::Settings).small())
             .when(!icon_only, |this| this.child("Settings"))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+    }
+
+    pub(super) fn startup_readiness_indicator(&self, icon_only: bool) -> impl IntoElement {
+        let readiness = self.startup_readiness();
+        let tip = self.startup_readiness_tooltip();
+        let (dot_color, icon, label) = match readiness {
+            StartupReadiness::Ready => (
+                theme::success(),
+                IconName::CircleCheck,
+                "Ready".to_string(),
+            ),
+            StartupReadiness::Loading {
+                completed,
+                total,
+                stage,
+            } => (
+                theme::warning(),
+                IconName::Asterisk,
+                format!("{stage} {completed}/{total}"),
+            ),
+        };
+        if icon_only {
+            div()
+                .id("startup-readiness")
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_color(dot_color)
+                .child(Icon::new(icon).small())
+                .tooltip(move |window, cx| {
+                    Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                })
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("startup-readiness")
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(label),
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                })
+                .into_any_element()
+        }
     }
 
     pub(super) fn update_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {

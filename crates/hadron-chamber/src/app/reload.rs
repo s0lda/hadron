@@ -423,7 +423,7 @@ pub(super) struct FieldPoll {
     pub(super) repo_team: Option<Team>,
     pub(super) global_team: Option<Team>,
     pub(super) is_over_budget: bool,
-    pub(super) custom_skill_ids: Vec<String>,
+    pub(super) custom_skill_ids: Option<Vec<String>>,
     pub(super) custom_themes: Option<Vec<crate::config::ThemeDefinition>>,
     pub(super) scan: Option<WorkspaceScan>,
     pub(super) live_activities: Vec<(String, Option<hadron_lattice::live::Activity>)>,
@@ -437,6 +437,22 @@ pub(super) struct FieldPoll {
     pub(super) hadron_processes: Option<Vec<hadron_lattice::sys::inspect::ProcessInfo>>,
     pub(super) rpc_endpoint: Option<hadron_lattice::wire::RpcEndpointMetadata>,
     pub(super) file_tree_refresh_seq: u64,
+}
+
+pub(super) fn should_scan_skills_on_poll(
+    do_workspace_scan: bool,
+    skills_loaded_yet: bool,
+) -> bool {
+    do_workspace_scan || !skills_loaded_yet
+}
+
+pub(super) fn gather_custom_skill_ids_for_poll(
+    root: &Path,
+    do_workspace_scan: bool,
+    skills_loaded_yet: bool,
+) -> Option<Vec<String>> {
+    should_scan_skills_on_poll(do_workspace_scan, skills_loaded_yet)
+        .then(|| crate::text::custom_skill_names(Some(root)))
 }
 
 impl FieldPoll {
@@ -461,6 +477,7 @@ impl FieldPoll {
         selected_branch: Option<&str>,
         selected_worktree_path: Option<&str>,
         file_tree_refresh_seq: u64,
+        skills_loaded_yet: bool,
     ) -> Self {
         let (events, field_epoch) = field_write_queue.read_events_if_quiescent(path);
         let read_strict = |p: &std::path::Path| -> Option<Team> {
@@ -486,7 +503,8 @@ impl FieldPoll {
             root,
             hadron_gluon::nucleus_status::resolve_budget_bytes(budget_team),
         );
-        let custom_skill_ids = crate::text::custom_skill_names(Some(root));
+        let custom_skill_ids =
+            gather_custom_skill_ids_for_poll(root, do_workspace_scan, skills_loaded_yet);
         let custom_themes = do_workspace_scan
             .then(|| crate::theme::load_custom_themes_for_field(Some(path)));
 
@@ -789,6 +807,10 @@ impl super::Chamber {
     /// Apply a background-gathered [`ScheduleSnapshot`] into in-memory Chamber state.
     pub(super) fn apply_schedule_snapshot(&mut self, snap: ScheduleSnapshot) -> bool {
         let mut changed = false;
+        if !self.startup_first_poll_applied {
+            self.startup_first_poll_applied = true;
+            changed = true;
+        }
         if snap.registry != self.cached_schedule_registry {
             self.cached_schedule_registry = snap.registry;
             changed = true;
@@ -855,6 +877,10 @@ impl super::Chamber {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        if !self.startup_first_poll_applied {
+            self.startup_first_poll_applied = true;
+            changed = true;
+        }
 
         // The team files are edited out-of-band, not only through this window: the
         // daemon re-seats from team.json, and a quark is adopted/removed by writing
@@ -882,9 +908,15 @@ impl super::Chamber {
             self.nucleus_over_budget = poll.is_over_budget;
             changed = true;
         }
-        if poll.custom_skill_ids != self.cached_skill_ids {
-            self.cached_skill_ids = poll.custom_skill_ids;
-            changed = true;
+        if let Some(skill_ids) = poll.custom_skill_ids {
+            if !self.startup_skills_loaded {
+                self.startup_skills_loaded = true;
+                changed = true;
+            }
+            if skill_ids != self.cached_skill_ids {
+                self.cached_skill_ids = skill_ids;
+                changed = true;
+            }
         }
         if let Some(custom_themes) = poll.custom_themes {
             if self.apply_cached_custom_themes(custom_themes) {
@@ -934,6 +966,10 @@ impl super::Chamber {
             // `git` subprocesses plus a `stat` per tracked file, and on the render
             // thread that blocked mouse/keyboard dispatch for the whole scan.
             if let Some(scan) = poll.scan {
+                if !self.startup_workspace_scan_applied {
+                    self.startup_workspace_scan_applied = true;
+                    changed = true;
+                }
                 let plan_paths_changed = scan.plan_paths != self.cached_plan_paths;
                 let plan_content_changed = scan.active_plan_content.is_some()
                     && scan.active_plan_content != self.cached_active_plan_content;
@@ -2244,5 +2280,38 @@ mod tests {
                 "releasing flock on gluon.lock must report not running"
             );
         }
+    }
+
+    #[test]
+    fn should_scan_skills_on_poll_gates_light_polls_after_initial_load() {
+        assert!(should_scan_skills_on_poll(false, false));
+        assert!(!should_scan_skills_on_poll(false, true));
+        assert!(should_scan_skills_on_poll(true, false));
+        assert!(should_scan_skills_on_poll(true, true));
+    }
+
+    #[test]
+    fn gather_custom_skill_ids_for_poll_skips_when_already_loaded_on_light_poll() {
+        let temp = tempfile::tempdir().unwrap();
+        let skills_dir = temp.path().join(".hadron").join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("evolve.md"),
+            "---\nname: evolve\ndescription: Evolve skill\n---\nBody\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            gather_custom_skill_ids_for_poll(temp.path(), false, true),
+            None,
+            "light polls must skip disk skill scan once skills are already loaded"
+        );
+        let initial = gather_custom_skill_ids_for_poll(temp.path(), false, false)
+            .expect("initial light poll before skills loaded must scan skills");
+        assert!(initial.iter().any(|s| s == "evolve"));
+
+        let rescan = gather_custom_skill_ids_for_poll(temp.path(), true, true)
+            .expect("workspace scan tick must refresh skills");
+        assert!(rescan.iter().any(|s| s == "evolve"));
     }
 }

@@ -158,7 +158,8 @@ impl super::Chamber {
             )
             .child(self.render_security_posture_pill(cx))
             .child(self.processes_button(cx, false))
-            .child(self.settings_button(cx, false));
+            .child(self.settings_button(cx, false))
+            .child(self.startup_readiness_indicator(false));
 
         v_flex().w_full().h_full().min_h_0().p_2().child(card)
     }

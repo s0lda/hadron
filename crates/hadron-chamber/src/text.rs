@@ -492,6 +492,13 @@ fn custom_skill_dirs(repo_root: Option<&std::path::Path>) -> Vec<std::path::Path
             dirs.push(cwd_skills);
         }
     }
+    if let Some(root) = repo_root {
+        if let Some(wsl_dir) = crate::wsl::wsl_skills_dir_for_field(root) {
+            if !dirs.contains(&wsl_dir) {
+                dirs.push(wsl_dir);
+            }
+        }
+    }
     if let Some(user_dir) = hadron_lattice::user_hadron_dir().map(|d| d.join("skills")) {
         if !dirs.contains(&user_dir) {
             dirs.push(user_dir);
@@ -4007,6 +4014,32 @@ mod tests {
         assert!(
             !help.lines().any(|l| l.trim_start().starts_with('@')),
             "help output must never contain a leading @mention"
+        );
+    }
+
+    #[test]
+    fn custom_skill_dirs_includes_wsl_home_skills_for_unc_repo_root() {
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\alice\dev\hadron");
+        let dirs = custom_skill_dirs(Some(wsl_root));
+        let expected_wsl_skills =
+            std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\.hadron\skills");
+        assert!(
+            dirs.contains(&expected_wsl_skills),
+            "expected WSL home skills dir {expected_wsl_skills:?} in {dirs:?}"
+        );
+        assert_eq!(
+            dirs.iter().filter(|d| *d == &expected_wsl_skills).count(),
+            1,
+            "WSL home skills dir must not be duplicated"
+        );
+
+        let local_root = std::path::Path::new("/tmp/local-repo");
+        let local_dirs = custom_skill_dirs(Some(local_root));
+        assert!(
+            !local_dirs
+                .iter()
+                .any(|d| d.to_string_lossy().contains("wsl.localhost")),
+            "non-WSL path must not add WSL skills dir: {local_dirs:?}"
         );
     }
 }

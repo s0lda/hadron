@@ -764,6 +764,9 @@ struct Chamber {
     pub(super) events: Vec<Event>,
     pub(super) field_write_queue: reload::FieldWriteQueue,
     pub(super) cached_skill_ids: Vec<String>,
+    pub(super) startup_skills_loaded: bool,
+    pub(super) startup_first_poll_applied: bool,
+    pub(super) startup_workspace_scan_applied: bool,
     pub(super) cached_custom_skills: Vec<settings::SkillInfo>,
     pub(super) cached_custom_themes: Vec<config::ThemeDefinition>,
     pub(super) cached_plan_paths: Vec<(std::time::SystemTime, String)>,
@@ -782,6 +785,78 @@ struct Chamber {
     pub(super) pending_research_title_paths: std::collections::HashSet<String>,
     pub(super) visualizer_last_tick: Option<std::time::Instant>,
     pub(super) visualizer_hit_nodes: std::rc::Rc<std::cell::RefCell<Vec<(String, f32, f32)>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupReadiness {
+    Loading {
+        completed: u8,
+        total: u8,
+        stage: &'static str,
+    },
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StartupReadinessInput {
+    pub skills_loaded: bool,
+    pub first_poll_applied: bool,
+    pub workspace_scan_applied: bool,
+    pub gluon_running: bool,
+    pub rpc_connected: bool,
+}
+
+pub(super) fn compute_startup_readiness(input: StartupReadinessInput) -> StartupReadiness {
+    const TOTAL: u8 = 4;
+    let skills_ok = input.skills_loaded;
+    let session_ok = input.first_poll_applied;
+    let workspace_ok = input.workspace_scan_applied;
+    let daemon_ok = input.rpc_connected || (input.first_poll_applied && input.gluon_running);
+    let completed =
+        u8::from(skills_ok) + u8::from(session_ok) + u8::from(workspace_ok) + u8::from(daemon_ok);
+    if completed == TOTAL {
+        return StartupReadiness::Ready;
+    }
+    let stage = if !skills_ok {
+        "Loading skills…"
+    } else if !session_ok {
+        "Loading session…"
+    } else if !workspace_ok {
+        "Scanning workspace…"
+    } else {
+        "Waiting for daemon…"
+    };
+    StartupReadiness::Loading {
+        completed,
+        total: TOTAL,
+        stage,
+    }
+}
+
+pub(super) fn format_startup_readiness_tooltip(input: StartupReadinessInput) -> String {
+    let header = match compute_startup_readiness(input) {
+        StartupReadiness::Ready => "Hadron Ready".to_string(),
+        StartupReadiness::Loading {
+            completed,
+            total,
+            stage,
+        } => format!("{stage} ({completed}/{total})"),
+    };
+    let skills_status = if input.skills_loaded { "loaded" } else { "loading…" };
+    let session_status = if input.first_poll_applied { "synced" } else { "loading…" };
+    let workspace_status = if input.workspace_scan_applied { "scanned" } else { "scanning…" };
+    let daemon_status = if input.rpc_connected {
+        "connected (RPC)"
+    } else if !input.first_poll_applied {
+        "starting…"
+    } else if input.gluon_running {
+        "running"
+    } else {
+        "not running"
+    };
+    format!(
+        "{header}\n• Skills: {skills_status}\n• Session: {session_status}\n• Workspace: {workspace_status}\n• Daemon: {daemon_status}"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1631,6 +1706,7 @@ impl Chamber {
                     selected_branch,
                     selected_worktree_path,
                     chamber.file_tree_refresh_seq,
+                    chamber.startup_skills_loaded,
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -1675,6 +1751,7 @@ impl Chamber {
                         state.15.as_deref(),
                         state.16.as_deref(),
                         state.17,
+                        state.18,
                     )
                 })
                 .await;
@@ -1920,6 +1997,8 @@ impl Chamber {
                 this.recheck_updates_on_focus(cx);
             }
         });
+
+        let sync_startup_ready = workspace_mode != WorkspaceMode::Selector && !is_wsl;
 
         let mut chamber = Chamber {
             view,
@@ -2232,6 +2311,9 @@ impl Chamber {
             events,
             field_write_queue: reload::FieldWriteQueue::new(),
             cached_skill_ids,
+            startup_skills_loaded: sync_startup_ready,
+            startup_first_poll_applied: sync_startup_ready,
+            startup_workspace_scan_applied: sync_startup_ready,
             cached_custom_skills: Vec::new(),
             cached_custom_themes,
             cached_plan_paths,
@@ -2264,12 +2346,53 @@ impl Chamber {
         }
         if workspace_mode != WorkspaceMode::Selector && is_wsl {
             chamber.reload_archives_in_background(cx);
+            chamber.refresh_custom_skill_ids_in_background(cx);
         }
         if workspace_mode == WorkspaceMode::Selector || is_wsl {
             chamber.refresh_custom_themes_in_background(cx);
         }
         chamber.check_for_updates(cx);
         chamber
+    }
+
+    pub(super) fn refresh_custom_skill_ids_in_background(&self, cx: &mut Context<Self>) {
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let skills = cx
+                .background_executor()
+                .spawn(async move { crate::text::custom_skill_names(Some(&root)) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let mut changed = !chamber.startup_skills_loaded;
+                chamber.startup_skills_loaded = true;
+                if chamber.cached_skill_ids != skills {
+                    chamber.cached_skill_ids = skills;
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn startup_readiness_input(&self) -> StartupReadinessInput {
+        StartupReadinessInput {
+            skills_loaded: self.startup_skills_loaded,
+            first_poll_applied: self.startup_first_poll_applied,
+            workspace_scan_applied: self.startup_workspace_scan_applied,
+            gluon_running: self.last_gluon_running,
+            rpc_connected: self.rpc_endpoint.is_some(),
+        }
+    }
+
+    pub(super) fn startup_readiness(&self) -> StartupReadiness {
+        compute_startup_readiness(self.startup_readiness_input())
+    }
+
+    pub(super) fn startup_readiness_tooltip(&self) -> String {
+        format_startup_readiness_tooltip(self.startup_readiness_input())
     }
 
     /// Resolve an actor's display identity: prefs overrides over code defaults.
@@ -3234,5 +3357,94 @@ mod tests {
             default_roster_quark_id(&worker_only).as_deref(),
             Some("cli-codex")
         );
+    }
+
+    #[test]
+    fn startup_readiness_transitions_through_all_stages_to_ready() {
+        let mut input = StartupReadinessInput {
+            skills_loaded: false,
+            first_poll_applied: false,
+            workspace_scan_applied: false,
+            gluon_running: true,
+            rpc_connected: false,
+        };
+        assert_eq!(
+            compute_startup_readiness(input),
+            StartupReadiness::Loading {
+                completed: 0,
+                total: 4,
+                stage: "Loading skills…",
+            }
+        );
+
+        input.skills_loaded = true;
+        assert_eq!(
+            compute_startup_readiness(input),
+            StartupReadiness::Loading {
+                completed: 1,
+                total: 4,
+                stage: "Loading session…",
+            }
+        );
+
+        // Even if gluon is offline, first_poll_applied advances past session loading.
+        input.first_poll_applied = true;
+        input.gluon_running = false;
+        assert_eq!(
+            compute_startup_readiness(input),
+            StartupReadiness::Loading {
+                completed: 2,
+                total: 4,
+                stage: "Scanning workspace…",
+            }
+        );
+
+        // Once workspace scan lands, only daemon keeps it from Ready if gluon is down.
+        input.workspace_scan_applied = true;
+        assert_eq!(
+            compute_startup_readiness(input),
+            StartupReadiness::Loading {
+                completed: 3,
+                total: 4,
+                stage: "Waiting for daemon…",
+            }
+        );
+
+        // Either gluon_running or rpc_connected satisfies the Daemon subsystem.
+        input.gluon_running = true;
+        assert_eq!(compute_startup_readiness(input), StartupReadiness::Ready);
+
+        input.gluon_running = false;
+        input.rpc_connected = true;
+        assert_eq!(compute_startup_readiness(input), StartupReadiness::Ready);
+    }
+
+    #[test]
+    fn startup_readiness_tooltip_lists_all_four_subsystems() {
+        let loading_tip = format_startup_readiness_tooltip(StartupReadinessInput {
+            skills_loaded: true,
+            first_poll_applied: true,
+            workspace_scan_applied: false,
+            gluon_running: false,
+            rpc_connected: false,
+        });
+        assert!(loading_tip.contains("Scanning workspace… (2/4)"));
+        assert!(loading_tip.contains("Skills: loaded"));
+        assert!(loading_tip.contains("Session: synced"));
+        assert!(loading_tip.contains("Workspace: scanning…"));
+        assert!(loading_tip.contains("Daemon: not running"));
+
+        let ready_tip = format_startup_readiness_tooltip(StartupReadinessInput {
+            skills_loaded: true,
+            first_poll_applied: true,
+            workspace_scan_applied: true,
+            gluon_running: true,
+            rpc_connected: true,
+        });
+        assert!(ready_tip.starts_with("Hadron Ready\n"));
+        assert!(ready_tip.contains("Skills: loaded"));
+        assert!(ready_tip.contains("Session: synced"));
+        assert!(ready_tip.contains("Workspace: scanned"));
+        assert!(ready_tip.contains("Daemon: connected (RPC)"));
     }
 }
