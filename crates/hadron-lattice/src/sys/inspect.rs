@@ -496,11 +496,11 @@ mod tests {
 
     #[test]
     fn is_process_alive_in_dir_detects_current_process_on_local_dir() {
-        let current_pid = std::process::id();
         let local_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         //Using current process id with current process name or fallback
         #[cfg(unix)]
         {
+            let current_pid = std::process::id();
             let comm_path = PathBuf::from(format!("/proc/{current_pid}/comm"));
             if let Ok(comm) = std::fs::read_to_string(&comm_path) {
                 let name = comm.trim();

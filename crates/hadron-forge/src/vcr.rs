@@ -65,12 +65,7 @@ pub struct VcrReport {
     pub summary: String,
 }
 
-#[allow(dead_code)]
 struct VcrInstance {
-    port: u16,
-    cassette_name: String,
-    mode: VcrMode,
-    interactions: Arc<RwLock<Vec<VcrInteraction>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -295,10 +290,6 @@ impl VcrProxyManager {
         });
 
         let instance = Arc::new(RwLock::new(VcrInstance {
-            port: actual_port,
-            cassette_name: cassette_name.clone(),
-            mode,
-            interactions,
             shutdown_tx: Some(shutdown_tx),
         }));
 

@@ -117,6 +117,23 @@ fn has_available_parallelism(trimmed: &str) -> bool {
     contains_ident_token(trimmed, "available_parallelism(")
 }
 
+fn has_silent_persistence_error_drop(trimmed: &str) -> bool {
+    const LET_DISCARD: &str = concat!("let ", "_ =");
+    const SECRET_SET: &str = concat!("secret_store.", "set(");
+    const SECRET_DELETE: &str = concat!("secret_store.", "delete(");
+    const SAVE_TASK_MD: &str = concat!("ScheduleRegistry::", "save_task_markdown(");
+    const REG_SAVE: &str = concat!("reg.", "save(");
+    const REGISTRY_SAVE: &str = concat!("registry.", "save(");
+    const SAVE_TEAM: &str = concat!("save_team", "(");
+    trimmed.contains(LET_DISCARD)
+        && (trimmed.contains(SECRET_SET)
+            || trimmed.contains(SECRET_DELETE)
+            || trimmed.contains(SAVE_TASK_MD)
+            || trimmed.contains(REG_SAVE)
+            || trimmed.contains(REGISTRY_SAVE)
+            || trimmed.contains(SAVE_TEAM))
+}
+
 fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) -> bool {
     let mut triggered = false;
     let mut i = 0;
@@ -481,6 +498,20 @@ impl InvariantLinter {
                 {
                     violations.push(InvariantViolation {
                         rule_name: "SSOT Atomic Write Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 7. Silent Persistence Error Drop Guard (Rule 8): do not discard `Result`
+                // from secret store, schedule registry, or team persistence writes via `let _ =`.
+                if is_prod_rs
+                    && !is_comment_or_string_line(trimmed)
+                    && has_silent_persistence_error_drop(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Silent Persistence Error Drop Guard".to_string(),
                         file_path: current_file.clone(),
                         line_number: current_line,
                         snippet: trimmed.to_string(),
@@ -1023,5 +1054,40 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
             .all(|v| v.rule_name == "Hidden PowerShell Wrapper Guard"));
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/update.rs");
         assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/headless_runner.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_silent_persistence_error_drops_in_prod_and_allows_handled_or_tests() {
+        let linter = InvariantLinter::new();
+        let drop_secret_del = concat!("let ", "_ = self.secret_store.", "delete(&qid, var);");
+        let drop_secret_set = concat!("let ", "_ = self.secret_store.", "set(&new_qid, var, &val);");
+        let drop_reg_save = concat!("let ", "_ = reg.", "save(&root);");
+        let drop_task_md = concat!("let ", "_ = hadron_lattice::ScheduleRegistry::", "save_task_markdown(&root, &task, body);");
+        let drop_save_team = concat!("let ", "_ = hadron_lattice::save_team", "(&gp, &self.global);");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-chamber/src/app/settings/overlay.rs b/crates/hadron-chamber/src/app/settings/overlay.rs\n\
+             +++ b/crates/hadron-chamber/src/app/settings/overlay.rs\n\
+             @@ -1470,1 +1470,10 @@ fn mutate()\n\
+             +    {drop_secret_del}\n\
+             +    {drop_secret_set}\n\
+             +    {drop_reg_save}\n\
+             +    {drop_task_md}\n\
+             +    {drop_save_team}\n\
+             +    if let Err(e) = reg.save(&root) {{ eprintln!(\"{{e}}\"); }}\n\
+             +    // Never write {drop_reg_save}\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn ok_in_test() {{ {drop_reg_save} {drop_secret_set} }}\n\
+             +}}\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            5,
+            "expected 5 Silent Persistence Error Drop Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Silent Persistence Error Drop Guard"));
     }
 }
