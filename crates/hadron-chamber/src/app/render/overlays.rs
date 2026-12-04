@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.69",
+        date: Some("2026-12-04"),
+        added: &[
+            "Post-Update Unread Changelog Badge (hadron-chamber): Added ChamberPrefs.last_seen_changelog_version (schema v1 compatible, monotonic merge_max_version across multi-window saves, never unread on fresh install or downgrade) with unread accent indicators on the 3-line menu button, dropdown and F10 Changelog items, and clickable Project Selector version chip",
+            "Fast WSL Startup Skill Loading & Roster Readiness Indicator (hadron-chamber): Added immediate WSL startup background skill loading (refresh_custom_skill_ids_in_background), WSL home ~/.hadron/skills autocomplete discovery in custom_skill_dirs, and a typed in-memory StartupReadiness status/progress indicator under Settings in both expanded and folded Roster rails",
+        ],
+        changed: &[
+            "Light-Poll Skill Scan Gating & Eval Selector-Drift Separation (hadron-chamber, hadron-gluon): Gated FieldPoll::custom_skill_ids to workspace-scan ticks once loaded so 400ms light polls skip redundant disk scans, and separated historical #[serde(default)] selector_version_drift from live skill_misfires in hadron-gluon eval",
+        ],
+        fixed: &[
+            "LoopWatchdog Status-Poll Tolerance, Complete is_safe_git_ref Closure & Causality-Bounded Claim Audits (hadron-gluon, hadron-chamber): Raised LoopWatchdog ceiling to 16 for read-only manage_task status polling while keeping 4 for mutating/other calls, guarded remaining git ref/range helpers across merge.rs, worktree.rs, engine/merge.rs, and vcs.rs with is_safe_git_ref, and bounded find_turn_claim_message to explicit answers or post-assignment messages",
+        ],
+    },
+    Release {
         version: "0.33.68",
         date: Some("2026-12-03"),
         added: &[

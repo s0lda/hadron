@@ -5,6 +5,28 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.69] - 2026-12-04
+
+### Added
+- **Post-Update Unread Changelog Badge (`hadron-chamber`)**:
+  - Added `ChamberPrefs.last_seen_changelog_version` (`#[serde(default)]`, keeping `CHAMBER_SCHEMA_VERSION = 1` backwards compatible) with `ChamberPrefs::default()` stamping the running version so fresh installs show no badge while upgraded configs show it once (`crates/hadron-chamber/src/config.rs`, `crates/hadron-chamber/src/app/update.rs`).
+  - Added SSOT `has_unread_changelog_version` (using `update::release_version` so equal/downgrade builds never show unread) and monotonic `merge_max_version` in `config::save_to` so multi-window saves never regress seen state (`crates/hadron-chamber/src/config.rs`).
+  - Wired `Chamber::has_unread_changelog` and `Chamber::open_changelog` (persisting via `save_prefs_in_background` with zero UI-thread disk I/O) into an unread accent dot on the titlebar 3-line `#app-menu` button (`AppMenuButton`), the dropdown `Changelog` item, a new F10 keyboard menu `Changelog` entry, and a clickable Project Selector `vX.Y.Z` version chip (`crates/hadron-chamber/src/app/widgets.rs`, `crates/hadron-chamber/src/app/render/overlays.rs`, `crates/hadron-chamber/src/app/render/selector.rs`).
+- **Fast WSL Startup Skill Loading & Roster Readiness Indicator (`hadron-chamber`)**:
+  - Added typed `StartupReadiness` / `StartupReadinessInput` (`compute_startup_readiness`, `format_startup_readiness_tooltip`) computed purely from in-memory Chamber state (Skills, Session, Workspace, Daemon; never blocked by update checks) and rendered under `Settings` in both expanded Roster (`Loading … X/4` / `Ready`) and folded Roster rail (icon + hover tooltip) (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/roster.rs`, `crates/hadron-chamber/src/app/render/titlebar.rs`).
+  - Spawned a dedicated startup background skill loader (`Chamber::refresh_custom_skill_ids_in_background`) on WSL paths (matching archives/themes) so custom slash commands like `/evolve` appear immediately without waiting for tick-1 workspace scans, and included in-distro WSL home `~/.hadron/skills` in `text::custom_skill_dirs` for UNC repo roots (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/text.rs`).
+
+### Changed
+- **Light-Poll Skill Scan Gating & Historical Selector-Drift Separation (`hadron-chamber`, `hadron-gluon`)**:
+  - Gated `FieldPoll::custom_skill_ids: Option<Vec<String>>` via `should_scan_skills_on_poll` (`do_workspace_scan || !skills_loaded_yet`) so 400ms light polls skip repeated full-disk skill scans once loaded while workspace-scan ticks still pick up new skills (`crates/hadron-chamber/src/app/reload.rs`).
+  - Separated historical `selector_version_drift` (and `EvalDelta.selector_version_drift_delta`, both `#[serde(default)]` backwards compatible) from live `skill_misfires` in `hadron-gluon eval` reports and Markdown summaries while keeping `from_worker_reply` hijacks in `skill_misfires` (`crates/hadron-gluon/src/eval.rs`, `crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/render/stats.rs`).
+
+### Fixed
+- **Watchdog Status-Poll Tolerance, Complete `is_safe_git_ref` Closure & Causality-Bounded Claim Audits (`hadron-gluon`, `hadron-chamber`)**:
+  - Added `STATUS_POLL_LOOP_THRESHOLD` (`16`) and `is_read_only_status_poll` in `LoopWatchdog` so read-only `manage_task` status polling during shared `target/` build-lock waits no longer triggers false loop aborts at `4`, while keeping threshold `4` for mutating actions (`kill`, `send_input`) and all other tools (`crates/hadron-gluon/src/watchdog.rs`).
+  - Closed remaining unvalidated git-ref and range constructions with `hadron_gatekeeper::is_safe_git_ref` across `hadron-gluon` (`merge.rs`: `detect_affected_runner`, `touch_changed_crate_entrypoints`, `preview_rebase`; `worktree.rs`: `branch_diff`, `commits_ahead`, `changed_files`, `collect_sibling_touched_files`; `engine/merge.rs`: bakeoff and liveness diff ranges) and `hadron-chamber` (`vcs.rs`: `branch_diff`, `worktree_diff`, `commits_ahead`, `commit_diff`, `is_single_commit_merged`, `commit_message`, `show_file_at_ref`, `get_remote_tracking_info`).
+  - Added `find_turn_claim_message` in `engine/merge.rs` prioritizing explicit `answers == Some(assignment)` replies and bounding unaddressed fallbacks strictly after `assignment` so stale pre-assignment or concurrent-gate messages cannot trigger false `Evidence Claim Advisory` notices (`crates/hadron-gluon/src/engine/merge.rs`).
+
 ## [0.33.68] - 2026-12-03
 
 ### Added
