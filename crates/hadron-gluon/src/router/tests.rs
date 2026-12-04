@@ -778,6 +778,16 @@ fn multibyte_utf8_before_at_mention_does_not_panic_in_any_scanner() {
     assert!(!task_has_team_broadcast("foo→@team"));
     assert!(task_has_team_broadcast("foo→ **@team**"));
     assert_eq!(extract_target_segment(adjacent, &QuarkId::new("worker"), &r), "");
+
+    // Adjacent closing/opening bold delimiters must never panic with inverted slice bounds.
+    assert_eq!(
+        extract_target_segment("**@worker**@orch do work", &QuarkId::new("worker"), &r),
+        ""
+    );
+    assert_eq!(
+        extract_target_segment("**@worker****@orch** do work", &QuarkId::new("worker"), &r),
+        "**@worker****@orch** do work"
+    );
 }
 
 

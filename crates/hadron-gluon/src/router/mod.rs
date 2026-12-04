@@ -691,7 +691,8 @@ pub fn extract_target_segment(body: &str, target: &QuarkId, roster: &[QuarkCard]
 
     while let Some(at_idx) = clean[i..].find('@') {
         let actual_at = i + at_idx;
-        let bold_prefix = has_bold_mention_prefix(&clean, actual_at);
+        let bold_prefix = has_bold_mention_prefix(&clean, actual_at)
+            && prev_mention_end.is_none_or(|pe| actual_at >= pe + 2);
         let valid_start = actual_at == 0
             || clean.as_bytes()[actual_at - 1].is_ascii_whitespace()
             || bold_prefix;
@@ -718,8 +719,9 @@ pub fn extract_target_segment(body: &str, target: &QuarkId, roster: &[QuarkCard]
                 };
 
                 let shares_previous_clause = if let Some(prev_end) = prev_mention_end {
-                    let between = &clean[prev_end..mention_start];
-                    is_mention_conjunction(between)
+                    clean
+                        .get(prev_end..mention_start)
+                        .is_some_and(is_mention_conjunction)
                 } else {
                     false
                 };
