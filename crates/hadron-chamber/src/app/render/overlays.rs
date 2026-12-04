@@ -2131,6 +2131,30 @@ impl super::Chamber {
             )
     }
 
+    /// True while the running build is newer than the last Changelog the human opened.
+    /// Pure over in-memory prefs, so it is safe to call from render.
+    pub(in crate::app) fn has_unread_changelog(&self) -> bool {
+        crate::config::has_unread_changelog_version(
+            self.prefs.last_seen_changelog_version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    /// Open the Changelog overlay and mark the running version as seen. The single entry
+    /// point for every "Changelog" affordance (app menu, F10 menu, selector version chip);
+    /// the prefs write goes through [`Self::save_prefs_in_background`], never the UI thread.
+    pub(in crate::app) fn open_changelog(&mut self, cx: &mut Context<Self>) {
+        self.changelog_open = true;
+        if self.has_unread_changelog() {
+            self.prefs.last_seen_changelog_version = crate::config::merge_max_version(
+                self.prefs.last_seen_changelog_version.as_deref(),
+                Some(env!("CARGO_PKG_VERSION")),
+            );
+            self.save_prefs_in_background(cx);
+        }
+        cx.notify();
+    }
+
     /// The Changelog overlay modal displaying release history back to v0.1.0.
     pub(super) fn changelog_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let render_section = |release: &'static Release| {
@@ -3075,7 +3099,7 @@ impl super::Chamber {
     pub(super) fn app_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         fn item(
             id: &'static str,
-            label: &'static str,
+            label: impl IntoElement,
             on_click: impl Fn(&mut Chamber, &mut Window, &mut Context<Chamber>) + 'static,
             cx: &mut Context<Chamber>,
         ) -> gpui::AnyElement {
@@ -3152,6 +3176,15 @@ impl super::Chamber {
                         cx,
                     ))
                     .child(sep())
+                    .child(item(
+                        "menu-changelog",
+                        crate::app::widgets::label_with_unread_dot(
+                            "Changelog",
+                            self.has_unread_changelog(),
+                        ),
+                        |this, _w, cx| this.open_changelog(cx),
+                        cx,
+                    ))
                     .child(item(
                         "menu-about",
                         "About Hadron",

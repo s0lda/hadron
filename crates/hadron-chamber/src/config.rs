@@ -182,6 +182,59 @@ pub struct ChamberPrefs {
     /// Whether to show the Windows console window (cmd/conhost) alongside the GUI window.
     #[serde(default = "default_false")]
     pub show_console_window: bool,
+    /// The newest Hadron version whose Changelog the human has opened. Drives the
+    /// unread badge on the app menu ([`has_unread_changelog_version`]).
+    ///
+    /// A bare `#[serde(default)]` (`None`) on purpose: a `chamber.json` written before this
+    /// field existed belongs to someone who just upgraded, so it reads as "unseen" and
+    /// shows the badge once. A brand-new install gets [`ChamberPrefs::default`], which
+    /// stamps the running version, so it never shows a spurious badge. Adding the field
+    /// does NOT bump [`CHAMBER_SCHEMA_VERSION`]: older binaries reject a newer schema and
+    /// would reset every pref.
+    #[serde(default)]
+    pub last_seen_changelog_version: Option<String>,
+}
+
+/// Numeric components of a Hadron version, with or without the leading `v`.
+/// Delegates to the update checker's parser so both agree on what a version is.
+fn version_key(version: &str) -> Option<Vec<u64>> {
+    let bare = version.trim().trim_start_matches('v');
+    crate::app::update::release_version(&format!("v{bare}"))
+}
+
+/// True when `current` is strictly newer than the last Changelog version the human
+/// opened. `None` or an unparseable `last_seen` counts as unseen; an equal version or a
+/// downgrade never does, and neither does an unparseable `current`.
+pub fn has_unread_changelog_version(last_seen: Option<&str>, current: &str) -> bool {
+    let Some(current) = version_key(current) else {
+        return false;
+    };
+    last_seen.and_then(version_key).is_none_or(|seen| current > seen)
+}
+
+/// The higher of two `last_seen_changelog_version` values. Every opened project is its
+/// own process with its own copy of the prefs, so [`save_to`] folds the on-disk value
+/// through this: a window that never opened the Changelog cannot save an older value
+/// over a newer one and bring the badge back.
+pub fn merge_max_version(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => match (version_key(a), version_key(b)) {
+            (Some(ka), Some(kb)) if kb > ka => Some(b.to_string()),
+            (None, Some(_)) => Some(b.to_string()),
+            _ => Some(a.to_string()),
+        },
+        (a, b) => a.or(b).map(str::to_string),
+    }
+}
+
+/// `last_seen_changelog_version` as currently written at `path`, if any. Reads only that
+/// one key so a malformed or forward-versioned file costs nothing here.
+fn on_disk_last_seen_changelog_version(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+    raw.get("last_seen_changelog_version")?
+        .as_str()
+        .map(str::to_string)
 }
 
 fn default_repo_monitor_interval() -> u64 {
@@ -1370,6 +1423,7 @@ impl Default for ChamberPrefs {
             recent_projects: Vec::new(),
             startup_behavior: StartupBehavior::default(),
             show_console_window: default_false(),
+            last_seen_changelog_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }
     }
 }
@@ -1492,10 +1546,16 @@ pub fn load_from(path: &Path) -> ChamberPrefs {
 }
 
 /// Write preferences atomically to an explicit path, stamping [`CHAMBER_SCHEMA_VERSION`]
-/// and creating parent dirs as needed.
+/// and creating parent dirs as needed. `last_seen_changelog_version` never moves
+/// backwards: the higher of the on-disk and in-memory values is kept
+/// ([`merge_max_version`]).
 pub fn save_to(path: &Path, prefs: &ChamberPrefs) -> std::io::Result<()> {
     let mut versioned = prefs.clone();
     versioned.schema_version = CHAMBER_SCHEMA_VERSION;
+    versioned.last_seen_changelog_version = merge_max_version(
+        on_disk_last_seen_changelog_version(path).as_deref(),
+        prefs.last_seen_changelog_version.as_deref(),
+    );
     hadron_lattice::json_store::write_json_atomic(path, &versioned)
         .map_err(std::io::Error::other)
 }
@@ -2052,6 +2112,84 @@ mod tests {
             future_json,
             "load_from must never overwrite a forward-versioned chamber.json"
         );
+    }
+
+    const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+    #[test]
+    fn fresh_install_default_has_no_unread_changelog() {
+        let prefs = ChamberPrefs::default();
+        assert_eq!(prefs.last_seen_changelog_version.as_deref(), Some(CURRENT));
+        assert!(!has_unread_changelog_version(
+            prefs.last_seen_changelog_version.as_deref(),
+            CURRENT
+        ));
+    }
+
+    #[test]
+    fn upgraded_legacy_json_without_the_field_reads_as_unread() {
+        let (prefs, _) =
+            ChamberPrefs::from_versioned_json(r#"{"schema_version":1,"roster_width":400.0}"#)
+                .unwrap();
+        assert_eq!(prefs.schema_version, 1, "the field must not need a schema bump");
+        assert_eq!(prefs.last_seen_changelog_version, None);
+        assert!(has_unread_changelog_version(None, CURRENT));
+    }
+
+    #[test]
+    fn unread_changelog_only_on_a_strict_upgrade() {
+        assert!(!has_unread_changelog_version(Some("0.33.68"), "0.33.68"), "equal");
+        assert!(!has_unread_changelog_version(Some("v0.33.68"), "0.33.68"), "v-prefix equal");
+        assert!(!has_unread_changelog_version(Some("0.34.0"), "0.33.68"), "downgrade");
+        assert!(has_unread_changelog_version(Some("0.33.68"), "0.33.69"), "upgrade");
+        // Numeric, not lexicographic: 0.10.0 is newer than 0.9.0.
+        assert!(has_unread_changelog_version(Some("0.9.0"), "0.10.0"));
+        assert!(has_unread_changelog_version(Some("garbage"), "0.33.68"), "unparseable seen");
+        assert!(!has_unread_changelog_version(Some("0.33.68"), "garbage"), "unparseable current");
+    }
+
+    #[test]
+    fn merge_max_version_keeps_the_higher_numeric_version() {
+        assert_eq!(merge_max_version(Some("0.9.0"), Some("0.10.0")).as_deref(), Some("0.10.0"));
+        assert_eq!(merge_max_version(Some("0.10.0"), Some("0.9.0")).as_deref(), Some("0.10.0"));
+        assert_eq!(merge_max_version(None, Some("0.1.0")).as_deref(), Some("0.1.0"));
+        assert_eq!(merge_max_version(Some("0.1.0"), None).as_deref(), Some("0.1.0"));
+        assert_eq!(merge_max_version(Some("junk"), Some("0.1.0")).as_deref(), Some("0.1.0"));
+        assert_eq!(merge_max_version(None, None), None);
+    }
+
+    #[test]
+    fn save_to_never_regresses_last_seen_changelog_version_across_windows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("chamber.json");
+
+        // Window A opened the Changelog for a newer build and saved first.
+        let newer = ChamberPrefs {
+            last_seen_changelog_version: Some("0.40.0".into()),
+            ..ChamberPrefs::default()
+        };
+        save_to(&path, &newer).unwrap();
+
+        // Window B still holds an older (or missing) value and saves later.
+        for stale in [Some("0.33.0".to_string()), None] {
+            let older = ChamberPrefs {
+                last_seen_changelog_version: stale,
+                roster_width: 333.0,
+                ..ChamberPrefs::default()
+            };
+            save_to(&path, &older).unwrap();
+            let loaded = load_from(&path);
+            assert_eq!(loaded.last_seen_changelog_version.as_deref(), Some("0.40.0"));
+            assert_eq!(loaded.roster_width, 333.0, "the rest of window B's save still lands");
+        }
+
+        // A genuinely newer value still advances it.
+        let newest = ChamberPrefs {
+            last_seen_changelog_version: Some("0.41.0".into()),
+            ..ChamberPrefs::default()
+        };
+        save_to(&path, &newest).unwrap();
+        assert_eq!(load_from(&path).last_seen_changelog_version.as_deref(), Some("0.41.0"));
     }
 }
 

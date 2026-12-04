@@ -38,14 +38,26 @@ impl super::Chamber {
         let toasts = self.render_toasts(cx);
         let version_badge = match self.update_pill(cx) {
             Some(pill) => pill.into_any_element(),
-            None => div()
+            // The selector paints the Changelog overlay but had no way to open it; the
+            // version chip is the natural handle, dotted while the Changelog is unread.
+            None => h_flex()
+                .id("selector-version")
+                .gap_1p5()
+                .items_center()
                 .text_xs()
                 .px_2()
                 .py_0p5()
                 .rounded_full()
+                .cursor_pointer()
                 .bg(theme::glass_surface())
                 .text_color(theme::text_muted())
+                .hover(|s| s.text_color(theme::text()))
+                .tooltip(|window, cx| Tooltip::new("View Changelog").build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| this.open_changelog(cx)))
                 .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .when(self.has_unread_changelog(), |chip| {
+                    chip.child(crate::app::widgets::unread_dot())
+                })
                 .into_any_element(),
         };
 

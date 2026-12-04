@@ -63,7 +63,47 @@ pub(super) fn frame_corner_radii(window: &Window) -> (Pixels, Pixels) {
 /// [`crate::text::COMMANDS`], because that table is the one place a command may be
 /// defined.
 pub(super) fn menu_button(chamber: &Entity<Chamber>) -> impl IntoElement {
-    let view = chamber.clone();
+    AppMenuButton {
+        chamber: chamber.clone(),
+    }
+}
+
+/// The small accent dot that marks something unread (currently: a Changelog the human
+/// has not opened since updating). One definition so every surface draws the same mark.
+pub(super) fn unread_dot() -> gpui::Div {
+    div().size(px(6.0)).rounded_full().flex_none().bg(theme::accent())
+}
+
+/// A menu label followed by [`unread_dot`] when `unread`.
+pub(super) fn label_with_unread_dot(label: &'static str, unread: bool) -> gpui::Div {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(label)
+        .when(unread, |row| row.child(unread_dot()))
+}
+
+/// [`menu_button`] as a [`RenderOnce`], so it can read the chamber's unread state while
+/// keeping the `menu_button(&Entity<Chamber>)` signature its titlebar caller uses. It
+/// renders during layout, after `Chamber::render` has released the entity, so the
+/// `read` here cannot double-borrow.
+#[derive(IntoElement)]
+struct AppMenuButton {
+    chamber: Entity<Chamber>,
+}
+
+impl RenderOnce for AppMenuButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let unread = self.chamber.read(cx).has_unread_changelog();
+        let button = app_menu_dropdown(self.chamber);
+        // `top/right` pull the dot onto the hamburger's corner rather than the button's.
+        div().relative().child(button).when(unread, |wrap| {
+            wrap.child(unread_dot().absolute().top(px(4.0)).right(px(4.0)))
+        })
+    }
+}
+
+fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
     Button::new("app-menu")
         .ghost()
         .icon(Icon::new(IconName::Menu).small())
@@ -76,6 +116,7 @@ pub(super) fn menu_button(chamber: &Entity<Chamber>) -> impl IntoElement {
             let about = view.clone();
             let changelog = view.clone();
             let check_update = view.clone();
+            let changelog_unread = view.read(cx).has_unread_changelog();
             let update_label = match &view.read(cx).update_state {
                 crate::app::UpdateState::Available { version, .. } => format!("Update to v{}…", version),
                 crate::app::UpdateState::PendingBuild { version } => format!("Building v{}…", version),
@@ -182,11 +223,11 @@ pub(super) fn menu_button(chamber: &Entity<Chamber>) -> impl IntoElement {
                 });
             }))
             .item(
-                PopupMenuItem::new("Changelog").on_click(move |_, _, cx| {
-                    changelog.update(cx, |this, cx| {
-                        this.changelog_open = true;
-                        cx.notify();
-                    });
+                PopupMenuItem::element(move |_, _| {
+                    label_with_unread_dot("Changelog", changelog_unread)
+                })
+                .on_click(move |_, _, cx| {
+                    changelog.update(cx, |this, cx| this.open_changelog(cx));
                 }),
             )
             .item(
