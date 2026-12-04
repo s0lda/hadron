@@ -51,7 +51,7 @@ pub fn validate_nucleus_slug(slug: &str) -> io::Result<&str> {
 
 /// Truncates a routing-index hook to at most `max_chars` Unicode scalar values,
 /// appending `…` when truncated. Never slices on raw UTF-8 byte boundaries.
-pub(crate) fn truncate_hook(text: &str, max_chars: usize) -> String {
+pub fn truncate_hook(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() > max_chars {
         let prefix: String = trimmed.chars().take(max_chars).collect();

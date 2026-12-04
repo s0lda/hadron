@@ -1453,20 +1453,19 @@ impl Chamber {
 
                 self.spawn_background_command_notice(
                     move || {
-                        let wt_path = hadron_gluon::worktree::trees_dir(&repo_root).join(&quark_id);
-                        let check_path = if wt_path.exists() {
-                            wt_path
-                        } else {
-                            repo_root.clone()
+                        let check_path = match resolve_radar_check_path(&repo_root, &quark_id) {
+                            Ok(path) => path,
+                            Err(err) => {
+                                return format!("**Intent Drift Radar**: {err}");
+                            }
                         };
 
                         let base = hadron_gluon::worktree::default_branch(&repo_root);
-                        let diff_output = match hadron_lattice::wsl::git_command(&check_path)
-                            .args(&["diff", &format!("{base}...HEAD")])
-                            .output()
-                        {
-                            Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
-                            Err(_) => String::new(),
+                        let diff_output = match collect_drift_diff_for_radar(&check_path, &base) {
+                            Ok(diff) => diff,
+                            Err(err) => {
+                                return format!("**Intent Drift Radar (@{quark_id})**: {err}");
+                            }
                         };
 
                         let report = hadron_gatekeeper::intent_radar::IntentDriftRadar::evaluate(&last_prompt, &diff_output);
@@ -2478,17 +2477,7 @@ impl Chamber {
                         }
                         if let Some(slug) = trimmed.strip_prefix("note ") {
                             let slug = slug.trim();
-                            return match block_on_shared_tokio(
-                                hadron_gluon::engine::nucleus::read_nucleus_lesson(&repo_root, slug),
-                            ) {
-                                Ok(Ok(content)) => content,
-                                Ok(Err(e)) => {
-                                    format!("Nucleus note `{slug}` could not be read: {e}")
-                                }
-                                Err(e) => {
-                                    format!("Nucleus note `{slug}` could not be read: {e}")
-                                }
-                            };
+                            return read_nucleus_note_for_command(&repo_root, slug);
                         }
                         crate::text::nucleus_body(&repo_root, budget_bytes)
                     },
@@ -6694,6 +6683,54 @@ error: could not compile `hadron` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn read_nucleus_note_for_command_rejects_traversal_and_reads_valid_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nucleus_dir = tmp.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(nucleus_dir.join("notes")).unwrap();
+        std::fs::write(nucleus_dir.join("secret.md"), "TOP SECRET").unwrap();
+        std::fs::write(nucleus_dir.join("notes").join("valid-note.md"), "Valid lesson body")
+            .unwrap();
+
+        for bad in ["../secret", "a/b", ".hidden", "", "foo..bar"] {
+            let msg = read_nucleus_note_for_command(tmp.path(), bad);
+            assert!(
+                msg.contains("could not be read"),
+                "expected rejection message for {bad:?}, got: {msg}"
+            );
+            assert!(
+                !msg.contains("TOP SECRET"),
+                "traversal slug {bad:?} leaked file outside notes/: {msg}"
+            );
+        }
+
+        let ok = read_nucleus_note_for_command(tmp.path(), "valid-note");
+        assert_eq!(ok, "Valid lesson body");
+    }
+
+    #[test]
+    fn radar_helpers_reject_unsafe_git_refs_and_traversal_quark_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad_ref in ["", "--output=/tmp/pwn", "main:HEAD", "bad ref", "a..b", "-flag", "/abs"] {
+            let err = collect_drift_diff_for_radar(tmp.path(), bad_ref).unwrap_err();
+            assert!(
+                err.contains("unsafe base git ref"),
+                "expected unsafe base git ref rejection for {bad_ref:?}, got: {err}"
+            );
+        }
+
+        for bad_quark in ["", "../escape", "a/b", ".hidden", "foo..bar"] {
+            let err = resolve_radar_check_path(tmp.path(), bad_quark).unwrap_err();
+            assert!(
+                err.contains("invalid quark id"),
+                "expected invalid quark id rejection for {bad_quark:?}, got: {err}"
+            );
+        }
+
+        let fallback = resolve_radar_check_path(tmp.path(), "acp-agy").unwrap();
+        assert_eq!(fallback, tmp.path());
+    }
+
+    #[test]
     fn prefs_save_coordinator_skips_stale_generations_and_coalesces_concurrent_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let prefs_path = tmp.path().join("chamber.json");
@@ -7938,5 +7975,62 @@ fn format_baseline_outcome(outcome: Result<(bool, Option<i32>, String), String>)
         known_count,
         snapshot.known_warnings.len(),
     )
+}
+
+/// Validates the `/nucleus note <slug>` argument before invoking `read_nucleus_lesson`
+/// (defence in depth alongside `NucleusStore::read_note`).
+fn read_nucleus_note_for_command(repo_root: &std::path::Path, slug: &str) -> String {
+    let valid_slug = match hadron_lattice::promoter::validate_nucleus_slug(slug) {
+        Ok(s) => s,
+        Err(e) => return format!("Nucleus note `{slug}` could not be read: {e}"),
+    };
+    match block_on_shared_tokio(hadron_gluon::engine::nucleus::read_nucleus_lesson(
+        repo_root,
+        valid_slug,
+    )) {
+        Ok(Ok(content)) => content,
+        Ok(Err(e)) => format!("Nucleus note `{valid_slug}` could not be read: {e}"),
+        Err(e) => format!("Nucleus note `{valid_slug}` could not be read: {e}"),
+    }
+}
+
+/// Validates a `/radar` target quark ID against path traversal before resolving its
+/// worktree directory under `.hadron/trees/`.
+fn resolve_radar_check_path(
+    repo_root: &std::path::Path,
+    quark_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let valid_id = hadron_lattice::promoter::validate_nucleus_slug(quark_id)
+        .map_err(|e| format!("invalid quark id `{quark_id}`: {e}"))?;
+    let wt_path = hadron_gluon::worktree::trees_dir(repo_root).join(valid_id);
+    if wt_path.exists() {
+        Ok(wt_path)
+    } else {
+        Ok(repo_root.to_path_buf())
+    }
+}
+
+/// Validates `base` via `hadron_gatekeeper::is_safe_git_ref` before running
+/// `git diff <base>...HEAD` for `/radar`.
+fn collect_drift_diff_for_radar(
+    check_path: &std::path::Path,
+    base: &str,
+) -> Result<String, String> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        return Err(format!("refusing to run git diff against unsafe base git ref `{base}`"));
+    }
+    let out = hadron_lattice::wsl::git_command(check_path)
+        .args(["diff", &format!("{base}...HEAD")])
+        .output()
+        .map_err(|e| format!("failed to run git diff against `{base}`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "git diff `{base}...HEAD` failed ({}): {}",
+            out.status,
+            if stderr.is_empty() { "no stderr" } else { &stderr }
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
