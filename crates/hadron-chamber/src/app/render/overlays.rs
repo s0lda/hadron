@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.70",
+        date: Some("2026-12-04"),
+        added: &[
+            "Promoted Pain-Ledger Merge-Gate Invariants (hadron-gatekeeper): Extended InvariantLinter::lint_diff with CfgTestTracker/path-scoped guards for available_parallelism() in UI paths, GPUI .absolute()->.relative() render chains, and raw powershell.exe spawns outside sys.rs",
+        ],
+        changed: &[
+            "Shared-Target Race Self-Healing, Unified Hidden PowerShell & Dead-Code Hygiene (hadron-gluon, hadron-chamber, hadron-lattice): Added single-retry recovery with workspace entrypoint mtime refresh for shared-target extern location races in merge.rs, routed remaining powershell.exe/git/CPU calls through hidden_powershell_base_command(), wsl::git_command, and OnceLock-cached team::logical_cpus(), and pruned dead ThreeWayFileDiff plus 11 stale #[allow(dead_code)] attributes",
+        ],
+        fixed: &[
+            "Credit-Quota / Non-Retryable CLI Classification & Nucleus/Radar Input Hardening (hadron-gluon, hadron-chamber, hadron-lattice): Classified AI credit/billing exhaustion as hard quota, guarded is_retryable_cli_error and should_auto_retry_turn_error against explicit retryable:false envelopes, unified NucleusStore onto SSOT validate_nucleus_slug/truncate_hook/write_text_atomic, and guarded /nucleus note slugs plus /radar quark_id and base git refs",
+        ],
+    },
+    Release {
         version: "0.33.69",
         date: Some("2026-12-04"),
         added: &[

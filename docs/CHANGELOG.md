@@ -5,6 +5,23 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.70] - 2026-12-04
+
+### Added
+- **Promoted Pain-Ledger Merge-Gate Invariants (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter::lint_diff` with three `CfgTestTracker`/path-scoped production guards and unit test coverage: `available_parallelism(` detection inside `UI Render-Thread I/O Guard`, `GPUI Absolute-Overridden-By-Relative Guard` (`.absolute()` followed by `.relative()` on render chains in `app/render/`), and `Hidden PowerShell Wrapper Guard` (blocking raw `Command::new("powershell` in production Chamber code outside `sys.rs`) (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **Shared-Target Race Self-Healing, Unified Hidden PowerShell & Dead-Code Hygiene (`hadron-gluon`, `hadron-chamber`, `hadron-lattice`)**:
+  - Added `is_shared_target_extern_location_race` and `touch_workspace_crate_entrypoints` in `merge.rs` so `run_tests_within_streaming` refreshes workspace crate entrypoints and automatically retries a Cargo gate run once when a concurrent shared-`target/` `.rlib` replacement triggers `extern location for ... does not exist` with >30s deadline remaining (`crates/hadron-gluon/src/merge.rs`).
+  - Added `crate::sys::hidden_powershell_base_command()` (`-NoProfile -WindowStyle Hidden` + `CREATE_NO_WINDOW`), routed remaining raw `powershell.exe` spawns in `widgets.rs`, `update.rs`, and `headless_runner.rs` through it, routed `wsl.rs` CPU detection through `OnceLock`-cached `crate::team::logical_cpus()`, and routed `snapshot.rs` git invocations through `hadron_lattice::wsl::git_command` (`crates/hadron-chamber/src/sys.rs`, `crates/hadron-chamber/src/app/widgets.rs`, `crates/hadron-chamber/src/app/update.rs`, `crates/hadron-chamber/src/headless_runner.rs`, `crates/hadron-lattice/src/team/mod.rs`, `crates/hadron-lattice/src/wsl.rs`, `crates/hadron-gluon/src/snapshot.rs`).
+  - Pruned dead `ThreeWayFileDiff` (`diff_inspector.rs`), removed 11 stale `#[allow(dead_code)]` attributes on verified-live items (`app/mod.rs`, `dag_visualizer.rs`, `toasts.rs`, `audio.rs`), and `#[cfg(test)]`-gated test-only `parse_plan_progress` (`mentions.rs`) (`crates/hadron-chamber/src/app/`).
+
+### Fixed
+- **Credit-Quota / Non-Retryable CLI Error Classification & Nucleus/Radar Input Hardening (`hadron-gluon`, `hadron-chamber`, `hadron-lattice`)**:
+  - Expanded `is_hard_quota_error` for AI credit/billing exhaustion (`credits balance is too low`, `credit balance`, `insufficient credits`, `out of credits`, `check quota`, `billing limit`) while keeping transient TPM 429s retryable, extracted SSOT `is_explicitly_non_retryable_cli_error` (`"retryable":false` / `"retryable": false`), and guarded both `is_retryable_cli_error` and `engine/run.rs::should_auto_retry_turn_error` so non-retryable stream envelopes fail fast without retry storms (`crates/hadron-gluon/src/adapter/cli.rs`, `crates/hadron-gluon/src/engine/run.rs`).
+  - Unified `NucleusStore` writes onto SSOT `hadron_lattice::promoter::{validate_nucleus_slug, truncate_hook}` and `hadron_lattice::json_store::write_text_atomic` instead of raw `tokio::fs::write`, added defence-in-depth slug validation on `/nucleus note <slug>`, and guarded `/radar` target `quark_id` (`validate_quark_id`) and `base` git ref (`hadron_gatekeeper::is_safe_git_ref`) (`crates/hadron-gluon/src/nucleus_store.rs`, `crates/hadron-lattice/src/promoter.rs`, `crates/hadron-chamber/src/app/actions.rs`).
+
 ## [0.33.69] - 2026-12-04
 
 ### Added
