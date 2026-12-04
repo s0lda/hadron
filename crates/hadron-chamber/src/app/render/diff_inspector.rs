@@ -31,14 +31,6 @@ pub(crate) struct CachedDiffInspector {
     pub files: Vec<CachedDiffFile>,
 }
 
-/// A file diff containing 3-way comparison hunks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct ThreeWayFileDiff {
-    pub path: String,
-    pub hunks: Vec<ThreeWayHunk>,
-}
-
 /// Computes a line-by-line 3-way diff between base, ours, and theirs.
 pub fn compute_three_way_diff(base: &str, ours: &str, theirs: &str) -> Vec<ThreeWayHunk> {
     let base_lines: Vec<&str> = base.lines().collect();

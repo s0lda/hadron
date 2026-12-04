@@ -166,7 +166,7 @@ pub(super) fn parse_plan_progress_with_status(
 /// trimmed form starts with `- [ ]` / `- [x]` (case-insensitive) is a checkbox; the
 /// nearest preceding `## ` / `### ` heading is prefixed so the tracker shows
 /// which task a step belongs to. Bold/backtick emphasis is stripped for a compact label.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn parse_plan_progress(content: &str) -> (usize, usize, Vec<(String, bool)>) {
     let mut total = 0usize;
     let mut completed = 0usize;

@@ -20,7 +20,6 @@ fn default_volume() -> f32 {
 /// Distinct audio cues corresponding to swarm milestones and chat interaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[allow(dead_code)]
 pub enum AudioCue {
     GateApproval,
     MergeCollision,
@@ -31,7 +30,6 @@ pub enum AudioCue {
 }
 
 impl AudioCue {
-    #[allow(dead_code)]
     pub fn frequency_hz(self, theme: SoundTheme) -> u32 {
         match theme {
             SoundTheme::Classic => match self {
@@ -69,7 +67,6 @@ impl AudioCue {
         }
     }
 
-    #[allow(dead_code)]
     pub fn duration_ms(self, theme: SoundTheme) -> u32 {
         match theme {
             SoundTheme::Classic => match self {
@@ -107,7 +104,6 @@ impl AudioCue {
         }
     }
 
-    #[allow(dead_code)]
     pub fn haptic_pattern(self) -> HapticPattern {
         match self {
             AudioCue::GateApproval => HapticPattern::DoublePulse,
@@ -123,7 +119,6 @@ impl AudioCue {
 /// Haptic feedback vibration patterns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[allow(dead_code)]
 pub enum HapticPattern {
     LightTap,
     DoublePulse,
@@ -175,14 +170,12 @@ impl Default for AudioConfig {
 
 /// Dispatcher for audio and haptic telemetry cues.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct AudioTelemetryManager {
     pub config: AudioConfig,
     pub played_cues: Vec<AudioCue>,
     pub played_haptics: Vec<HapticPattern>,
 }
 
-#[allow(dead_code)]
 impl AudioTelemetryManager {
     pub fn new(config: AudioConfig) -> Self {
         Self {

@@ -100,7 +100,6 @@ impl Chamber {
     }
 
     /// Renders the Interactive Plan DAG & Wave Visualizer (Capability #11).
-    #[allow(dead_code)]
     pub(super) fn plan_dag_visualizer(&self, content: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let cached = self.resolve_cached_plan_dag(content);
         let graph = &cached.graph;

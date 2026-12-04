@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
