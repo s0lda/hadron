@@ -115,7 +115,9 @@ impl ForgeMcpServer {
             let mut table = hadron_lattice::locks::IntentLockTable::load_from_file(&lock_file);
             match table.try_acquire(quark, &paths, ttl) {
                 Ok(lease) => {
-                    let _ = table.save_to_file(&lock_file);
+                    table
+                        .save_to_file(&lock_file)
+                        .map_err(|e| format!("Failed to persist lease to {}: {e}", lock_file.display()))?;
                     Ok(serde_json::to_string_pretty(&lease).unwrap_or_default())
                 }
                 Err(conflicts) => {
@@ -148,17 +150,22 @@ impl ForgeMcpServer {
             Err(e) => return Json(ToolResponse::error(format!("Invalid lease ULID: {e}"))),
         };
 
-        let res = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
             let mut table = hadron_lattice::locks::IntentLockTable::load_from_file(&lock_file);
             let released = table.release_by_id(&quark, lease_id);
-            let _ = table.save_to_file(&lock_file);
-            released
+            if released {
+                table
+                    .save_to_file(&lock_file)
+                    .map_err(|e| format!("Failed to persist lease release to {}: {e}", lock_file.display()))?;
+            }
+            Ok(released)
         })
         .await;
 
         match res {
-            Ok(true) => Json(ToolResponse::success(Some(format!("Lease {} released", args.lease_id)))),
-            Ok(false) => Json(ToolResponse::error(format!("No active lease matching ID {} for quark {}", args.lease_id, args.quark_id))),
+            Ok(Ok(true)) => Json(ToolResponse::success(Some(format!("Lease {} released", args.lease_id)))),
+            Ok(Ok(false)) => Json(ToolResponse::error(format!("No active lease matching ID {} for quark {}", args.lease_id, args.quark_id))),
+            Ok(Err(e)) => Json(ToolResponse::error(e)),
             Err(e) => Json(ToolResponse::error(format!("Release lease task failed: {e}"))),
         }
     }
@@ -296,6 +303,32 @@ mod tests {
             }))
             .await;
         assert!(acq_beta.0.ok);
+    }
+
+    #[tokio::test]
+    async fn peers_acquire_lease_surfaces_persistence_error() {
+        let (_tmp, _main, peer_a) = fixture_multitree_repo();
+        let server = ForgeMcpServer::new(&peer_a);
+        // Block the lock file path with a directory so `save_to_file` fails cleanly on every OS.
+        let lock_path = lock_file_path(server.root.path());
+        std::fs::create_dir_all(&lock_path).unwrap();
+
+        let acq_res = server
+            .peers_acquire_lease(Parameters(PeerAcquireLeaseArgs {
+                quark_id: "worker-alpha".to_string(),
+                paths: vec!["crates/lib.rs".to_string()],
+                ttl_secs: Some(60),
+            }))
+            .await;
+        assert!(
+            !acq_res.0.ok,
+            "acquire_lease must return an error when intent-locks persistence fails"
+        );
+        assert!(
+            acq_res.0.reason.as_deref().unwrap_or("").contains("Failed to persist lease"),
+            "expected persistence error message, got: {:?}",
+            acq_res.0.reason
+        );
     }
 }
 

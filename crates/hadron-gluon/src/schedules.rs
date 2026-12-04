@@ -154,7 +154,12 @@ pub async fn check_schedules(
     }
 
     if modified {
-        let _ = registry.save(repo_root);
+        if let Err(e) = registry.save(repo_root) {
+            term::warn(
+                Source::Gluon,
+                &format!("failed to persist scheduled tasks state: {e:#}"),
+            );
+        }
     }
 
     Ok(())

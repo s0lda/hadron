@@ -570,6 +570,16 @@ pub fn neutralize_dispatched_mentions(
     out
 }
 
+/// True when `@` at byte offset `actual_at` in `clean` is immediately preceded by `**`.
+///
+/// Always UTF-8 safe because `actual_at` is the byte offset of ASCII `'@'` (a guaranteed
+/// char boundary), whereas indexing `&clean[actual_at - 2..actual_at]` panics whenever a
+/// multi-byte character (such as `—` or `→`) straddles `actual_at - 2`.
+#[inline]
+fn has_bold_mention_prefix(clean: &str, actual_at: usize) -> bool {
+    clean[..actual_at].ends_with("**")
+}
+
 /// Every roster quark id `@mentioned` ANYWHERE in a human message, in first-seen
 /// order, deduped. Unlike `parse_addressee` (line-start only, for quark replies
 /// where an incidental/quoted mention must not route), a human addresses whoever
@@ -585,7 +595,7 @@ pub fn human_mentions(body: &str, roster: &[QuarkCard], preons: &[Preon]) -> Vec
         let actual_at = i + at_idx;
         let valid_start = actual_at == 0
             || clean.as_bytes()[actual_at - 1].is_ascii_whitespace()
-            || (actual_at >= 2 && &clean[actual_at - 2..actual_at] == "**");
+            || has_bold_mention_prefix(&clean, actual_at);
 
         if valid_start {
             let rest = &clean[actual_at + 1..];
@@ -626,7 +636,7 @@ pub fn task_names_card_specifically(task: &str, card: &QuarkCard, _preons: &[Pre
         let actual_at = i + at_idx;
         let valid_start = actual_at == 0
             || clean.as_bytes()[actual_at - 1].is_ascii_whitespace()
-            || (actual_at >= 2 && &clean[actual_at - 2..actual_at] == "**");
+            || has_bold_mention_prefix(&clean, actual_at);
         if valid_start {
             let rest = &clean[actual_at + 1..];
             if boundary_match(rest, card.id.as_str())
@@ -648,7 +658,7 @@ pub fn task_has_team_broadcast(task: &str) -> bool {
         let actual_at = i + at_idx;
         let valid_start = actual_at == 0
             || clean.as_bytes()[actual_at - 1].is_ascii_whitespace()
-            || (actual_at >= 2 && &clean[actual_at - 2..actual_at] == "**");
+            || has_bold_mention_prefix(&clean, actual_at);
         if valid_start && boundary_match(&clean[actual_at + 1..], TEAM_ALIAS) {
             return true;
         }
@@ -681,7 +691,7 @@ pub fn extract_target_segment(body: &str, target: &QuarkId, roster: &[QuarkCard]
 
     while let Some(at_idx) = clean[i..].find('@') {
         let actual_at = i + at_idx;
-        let bold_prefix = actual_at >= 2 && &clean[actual_at - 2..actual_at] == "**";
+        let bold_prefix = has_bold_mention_prefix(&clean, actual_at);
         let valid_start = actual_at == 0
             || clean.as_bytes()[actual_at - 1].is_ascii_whitespace()
             || bold_prefix;

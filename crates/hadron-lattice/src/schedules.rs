@@ -253,7 +253,12 @@ impl ScheduleRegistry {
         let (reg, migrated) = Self::from_versioned_json(&content)
             .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", file.display()))?;
         if migrated {
-            let _ = reg.save(repo_root);
+            if let Err(e) = reg.save(repo_root) {
+                eprintln!(
+                    "[hadron-lattice] failed to persist migrated {}: {e:#}",
+                    file.display()
+                );
+            }
         }
         Ok(reg)
     }

@@ -748,5 +748,37 @@ fn unstamped_blocked_status_does_not_mask_prior_answered_handback() {
     assert_eq!(next_pending(&events), None);
 }
 
+#[test]
+fn multibyte_utf8_before_at_mention_does_not_panic_in_any_scanner() {
+    let r = roster();
+    let worker = &r[1];
+
+    // Live regression: "— @worker" placed byte index `actual_at - 2` inside the 3-byte
+    // em-dash '—', panicking `extract_target_segment` during `hadron-gluon eval`.
+    let em_dash_spaced = "Sprint 3 — @worker fix the bug and — @orch verify it";
+    assert_eq!(
+        extract_target_segment(em_dash_spaced, &QuarkId::new("worker"), &r),
+        "@worker fix the bug and —"
+    );
+    assert_eq!(
+        extract_target_segment(em_dash_spaced, &QuarkId::new("orch"), &r),
+        "@orch verify it"
+    );
+    assert_eq!(
+        human_mentions(em_dash_spaced, &r, &[]),
+        vec![QuarkId::new("worker"), QuarkId::new("orch")]
+    );
+    assert!(task_names_card_specifically(em_dash_spaced, worker, &[]));
+    assert!(task_has_team_broadcast("Status — @team report in"));
+
+    // Adjacent multi-byte chars (no space) previously panicked all four scanners.
+    let adjacent = "foo—@worker bar→@team 🚀@orch **@worker**";
+    assert_eq!(human_mentions(adjacent, &r, &[]), vec![QuarkId::new("worker")]);
+    assert!(task_names_card_specifically(adjacent, worker, &[]));
+    assert!(!task_has_team_broadcast("foo→@team"));
+    assert!(task_has_team_broadcast("foo→ **@team**"));
+    assert_eq!(extract_target_segment(adjacent, &QuarkId::new("worker"), &r), "");
+}
+
 
 

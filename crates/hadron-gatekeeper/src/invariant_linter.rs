@@ -125,13 +125,25 @@ fn has_silent_persistence_error_drop(trimmed: &str) -> bool {
     const REG_SAVE: &str = concat!("reg.", "save(");
     const REGISTRY_SAVE: &str = concat!("registry.", "save(");
     const SAVE_TEAM: &str = concat!("save_team", "(");
+    const CONFIG_SAVE: &str = concat!("config::", "save(");
+    const SAVE_TO: &str = concat!(".save_", "to(");
+    const SAVE_CUSTOM_THEME: &str = concat!("save_custom_theme_", "to_dir(");
+    const DISK_CACHE_SAVE: &str = concat!("disk_cache.", "save(");
+    const SAVE_TO_FILE: &str = concat!(".save_to_", "file(");
+    const SAVE_TO_PATH: &str = concat!(".save_to_", "path(");
     trimmed.contains(LET_DISCARD)
         && (trimmed.contains(SECRET_SET)
             || trimmed.contains(SECRET_DELETE)
             || trimmed.contains(SAVE_TASK_MD)
             || trimmed.contains(REG_SAVE)
             || trimmed.contains(REGISTRY_SAVE)
-            || trimmed.contains(SAVE_TEAM))
+            || trimmed.contains(SAVE_TEAM)
+            || trimmed.contains(CONFIG_SAVE)
+            || trimmed.contains(SAVE_TO)
+            || trimmed.contains(SAVE_CUSTOM_THEME)
+            || trimmed.contains(DISK_CACHE_SAVE)
+            || trimmed.contains(SAVE_TO_FILE)
+            || trimmed.contains(SAVE_TO_PATH))
 }
 
 fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) -> bool {
@@ -1064,27 +1076,39 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
         let drop_reg_save = concat!("let ", "_ = reg.", "save(&root);");
         let drop_task_md = concat!("let ", "_ = hadron_lattice::ScheduleRegistry::", "save_task_markdown(&root, &task, body);");
         let drop_save_team = concat!("let ", "_ = hadron_lattice::save_team", "(&gp, &self.global);");
+        let drop_config_save = concat!("let ", "_ = config::", "save(&prefs);");
+        let drop_save_to = concat!("let ", "_ = prefs.save_", "to(&path);");
+        let drop_theme_save = concat!("let ", "_ = save_custom_theme_", "to_dir(&dir, &theme);");
+        let drop_disk_cache = concat!("let ", "_ = disk_cache.", "save(&root);");
+        let drop_save_to_file = concat!("let ", "_ = table.save_to_", "file(&lock_file);");
+        let drop_save_to_path = concat!("let ", "_ = index.save_to_", "path(&cache_path);");
         let diff = format!(
             "\ndiff --git a/crates/hadron-chamber/src/app/settings/overlay.rs b/crates/hadron-chamber/src/app/settings/overlay.rs\n\
              +++ b/crates/hadron-chamber/src/app/settings/overlay.rs\n\
-             @@ -1470,1 +1470,10 @@ fn mutate()\n\
+             @@ -1470,1 +1470,16 @@ fn mutate()\n\
              +    {drop_secret_del}\n\
              +    {drop_secret_set}\n\
              +    {drop_reg_save}\n\
              +    {drop_task_md}\n\
              +    {drop_save_team}\n\
+             +    {drop_config_save}\n\
+             +    {drop_save_to}\n\
+             +    {drop_theme_save}\n\
+             +    {drop_disk_cache}\n\
+             +    {drop_save_to_file}\n\
+             +    {drop_save_to_path}\n\
              +    if let Err(e) = reg.save(&root) {{ eprintln!(\"{{e}}\"); }}\n\
              +    // Never write {drop_reg_save}\n\
              +#[cfg(test)]\n\
              +mod tests {{\n\
-             +    fn ok_in_test() {{ {drop_reg_save} {drop_secret_set} }}\n\
+             +    fn ok_in_test() {{ {drop_reg_save} {drop_secret_set} {drop_save_to_file} }}\n\
              +}}\n"
         );
         let violations = linter.lint_diff(&diff);
         assert_eq!(
             violations.len(),
-            5,
-            "expected 5 Silent Persistence Error Drop Guard violations, got: {violations:?}"
+            11,
+            "expected 11 Silent Persistence Error Drop Guard violations, got: {violations:?}"
         );
         assert!(violations
             .iter()

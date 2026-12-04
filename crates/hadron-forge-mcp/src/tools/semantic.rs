@@ -286,7 +286,12 @@ impl ForgeMcpServer {
 
         let pruned = index.retain_paths(&live_paths);
         if updated_sources > 0 || updated_meta || pruned || !cache_path.exists() {
-            let _ = index.save_to_path(&cache_path);
+            if let Err(e) = index.save_to_path(&cache_path) {
+                eprintln!(
+                    "[forge] failed to persist semantic index to {}: {e}",
+                    cache_path.display()
+                );
+            }
         }
 
         (index, cache_path, updated_sources)
