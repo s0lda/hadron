@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.72",
+        date: Some("2026-12-04"),
+        added: &[
+            "Two-Lane Async TeamSaveCoordinator & Expanded Persistence Guard (hadron-chamber, hadron-gatekeeper): Added two-lane (Repo/Global) generation-serialized TeamSaveCoordinator sharing SaveLane with PrefsSaveCoordinator for off-thread team.json saves with ordering guarantees and ToastKind::Error surfacing, and extended InvariantLinter's Silent Persistence Error Drop Guard to cover config::save, .save_to, save_custom_theme_to_dir, disk_cache.save, .save_to_file, and .save_to_path",
+        ],
+        changed: &[
+            "Off-Thread Quick REPL & Chamber Dead-Code Pruning (hadron-chamber): Offloaded ?query/note: Quick REPL nucleus scans onto background_executor with repl_query_seq and workspace-root guards, and pruned remaining zero-caller dead code and stale #[allow(dead_code)] across widgets.rs, model/{tasks,breadcrumb,mod}.rs, config.rs, and fonts.rs",
+        ],
+        fixed: &[
+            "Live UTF-8 Mention-Scanner Panic, Corrupt Schedule Guard & Backend Error Surfacing (hadron-gluon, hadron-lattice, hadron-forge-mcp, hadron-chamber): Fixed live UTF-8 char-boundary panics on multi-byte prefixes (e.g. '— @quark') and overlapping bold delimiters (**@worker**@orch) across router/mod.rs mention scanners, prevented corrupt schedules.json overwrites in overlay/CLI upserts, surfaced open_in_editor errors via ToastKind::Error, propagated peer lease save_to_file failures, and logged schedule/semantic/cache persistence errors instead of dropping them",
+        ],
+    },
+    Release {
         version: "0.33.71",
         date: Some("2026-12-04"),
         added: &[

@@ -5,6 +5,23 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.72] - 2026-12-04
+
+### Added
+- **Two-Lane Async `TeamSaveCoordinator` & Expanded Persistence Error-Drop Guard (`hadron-chamber`, `hadron-gatekeeper`)**:
+  - Extracted a shared `SaveLane` generation-sequenced persistence primitive and added two-lane (`Repo` / `Global`) `TeamSaveCoordinator` (`spawn_team_saves_ordered`) routing `save_repo_team`, `save_global_team`, `remove_quark`, and `add_configured_quark` off the GPUI UI thread with optimistic `reproject_team`, ordering guarantees (`Global`-before-`Repo` on add, `Repo`-before-`Global` on remove), `ToastKind::Error` surfacing, and concurrency/coalescing unit tests (`crates/hadron-chamber/src/app/actions.rs`).
+  - Extended `InvariantLinter`'s `Silent Persistence Error Drop Guard` to also block production `let _ =` discards on `config::save(`, `.save_to(`, `save_custom_theme_to_dir(`, `disk_cache.save(`, `.save_to_file(`, and `.save_to_path(` with expanded unit test assertions (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **Chamber Dead-Code Pruning & Off-Thread Quick REPL (`hadron-chamber`)**:
+  - Offloaded `?query` / `note:` Quick REPL nucleus scans in `execute_repl_query` onto `cx.background_executor()` with monotonic `repl_query_seq` and workspace-root guards (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/app/mod.rs`).
+  - Pruned zero-caller Chamber UI/model dead code and stale `#[allow(dead_code)]` attributes across `widgets.rs` (`active_quarks`, `roster_row`, `needs_activity_placeholder`, `tool_kind_icon`), `model/tasks.rs` (`tasks_at`, `span`, `instant_at_fraction`), `model/breadcrumb.rs` (`len`, `format_hud`), `model/mod.rs` (`format_clock`), `config.rs` (`SoundTheme::id`, `AccentChoice::id`, `format_rgba_hex`, GUI `cfg_attr`), and `fonts.rs` (`#[cfg(feature = "gui")] EMOJI_FAMILY`) (`crates/hadron-chamber/src/`).
+
+### Fixed
+- **Live UTF-8 Mention-Scanner Panic, Overlapping Bold Delimiters & Persistence Error Surfacing (`hadron-gluon`, `hadron-lattice`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Replaced raw `&clean[actual_at - 2..actual_at] == "**"` byte-offset slices across all four mention scanners (`human_mentions`, `task_names_card_specifically`, `task_has_team_broadcast`, `extract_target_segment`) with SSOT UTF-8-safe `has_bold_mention_prefix` (`clean[..actual_at].ends_with("**")`), fixing a live panic on multi-byte prefixes such as `— @quark` during `hadron-gluon eval` and routing, and guarded `extract_target_segment` against overlapping bold delimiters (`**@worker**@orch`) (`crates/hadron-gluon/src/router/mod.rs`, `crates/hadron-gluon/src/router/tests.rs`).
+  - Guarded `ScheduleRegistry::load` against corrupt `schedules.json` in `settings/overlay.rs::upsert_schedule_job` and `actions.rs::execute_schedule_command` so malformed files abort before writing `TASK.md` or overwriting existing schedules, surfaced `open_in_editor` spawn failures via `ToastKind::Error`, and surfaced/logged remaining persistence error drops across `hadron-gluon/src/schedules.rs`, `hadron-lattice/src/schedules.rs`, `hadron-forge-mcp/src/tools/{peers,semantic}.rs` (propagating lease `save_to_file` failures in `peers_acquire_lease` / `peers_release_lease`), and Chamber config/theme/cache/launcher writers (`crates/hadron-chamber/src/`, `crates/hadron-gluon/src/schedules.rs`, `crates/hadron-lattice/src/schedules.rs`, `crates/hadron-forge-mcp/src/tools/`).
+
 ## [0.33.71] - 2026-12-04
 
 ### Added
