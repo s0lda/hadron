@@ -484,16 +484,23 @@ pub fn is_model_capacity_error(msg: &str) -> bool {
         || lower.contains("overloaded")
 }
 
+/// Returns `true` if the CLI error payload explicitly marks the failure as
+/// non-retryable (`"retryable":false` / `"retryable": false`).
+pub fn is_explicitly_non_retryable_cli_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("\"retryable\":false") || lower.contains("\"retryable\": false")
+}
+
 /// Returns true if an error string from a CLI subprocess execution represents
 /// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM).
 pub fn is_retryable_cli_error(msg: &str) -> bool {
-    if is_hard_quota_error(msg) || is_model_capacity_error(msg) {
+    if is_hard_quota_error(msg)
+        || is_model_capacity_error(msg)
+        || is_explicitly_non_retryable_cli_error(msg)
+    {
         return false;
     }
     let lower = msg.to_lowercase();
-    if lower.contains("\"retryable\":false") || lower.contains("\"retryable\": false") {
-        return false;
-    }
     lower.contains("\"retryable\":true")
         || lower.contains("\"retryable\": true")
         || lower.contains("there was a network issue connecting to the server")

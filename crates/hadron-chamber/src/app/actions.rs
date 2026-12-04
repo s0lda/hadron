@@ -7994,15 +7994,16 @@ fn read_nucleus_note_for_command(repo_root: &std::path::Path, slug: &str) -> Str
     }
 }
 
-/// Validates a `/radar` target quark ID against path traversal before resolving its
-/// worktree directory under `.hadron/trees/`.
+/// Validates a `/radar` target quark ID via SSOT `validate_quark_id` before resolving
+/// its worktree directory under `.hadron/trees/`.
 fn resolve_radar_check_path(
     repo_root: &std::path::Path,
     quark_id: &str,
 ) -> Result<std::path::PathBuf, String> {
-    let valid_id = hadron_lattice::promoter::validate_nucleus_slug(quark_id)
+    let qid = hadron_lattice::QuarkId::new(quark_id);
+    hadron_gluon::adapter::registry::validate_quark_id(&qid)
         .map_err(|e| format!("invalid quark id `{quark_id}`: {e}"))?;
-    let wt_path = hadron_gluon::worktree::trees_dir(repo_root).join(valid_id);
+    let wt_path = hadron_gluon::worktree::trees_dir(repo_root).join(qid.as_str());
     if wt_path.exists() {
         Ok(wt_path)
     } else {

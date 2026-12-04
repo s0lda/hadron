@@ -170,12 +170,14 @@ const MAX_TURN_AUTO_RETRIES: usize = 2;
 const IDENTICAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Whether a failed turn on a worktree is eligible for engine auto-retry.
-/// Excludes hard subscription quota exhaustion and model capacity exhaustion
-/// (even when wrapped inside `"quark stream failed with error steps"`).
+/// Excludes hard subscription quota exhaustion, model capacity exhaustion, and
+/// explicitly non-retryable envelopes (`"retryable":false`), even when wrapped
+/// inside `"quark stream failed with error steps"`.
 fn should_auto_retry_turn_error(has_tree: bool, err_str: &str) -> bool {
     has_tree
         && !crate::adapter::cli::is_hard_quota_error(err_str)
         && !crate::adapter::cli::is_model_capacity_error(err_str)
+        && !crate::adapter::cli::is_explicitly_non_retryable_cli_error(err_str)
         && (crate::adapter::cli::is_retryable_cli_error(err_str)
             || err_str
                 .to_lowercase()
@@ -3140,6 +3142,10 @@ mod tests {
         ));
         assert!(should_auto_retry_turn_error(true, "429 Too Many Requests"));
         assert!(!should_auto_retry_turn_error(false, "429 Too Many Requests"));
+        let agy_credit_err = "quark stream failed with error steps: agy exited with 3: error: Your AI credits balance is too low to continue.\nAGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"retryable\":false}";
+        assert!(!should_auto_retry_turn_error(true, agy_credit_err));
+        let non_retryable_stream_err = "quark stream failed with error steps: AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"retryable\":false}";
+        assert!(!should_auto_retry_turn_error(true, non_retryable_stream_err));
     }
 
     #[test]
