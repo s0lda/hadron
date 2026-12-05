@@ -83,8 +83,8 @@ fn resolve_team_path(explicit: Option<PathBuf>, field_path: &Path) -> Option<Pat
 /// repo `roster` override, and seated a fake "@Claude" that acknowledged a real
 /// instruction it never did. `team_path` only chooses which refusal to print.
 ///
-/// `store` resolves each seat's `secret_env` names to values. // TODO(next task):
-/// swap `MemoryStore` for a real `KeyringStore` at the call site once one exists.
+/// `store` resolves each seat's `secret_env` names to values (`KeyringStore` in
+/// production, `MemoryStore` in unit tests).
 fn seat_quarks(
     team: &Team,
     team_path: Option<&Path>,

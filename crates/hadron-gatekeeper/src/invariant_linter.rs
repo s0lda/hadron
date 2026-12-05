@@ -79,6 +79,11 @@ fn is_chamber_sys_path(path: &str) -> bool {
     path.ends_with("crates/hadron-chamber/src/sys.rs") || path == "sys.rs"
 }
 
+fn is_danger_token_exempt_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
+        || path.ends_with("crates/hadron-chamber/src/theme.rs")
+}
+
 fn is_chamber_ui_method_path(path: &str) -> bool {
     is_chamber_ui_path(path)
         || path.ends_with("crates/hadron-chamber/src/app/reload.rs")
@@ -261,6 +266,77 @@ fn has_event_handler_opener(trimmed: &str) -> bool {
 
 fn has_window_state_hook(trimmed: &str) -> bool {
     trimmed.contains("use_state(") || trimmed.contains("use_keyed_state(")
+}
+
+/// Strip comments (`//`, inline `/* ... */`) and string literals (`"..."`, `r#"..."#`)
+/// from a single source line so prose/changelog mentions never trigger code token guards.
+fn strip_line_comments_and_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            if c == '\\' {
+                let _ = chars.next();
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                let _ = chars.next();
+                while let Some(bc) = chars.next() {
+                    if bc == '*' && chars.peek() == Some(&'/') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            'r' if chars.peek().is_some_and(|&n| n == '#' || n == '"') => {
+                let mut lookahead = chars.clone();
+                let mut hashes = 0usize;
+                while lookahead.peek() == Some(&'#') {
+                    let _ = lookahead.next();
+                    hashes += 1;
+                }
+                if lookahead.peek() == Some(&'"') {
+                    for _ in 0..=hashes {
+                        let _ = chars.next();
+                    }
+                    while let Some(rc) = chars.next() {
+                        if rc == '"' {
+                            let mut end_lookahead = chars.clone();
+                            let mut matched = 0usize;
+                            while matched < hashes && end_lookahead.peek() == Some(&'#') {
+                                let _ = end_lookahead.next();
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                for _ in 0..hashes {
+                                    let _ = chars.next();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            '"' => in_string = true,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn has_prod_danger_token_call(trimmed: &str) -> bool {
+    const DANGER_CALL: &str = concat!("theme::", "danger(");
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(DANGER_CALL)
 }
 
 impl InvariantLinter {
@@ -527,6 +603,23 @@ impl InvariantLinter {
                         file_path: current_file.clone(),
                         line_number: current_line,
                         snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 8. Danger Color Token Guard: `theme::danger()` (#ef4444) is reserved strictly
+                // for window close-button hover in `app/widgets.rs`; UI alerts/errors must use
+                // `theme::error()`.
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_danger_token_exempt_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_prod_danger_token_call(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Danger Color Token Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: format!("{trimmed} // use theme::error() instead of theme::danger()"),
                     });
                 }
 
@@ -1113,5 +1206,56 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
         assert!(violations
             .iter()
             .all(|v| v.rule_name == "Silent Persistence Error Drop Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_danger_token_outside_widgets_and_theme_and_ignores_prose_and_tests() {
+        let linter = InvariantLinter::new();
+        let danger_call = concat!("theme::", "danger()");
+        let crate_danger_call = concat!("crate::theme::", "danger()");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-chamber/src/app/render/stats.rs b/crates/hadron-chamber/src/app/render/stats.rs\n\
+             +++ b/crates/hadron-chamber/src/app/render/stats.rs\n\
+             @@ -1100,1 +1100,6 @@ fn swarm_eval_health_card()\n\
+             +    let c = {danger_call};\n\
+             +    let ok = theme::error(); // replaces {danger_call}\n\
+             +    /* {danger_call} */ let ok2 = theme::error();\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn check() {{ assert_ne!(theme::error(), {danger_call}); }}\n\
+             +}}\n\
+             diff --git a/crates/hadron-chamber/src/app/settings/secrets.rs b/crates/hadron-chamber/src/app/settings/secrets.rs\n\
+             +++ b/crates/hadron-chamber/src/app/settings/secrets.rs\n\
+             @@ -130,1 +130,2 @@ fn render_secrets()\n\
+             +    let color = {crate_danger_call};\n\
+             diff --git a/crates/hadron-chamber/src/app/render/overlays.rs b/crates/hadron-chamber/src/app/render/overlays.rs\n\
+             +++ b/crates/hadron-chamber/src/app/render/overlays.rs\n\
+             @@ -778,1 +778,3 @@ fn changelog()\n\
+             +    \"kept standard red (#ef4444) on {danger_call} window close button hover\",\n\
+             +    let note = \"do not use {danger_call}\";\n\
+             diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs\n\
+             +++ b/crates/hadron-chamber/src/app/widgets.rs\n\
+             @@ -260,1 +260,2 @@ fn close_hover()\n\
+             +    {danger_call}\n\
+             diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs\n\
+             +++ b/crates/hadron-chamber/src/theme.rs\n\
+             @@ -960,1 +960,2 @@ pub fn danger()\n\
+             +    let _ = {danger_call};\n\
+             diff --git a/crates/hadron-chamber/tests/ui.rs b/crates/hadron-chamber/tests/ui.rs\n\
+             +++ b/crates/hadron-chamber/tests/ui.rs\n\
+             @@ -1,1 +1,2 @@\n\
+             +    let _ = {danger_call};\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            2,
+            "expected 2 Danger Color Token Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Danger Color Token Guard" && v.snippet.contains("theme::error()")));
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/render/stats.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
     }
 }

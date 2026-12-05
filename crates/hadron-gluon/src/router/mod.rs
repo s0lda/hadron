@@ -680,8 +680,11 @@ pub fn is_broadcast_turn(task: &str) -> bool {
 /// subsequent `@mention` appears after task prose (e.g. `... and @quark3 /plan`),
 /// a new clause begins at that mention.
 ///
-/// Returns an empty `String` if `body` addresses fewer than 2 distinct quarks (or if
-/// `target` is not specifically addressed in any clause), signalling the caller to
+/// Returns an empty `String` if `body` addresses fewer than 2 distinct quarks — unless
+/// the single resolved target clause starts at the beginning of a line after a non-empty
+/// preamble (e.g., an orchestrator report followed by `\n@worker ...`), in which case
+/// that clause is returned so preamble prose cannot hijack skill selection — or if
+/// `target` is not specifically addressed in any clause, signalling the caller to
 /// evaluate `body` as a whole.
 pub fn extract_target_segment(body: &str, target: &QuarkId, roster: &[QuarkCard]) -> String {
     let clean = strip_markdown_code(body);
@@ -759,7 +762,16 @@ pub fn extract_target_segment(body: &str, target: &QuarkId, roster: &[QuarkCard]
     }
 
     if distinct_quarks.len() < 2 {
-        return String::new();
+        let line_start_after_preamble = clauses.first().is_some_and(|&(start, _, _)| {
+            body.get(..start)
+                .and_then(|prefix| prefix.rsplit_once('\n'))
+                .is_some_and(|(preamble, line_prefix)| {
+                    !preamble.trim().is_empty() && line_prefix.trim().is_empty()
+                })
+        });
+        if !line_start_after_preamble {
+            return String::new();
+        }
     }
 
     let target_clauses: Vec<&str> = clauses

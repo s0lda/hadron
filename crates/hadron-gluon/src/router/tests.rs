@@ -790,5 +790,35 @@ fn multibyte_utf8_before_at_mention_does_not_panic_in_any_scanner() {
     );
 }
 
+#[test]
+fn extract_target_segment_isolates_line_start_single_target_after_preamble() {
+    let r = roster();
+    let worker = QuarkId::new("worker");
+    let orch = QuarkId::new("orch");
+
+    // Multi-line orchestrator report preamble containing unrelated slash-skill tokens
+    // followed by a line-start single-worker instruction must strip the preamble.
+    let report = "**Done**: Wave 1 merged (release notes updated, /release deferred).\n\n\
+                  - Evidence: `cargo test` passed\n\n\
+                  @worker Perform a peer review of commit a5c6c76f";
+    assert_eq!(
+        extract_target_segment(report, &worker, &r),
+        "@worker Perform a peer review of commit a5c6c76f"
+    );
+    assert_eq!(extract_target_segment(report, &orch, &r), "");
+
+    // Indented bold mention on a new line after preamble also isolates the clause.
+    let indented = "Summary complete.\n  **@worker** verify tests";
+    assert_eq!(
+        extract_target_segment(indented, &worker, &r),
+        "**@worker** verify tests"
+    );
+
+    // Inline single-line and inline post-newline mentions keep returning "" so the full body is evaluated.
+    assert_eq!(extract_target_segment("please fix this @worker", &worker, &r), "");
+    assert_eq!(extract_target_segment("Context:\nplease fix this @worker", &worker, &r), "");
+    assert_eq!(extract_target_segment("\n@worker /plan", &worker, &r), "");
+}
+
 
 
