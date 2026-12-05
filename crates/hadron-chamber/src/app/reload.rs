@@ -12,6 +12,7 @@ pub(super) struct ScheduleSnapshot {
 pub(super) struct WorkspaceScan {
     pub(super) files: Vec<(String, bool)>,
     pub(super) git_ready: bool,
+    pub(super) base_branch: String,
     pub(super) schedule_snapshot: ScheduleSnapshot,
     pub(super) artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
     pub(super) git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
@@ -34,11 +35,22 @@ pub(super) struct WorkspaceScan {
     pub(super) auto_test_max_threads: usize,
 }
 
-/// Resolve which commit hashes referenced by an active plan have landed in `main`.
+/// Resolve the repository's default base branch off the UI thread, falling back
+/// to `"main"` when the workspace is not yet an initialized git repository.
+pub(super) fn resolve_base_branch(repo_root: &Path, git_ready: bool) -> String {
+    if git_ready {
+        hadron_gluon::worktree::default_branch(repo_root)
+    } else {
+        "main".to_string()
+    }
+}
+
+/// Resolve which commit hashes referenced by an active plan have landed in `base_branch`.
 /// Runs off the UI thread (in `WorkspaceScan::gather`, `refresh_mission_plan`, or `Chamber::new`).
 pub(super) fn collect_plan_landed_commits(
     repo_root: &Path,
     content: &str,
+    base_branch: &str,
 ) -> std::collections::HashSet<String> {
     let mut candidates = crate::app::mentions::collect_plan_commit_hashes(content);
     let graph = hadron_lattice::task_graph::TaskGraph::parse_from_markdown(content);
@@ -49,7 +61,7 @@ pub(super) fn collect_plan_landed_commits(
     }
     candidates
         .into_iter()
-        .filter(|hash| crate::vcs::is_commit_merged(repo_root, hash, "main"))
+        .filter(|hash| crate::vcs::is_commit_merged(repo_root, hash, base_branch))
         .collect()
 }
 
@@ -119,6 +131,7 @@ impl WorkspaceScan {
         } else {
             crate::vcs::is_git_repo(repo_root) && crate::vcs::has_commits(repo_root)
         };
+        let base_branch = resolve_base_branch(repo_root, git_ready);
         let schedule_snapshot = gather_schedule_snapshot(repo_root);
         let artifacts = hadron_lattice::artifacts::list_artifacts(repo_root).unwrap_or_default();
         let git_statuses = crate::vcs::get_git_statuses(repo_root);
@@ -131,9 +144,9 @@ impl WorkspaceScan {
             if scan_git {
                 let fp = crate::vcs::branch_fingerprint(repo_root);
                 if prev_branch_fingerprint != Some(fp.as_str()) {
-                    let branches = Some(crate::vcs::list_branches(repo_root, "main"));
+                    let branches = Some(crate::vcs::list_branches(repo_root, &base_branch));
                     let remote_branches =
-                        Some(crate::vcs::list_remote_branches(repo_root, "main"));
+                        Some(crate::vcs::list_remote_branches(repo_root, &base_branch));
                     let worktrees = Some(crate::vcs::list_worktrees(repo_root));
                     let graph = crate::vcs::commit_graph(repo_root);
                     (Some(fp), branches, remote_branches, worktrees, graph)
@@ -153,7 +166,7 @@ impl WorkspaceScan {
             let active_branch = rotated_branch
                 .or_else(|| selected_branch.map(str::to_string));
             active_branch.map(|b| {
-                let diff = crate::vcs::branch_diff(repo_root, "main", &b);
+                let diff = crate::vcs::branch_diff(repo_root, &base_branch, &b);
                 (b, diff)
             })
         } else {
@@ -181,7 +194,7 @@ impl WorkspaceScan {
         }
         let plan_landed_commits = active_plan_content
             .as_ref()
-            .map(|(_, body)| collect_plan_landed_commits(repo_root, body))
+            .map(|(_, body)| collect_plan_landed_commits(repo_root, body, &base_branch))
             .unwrap_or_default();
         let nucleus_dir = repo_root.join(".hadron").join("nucleus");
         let nucleus_docs = (
@@ -197,6 +210,7 @@ impl WorkspaceScan {
         Some(Self {
             files,
             git_ready,
+            base_branch,
             schedule_snapshot,
             artifacts,
             git_statuses,
@@ -1011,6 +1025,11 @@ impl super::Chamber {
                     self.git_ready = scan.git_ready;
                     changed = true;
                 }
+                if scan.base_branch != self.git_base_branch {
+                    self.git_base_branch = scan.base_branch;
+                    *self.cached_plan_dag.borrow_mut() = None;
+                    changed = true;
+                }
 
                 if self.apply_schedule_snapshot(scan.schedule_snapshot) {
                     changed = true;
@@ -1212,11 +1231,12 @@ impl super::Chamber {
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let active_hint = self.last_plan_path.clone();
         cx.spawn(async move |this, cx| {
-            let (fp, plan_paths, active_content, landed_commits) = cx
+            let (fp, base_branch, plan_paths, active_content, landed_commits) = cx
                 .background_executor()
                 .spawn(async move {
                     crate::vcs::clear_unmerged_commit_cache();
                     let fp = crate::vcs::branch_fingerprint(&root);
+                    let base_branch = hadron_gluon::worktree::default_branch(&root);
                     let plan_paths = scan_all_plan_paths(&root);
                     let target = active_hint
                         .or_else(|| newest_plan_from_list_with_mtime(&plan_paths).map(|(_, p)| p));
@@ -1225,13 +1245,14 @@ impl super::Chamber {
                     });
                     let landed_commits = active_content
                         .as_ref()
-                        .map(|(_, body)| collect_plan_landed_commits(&root, body))
+                        .map(|(_, body)| collect_plan_landed_commits(&root, body, &base_branch))
                         .unwrap_or_default();
-                    (fp, plan_paths, active_content, landed_commits)
+                    (fp, base_branch, plan_paths, active_content, landed_commits)
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
                 chamber.git_branch_fingerprint = Some(fp);
+                chamber.git_base_branch = base_branch;
                 chamber.cached_plan_paths = plan_paths;
                 chamber.cached_active_plan_content = active_content;
                 chamber.cached_plan_landed_commits = landed_commits;
@@ -2307,5 +2328,105 @@ mod tests {
         let rescan = gather_custom_skill_ids_for_poll(temp.path(), true, true)
             .expect("workspace scan tick must refresh skills");
         assert!(rescan.iter().any(|s| s == "evolve"));
+    }
+
+    #[test]
+    fn resolve_base_branch_falls_back_to_main_when_not_git_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_base_branch(temp.path(), false), "main");
+    }
+
+    #[test]
+    fn workspace_scan_and_plan_landed_commits_support_master_base_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run_git = |args: &[&str]| {
+            let out = hadron_lattice::wsl::git_command(root)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "master"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("README.md"), "base\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+        let base_sha = run_git(&["rev-parse", "--short=8", "HEAD"]);
+
+        run_git(&["checkout", "-b", "feat/merged"]);
+        std::fs::write(root.join("merged.txt"), "merged\n").unwrap();
+        run_git(&["add", "merged.txt"]);
+        run_git(&["commit", "-m", "merged work"]);
+        let merged_sha = run_git(&["rev-parse", "--short=8", "HEAD"]);
+        run_git(&["checkout", "master"]);
+        run_git(&["merge", "--ff-only", "feat/merged"]);
+
+        run_git(&["checkout", "-b", "feat/unmerged"]);
+        std::fs::write(root.join("unmerged.txt"), "wip\n").unwrap();
+        run_git(&["add", "unmerged.txt"]);
+        run_git(&["commit", "-m", "unmerged work"]);
+        let unmerged_sha = run_git(&["rev-parse", "--short=8", "HEAD"]);
+        run_git(&["checkout", "master"]);
+
+        let plan_dir = root.join(".hadron").join("docs").join("plans");
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        let plan_body = format!(
+            "# Plan\n- [x] Task 1 (commit {merged_sha})\n- [x] Task 2 (commit {unmerged_sha})\n- [x] Base (commit {base_sha})\n"
+        );
+        std::fs::write(plan_dir.join("2026-12-05-test.md"), &plan_body).unwrap();
+
+        let scan = WorkspaceScan::gather(
+            root,
+            &std::collections::HashSet::new(),
+            true,
+            true,
+            false,
+            false,
+            None,
+            None,
+            Some("feat/unmerged"),
+            None,
+        )
+        .expect("workspace scan should succeed");
+
+        assert!(scan.git_ready);
+        assert_eq!(scan.base_branch, "master");
+        let branches = scan.git_branches.expect("branches should be scanned");
+        let merged_info = branches
+            .iter()
+            .find(|b| b.name == "feat/merged")
+            .expect("feat/merged present");
+        let unmerged_info = branches
+            .iter()
+            .find(|b| b.name == "feat/unmerged")
+            .expect("feat/unmerged present");
+        assert!(merged_info.merged, "feat/merged must be merged into master");
+        assert!(
+            !unmerged_info.merged,
+            "feat/unmerged must be unmerged against master"
+        );
+
+        let (diff_branch, diff_files) = scan
+            .selected_branch_diff
+            .expect("selected branch diff should be scanned");
+        assert_eq!(diff_branch, "feat/unmerged");
+        let diff_files = diff_files.expect("branch diff against master should succeed");
+        assert!(
+            diff_files.iter().any(|f| f.path == "unmerged.txt"),
+            "branch diff against master should include unmerged.txt, got: {diff_files:?}"
+        );
+
+        assert!(scan.plan_landed_commits.contains(&merged_sha));
+        assert!(scan.plan_landed_commits.contains(&base_sha));
+        assert!(!scan.plan_landed_commits.contains(&unmerged_sha));
     }
 }

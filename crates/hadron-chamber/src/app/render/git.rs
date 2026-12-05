@@ -86,13 +86,17 @@ impl super::Chamber {
                                             .spawn(async move {
                                                 let msg = crate::vcs::init_repository(&root)
                                                     .map_err(|e| e.to_string())?;
-                                                let branches = crate::vcs::list_branches(&root, "main");
+                                                let base =
+                                                    hadron_gluon::worktree::default_branch(&root);
+                                                let branches =
+                                                    crate::vcs::list_branches(&root, &base);
                                                 let remote_branches =
-                                                    crate::vcs::list_remote_branches(&root, "main");
+                                                    crate::vcs::list_remote_branches(&root, &base);
                                                 let worktrees = crate::vcs::list_worktrees(&root);
                                                 let graph = crate::vcs::commit_graph(&root);
                                                 Ok::<_, String>((
                                                     msg,
+                                                    base,
                                                     branches,
                                                     remote_branches,
                                                     worktrees,
@@ -103,10 +107,18 @@ impl super::Chamber {
                                         let _ = this.update(cx, |chamber, cx| {
                                             chamber.git_initializing = false;
                                             match outcome {
-                                                Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                                                Ok((
+                                                    msg,
+                                                    base,
+                                                    branches,
+                                                    remote_branches,
+                                                    worktrees,
+                                                    graph,
+                                                )) => {
                                                     chamber.post_chat_message(Actor::Gluon, msg, cx);
                                                     chamber.git_ready = true;
                                                     chamber.git_ready_verified = true;
+                                                    chamber.git_base_branch = base;
                                                     chamber.git_branches = Some(branches);
                                                     chamber.git_remote_branches = Some(remote_branches);
                                                     chamber.git_worktrees = Some(worktrees);
@@ -325,8 +337,8 @@ impl super::Chamber {
             .into_any_element()
     }
 
-    fn muted(text: &'static str) -> impl IntoElement {
-        div().text_color(theme::text_muted()).child(text)
+    fn muted(text: impl Into<gpui::SharedString>) -> impl IntoElement {
+        div().text_color(theme::text_muted()).child(text.into())
     }
 
     /// Theme-aware commit status color: merged (`success`), unmerged (`error`), or detached (`text_muted`).
@@ -532,22 +544,24 @@ impl super::Chamber {
                 cx.notify();
                 let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
                 cx.spawn(async move |this, cx| {
-                    let (fetch_res, fp, branches, remote_branches, worktrees, graph, remote_info) = cx
+                    let (fetch_res, fp, base, branches, remote_branches, worktrees, graph, remote_info) = cx
                         .background_executor()
                         .spawn(async move {
                             let fetch_res = crate::vcs::fetch_remotes(&root);
                             let fp = crate::vcs::branch_fingerprint(&root);
-                            let branches = crate::vcs::list_branches(&root, "main");
-                            let remote_branches = crate::vcs::list_remote_branches(&root, "main");
+                            let base = hadron_gluon::worktree::default_branch(&root);
+                            let branches = crate::vcs::list_branches(&root, &base);
+                            let remote_branches = crate::vcs::list_remote_branches(&root, &base);
                             let worktrees = crate::vcs::list_worktrees(&root);
                             let graph = crate::vcs::commit_graph(&root);
                             let remote_info = crate::vcs::get_remote_tracking_info(&root);
-                            (fetch_res, fp, branches, remote_branches, worktrees, graph, remote_info)
+                            (fetch_res, fp, base, branches, remote_branches, worktrees, graph, remote_info)
                         })
                         .await;
                     let _ = this.update(cx, |chamber, cx| {
                         chamber.git_fetching_remotes = false;
                         chamber.git_branch_fingerprint = Some(fp);
+                        chamber.git_base_branch = base;
                         chamber.git_branches = Some(branches);
                         chamber.git_remote_branches = Some(remote_branches);
                         chamber.git_worktrees = Some(worktrees);
@@ -696,7 +710,7 @@ impl super::Chamber {
             .child(rows)
     }
 
-    /// Compute (or toggle off) the diff of a branch against `main` off the UI thread.
+    /// Compute (or toggle off) the diff of a branch against the repo's base branch off the UI thread.
     /// Clicking the already-selected branch clears the panel.
     pub(crate) fn select_branch(&mut self, name: String, cx: &mut Context<Self>) {
         self.git_branch_diff_seq = self.git_branch_diff_seq.wrapping_add(1);
@@ -715,11 +729,16 @@ impl super::Chamber {
         self.git_branch_open_ixs.clear();
         self.git_selected_branch = Some(name);
         cx.spawn(async move |this, cx| {
-            let diff = cx
+            let (base, diff) = cx
                 .background_executor()
-                .spawn(async move { crate::vcs::branch_diff(&root, "main", &name_bg) })
+                .spawn(async move {
+                    let base = hadron_gluon::worktree::default_branch(&root);
+                    let diff = crate::vcs::branch_diff(&root, &base, &name_bg);
+                    (base, diff)
+                })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
+                chamber.git_base_branch = base;
                 if chamber.git_branch_diff_seq == seq
                     && chamber.git_selected_branch.as_deref() == Some(name_ui.as_str())
                 {
@@ -739,10 +758,16 @@ impl super::Chamber {
             Self::muted("Loading branch diff…").into_any_element()
         } else {
             match &self.git_branch_diff {
-                None => Self::muted("Could not diff this branch against main.").into_any_element(),
-                Some(files) if files.is_empty() => {
-                    Self::muted("No changes relative to main.").into_any_element()
-                }
+                None => Self::muted(format!(
+                    "Could not diff this branch against {}.",
+                    self.git_base_branch
+                ))
+                .into_any_element(),
+                Some(files) if files.is_empty() => Self::muted(format!(
+                    "No changes relative to {}.",
+                    self.git_base_branch
+                ))
+                .into_any_element(),
                 Some(files) => {
                     let added: usize = files.iter().map(|f| f.added).sum();
                     let removed: usize = files.iter().map(|f| f.removed).sum();
@@ -1092,12 +1117,13 @@ impl super::Chamber {
             .and_then(|ix| self.git_worktrees.as_ref()?.get(ix))
             .map(|wt| wt.path.clone());
         cx.spawn(async move |this, cx| {
-            let (fp, branches, remote_branches, worktrees, branch_diff_update) = cx
+            let (fp, base, branches, remote_branches, worktrees, branch_diff_update) = cx
                 .background_executor()
                 .spawn(async move {
                     let fp = crate::vcs::branch_fingerprint(&root);
-                    let branches = crate::vcs::list_branches(&root, "main");
-                    let remote_branches = crate::vcs::list_remote_branches(&root, "main");
+                    let base = hadron_gluon::worktree::default_branch(&root);
+                    let branches = crate::vcs::list_branches(&root, &base);
+                    let remote_branches = crate::vcs::list_remote_branches(&root, &base);
                     let worktrees = crate::vcs::list_worktrees(&root);
                     let rotated_branch = selected_wt_path.as_deref().and_then(|wt_path| {
                         worktrees
@@ -1107,14 +1133,15 @@ impl super::Chamber {
                     });
                     let active_branch = rotated_branch.or(selected_branch);
                     let branch_diff_update = active_branch.map(|b| {
-                        let diff = crate::vcs::branch_diff(&root, "main", &b);
+                        let diff = crate::vcs::branch_diff(&root, &base, &b);
                         (b, diff)
                     });
-                    (fp, branches, remote_branches, worktrees, branch_diff_update)
+                    (fp, base, branches, remote_branches, worktrees, branch_diff_update)
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
                 chamber.git_branch_fingerprint = Some(fp);
+                chamber.git_base_branch = base;
                 chamber.git_branches = Some(branches);
                 chamber.git_remote_branches = Some(remote_branches);
                 chamber.git_worktrees = Some(worktrees);

@@ -330,6 +330,9 @@ struct Chamber {
     /// Cached branches/worktrees/log-graph for the Git rail, refreshed on tab entry
     /// (like `working_diff`) rather than every render — each is its own git subprocess.
     git_branch_fingerprint: Option<String>,
+    /// Cached repository base branch (`default_branch(&repo_root)`, e.g. `main` or `master`),
+    /// refreshed off-thread by `WorkspaceScan::gather` and Git rail background tasks.
+    pub(super) git_base_branch: String,
     git_branches: Option<Vec<crate::vcs::BranchInfo>>,
     git_remote_branches: Option<Vec<crate::vcs::BranchInfo>>,
     git_branch_scope: BranchScope,
@@ -355,7 +358,7 @@ struct Chamber {
     pub(super) git_cursor_branch: Option<usize>,
     pub(super) git_cursor_worktree: Option<usize>,
     pub(super) git_cursor_graph: Option<usize>,
-    /// The branch whose diff-against-`main` is expanded in the Branches subtab, with
+    /// The branch whose diff-against-base (`git_base_branch`) is expanded in the Branches subtab, with
     /// its cached diff and per-file open set (like `changes_open_ixs`).
     git_selected_branch: Option<String>,
     git_branch_diff: Option<Vec<crate::vcs::FileDiff>>,
@@ -1900,6 +1903,21 @@ impl Chamber {
         } else {
             theme::load_custom_themes_for_field(Some(&path))
         };
+        let (git_ready, git_ready_verified) = if workspace_mode == WorkspaceMode::Selector {
+            (false, true)
+        } else if is_wsl {
+            (true, false)
+        } else {
+            (
+                crate::vcs::is_git_repo(&repo_root) && crate::vcs::has_commits(&repo_root),
+                true,
+            )
+        };
+        let git_base_branch = if workspace_mode == WorkspaceMode::Selector || is_wsl {
+            "main".to_string()
+        } else {
+            reload::resolve_base_branch(&repo_root, git_ready)
+        };
         let (
             cached_plan_paths,
             cached_active_plan_content,
@@ -1927,7 +1945,9 @@ impl Chamber {
             });
             let landed = active_content
                 .as_ref()
-                .map(|(_, body)| reload::collect_plan_landed_commits(&repo_root, body))
+                .map(|(_, body)| {
+                    reload::collect_plan_landed_commits(&repo_root, body, &git_base_branch)
+                })
                 .unwrap_or_default();
             (
                 plan_paths,
@@ -1959,16 +1979,6 @@ impl Chamber {
         } else {
             let quota_dir = hadron_lattice::quota::quota_dir(&path);
             hadron_lattice::quota::active_cooldowns_map(&quota_dir, chrono::Utc::now())
-        };
-        let (git_ready, git_ready_verified) = if workspace_mode == WorkspaceMode::Selector {
-            (false, true)
-        } else if is_wsl {
-            (true, false)
-        } else {
-            (
-                crate::vcs::is_git_repo(&repo_root) && crate::vcs::has_commits(&repo_root),
-                true,
-            )
         };
         let schedule_snapshot = if workspace_mode == WorkspaceMode::Selector || is_wsl {
             reload::ScheduleSnapshot::default()
@@ -2048,6 +2058,7 @@ impl Chamber {
             changes_open_ixs: std::collections::HashSet::new(),
             changes_scroll: ScrollHandle::new(),
             git_branch_fingerprint: None,
+            git_base_branch,
             git_branches: None,
             git_remote_branches: None,
             git_branch_scope: BranchScope::All,

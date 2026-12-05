@@ -2864,20 +2864,22 @@ impl Chamber {
                         .spawn(async move {
                             match crate::vcs::init_repository(&bg_repo) {
                                 Ok(msg) => {
-                                    let branches = crate::vcs::list_branches(&bg_repo, "main");
+                                    let base = hadron_gluon::worktree::default_branch(&bg_repo);
+                                    let branches = crate::vcs::list_branches(&bg_repo, &base);
                                     let remote_branches =
-                                        crate::vcs::list_remote_branches(&bg_repo, "main");
+                                        crate::vcs::list_remote_branches(&bg_repo, &base);
                                     let worktrees = crate::vcs::list_worktrees(&bg_repo);
                                     let graph = crate::vcs::commit_graph(&bg_repo);
-                                    Ok((msg, branches, remote_branches, worktrees, graph))
+                                    Ok((msg, base, branches, remote_branches, worktrees, graph))
                                 }
                                 Err(e) => Err(format!("Failed to initialize git repository: {e}")),
                             }
                         })
                         .await;
                     let _ = this.update(cx, |chamber, cx| match outcome {
-                        Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                        Ok((msg, base, branches, remote_branches, worktrees, graph)) => {
                             if crate::vcs::repo_root_of(&chamber.path) == repo_root {
+                                chamber.git_base_branch = base;
                                 chamber.git_branches = Some(branches);
                                 chamber.git_remote_branches = Some(remote_branches);
                                 chamber.git_worktrees = Some(worktrees);
@@ -3384,23 +3386,25 @@ impl Chamber {
             let resolved = cx
                 .background_executor()
                 .spawn(async move {
+                    let base = hadron_gluon::worktree::default_branch(&root);
                     let branch = match cached_branch {
                         Some(b) => Some(b),
-                        None => crate::vcs::list_branches(&root, "main")
+                        None => crate::vcs::list_branches(&root, &base)
                             .into_iter()
                             .filter(|b| b.name.starts_with(&prefix))
                             .max_by(|a, b| a.name.cmp(&b.name))
                             .map(|b| b.name),
                     };
                     let branch = branch?;
-                    let diff = crate::vcs::branch_diff(&root, "main", &branch);
-                    Some((branch, diff))
+                    let diff = crate::vcs::branch_diff(&root, &base, &branch);
+                    Some((base, branch, diff))
                 })
                 .await;
-            let Some((branch, diff)) = resolved else {
+            let Some((base, branch, diff)) = resolved else {
                 return;
             };
             let _ = this.update(cx, |chamber, cx| {
+                chamber.git_base_branch = base;
                 if chamber.git_selected_branch.as_deref() != Some(branch.as_str()) {
                     chamber.git_branch_diff = diff;
                     chamber.git_branch_open_ixs.clear();
@@ -5099,11 +5103,12 @@ impl Chamber {
                 .background_executor()
                 .spawn(async move {
                     let msg = crate::vcs::init_repository(&repo_root).map_err(|e| e.to_string())?;
-                    let branches = crate::vcs::list_branches(&repo_root, "main");
-                    let remote_branches = crate::vcs::list_remote_branches(&repo_root, "main");
+                    let base = hadron_gluon::worktree::default_branch(&repo_root);
+                    let branches = crate::vcs::list_branches(&repo_root, &base);
+                    let remote_branches = crate::vcs::list_remote_branches(&repo_root, &base);
                     let worktrees = crate::vcs::list_worktrees(&repo_root);
                     let graph = crate::vcs::commit_graph(&repo_root);
-                    Ok::<_, String>((msg, branches, remote_branches, worktrees, graph))
+                    Ok::<_, String>((msg, base, branches, remote_branches, worktrees, graph))
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
@@ -5113,9 +5118,10 @@ impl Chamber {
                     return;
                 }
                 match outcome {
-                    Ok((msg, branches, remote_branches, worktrees, graph)) => {
+                    Ok((msg, base, branches, remote_branches, worktrees, graph)) => {
                         chamber.git_ready = true;
                         chamber.git_ready_verified = true;
+                        chamber.git_base_branch = base;
                         chamber.git_branches = Some(branches);
                         chamber.git_remote_branches = Some(remote_branches);
                         chamber.git_worktrees = Some(worktrees);

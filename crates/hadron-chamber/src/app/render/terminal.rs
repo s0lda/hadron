@@ -47,21 +47,23 @@ impl super::Chamber {
                         if this.right_rail_tab == RightRailTab::Git {
                             let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
                             cx.spawn(async move |this, cx| {
-                                let (fp, branches, remote_branches, worktrees, graph, diff) = cx
+                                let (fp, base, branches, remote_branches, worktrees, graph, diff) = cx
                                     .background_executor()
                                     .spawn(async move {
                                         let fp = crate::vcs::branch_fingerprint(&root);
-                                        let branches = crate::vcs::list_branches(&root, "main");
+                                        let base = hadron_gluon::worktree::default_branch(&root);
+                                        let branches = crate::vcs::list_branches(&root, &base);
                                         let remote_branches =
-                                            crate::vcs::list_remote_branches(&root, "main");
+                                            crate::vcs::list_remote_branches(&root, &base);
                                         let worktrees = crate::vcs::list_worktrees(&root);
                                         let graph = crate::vcs::commit_graph(&root);
                                         let diff = crate::vcs::working_diff(&root);
-                                        (fp, branches, remote_branches, worktrees, graph, diff)
+                                        (fp, base, branches, remote_branches, worktrees, graph, diff)
                                     })
                                     .await;
                                 let _ = this.update(cx, |chamber, cx| {
                                     chamber.git_branch_fingerprint = Some(fp);
+                                    chamber.git_base_branch = base;
                                     chamber.git_branches = Some(branches);
                                     chamber.git_remote_branches = Some(remote_branches);
                                     chamber.git_worktrees = Some(worktrees);
