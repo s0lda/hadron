@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.75",
+        date: Some("2026-12-05"),
+        added: &[],
+        changed: &[
+            "Chamber UI-Thread I/O Elimination, Git Rail Sequence Guards & Canvas Theme Tokens (hadron-chamber): Replaced mentions.rs Path::exists() with in-memory file_tree_paths matching and cached Event Log mention resolution (log_resolved_mentions), background-cached cached_skill_corpus with slash-path fast-reject, synced LINK_EDITOR_CHOICE from prefs.editor and offloaded OpenInFolder path checks, added sequence guards across Changes/Fetch/open_turn_diff/refresh_git_worktrees/WorkspaceScan, and tokenized hardcoded git.rs and visualizer.rs canvas colors",
+        ],
+        fixed: &[
+            "MCP Root-Jail Security Hardening (hadron-forge-mcp): Jailed hadron_forge_write_file and hadron_forge_batch_edit through SSOT resolve_jailed_path_for_write before TreeGuard/FsTx/BatchEditTransaction and surfaced fs_tx.rollback() errors, and hardened scratch_write/scratch_read against absolute, drive-prefix, backslash, NUL, and traversal escapes",
+            "Chamber UI Panics, Non-Blocking Link Launch & Bounded vcs.rs Subprocesses (hadron-chamber): Fixed multi-byte UTF-8 slice panic in Promote to Nucleus Lesson and team.json hot-reload unwrap panics in info_panel_overlay, offloaded open_path_or_url onto background thread, routed fetch_remotes and all gh subprocesses through run_vcs_bounded with strip_wsl_noise, and surfaced close_github_security_alert errors",
+            "Backend UTF-8, Lock Recovery, Subprocess Bounds & Error Surfacing (hadron-forge, hadron-lattice, hadron-gluon): Fixed UTF-8 slice panic in security_audit::sanitize_snippet, propagated FsTx::rollback unlink errors, bounded derive_repo_root git rev-parse and bridge::is_valid_python via run_bounded, replaced all remaining production lock .unwrap() calls in wsl/rpc/gossip/quark/port_mesh with poison recovery, reported sliding_pruner log-write failures truthfully, and cached extract_screenshot_images regex in OnceLock",
+        ],
+    },
+    Release {
         version: "0.33.74",
         date: Some("2026-12-05"),
         added: &[
