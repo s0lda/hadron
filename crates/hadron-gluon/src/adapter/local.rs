@@ -730,6 +730,11 @@ impl Quark for LocalQuark {
 
         let system_prompt = crate::adapter::prompt::build_cache_stable_prefix(&turn);
         let mut user_prompt = crate::adapter::prompt::build_dynamic_suffix(&turn, &self.id);
+        crate::adapter::prompt::record_injected_nucleus_opens(
+            &turn.nucleus_notes_dir,
+            &user_prompt,
+            &self.id,
+        );
         let root = hadron_forge::file::Root::new(turn.cwd.clone());
         let quark_id = self.id.clone();
         let dir = self.live_dir.clone();

@@ -758,14 +758,15 @@ impl<R: CliRunner> CliQuark<R> {
     /// prompt opens with a pointer to it — so nothing shed is out of the quark's reach,
     /// while the argv prompt still carries everything that fits (a model that skips
     /// the file is no worse off than before).
-    fn fit_argv_prompt(&self, turn: &Projection, wsl_runner: bool) -> (Projection, String) {
+    fn fit_argv_prompt(&self, turn: &Projection, wsl_runner: bool) -> (Projection, String, Option<String>) {
         let full = fit_projection_to_budget(turn, &self.id, SAFE_PIPE_PROMPT_BYTES);
         if full.1.len() <= SAFE_ARG_BYTES {
-            return full;
+            return (full.0, full.1, None);
         }
         let hadron_dir = self.hadron_dir().filter(|d| d.is_dir());
         let Some(hadron_dir) = hadron_dir.as_deref() else {
-            return fit_projection_to_budget(turn, &self.id, SAFE_ARG_BYTES);
+            let (fitted, prompt) = fit_projection_to_budget(turn, &self.id, SAFE_ARG_BYTES);
+            return (fitted, prompt, None);
         };
         match spill_prompt(hadron_dir, &self.id, &full.1) {
             Ok(path) => {
@@ -777,7 +778,7 @@ impl<R: CliRunner> CliQuark<R> {
                 let header = spill_header(&display_path);
                 let budget = SAFE_ARG_BYTES.saturating_sub(header.len());
                 let (fitted, prompt) = fit_projection_to_budget(turn, &self.id, budget);
-                (fitted, format!("{header}{prompt}"))
+                (fitted, format!("{header}{prompt}"), Some(full.1))
             }
             Err(e) => {
                 eprintln!(
@@ -785,7 +786,8 @@ impl<R: CliRunner> CliQuark<R> {
                     self.id.as_str(),
                     hadron_dir.display()
                 );
-                fit_projection_to_budget(turn, &self.id, SAFE_ARG_BYTES)
+                let (fitted, prompt) = fit_projection_to_budget(turn, &self.id, SAFE_ARG_BYTES);
+                (fitted, prompt, None)
             }
         }
     }
@@ -1245,6 +1247,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                 }
             }
 
+            let host_notes_dir = turn.nucleus_notes_dir.clone();
             let wsl_runner = self.runs_via_wsl(&cwd);
             if wsl_runner {
                 crate::adapter::prompt::normalize_projection_paths_for_wsl(&mut prepared_turn);
@@ -1255,19 +1258,26 @@ impl<R: CliRunner> Quark for CliQuark<R> {
             // with E2BIG; `CreateProcessW` on Windows returns error 206 before the CLI ever starts).
             // Otherwise the prompt rides a pipe: fit it through `SlidingContextPruner` to the
             // pipe budget, which has no OS limit behind it.
-            let (fitted_turn, prompt) =
+            let (fitted_turn, prompt, spilled_prompt) =
                 if self.spec.argv_guard || matches!(self.spec.prompt, PromptChannel::Arg { .. }) {
                     self.fit_argv_prompt(&prepared_turn, wsl_runner)
                 } else {
-                    fit_projection_with_sliding_pruner(
+                    let (fitted, prompt) = fit_projection_with_sliding_pruner(
                         &prepared_turn,
                         &self.id,
                         SAFE_PIPE_PROMPT_BYTES,
                         &crate::sliding_pruner::SlidingPrunerConfig::default(),
-                    )
+                    );
+                    (fitted, prompt, None)
                 };
 
             if attempt == 0 {
+                let delivered_prompt = spilled_prompt.as_deref().unwrap_or(&prompt);
+                crate::adapter::prompt::record_injected_nucleus_opens(
+                    &host_notes_dir,
+                    delivered_prompt,
+                    &self.id,
+                );
                 if let Some(dir) = &self.prompt_cost_dir {
                     let breakdown = crate::adapter::prompt::measure(&fitted_turn, &self.id);
                     if let Err(e) = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown) {
@@ -2932,5 +2942,71 @@ mod tests {
             "/home/user/project/.hadron/statusline/cli-agy.json"
         );
         assert!(resolve_statusline_command(wsl_cwd).starts_with("sh -c "));
+    }
+
+    #[tokio::test]
+    async fn fit_projection_to_budget_writes_no_usage_and_cli_excite_records_once_per_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let nucleus_root = hadron_dir.join("nucleus");
+        let notes_dir = nucleus_root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(hadron_dir.join("live")).unwrap();
+
+        std::fs::write(
+            notes_dir.join("pinned-rule.md"),
+            "---\ndescription: Pinned rule\n---\nAlways check.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("worktree-guide.md"),
+            "---\ndescription: Git worktree guidance\n---\nIsolate tree.",
+        )
+        .unwrap();
+
+        let mut turn = projection("Fix git worktree guidance");
+        turn.cwd = tmp.path().to_path_buf();
+        turn.nucleus_index_path = nucleus_root.join("index.md");
+        turn.nucleus_notes_dir = notes_dir.clone();
+        turn.nucleus_index = concat!(
+            "# Memory index\n\n",
+            "## How we get things wrong\n\n",
+            "- [pinned-rule](notes/pinned-rule.md) — Pinned rule\n\n",
+            "## Workspace\n\n",
+            "- [worktree-guide](notes/worktree-guide.md) — Worktree guidance\n",
+        )
+        .into();
+        // Force oversized diff (> SAFE_ARG_BYTES) so `fit_projection_to_budget` runs multiple
+        // shedding passes and `fit_argv_prompt` spills the full prompt to `<hadron_dir>/prompts/`.
+        turn.git_diff = "x\n".repeat((SAFE_ARG_BYTES / 2) + 4096);
+
+        let id = QuarkId::new("cli-agy");
+        let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(&nucleus_root);
+
+        // Multi-stage fitting itself must perform zero disk writes to usage.json.
+        let _ = fit_projection_to_budget(&turn, &id, SAFE_ARG_BYTES);
+        assert!(
+            !usage_path.exists(),
+            "fit_projection_to_budget must not write usage.json"
+        );
+
+        let runner = FakeRunner::with_stdout(vec!["done"]);
+        let mut spec = CliSpec::agy();
+        spec.stream = None;
+        let mut q = CliQuark::new(id.clone(), Flavor::Worker, "", spec, runner)
+            .watching(hadron_dir.join("live"));
+        let outcome = q.excite(turn).await.unwrap();
+        assert_eq!(outcome.message.as_deref(), Some("done"));
+        assert!(
+            hadron_dir.join("prompts").join("cli-agy.md").exists(),
+            "oversized turn should spill full prompt"
+        );
+
+        let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus_root).unwrap();
+        assert_eq!(
+            ledger.notes["pinned-rule"].opens, 1,
+            "expected opens == 1 (never inflated by multi-pass fitting)"
+        );
+        assert_eq!(ledger.notes["worktree-guide"].opens, 1);
     }
 }

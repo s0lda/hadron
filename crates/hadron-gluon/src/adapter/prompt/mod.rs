@@ -559,7 +559,6 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
                 &projection.task,
                 projection.nucleus_index_budget_bytes,
             );
-            record_recalled_note_opens(&projection.nucleus_notes_dir, &recalled, self_id);
             p.push_str(&recalled);
             p.push_str("\n\n");
         }
@@ -819,13 +818,61 @@ fn field_window_cost(field_window: &[hadron_lattice::Event], roster: &[QuarkCard
         .sum()
 }
 
-/// Extract valid lesson slugs from `rank_lessons` Markdown output and record a single
-/// batched open entry per injected note in `<nucleus_root>/usage.json`. Skips dummy/missing
-/// directories so unit fixtures using synthetic paths like `/repo/.hadron/nucleus/notes`
-/// do not touch disk; logs persistence failures via [`hadron_lattice::term::warn`].
-fn record_recalled_note_opens(
+/// Extract valid lesson slugs injected inside `# What the swarm has learned (nucleus index)`
+/// of a final rendered prompt, ignoring bullets in `# Your task`, `# Recent field`, or other
+/// sections and ignoring shed/empty placeholders.
+fn extract_injected_nucleus_slugs(rendered_prompt: &str) -> Vec<&str> {
+    const SECTION_HEADER: &str = "# What the swarm has learned (nucleus index)";
+    const BOILERPLATE_PREFIX: &str = "This index is **shared by every quark**";
+    let mut in_section = false;
+    let mut slugs = Vec::new();
+    for line in rendered_prompt.lines() {
+        let trimmed = line.trim();
+        if !in_section {
+            if trimmed == SECTION_HEADER {
+                in_section = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with(BOILERPLATE_PREFIX)
+            || matches!(
+                trimmed,
+                "# Live Activity"
+                    | "# Peer Worktree Activity"
+                    | "# Cached Gate Baseline"
+                    | "# Last Turn Outcome"
+                    | "# Roster"
+                    | "# Peer Skill Restrictions"
+                    | "# Direct Conversational Message"
+                    | "# This is a broadcast, not an assignment"
+                    | "# Your task"
+                    | "# Current working diff"
+            )
+            || trimmed.starts_with("# Recent field")
+        {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- [") {
+            if let Some((slug, _)) = rest.split_once("](notes/") {
+                if hadron_lattice::promoter::validate_nucleus_slug(slug).is_ok() {
+                    slugs.push(slug);
+                }
+            }
+        }
+    }
+    slugs
+}
+
+/// Record a single batched open entry per injected nucleus lesson found in the final
+/// rendered prompt's `# What the swarm has learned (nucleus index)` section.
+///
+/// Called once per dispatched turn by the adapters (`cli`, `acp`, `local`) after prompt
+/// fitting/shedding completes so pure `build` / `fit_projection_to_budget` passes never
+/// touch `<nucleus_root>/usage.json`. Skips missing directories and logs I/O failures via
+/// [`hadron_lattice::term::warn`].
+pub(crate) fn record_injected_nucleus_opens(
     notes_dir: &std::path::Path,
-    recalled_markdown: &str,
+    rendered_prompt: &str,
     self_id: &QuarkId,
 ) {
     if !notes_dir.is_dir() {
@@ -834,15 +881,7 @@ fn record_recalled_note_opens(
     let Some(nucleus_root) = notes_dir.parent().filter(|p| p.is_dir()) else {
         return;
     };
-    let slugs: Vec<&str> = recalled_markdown
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim_start();
-            let rest = trimmed.strip_prefix("- [")?;
-            let (slug, _) = rest.split_once(']')?;
-            hadron_lattice::promoter::validate_nucleus_slug(slug).ok()
-        })
-        .collect();
+    let slugs = extract_injected_nucleus_slugs(rendered_prompt);
     if slugs.is_empty() {
         return;
     }
@@ -960,7 +999,7 @@ mod roster_energy_tests {
     }
 
     #[test]
-    fn prompt_build_records_batched_usage_for_injected_ranked_lessons_only() {
+    fn prompt_build_is_pure_and_record_injected_nucleus_opens_scopes_to_nucleus_section() {
         let temp = tempfile::tempdir().unwrap();
         let nucleus_root = temp.path();
         let notes_dir = nucleus_root.join("notes");
@@ -981,8 +1020,18 @@ mod roster_energy_tests {
             "---\ndescription: CSS flexbox styling\n---\nTailwind classes.",
         )
         .unwrap();
+        std::fs::write(
+            notes_dir.join("task-bullet-fake.md"),
+            "---\ndescription: Mentioned only in task\n---\nIgnored.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("field-bullet-fake.md"),
+            "---\ndescription: Mentioned only in field window\n---\nIgnored.",
+        )
+        .unwrap();
 
-        let proj = Projection {
+        let mut proj = Projection {
             task: "Fix git worktree isolation".into(),
             invariants: String::new(),
             available_invariants: vec![],
@@ -999,10 +1048,16 @@ mod roster_energy_tests {
             nucleus_index_path: nucleus_root.join("index.md"),
             nucleus_index_truncated: false,
             nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
-            nucleus_notes_dir: notes_dir,
+            nucleus_notes_dir: notes_dir.clone(),
             roster: vec![],
             live_activities: vec![],
-            field_window: vec![],
+            field_window: vec![hadron_lattice::Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "\n- [field-bullet-fake](notes/field-bullet-fake.md) — False positive inside field".into(),
+                },
+            )],
             field_truncated: false,
             git_diff: String::new(),
             isolated: true,
@@ -1018,22 +1073,51 @@ mod roster_energy_tests {
             peer_touched_files: vec![],
         };
 
-        let prompt = build(&proj, &QuarkId::new("acp-agy"));
+        let quark = QuarkId::new("acp-agy");
+        let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(nucleus_root);
+
+        // `build` must be 100% pure — zero writes to usage.json even after repeated calls.
+        let prompt = build(&proj, &quark);
+        let _prompt_again = build(&proj, &quark);
         assert!(prompt.contains("pinned-@-lesson"));
         assert!(prompt.contains("worktree-isolation"));
         assert!(!prompt.contains("unrelated-css"));
+        assert!(!usage_path.exists(), "prompt::build must not write usage.json");
 
+        // Shed nucleus index (`_Omitted to fit the prompt budget...`) must record zero opens.
+        let mut shed_proj = proj.clone();
+        shed_proj.nucleus_index.clear();
+        shed_proj.nucleus_index_truncated = true;
+        let shed_prompt = build(&shed_proj, &quark);
+        assert!(shed_prompt.contains("_Omitted to fit the prompt budget"));
+        record_injected_nucleus_opens(&notes_dir, &shed_prompt, &quark);
+        assert!(!usage_path.exists(), "shed index must not record any note opens");
+
+        // Recording the final delivered prompt records opens == 1 only for the nucleus section.
+        record_injected_nucleus_opens(&notes_dir, &prompt, &quark);
         let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(nucleus_root).unwrap();
         assert_eq!(ledger.notes["pinned-@-lesson"].opens, 1);
         assert_eq!(ledger.notes["pinned-@-lesson"].last_quark.as_deref(), Some("acp-agy"));
         assert_eq!(ledger.notes["worktree-isolation"].opens, 1);
         assert!(!ledger.notes.contains_key("unrelated-css"));
+        assert!(!ledger.notes.contains_key("field-bullet-fake"));
 
-        // Corrupt/forward-version usage.json must fail-safe without breaking prompt generation.
-        let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(nucleus_root);
+        // Bullets outside `# What the swarm has learned (nucleus index)` (in `task` or `field_window`)
+        // must be ignored by `record_injected_nucleus_opens`.
+        proj.task = "Fix git worktree isolation\n- [task-bullet-fake](notes/task-bullet-fake.md) — False positive inside task".into();
+        let prompt_with_task_bullet = build(&proj, &quark);
+        assert!(prompt_with_task_bullet.contains("task-bullet-fake"));
+        assert!(prompt_with_task_bullet.contains("field-bullet-fake"));
+        record_injected_nucleus_opens(&notes_dir, &prompt_with_task_bullet, &quark);
+        let ledger_after = hadron_lattice::nucleus_usage::load_usage_ledger(nucleus_root).unwrap();
+        assert!(!ledger_after.notes.contains_key("task-bullet-fake"));
+        assert!(!ledger_after.notes.contains_key("field-bullet-fake"));
+
+        // Corrupt/forward-version usage.json must fail-safe without breaking prompt generation or recording.
         std::fs::write(&usage_path, r#"{"schema_version":99,"notes":{}}"#).unwrap();
-        let prompt2 = build(&proj, &QuarkId::new("acp-agy"));
+        let prompt2 = build(&proj, &quark);
         assert!(prompt2.contains("worktree-isolation"));
+        record_injected_nucleus_opens(&notes_dir, &prompt2, &quark);
         assert!(std::fs::read_to_string(&usage_path).unwrap().contains("\"schema_version\":99"));
     }
 }

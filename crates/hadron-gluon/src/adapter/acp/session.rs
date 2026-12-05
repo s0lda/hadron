@@ -1499,12 +1499,14 @@ impl super::AcpQuark {
             };
             (s.running_via_wsl, s.forge_attached)
         };
+        let host_notes_dir = turn.nucleus_notes_dir.clone();
         if running_via_wsl {
             crate::adapter::prompt::normalize_projection_paths_for_wsl(&mut turn);
         }
         turn.has_forge_tools = forge_attached;
 
         let (turn, prompt) = prepare_acp_turn_prompt(turn, &self.id, had_session);
+        crate::adapter::prompt::record_injected_nucleus_opens(&host_notes_dir, &prompt, &self.id);
         // Best-effort, same as quota's persistence right below: a failed write must
         // never fail a turn.
         if let Some(dir) = &self.prompt_cost_dir {
