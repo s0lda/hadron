@@ -360,7 +360,8 @@ fn scan_file_content(
 
 fn sanitize_snippet(snippet: &str) -> String {
     if snippet.len() > 60 {
-        format!("{}...[REDACTED]", &snippet[..30])
+        let prefix: String = snippet.chars().take(30).collect();
+        format!("{prefix}...[REDACTED]")
     } else {
         snippet.to_string()
     }
@@ -425,5 +426,16 @@ fn get_user(id: u64) {
         let clean_report = run_security_audit(&root, &clean_config).unwrap();
         assert!(clean_report.passed);
         assert_eq!(clean_report.findings.len(), 0);
+    }
+
+    #[test]
+    fn sanitize_snippet_handles_multibyte_utf8_at_cut_boundary() {
+        // 29 ASCII bytes + 4-byte emoji straddling byte index 30, total > 60 bytes
+        let input = format!("{}🚀{}", "a".repeat(29), "b".repeat(40));
+        assert!(input.len() > 60);
+        assert!(!input.is_char_boundary(30));
+        let sanitized = sanitize_snippet(&input);
+        assert!(sanitized.ends_with("...[REDACTED]"));
+        assert!(sanitized.starts_with(&format!("{}🚀", "a".repeat(29))));
     }
 }

@@ -302,7 +302,7 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
         static CACHE: OnceLock<Mutex<HashMap<(String, String), Option<String>>>> = OnceLock::new();
         let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (distro.to_string(), program.to_string());
-        if let Some(cached) = map.lock().unwrap().get(&key) {
+        if let Some(cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return cached.clone();
         }
 
@@ -325,7 +325,9 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
                             let linux_candidate =
                                 format!("{home_str}/.nvm/versions/node/{ver_name}/bin/{program}");
                             if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
-                                map.lock().unwrap().insert(key, Some(linux_candidate.clone()));
+                                map.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key, Some(linux_candidate.clone()));
                                 return Some(linux_candidate);
                             }
                         }
@@ -343,7 +345,9 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
                 ] {
                     let linux_candidate = format!("{home_str}/{rel_dir}/{program}");
                     if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
-                        map.lock().unwrap().insert(key, Some(linux_candidate.clone()));
+                        map.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key, Some(linux_candidate.clone()));
                         return Some(linux_candidate);
                     }
                 }
@@ -360,7 +364,9 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
         ] {
             let linux_candidate = format!("{sys_dir}/{program}");
             if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
-                map.lock().unwrap().insert(key, Some(linux_candidate.clone()));
+                map.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, Some(linux_candidate.clone()));
                 return Some(linux_candidate);
             }
         }
@@ -386,7 +392,9 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
                     .find(|s| s.starts_with('/') && !s.starts_with("/mnt/"))
             });
 
-        map.lock().unwrap().insert(key, resolved.clone());
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, resolved.clone());
         resolved
     }
     #[cfg(not(windows))]
@@ -409,7 +417,7 @@ pub fn is_wsl_bwrap_available(distro: &str) -> bool {
 
         static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
         let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(&cached) = map.lock().unwrap().get(distro) {
+        if let Some(&cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(distro) {
             return cached;
         }
 
@@ -434,7 +442,9 @@ pub fn is_wsl_bwrap_available(distro: &str) -> bool {
             .unwrap_or(false);
 
         if ok {
-            map.lock().unwrap().insert(distro.to_string(), true);
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(distro.to_string(), true);
         }
         ok
     }
@@ -511,7 +521,7 @@ pub fn should_run_in_wsl(distro: &str, program: &str) -> bool {
         static CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
         let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (distro.to_string(), program.to_string());
-        if let Some(&cached) = map.lock().unwrap().get(&key) {
+        if let Some(&cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return cached;
         }
 
@@ -525,7 +535,9 @@ pub fn should_run_in_wsl(distro: &str, program: &str) -> bool {
                 .unwrap_or(false);
 
         let decision = decide_wsl_vs_host(in_wsl, on_host);
-        map.lock().unwrap().insert(key, decision);
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, decision);
         decision
     }
     #[cfg(not(windows))]

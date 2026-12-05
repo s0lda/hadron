@@ -35,7 +35,7 @@ impl MicroRpcBus {
     where
         F: Fn(RpcEnvelope) -> Result<serde_json::Value, String> + Send + Sync + 'static,
     {
-        let mut map = self.handlers.write().unwrap();
+        let mut map = self.handlers.write().unwrap_or_else(|e| e.into_inner());
         let peer_map = map.entry(peer_name.to_string()).or_default();
         peer_map.insert(method.to_string(), Arc::new(handler));
     }
@@ -57,7 +57,7 @@ impl MicroRpcBus {
         };
 
         let handler = {
-            let map = self.handlers.read().unwrap();
+            let map = self.handlers.read().unwrap_or_else(|e| e.into_inner());
             let peer_map = map
                 .get(recipient)
                 .ok_or_else(|| format!("Recipient peer '{}' not found on RPC bus", recipient))?;
@@ -72,7 +72,7 @@ impl MicroRpcBus {
 
     /// Unregisters all handlers for a peer.
     pub fn unregister_peer(&self, peer_name: &str) {
-        let mut map = self.handlers.write().unwrap();
+        let mut map = self.handlers.write().unwrap_or_else(|e| e.into_inner());
         map.remove(peer_name);
     }
 }
@@ -119,5 +119,20 @@ mod tests {
         // Call failure (unknown peer)
         let err2 = bus.call_peer("agy", "ghost", "ping", serde_json::json!({}));
         assert!(err2.unwrap_err().contains("not found on RPC bus"));
+    }
+
+    #[test]
+    fn micro_rpc_bus_recovers_from_poisoned_lock() {
+        let bus = MicroRpcBus::new();
+        let poisoned = bus.handlers.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.write().unwrap();
+            panic!("intentional lock poison");
+        })
+        .join();
+        bus.register_method("peer", "ping", |_| Ok(serde_json::json!({"ok": true})));
+        let res = bus.call_peer("a", "peer", "ping", serde_json::json!({})).unwrap();
+        assert_eq!(res["ok"], true);
+        bus.unregister_peer("peer");
     }
 }

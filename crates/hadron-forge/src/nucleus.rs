@@ -161,16 +161,27 @@ pub fn parse_git_common_repo_root(project: &Path, git_common_stdout: &str) -> Re
 /// Resolve the main repository checkout root from any worktree or project path,
 /// routing through [`hadron_lattice::wsl::git_command`] and preserving WSL UNC path format.
 pub fn derive_repo_root(project: &Path) -> Result<PathBuf, ForgeError> {
-    let output = git_in_dir(project)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .map_err(|e| ForgeError::Io(e.to_string()))?;
+    let mut cmd = git_in_dir(project);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let output = crate::exec::run_bounded(
+        cmd,
+        std::time::Duration::from_secs(15),
+        "git rev-parse --git-common-dir",
+    )
+    .map_err(|e| ForgeError::Io(e.to_string()))?;
 
-    if !output.status.success() {
+    if output.timed_out {
+        return Err(ForgeError::Io(format!(
+            "git rev-parse timed out after 15s while resolving repo root from {}",
+            project.display()
+        )));
+    }
+
+    if !output.success() {
         return Err(ForgeError::Io(format!(
             "failed to find main git repo root from {}: {}",
             project.display(),
-            hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stderr))
+            hadron_lattice::wsl::strip_wsl_noise(&output.stderr_lossy())
         )));
     }
 

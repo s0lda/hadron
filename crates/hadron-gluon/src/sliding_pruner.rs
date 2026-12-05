@@ -186,19 +186,29 @@ impl SlidingContextPruner {
             .unwrap_or_default()
             .as_millis();
         let log_file = scratch_dir.join(format!("test_output_{ts}.log"));
-        let _ = std::fs::write(&log_file, raw);
-
         let summary_line = raw
             .lines()
             .rev()
             .find(|l| l.contains("test result:"))
             .unwrap_or("test suite completed");
 
-        let folded = format!(
-            "[Folded test output: {line_count} lines. Full log saved to {}]\n{}",
-            log_file.display(),
-            summary_line
-        );
+        let folded = match std::fs::write(&log_file, raw) {
+            Ok(()) => format!(
+                "[Folded test output: {line_count} lines. Full log saved to {}]\n{}",
+                log_file.display(),
+                summary_line
+            ),
+            Err(e) => {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Gluon,
+                    &format!("failed to persist folded test output to {}: {e}", log_file.display()),
+                );
+                format!(
+                    "[Folded test output: {line_count} lines. Full log could not be saved: {e}]\n{}",
+                    summary_line
+                )
+            }
+        };
         (folded, true)
     }
 }
@@ -330,5 +340,27 @@ mod tests {
             repo.path().join(".hadron").join("scratch").is_dir(),
             "prune_projection must write folded logs into shared <repo_root>/.hadron/scratch"
         );
+    }
+
+    #[test]
+    fn fold_test_output_reports_write_failure_truthfully() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A regular file where a directory is expected causes `fs::write(file/test_output_*.log)` to fail
+        let blocked_scratch = tmp.path().join("not_a_dir");
+        std::fs::write(&blocked_scratch, "blocker").unwrap();
+
+        let mut raw = String::new();
+        for i in 0..35 {
+            raw.push_str(&format!("test case_{i} ... ok\n"));
+        }
+        raw.push_str("test result: ok. 35 passed; 0 failed\n");
+
+        let (folded, did_fold) = SlidingContextPruner::fold_test_output(&raw, &blocked_scratch);
+        assert!(did_fold);
+        assert!(
+            folded.contains("could not be saved"),
+            "folded output must not falsely claim log was saved when write fails: {folded}"
+        );
+        assert!(!folded.contains("Full log saved to"));
     }
 }

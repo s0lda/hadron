@@ -343,16 +343,22 @@ fn run_bounded(cmd: Command, label: &str) -> anyhow::Result<()> {
 
 /// Verify that `cmd` is an actual Python executable and not a Microsoft Store stub / alias.
 fn is_valid_python(cmd: &str) -> bool {
-    let Ok(out) = Command::new(cmd).arg("--version").output() else {
+    let mut c = Command::new(cmd);
+    c.arg("--version");
+    let Ok(out) = hadron_forge::exec::run_bounded(
+        c,
+        Duration::from_secs(5),
+        &format!("{cmd} --version"),
+    ) else {
         return false;
     };
-    if !out.status.success() {
+    if out.timed_out || !out.success() {
         return false;
     }
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        out.stderr_lossy()
     );
     if combined.contains("Microsoft Store") || combined.contains("App execution aliases") {
         return false;

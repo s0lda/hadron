@@ -563,11 +563,12 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<String> {
+    static SCREENSHOT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = SCREENSHOT_RE.get_or_init(|| {
+        regex::Regex::new(r#"(\.hadron/screenshots/[^\s\)\]'"\`]+|screenshots/[^\s\)\]'"\`]+)"#)
+            .expect("static screenshot path regex")
+    });
     let mut images = Vec::new();
-    let re = match regex::Regex::new(r#"(\.hadron/screenshots/[^\s\)\]'"\`]+|screenshots/[^\s\)\]'"\`]+)"#) {
-        Ok(r) => r,
-        Err(_) => return images,
-    };
     let mut candidates = Vec::new();
     for cap in re.captures_iter(&turn.task) {
         if let Some(m) = cap.get(1) {

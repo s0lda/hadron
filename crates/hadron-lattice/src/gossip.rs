@@ -101,7 +101,7 @@ impl GossipBus {
         window_secs: i64,
     ) -> io::Result<Option<GossipMessage>> {
         let now = Utc::now();
-        let mut hist = self.touch_history.lock().unwrap();
+        let mut hist = self.touch_history.lock().unwrap_or_else(|e| e.into_inner());
         let entries = hist.entry(path.to_string()).or_default();
 
         // Prune older than window_secs

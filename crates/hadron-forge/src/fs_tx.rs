@@ -89,8 +89,10 @@ impl FsTx {
                     fs::write(path, content.as_bytes())?;
                 }
                 None => {
-                    if path.exists() {
-                        let _ = fs::remove_file(path);
+                    if let Err(e) = fs::remove_file(path) {
+                        if e.kind() != io::ErrorKind::NotFound {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -159,5 +161,18 @@ mod tests {
 
         tx2.rollback().unwrap();
         assert_eq!(fs::read_to_string(&file_path).unwrap(), "modified content");
+    }
+
+    #[test]
+    fn test_fs_transaction_rollback_propagates_remove_failure() {
+        let tmp = tempdir().unwrap();
+        // A non-empty directory cannot be removed by `fs::remove_file`
+        let dir_as_file = tmp.path().join("cannot_unlink_dir");
+        let mut tx = FsTx::new("tx-dir");
+        tx.stage_write(&dir_as_file, "created");
+        fs::create_dir_all(dir_as_file.join("nested")).unwrap();
+
+        let err = tx.rollback().expect_err("rollback must propagate non-NotFound remove errors");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
     }
 }

@@ -6,7 +6,8 @@
 
 use super::{ForgeMcpServer, ToolResponse};
 use hadron_forge::file::{
-    apply_block_edit, create_file, delete_file_cas, read_blocks, write_file_cas,
+    apply_block_edit, create_file, delete_file_cas, read_blocks, resolve_jailed_path_for_write,
+    write_file_cas,
 };
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
@@ -89,7 +90,10 @@ impl ForgeMcpServer {
         description = "Write whole file content under optimistic concurrency (Compare-And-Swap on file hash)"
     )]
     pub async fn write_file(&self, Parameters(args): Parameters<WriteFileArgs>) -> Json<ToolResponse> {
-        let full_path = self.root.path().join(&args.path);
+        let full_path = match resolve_jailed_path_for_write(&self.root, &args.path) {
+            Ok(p) => p,
+            Err(e) => return Json(ToolResponse::error(e.to_string())),
+        };
         let mut guard = hadron_forge::tree_guard::TreeGuard::new();
         if full_path.exists() {
             if let Ok(hash) = guard.watch_file(&full_path) {
@@ -132,9 +136,18 @@ impl ForgeMcpServer {
     pub async fn batch_edit(&self, Parameters(args): Parameters<BatchEditArgs>) -> Json<ToolResponse> {
         let mut guard = hadron_forge::tree_guard::TreeGuard::new();
         let mut fs_tx = hadron_forge::fs_tx::FsTx::new("mcp-batch-tx");
+        let mut resolved_ops = Vec::with_capacity(args.operations.len());
 
-        for op in &args.operations {
-            let full_path = self.root.path().join(&op.path);
+        for op in args.operations {
+            let full_path = match resolve_jailed_path_for_write(&self.root, &op.path) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Json(ToolResponse::error(format!(
+                        "Path `{}` rejected: {e}",
+                        op.path
+                    )));
+                }
+            };
             if full_path.exists() {
                 if let Ok(hash) = guard.watch_file(&full_path) {
                     if let Some(expected) = &op.expected_hash {
@@ -148,11 +161,11 @@ impl ForgeMcpServer {
                 }
             }
             fs_tx.stage_write(&full_path, &op.new_content);
+            resolved_ops.push((full_path, op));
         }
 
         let mut tx = hadron_forge::transaction::BatchEditTransaction::new();
-        for op in args.operations {
-            let full_path = self.root.path().join(&op.path);
+        for (full_path, op) in resolved_ops {
             tx.add_edit(hadron_forge::transaction::FileEditOp {
                 path: full_path,
                 expected_hash: op.expected_hash,
@@ -166,7 +179,11 @@ impl ForgeMcpServer {
                 report.total_bytes_written
             )))),
             Err(e) => {
-                let _ = fs_tx.rollback();
+                if let Err(rb_err) = fs_tx.rollback() {
+                    return Json(ToolResponse::error(format!(
+                        "Batch transaction failed ({e}); rollback also failed: {rb_err}"
+                    )));
+                }
                 Json(ToolResponse::error(format!("Batch transaction rolled back: {e}")))
             }
         }
@@ -301,5 +318,58 @@ mod tests {
             repo.path().join(".hadron").join("gossip").join("bus.ndjson").is_file(),
             "GossipBus must publish to shared <repo_root>/.hadron/gossip/bus.ndjson"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_edit_and_write_file_reject_path_traversal_and_absolute_escapes() {
+        let parent = tempfile::tempdir().unwrap();
+        let jail = parent.path().join("jail");
+        std::fs::create_dir_all(&jail).unwrap();
+        let outside_file = parent.path().join("secret.txt");
+        std::fs::write(&outside_file, "untouched").unwrap();
+
+        let server = ForgeMcpServer::new(&jail);
+
+        // 1. batch_edit relative traversal (`../secret.txt`) must be rejected before writing
+        let res = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![BatchEditItem {
+                    path: "../secret.txt".into(),
+                    expected_hash: None,
+                    new_content: "pwned".into(),
+                }],
+            }))
+            .await;
+        assert!(!res.0.ok, "batch_edit must reject ../ traversal");
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "untouched");
+
+        // 2. batch_edit absolute path outside root must be rejected
+        let res_abs = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![BatchEditItem {
+                    path: outside_file.to_string_lossy().into_owned(),
+                    expected_hash: None,
+                    new_content: "pwned".into(),
+                }],
+            }))
+            .await;
+        assert!(!res_abs.0.ok, "batch_edit must reject absolute outside paths");
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "untouched");
+
+        // 3. write_file must reject outside path BEFORE TreeGuard exposes a hash mismatch oracle
+        let res_wf = server
+            .write_file(Parameters(WriteFileArgs {
+                path: "../secret.txt".into(),
+                content: "pwned".into(),
+                expected_hash: Some("00000000".into()),
+            }))
+            .await;
+        assert!(!res_wf.0.ok);
+        let err_msg = res_wf.0.reason.unwrap_or_default();
+        assert!(
+            !err_msg.contains("TreeGuard"),
+            "write_file must reject escaped path before probing file hash, got: {err_msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "untouched");
     }
 }

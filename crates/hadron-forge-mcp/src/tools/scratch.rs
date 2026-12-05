@@ -32,6 +32,55 @@ fn scratch_dir_for_root(root: &Path) -> PathBuf {
     hadron_forge::nucleus::derive_shared_hadron_dir(root).join("scratch")
 }
 
+/// Validate and jail a scratch entry name strictly inside `dir`.
+///
+/// Rejects empty names, null bytes, backslashes, absolute/drive-prefixed paths,
+/// `.` / `..` segments, and symlink escapes via `hadron_forge::file::Root`.
+fn resolve_scratch_path(dir: &Path, name: &str, for_write: bool) -> Result<PathBuf, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty()
+        || clean_name.contains('\0')
+        || clean_name.contains('\\')
+        || clean_name.starts_with('/')
+        || clean_name.contains("..")
+    {
+        return Err("Invalid scratch name".to_string());
+    }
+    let rel = Path::new(clean_name);
+    if rel.is_absolute() {
+        return Err("Invalid scratch name".to_string());
+    }
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(s) => {
+                // Reject Windows drive-letter style prefixes (e.g. `C:foo`) even on Unix
+                if s.to_str().is_some_and(|st| st.contains(':')) {
+                    return Err("Invalid scratch name".to_string());
+                }
+                has_normal = true;
+            }
+            _ => return Err("Invalid scratch name".to_string()),
+        }
+    }
+    if !has_normal {
+        return Err("Invalid scratch name".to_string());
+    }
+
+    if for_write {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to prepare scratch dir: {e}"))?;
+        let root = hadron_forge::file::Root::new(dir);
+        hadron_forge::file::resolve_jailed_path_for_write(&root, clean_name)
+            .map_err(|e| format!("Invalid scratch name: {e}"))
+    } else if !dir.is_dir() {
+        Ok(dir.join(rel))
+    } else {
+        let root = hadron_forge::file::Root::new(dir);
+        hadron_forge::file::resolve_jailed_path(&root, clean_name)
+            .map_err(|e| format!("Invalid scratch name: {e}"))
+    }
+}
+
 #[tool_router(router = scratch_router, vis = "pub(super)")]
 impl ForgeMcpServer {
     #[tool(
@@ -42,16 +91,13 @@ impl ForgeMcpServer {
         &self,
         Parameters(args): Parameters<ScratchWriteArgs>,
     ) -> Json<ToolResponse> {
-        let clean_name = args.name.trim();
-        if clean_name.is_empty() || clean_name.contains("..") {
-            return Json(ToolResponse::error("Invalid scratch name"));
-        }
-
         let dir = scratch_dir_for_root(self.root.path());
-        let file_path = dir.join(clean_name);
+        let name = args.name;
+        let content = args.content;
 
         let res = tokio::task::spawn_blocking(move || {
-            hadron_lattice::json_store::write_text_atomic(&file_path, &args.content)?;
+            let file_path = resolve_scratch_path(&dir, &name, true)?;
+            hadron_lattice::json_store::write_text_atomic(&file_path, &content)?;
             Ok::<PathBuf, String>(file_path)
         })
         .await;
@@ -74,27 +120,27 @@ impl ForgeMcpServer {
         &self,
         Parameters(args): Parameters<ScratchReadArgs>,
     ) -> Json<ToolResponse> {
-        let clean_name = args.name.trim();
-        if clean_name.is_empty() || clean_name.contains("..") {
-            return Json(ToolResponse::error("Invalid scratch name"));
-        }
-
         let dir = scratch_dir_for_root(self.root.path());
-        let file_path = dir.join(clean_name);
+        let clean_name = args.name.trim().to_string();
 
         let res = tokio::task::spawn_blocking(move || {
+            let file_path = resolve_scratch_path(&dir, &clean_name, false)?;
             if !file_path.is_file() {
-                return Ok::<Option<String>, std::io::Error>(None);
+                return Ok::<Option<String>, String>(None);
             }
-            let content = fs::read_to_string(&file_path)?;
+            let content =
+                fs::read_to_string(&file_path).map_err(|e| format!("Failed to read scratch: {e}"))?;
             Ok(Some(content))
         })
         .await;
 
         match res {
             Ok(Ok(Some(content))) => Json(ToolResponse::success(Some(content))),
-            Ok(Ok(None)) => Json(ToolResponse::error(format!("Scratch entry `{clean_name}` not found"))),
-            Ok(Err(e)) => Json(ToolResponse::error(format!("Failed to read scratch: {e}"))),
+            Ok(Ok(None)) => Json(ToolResponse::error(format!(
+                "Scratch entry `{}` not found",
+                args.name.trim()
+            ))),
+            Ok(Err(e)) => Json(ToolResponse::error(e)),
             Err(e) => Json(ToolResponse::error(format!("Scratch read task failed: {e}"))),
         }
     }
@@ -170,5 +216,43 @@ mod tests {
             .await;
         assert!(l_res.0.ok);
         assert!(l_res.0.blocks.unwrap().contains("notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn scratch_bus_rejects_absolute_and_traversal_paths() {
+        let parent = tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let outside = parent.path().join("outside_secret.txt");
+        fs::write(&outside, "secret-value").unwrap();
+
+        let server = ForgeMcpServer::new(&repo);
+        let abs_str = outside.to_string_lossy().into_owned();
+
+        for bad_name in [
+            abs_str.as_str(),
+            "/etc/passwd",
+            "../outside_secret.txt",
+            r"..\outside_secret.txt",
+            "C:/Windows/win.ini",
+            ".",
+            "",
+        ] {
+            let w = server
+                .scratch_write(Parameters(ScratchWriteArgs {
+                    name: bad_name.into(),
+                    content: "overwrite".into(),
+                }))
+                .await;
+            assert!(!w.0.ok, "scratch_write must reject `{bad_name}`");
+
+            let r = server
+                .scratch_read(Parameters(ScratchReadArgs {
+                    name: bad_name.into(),
+                }))
+                .await;
+            assert!(!r.0.ok, "scratch_read must reject `{bad_name}`");
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret-value");
     }
 }

@@ -28,12 +28,12 @@ impl CancelSlot {
     /// never-booted transport — is what makes [`CancelSlot::request_cancel`]
     /// report `false`: an empty slot has nothing to cancel.
     pub fn set(&self, f: Option<CancelFn>) {
-        *self.0.lock().unwrap() = f;
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
 
     /// Whether this slot currently holds a live cancel handle.
     pub fn is_filled(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Ask whatever currently occupies the slot to cancel gracefully. `false`
@@ -42,7 +42,7 @@ impl CancelSlot {
     /// default `attach_cancel_slot` is a no-op, so a CLI quark is never even
     /// handed a slot to fill in the first place.
     pub fn request_cancel(&self) -> bool {
-        match &*self.0.lock().unwrap() {
+        match &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(f) => f(),
             None => false,
         }
@@ -129,4 +129,25 @@ pub trait Quark: Send {
     /// so the default is a no-op. Idempotent — calling it on a quark with no live session
     /// does nothing.
     fn reset_session(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_slot_recovers_from_poisoned_mutex() {
+        let slot = CancelSlot::default();
+        let inner = slot.0.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.lock().unwrap();
+            panic!("poison cancel slot");
+        })
+        .join();
+        assert!(!slot.is_filled());
+        assert!(!slot.request_cancel());
+        slot.set(Some(std::sync::Arc::new(|| true)));
+        assert!(slot.is_filled());
+        assert!(slot.request_cancel());
+    }
 }

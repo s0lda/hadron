@@ -23,7 +23,7 @@ impl PortMesh {
     }
 
     pub fn allocate(&self, worktree_id: &str, names: &[&str]) -> Result<PortAllocation, String> {
-        let mut map = self.allocated.lock().unwrap();
+        let mut map = self.allocated.lock().unwrap_or_else(|e| e.into_inner());
         let mut used: HashSet<u16> = map.values().flat_map(|v| v.values().copied()).collect();
         let mut result = HashMap::new();
 
@@ -51,7 +51,7 @@ impl PortMesh {
     }
 
     pub fn release(&self, worktree_id: &str) {
-        let mut map = self.allocated.lock().unwrap();
+        let mut map = self.allocated.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(worktree_id);
     }
 }
