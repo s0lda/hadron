@@ -927,13 +927,14 @@ impl InvariantLinter {
 
                 // 12. Declarative project gate rules (.hadron/rules.json)
                 if !self.project_rules.is_empty() {
+                    let raw_line = code_line.strip_suffix('\r').unwrap_or(code_line);
                     let in_test_context = is_common_test_path(&current_file)
                         || (current_file.ends_with(".rs") && in_cfg_test);
                     for rule in &self.project_rules {
                         if !rule_applies_to_file(rule, &current_file, in_test_context) {
                             continue;
                         }
-                        if rule.regex.is_match(trimmed) {
+                        if rule.regex.is_match(raw_line) {
                             let rule_name = if rule.name.trim().is_empty() {
                                 rule.id.clone()
                             } else {
@@ -1024,6 +1025,7 @@ impl InvariantLinter {
             }
 
             if !self.project_rules.is_empty() {
+                let raw_line = line.strip_suffix('\r').unwrap_or(line);
                 let in_test_context =
                     is_common_test_path(path) || (path.ends_with(".rs") && in_cfg_test);
                 for rule in &self.project_rules {
@@ -1032,7 +1034,7 @@ impl InvariantLinter {
                     {
                         continue;
                     }
-                    if rule.regex.is_match(trimmed) {
+                    if rule.regex.is_match(raw_line) {
                         violations.push(InvariantViolation {
                             rule_name: if rule.name.trim().is_empty() {
                                 rule.id.clone()
@@ -1894,5 +1896,51 @@ diff --git a/web/src/app.test.ts b/web/src/app.test.ts
             message: String::new(),
         };
         assert!(linter.add_project_rules(&[oversized]).is_err());
+    }
+
+    #[test]
+    fn test_project_rules_preserve_leading_indentation_for_anchored_patterns() {
+        let rules = vec![
+            ProjectGateRule {
+                id: "no-leading-tab".to_string(),
+                name: "No leading tabs".to_string(),
+                enabled: true,
+                pattern: r"^\t".to_string(),
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Block,
+                message: "Use spaces".to_string(),
+            },
+            ProjectGateRule {
+                id: "conflict-marker".to_string(),
+                name: "No conflict markers".to_string(),
+                enabled: true,
+                pattern: r"^(<{7}|={7}|>{7})(\s|$)".to_string(),
+                path_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Block,
+                message: "Resolve conflict".to_string(),
+            },
+        ];
+
+        let mut linter = InvariantLinter::new();
+        linter.add_project_rules(&rules).unwrap();
+
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,4 @@
++\tlet tabbed = 1;
++    let spaced = 2;
++    =======
++<<<<<<< HEAD
+";
+        let eval = linter.lint_diff_split(diff);
+        assert_eq!(eval.blocks.len(), 2, "blocks: {:?}", eval.blocks);
+        assert_eq!(eval.blocks[0].rule_name, "No leading tabs");
+        assert_eq!(eval.blocks[1].rule_name, "No conflict markers");
+        assert!(eval.blocks[1].snippet.contains("<<<<<<< HEAD"));
     }
 }

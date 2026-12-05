@@ -36,17 +36,35 @@ where
     }
 }
 
-/// Monotonic generation-sequenced save lane that coalesces superseded snapshots
-/// and serializes disk writes so out-of-order background tasks never clobber newer state.
-struct SaveLane {
+/// Monotonic generation-sequenced save lane that coalesces superseded snapshots,
+/// serializes disk writes (and read-modify-write commands), and tracks an epoch +
+/// in-flight counter so stale background scans never revert optimistic UI state.
+pub(super) struct SaveLane {
     latest_gen: std::sync::atomic::AtomicU64,
+    snapshot_epoch: std::sync::atomic::AtomicU64,
+    in_flight: std::sync::atomic::AtomicUsize,
     write_lock: std::sync::Mutex<u64>,
+}
+
+struct SaveFlightGuard<'a>(&'a SaveLane);
+
+impl Drop for SaveFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .snapshot_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SaveLane {
     const fn new() -> Self {
         Self {
             latest_gen: std::sync::atomic::AtomicU64::new(0),
+            snapshot_epoch: std::sync::atomic::AtomicU64::new(0),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
             write_lock: std::sync::Mutex::new(0),
         }
     }
@@ -55,6 +73,32 @@ impl SaveLane {
         self.latest_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
+    }
+
+    pub(super) fn snapshot_epoch(&self) -> u64 {
+        self.snapshot_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// True iff no save is currently in flight and no save started/completed since `captured_epoch`.
+    pub(super) fn should_apply_snapshot(&self, captured_epoch: u64) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self
+                .snapshot_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == captured_epoch
+    }
+
+    fn begin_optimistic_save(&self) -> (u64, SaveFlightGuard<'_>) {
+        use std::sync::atomic::Ordering;
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+        let generation = self.next_generation();
+        (generation, SaveFlightGuard(self))
     }
 
     fn save_if_latest<F>(&self, generation: u64, write_fn: F) -> std::io::Result<bool>
@@ -74,13 +118,33 @@ impl SaveLane {
         *last_written = generation;
         Ok(true)
     }
+
+    /// Serialize a read-modify-write mutation under `write_lock` so concurrent commands
+    /// never lose edits and any older queued snapshot save is superseded.
+    /// Returns `(post_write_epoch, result)`.
+    fn mutate_serialized<T, F>(&self, mutate_fn: F) -> (u64, T)
+    where
+        F: FnOnce() -> T,
+    {
+        use std::sync::atomic::Ordering;
+        let mut last_written = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.next_generation();
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
+        let guard = SaveFlightGuard(self);
+        let result = mutate_fn();
+        *last_written = generation;
+        drop(guard);
+        let post_epoch = self.snapshot_epoch.load(Ordering::SeqCst);
+        (post_epoch, result)
+    }
 }
 
 type PrefsSaveCoordinator = SaveLane;
 
 static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
 
-static RULES_SAVE_COORDINATOR: SaveLane = SaveLane::new();
+pub(super) static RULES_SAVE_COORDINATOR: SaveLane = SaveLane::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeamSaveLane {
@@ -3290,25 +3354,38 @@ impl Chamber {
         cx.notify();
 
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-        let generation = RULES_SAVE_COORDINATOR.next_generation();
+        let (generation, flight_guard) = RULES_SAVE_COORDINATOR.begin_optimistic_save();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _guard = flight_guard;
                     RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
                         hadron_lattice::gate_rules::save_project_rules(&root, &next)
                             .map_err(std::io::Error::other)
                     })
                 })
                 .await;
-            if let Err(e) = res {
-                let _ = this.update(cx, |chamber, cx| {
-                    let msg = format!("Failed to save .hadron/rules.json: {e}");
-                    chamber.settings_rule_status_msg = Some((false, msg.clone()));
-                    chamber.show_toast(toasts::ToastKind::Error, msg, Some(6), cx);
-                    chamber.refresh_project_rules_in_background(cx);
-                    cx.notify();
-                });
+            match res {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Superseded by a newer save (e.g. a concurrent `/rules` command): if no
+                    // newer optimistic save is still in flight, reconcile UI state from disk.
+                    if !RULES_SAVE_COORDINATOR.has_in_flight() {
+                        let _ = this.update(cx, |chamber, cx| {
+                            chamber.refresh_project_rules_in_background(cx);
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |chamber, cx| {
+                        let msg = format!("Failed to save .hadron/rules.json: {e}");
+                        chamber.settings_rule_status_msg = Some((false, msg.clone()));
+                        chamber.show_toast(toasts::ToastKind::Error, msg, Some(6), cx);
+                        chamber.refresh_project_rules_in_background(cx);
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -3334,18 +3411,23 @@ impl Chamber {
             Ok(_) => {
                 let repo_owned = repo_root.to_path_buf();
                 let args_owned = args.to_string();
-                let generation = RULES_SAVE_COORDINATOR.next_generation();
                 cx.spawn(async move |this, cx| {
                     let (msg, updated) = cx
                         .background_executor()
                         .spawn(async move {
-                            execute_rules_command_with_lane(&repo_owned, &args_owned, generation)
+                            execute_rules_command_with_lane(
+                                &repo_owned,
+                                &args_owned,
+                                &RULES_SAVE_COORDINATOR,
+                            )
                         })
                         .await;
                     let _ = this.update(cx, |chamber, cx| {
-                        if let Some(file) = updated {
-                            chamber.cached_project_rules = file;
-                            chamber.cached_project_rules_error = None;
+                        if let Some((applied_epoch, file)) = updated {
+                            if RULES_SAVE_COORDINATOR.should_apply_snapshot(applied_epoch) {
+                                chamber.cached_project_rules = file;
+                                chamber.cached_project_rules_error = None;
+                            }
                         }
                         chamber.post_chat_message(Actor::Gluon, msg, cx);
                         cx.notify();
@@ -8109,143 +8191,156 @@ struct ScheduleActionOutcome {
 fn execute_rules_command_with_lane(
     repo_root: &std::path::Path,
     args: &str,
-    generation: u64,
-) -> (String, Option<hadron_lattice::gate_rules::ProjectRulesFile>) {
+    lane: &SaveLane,
+) -> (
+    String,
+    Option<(u64, hadron_lattice::gate_rules::ProjectRulesFile)>,
+) {
     let parsed = match crate::text::parse_rules_subcommand(args) {
         Ok(cmd) => cmd,
         Err(err) => return (err, None),
     };
-    let mut file = match hadron_lattice::gate_rules::load_project_rules(repo_root) {
-        Ok(f) => f,
-        Err(e) => {
-            return (
-                format!("Failed to load `.hadron/rules.json`: {e}"),
-                None,
-            );
-        }
-    };
 
     match parsed {
         crate::text::RulesSubcommand::List => {
-            (crate::text::format_rules_list_markdown(&file), Some(file))
+            let epoch = lane.snapshot_epoch();
+            match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                Ok(file) => (
+                    crate::text::format_rules_list_markdown(&file),
+                    Some((epoch, file)),
+                ),
+                Err(e) => (format!("Failed to load `.hadron/rules.json`: {e}"), None),
+            }
         }
         crate::text::RulesSubcommand::Settings => {
-            ("Opened Settings → Gate Rules.".to_string(), Some(file))
+            let epoch = lane.snapshot_epoch();
+            match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                Ok(file) => ("Opened Settings → Gate Rules.".to_string(), Some((epoch, file))),
+                Err(e) => (format!("Failed to load `.hadron/rules.json`: {e}"), None),
+            }
         }
         crate::text::RulesSubcommand::Test { file_path, sample } => {
+            let epoch = lane.snapshot_epoch();
+            let file = match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                Ok(f) => f,
+                Err(e) => return (format!("Failed to load `.hadron/rules.json`: {e}"), None),
+            };
             match crate::text::evaluate_live_rule_sample(&file.rules, &file_path, &sample) {
                 Ok(eval) => (
                     crate::text::format_live_rule_test_markdown(&file_path, &eval),
-                    Some(file),
+                    Some((epoch, file)),
                 ),
                 Err(e) => (format!("Gate rule test failed: {e}"), None),
             }
         }
-        crate::text::RulesSubcommand::Preset { name } => {
-            let preset_rules = match hadron_lattice::gate_rules::starter_preset_rules(&name) {
-                Ok(r) => r,
-                Err(e) => return (format!("Unknown preset: {e}"), None),
-            };
-            let (added, skipped) = crate::text::merge_preset_rules(&mut file, preset_rules);
-            if added == 0 {
-                return (
-                    format!(
-                        "Preset `{name}` already applied ({skipped} existing rule(s) kept). Total rules: {}.",
-                        file.rules.len()
-                    ),
-                    Some(file),
-                );
-            }
-            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
-                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
-                    .map_err(std::io::Error::other)
+        mutating_cmd => {
+            // Execute read-modify-write strictly inside `lane.write_lock` so concurrent
+            // `/rules` commands never lose edits and older snapshot saves cannot clobber them.
+            let (post_epoch, (msg, updated)) = lane.mutate_serialized(|| {
+                let mut file = match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return (
+                            format!("Failed to load `.hadron/rules.json`: {e}"),
+                            None,
+                        );
+                    }
+                };
+                match mutating_cmd {
+                    crate::text::RulesSubcommand::Preset { name } => {
+                        let preset_rules =
+                            match hadron_lattice::gate_rules::starter_preset_rules(&name) {
+                                Ok(r) => r,
+                                Err(e) => return (format!("Unknown preset: {e}"), None),
+                            };
+                        let (added, skipped) =
+                            crate::text::merge_preset_rules(&mut file, preset_rules);
+                        if added == 0 {
+                            return (
+                                format!(
+                                    "Preset `{name}` already applied ({skipped} existing rule(s) kept). Total rules: {}.",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            );
+                        }
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (
+                                format!(
+                                    "Applied `{name}` preset to `.hadron/rules.json`: added {added} rule(s), skipped {skipped} existing. Total: {}.",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            ),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Add(rule) => {
+                        if file.rules.iter().any(|r| r.id == rule.id) {
+                            return (
+                                format!(
+                                    "Gate rule `{}` already exists. Remove it first with `/rules remove {}`.",
+                                    rule.id, rule.id
+                                ),
+                                None,
+                            );
+                        }
+                        let id = rule.id.clone();
+                        file.rules.push(rule);
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (
+                                format!(
+                                    "Added gate rule `{id}` to `.hadron/rules.json` ({} total).",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            ),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Remove { id } => {
+                        let before = file.rules.len();
+                        file.rules.retain(|r| r.id != id);
+                        if file.rules.len() == before {
+                            return (format!("No gate rule found with ID `{id}`."), None);
+                        }
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (
+                                format!(
+                                    "Removed gate rule `{id}` from `.hadron/rules.json` ({} remaining).",
+                                    file.rules.len()
+                                ),
+                                Some(file),
+                            ),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Enable { id } => {
+                        let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
+                            return (format!("No gate rule found with ID `{id}`."), None);
+                        };
+                        rule.enabled = true;
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (format!("Enabled gate rule `{id}`."), Some(file)),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::Disable { id } => {
+                        let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
+                            return (format!("No gate rule found with ID `{id}`."), None);
+                        };
+                        rule.enabled = false;
+                        match hadron_lattice::gate_rules::save_project_rules(repo_root, &file) {
+                            Ok(()) => (format!("Disabled gate rule `{id}`."), Some(file)),
+                            Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+                        }
+                    }
+                    crate::text::RulesSubcommand::List
+                    | crate::text::RulesSubcommand::Settings
+                    | crate::text::RulesSubcommand::Test { .. } => unreachable!(),
+                }
             });
-            match save_res {
-                Ok(_) => (
-                    format!(
-                        "Applied `{name}` preset to `.hadron/rules.json`: added {added} rule(s), skipped {skipped} existing. Total: {}.",
-                        file.rules.len()
-                    ),
-                    Some(file),
-                ),
-                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
-            }
-        }
-        crate::text::RulesSubcommand::Add(rule) => {
-            if file.rules.iter().any(|r| r.id == rule.id) {
-                return (
-                    format!(
-                        "Gate rule `{}` already exists. Remove it first with `/rules remove {}`.",
-                        rule.id, rule.id
-                    ),
-                    None,
-                );
-            }
-            let id = rule.id.clone();
-            file.rules.push(rule);
-            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
-                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
-                    .map_err(std::io::Error::other)
-            });
-            match save_res {
-                Ok(_) => (
-                    format!(
-                        "Added gate rule `{id}` to `.hadron/rules.json` ({} total).",
-                        file.rules.len()
-                    ),
-                    Some(file),
-                ),
-                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
-            }
-        }
-        crate::text::RulesSubcommand::Remove { id } => {
-            let before = file.rules.len();
-            file.rules.retain(|r| r.id != id);
-            if file.rules.len() == before {
-                return (format!("No gate rule found with ID `{id}`."), None);
-            }
-            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
-                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
-                    .map_err(std::io::Error::other)
-            });
-            match save_res {
-                Ok(_) => (
-                    format!(
-                        "Removed gate rule `{id}` from `.hadron/rules.json` ({} remaining).",
-                        file.rules.len()
-                    ),
-                    Some(file),
-                ),
-                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
-            }
-        }
-        crate::text::RulesSubcommand::Enable { id } => {
-            let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
-                return (format!("No gate rule found with ID `{id}`."), None);
-            };
-            rule.enabled = true;
-            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
-                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
-                    .map_err(std::io::Error::other)
-            });
-            match save_res {
-                Ok(_) => (format!("Enabled gate rule `{id}`."), Some(file)),
-                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
-            }
-        }
-        crate::text::RulesSubcommand::Disable { id } => {
-            let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
-                return (format!("No gate rule found with ID `{id}`."), None);
-            };
-            rule.enabled = false;
-            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
-                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
-                    .map_err(std::io::Error::other)
-            });
-            match save_res {
-                Ok(_) => (format!("Disabled gate rule `{id}`."), Some(file)),
-                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
-            }
+            (msg, updated.map(|file| (post_epoch, file)))
         }
     }
 }
@@ -8255,8 +8350,8 @@ fn execute_rules_command(
     repo_root: &std::path::Path,
     args: &str,
 ) -> (String, Option<hadron_lattice::gate_rules::ProjectRulesFile>) {
-    let gen = RULES_SAVE_COORDINATOR.next_generation();
-    execute_rules_command_with_lane(repo_root, args, gen)
+    let (msg, updated) = execute_rules_command_with_lane(repo_root, args, &RULES_SAVE_COORDINATOR);
+    (msg, updated.map(|(_, file)| file))
 }
 
 fn execute_schedule_command(repo_root: &std::path::Path, args: &str) -> String {
@@ -9009,6 +9104,65 @@ HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
         let (err_msg, err_file) = execute_rules_command(tmp.path(), "list");
         assert!(err_msg.contains("Failed to load `.hadron/rules.json`"));
         assert!(err_file.is_none());
+    }
+
+    #[test]
+    fn save_lane_blocks_stale_scans_mid_save_and_serializes_concurrent_rules_commands() {
+        let lane = SaveLane::new();
+
+        // Scan started before an optimistic save must be rejected both during and after save.
+        let scan_before = lane.snapshot_epoch();
+        let (gen1, guard1) = lane.begin_optimistic_save();
+        assert!(!lane.should_apply_snapshot(scan_before));
+        let scan_during = lane.snapshot_epoch();
+        assert!(!lane.should_apply_snapshot(scan_during));
+        drop(guard1);
+        assert!(!lane.should_apply_snapshot(scan_before));
+        assert!(!lane.should_apply_snapshot(scan_during));
+        let scan_after = lane.snapshot_epoch();
+        assert!(lane.should_apply_snapshot(scan_after));
+
+        // Concurrent `/rules` commands serialize under write_lock and preserve every edit,
+        // while superseding an older queued snapshot generation (`gen1`).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::sync::Arc::new(tmp.path().to_path_buf());
+        let shared_lane = std::sync::Arc::new(SaveLane::new());
+        let stale_gen = shared_lane.next_generation();
+
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let root_cl = std::sync::Arc::clone(&root);
+            let lane_cl = std::sync::Arc::clone(&shared_lane);
+            handles.push(std::thread::spawn(move || {
+                execute_rules_command_with_lane(
+                    &root_cl,
+                    &format!("add rule-{idx} pattern_{idx}"),
+                    &lane_cl,
+                )
+            }));
+        }
+        for h in handles {
+            let (msg, updated) = h.join().unwrap();
+            assert!(msg.contains("Added gate rule"), "unexpected msg: {msg}");
+            assert!(updated.is_some());
+        }
+
+        // The older snapshot save (`stale_gen`) is skipped cleanly rather than clobbering disk.
+        let wrote_stale = shared_lane
+            .save_if_latest(stale_gen, || Ok(()))
+            .unwrap();
+        assert!(!wrote_stale);
+        assert!(gen1 > 0);
+
+        let final_rules = hadron_lattice::gate_rules::load_project_rules(&root).unwrap();
+        assert_eq!(final_rules.rules.len(), 4);
+        for idx in 0..4 {
+            assert!(
+                final_rules.rules.iter().any(|r| r.id == format!("rule-{idx}")),
+                "missing rule-{idx} in {:?}",
+                final_rules.rules
+            );
+        }
     }
 }
 

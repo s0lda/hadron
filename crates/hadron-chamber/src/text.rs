@@ -1345,7 +1345,7 @@ pub fn theme_body_with_custom_themes(
 }
 
 /// Usage help for the `/rules` chat command.
-pub const RULES_USAGE: &str = "Usage: `/rules [list | add <id> [--warn|--block] [--glob <pattern>] [--skip-tests] <regex> [-- <message>] | remove <id> | enable <id> | disable <id> | preset <rust|typescript|python|general> | test <file_path> <sample_line> | settings]`";
+pub const RULES_USAGE: &str = "Usage: `/rules [list | add <id> [--warn|--block] [--glob <pattern>] [--exclude <pattern>] [--skip-tests] <regex> [-- <message>] | remove <id> | enable <id> | disable <id> | preset <rust|typescript|python|general> | test <file_path> <sample_line> | settings]`";
 
 /// Parsed subcommand for the `/rules` chat command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1423,10 +1423,57 @@ pub fn parse_rules_subcommand(args: &str) -> Result<RulesSubcommand, String> {
     }
 }
 
+/// Split `/rules add` arguments respecting single and double quotes while preserving
+/// regex backslash escapes (only `\"` inside double quotes is unescaped).
+fn tokenize_rules_args(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if q == '"' && ch == '\\' && matches!(chars.peek(), Some('"')) {
+                    current.push('"');
+                    chars.next();
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err("Unclosed quote in `/rules add` arguments.".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
 fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
     if rest.is_empty() {
         return Err(
-            "Usage: `/rules add <id> [--warn|--block] [--glob <pattern>] [--skip-tests] <regex> [-- <message>]`"
+            "Usage: `/rules add <id> [--warn|--block] [--glob <pattern>] [--exclude <pattern>] [--skip-tests] <regex> [-- <message>]`"
                 .to_string(),
         );
     }
@@ -1436,8 +1483,8 @@ fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
         None => (rest, None),
     };
 
-    let tokens: Vec<&str> = head.split_whitespace().collect();
-    let Some(id) = tokens.first().copied() else {
+    let tokens = tokenize_rules_args(head)?;
+    let Some(id) = tokens.first().map(String::as_str) else {
         return Err("Missing rule ID for `/rules add`.".to_string());
     };
     hadron_lattice::gate_rules::validate_rule_id(id)?;
@@ -1450,7 +1497,7 @@ fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
 
     let mut i = 1usize;
     while i < tokens.len() {
-        let tok = tokens[i];
+        let tok = tokens[i].as_str();
         if pattern_tokens.is_empty() {
             if tok == "--warn" {
                 severity = hadron_lattice::gate_rules::RuleSeverity::Warn;
@@ -1476,7 +1523,7 @@ fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
                 continue;
             }
             if tok == "--glob" {
-                let Some(g) = tokens.get(i + 1).copied() else {
+                let Some(g) = tokens.get(i + 1).map(String::as_str).filter(|s| !s.is_empty()) else {
                     return Err("Flag `--glob` requires a glob pattern argument.".to_string());
                 };
                 path_globs.push(g.to_string());
@@ -1492,7 +1539,7 @@ fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
                 continue;
             }
             if tok == "--exclude" {
-                let Some(g) = tokens.get(i + 1).copied() else {
+                let Some(g) = tokens.get(i + 1).map(String::as_str).filter(|s| !s.is_empty()) else {
                     return Err("Flag `--exclude` requires a glob pattern argument.".to_string());
                 };
                 exclude_globs.push(g.to_string());
@@ -1507,7 +1554,7 @@ fn parse_rules_add_args(rest: &str) -> Result<RulesSubcommand, String> {
     let pattern = pattern_tokens.join(" ").trim().to_string();
     if pattern.is_empty() {
         return Err(
-            "Missing regex pattern. Usage: `/rules add <id> [--warn|--block] [--glob <pattern>] [--skip-tests] <regex> [-- <message>]`"
+            "Missing regex pattern. Usage: `/rules add <id> [--warn|--block] [--glob <pattern>] [--exclude <pattern>] [--skip-tests] <regex> [-- <message>]`"
                 .to_string(),
         );
     }
@@ -4459,6 +4506,25 @@ mod tests {
             }
             other => panic!("expected Add, got {other:?}"),
         }
+
+        // Quoted globs (including spaces) and quoted regex patterns strip outer quotes
+        // without corrupting regex backslash escapes.
+        let quoted = parse_rules_subcommand(
+            r#"add no-console-q --glob "my dir/**/*.ts" --exclude="my dir/gen/**" "console\.log\(" -- No logs"#,
+        )
+        .unwrap();
+        match quoted {
+            RulesSubcommand::Add(rule) => {
+                assert_eq!(rule.id, "no-console-q");
+                assert_eq!(rule.path_globs, vec!["my dir/**/*.ts"]);
+                assert_eq!(rule.exclude_globs, vec!["my dir/gen/**"]);
+                assert_eq!(rule.pattern, r"console\.log\(");
+                assert_eq!(rule.message, "No logs");
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+        // Unclosed quotes fail cleanly.
+        assert!(parse_rules_subcommand(r#"add bad-quote --glob "src/**/*.ts console"#).is_err());
 
         // Invalid regex is rejected early at parse time.
         assert!(parse_rules_subcommand("add bad-re [unclosed").is_err());

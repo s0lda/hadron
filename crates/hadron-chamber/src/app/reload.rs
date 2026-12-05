@@ -33,6 +33,7 @@ pub(super) struct WorkspaceScan {
     pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     pub(super) wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
     pub(super) auto_test_max_threads: usize,
+    pub(super) project_rules_epoch: u64,
     pub(super) project_rules: Result<hadron_lattice::gate_rules::ProjectRulesFile, String>,
 }
 
@@ -208,6 +209,7 @@ impl WorkspaceScan {
         let dream_summary = gather_dream_summary(repo_root);
         let wslconfig_advisory = hadron_lattice::wsl::detect_wslconfig_advisory(repo_root);
         let auto_test_max_threads = hadron_lattice::default_auto_test_max_threads();
+        let project_rules_epoch = super::actions::RULES_SAVE_COORDINATOR.snapshot_epoch();
         let project_rules = hadron_lattice::gate_rules::load_project_rules(repo_root);
         Some(Self {
             files,
@@ -233,6 +235,7 @@ impl WorkspaceScan {
             dream_summary,
             wslconfig_advisory,
             auto_test_max_threads,
+            project_rules_epoch,
             project_rules,
         })
     }
@@ -862,14 +865,17 @@ impl super::Chamber {
     /// Reload `.hadron/rules.json` off the UI thread.
     pub(super) fn refresh_project_rules_in_background(&self, cx: &mut Context<Self>) {
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let snapshot_epoch = super::actions::RULES_SAVE_COORDINATOR.snapshot_epoch();
         cx.spawn(async move |this, cx| {
             let snap = cx
                 .background_executor()
                 .spawn(async move { hadron_lattice::gate_rules::load_project_rules(&root) })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
-                chamber.apply_project_rules_snapshot(snap);
-                cx.notify();
+                if super::actions::RULES_SAVE_COORDINATOR.should_apply_snapshot(snapshot_epoch) {
+                    chamber.apply_project_rules_snapshot(snap);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1134,7 +1140,10 @@ impl super::Chamber {
                     changed = true;
                 }
 
-                if self.apply_project_rules_snapshot(scan.project_rules) {
+                if super::actions::RULES_SAVE_COORDINATOR
+                    .should_apply_snapshot(scan.project_rules_epoch)
+                    && self.apply_project_rules_snapshot(scan.project_rules)
+                {
                     changed = true;
                 }
 
