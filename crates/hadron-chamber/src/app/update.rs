@@ -5,14 +5,7 @@ use std::time::Duration;
 use gpui::{Context, Window};
 use super::Chamber;
 
-pub const CARGO_INSTALL_ARGV: &[&str] = &[
-    "cargo",
-    "install",
-    "--locked",
-    "--git",
-    "https://github.com/s0lda/hadron.git",
-    "hadron",
-];
+pub use crate::headless_runner::{CARGO_INSTALL_ARGV, installer_script_urls};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateState {
@@ -127,18 +120,7 @@ pub fn parse_remote_update_info(remote_output: &str, current_version: &str) -> U
 /// goes BEFORE the package spec — `cargo` reads the last positional as the package, and
 /// a `--tag` appended after it is read as a second package name.
 fn install_argv(tag: &str, build_dir: Option<&Path>) -> Vec<String> {
-    let (pkg, head) = CARGO_INSTALL_ARGV
-        .split_last()
-        .expect("CARGO_INSTALL_ARGV carries at least a program and a package");
-    let mut argv: Vec<String> = head.iter().map(|s| s.to_string()).collect();
-    argv.push("--tag".into());
-    argv.push(tag.into());
-    if let Some(dir) = build_dir {
-        argv.push("--target-dir".into());
-        argv.push(dir.to_string_lossy().into_owned());
-    }
-    argv.push(pkg.to_string());
-    argv
+    crate::headless_runner::cargo_install_argv(Some(tag), build_dir)
 }
 
 /// What to type when the pill cannot run cargo itself — the same argv, minus the private
@@ -158,11 +140,11 @@ fn manual_install_hint(tag: &str) -> String {
 /// restarted the 2,110-crate build from scratch. One stable, disk-backed directory fixes
 /// both: nothing accumulates, and a retry after an interrupted attempt is incremental.
 fn update_dir() -> Option<PathBuf> {
-    Some(hadron_lattice::user_hadron_dir()?.join("update"))
+    crate::headless_runner::update_dir()
 }
 
 fn update_build_dir() -> Option<PathBuf> {
-    Some(update_dir()?.join("build"))
+    crate::headless_runner::update_build_dir()
 }
 
 /// The full transcript of the last install attempt — the thing there was no such file as
@@ -409,15 +391,7 @@ pub fn detect_install_method_from_path(path: &Path) -> InstallMethod {
 }
 
 fn hide_console_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
+    crate::headless_runner::hide_console_window(cmd);
 }
 
 /// Returns the target triple matching `.github/workflows/release.yml` for the current OS/arch.
@@ -532,15 +506,6 @@ fn should_apply_poll_state(
     show_checking || !matches!(incoming, UpdateState::Failed(_))
 }
 
-/// Builds `(tag_pinned_url, main_fallback_url)` for fetching `install.sh` / `install.ps1`.
-pub fn installer_script_urls(clean_version: &str, script_filename: &str) -> (String, String) {
-    let clean = clean_version.trim_start_matches('v');
-    (
-        format!("https://raw.githubusercontent.com/s0lda/hadron/v{clean}/{script_filename}"),
-        format!("https://raw.githubusercontent.com/s0lda/hadron/main/{script_filename}"),
-    )
-}
-
 /// Verifies `archive_bytes` against a `.sha256` / `SHA256SUMS` manifest (fail-closed).
 pub fn verify_sha256_manifest(archive_bytes: &[u8], sha256_text: &str) -> Result<(), String> {
     let expected = sha256_text
@@ -579,32 +544,54 @@ pub fn perform_update(target_version: &str) -> UpdateState {
 }
 
 fn fetch_installer_script(url: &str, script_path: &Path) -> std::io::Result<(String, Output)> {
-    let mut curl_cmd = Command::new("curl");
-    curl_cmd
-        .args([
-            "-fsSL",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            "-w",
-            "%{http_code}",
-            url,
-            "-o",
-        ])
-        .arg(script_path);
-    hide_console_window(&mut curl_cmd);
-    let shown = format!("{curl_cmd:?}");
-    let out = curl_cmd.output()?;
-    Ok((shown, out))
+    crate::headless_runner::fetch_installer_script(url, script_path)
 }
 
 fn is_curl_404(out: &Output) -> bool {
-    let code = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    code.trim() == "404" || stderr.contains("404")
+    crate::headless_runner::is_curl_404(out)
+}
+
+/// Hard wall-clock deadline for background `git ls-remote` update polling.
+const REMOTE_POLL_DEADLINE: Duration = Duration::from_secs(25);
+
+/// Builds the bounded `git ls-remote` command used by background update polling.
+fn build_remote_poll_git_command() -> Command {
+    let mut cmd = hadron_lattice::wsl::git_command(&std::env::temp_dir());
+    cmd.args([
+        "-c",
+        "http.lowSpeedLimit=1",
+        "-c",
+        "http.lowSpeedTime=15",
+        "ls-remote",
+        "https://github.com/s0lda/hadron",
+        "HEAD",
+        "refs/tags/*",
+    ])
+    .stdin(std::process::Stdio::null())
+    .env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+/// Maps the bounded `git ls-remote` subprocess result to `(UpdateState, has_pending_unbuilt_tag)`.
+fn interpret_remote_poll_result<F>(
+    result: std::io::Result<hadron_forge::exec::BoundedOutput>,
+    current_version: &str,
+    is_ready: F,
+) -> (UpdateState, bool)
+where
+    F: FnMut(&str) -> bool,
+{
+    match result {
+        Ok(o) if !o.timed_out && o.code == Some(0) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            parse_remote_update_info_with_readiness(&text, current_version, is_ready)
+        }
+        Ok(o) if o.timed_out => (UpdateState::Failed("Update check timed out".into()), false),
+        _ => (
+            UpdateState::Failed("Could not query update repository".into()),
+            false,
+        ),
+    }
 }
 
 /// Performs in-place binary self-update using install.sh or install.ps1.
@@ -766,31 +753,12 @@ impl Chamber {
             let (state, has_pending_unbuilt_tag) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut cmd = Command::new("git");
-                    cmd.args([
-                        "ls-remote",
-                        "https://github.com/s0lda/hadron",
-                        "HEAD",
-                        "refs/tags/*",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .env("GIT_TERMINAL_PROMPT", "0");
-                    hide_console_window(&mut cmd);
-                    let out = cmd.output();
-                    match out {
-                        Ok(o) if o.status.success() => {
-                            let text = String::from_utf8_lossy(&o.stdout);
-                            parse_remote_update_info_with_readiness(
-                                &text,
-                                current_version,
-                                is_release_build_ready,
-                            )
-                        }
-                        _ => (
-                            UpdateState::Failed("Could not query update repository".into()),
-                            false,
-                        ),
-                    }
+                    let out = hadron_forge::exec::run_bounded(
+                        build_remote_poll_git_command(),
+                        REMOTE_POLL_DEADLINE,
+                        "git ls-remote",
+                    );
+                    interpret_remote_poll_result(out, current_version, is_release_build_ready)
                 })
                 .await;
 
@@ -1277,6 +1245,74 @@ mod tests {
         assert!(verify_sha256_manifest(b"tampered", &manifest).is_err());
         assert!(verify_sha256_manifest(payload, "").is_err());
         assert!(verify_sha256_manifest(payload, "404: Not Found\n").is_err());
+    }
+
+    #[test]
+    fn build_remote_poll_git_command_sets_low_speed_limits_and_non_interactive_env() {
+        let cmd = build_remote_poll_git_command();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedLimit=1"));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedTime=15"));
+        assert!(args.contains(&"ls-remote".to_string()));
+        assert!(args.contains(&"https://github.com/s0lda/hadron".to_string()));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.iter().any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v.as_deref() == Some("0")));
+    }
+
+    #[test]
+    fn interpret_remote_poll_result_handles_timeout_failure_and_success() {
+        let timed_out = hadron_forge::exec::BoundedOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"timed out".to_vec(),
+            timed_out: true,
+        };
+        assert_eq!(
+            interpret_remote_poll_result(Ok(timed_out), "0.33.73", |_| true),
+            (UpdateState::Failed("Update check timed out".into()), false)
+        );
+
+        let nonzero = hadron_forge::exec::BoundedOutput {
+            code: Some(128),
+            stdout: Vec::new(),
+            stderr: b"fatal".to_vec(),
+            timed_out: false,
+        };
+        assert_eq!(
+            interpret_remote_poll_result(Ok(nonzero), "0.33.73", |_| true),
+            (
+                UpdateState::Failed("Could not query update repository".into()),
+                false
+            )
+        );
+
+        let ok = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: b"deadbeef1234567890\trefs/tags/v0.33.74\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        assert_eq!(
+            interpret_remote_poll_result(Ok(ok), "0.33.73", |_| true),
+            (
+                UpdateState::Available {
+                    version: "0.33.74".into(),
+                    commit: Some("deadbee".into()),
+                },
+                false
+            )
+        );
     }
 }
 

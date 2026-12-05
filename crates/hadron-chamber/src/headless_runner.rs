@@ -84,6 +84,113 @@ pub fn validate_version_string(v: &str) -> Result<&str, String> {
     Ok(v)
 }
 
+/// Base `cargo install` command vector (SSOT shared with `app::update`).
+pub const CARGO_INSTALL_ARGV: &[&str] = &[
+    "cargo",
+    "install",
+    "--locked",
+    "--git",
+    "https://github.com/s0lda/hadron.git",
+    "hadron",
+];
+
+/// Disk-backed update directory (`~/.hadron/update/`), off tmpfs.
+pub fn update_dir() -> Option<PathBuf> {
+    Some(hadron_lattice::user_hadron_dir()?.join("update"))
+}
+
+/// Disk-backed Cargo build directory (`~/.hadron/update/build`), preventing tmpfs exhaustion.
+pub fn update_build_dir() -> Option<PathBuf> {
+    Some(update_dir()?.join("build"))
+}
+
+/// Builds the full `cargo install` argument vector with optional `--tag` and `--target-dir`
+/// placed strictly before the final package spec (SSOT shared between CLI and GUI updaters).
+pub fn cargo_install_argv(tag: Option<&str>, build_dir: Option<&Path>) -> Vec<String> {
+    let (pkg, head) = CARGO_INSTALL_ARGV
+        .split_last()
+        .expect("CARGO_INSTALL_ARGV carries at least a program and a package");
+    let mut argv: Vec<String> = head.iter().map(|s| s.to_string()).collect();
+    if let Some(t) = tag {
+        argv.push("--tag".into());
+        argv.push(t.into());
+    }
+    if let Some(dir) = build_dir {
+        argv.push("--target-dir".into());
+        argv.push(dir.to_string_lossy().into_owned());
+    }
+    argv.push(pkg.to_string());
+    argv
+}
+
+/// Builds `(tag_pinned_url, main_fallback_url)` for fetching `install.sh` / `install.ps1`.
+pub fn installer_script_urls(clean_version: &str, script_filename: &str) -> (String, String) {
+    let clean = clean_version.trim_start_matches('v');
+    (
+        format!("https://raw.githubusercontent.com/s0lda/hadron/v{clean}/{script_filename}"),
+        installer_main_url(script_filename),
+    )
+}
+
+/// Builds the default `main` raw URL for fetching `install.sh` / `install.ps1`.
+pub fn installer_main_url(script_filename: &str) -> String {
+    format!("https://raw.githubusercontent.com/s0lda/hadron/main/{script_filename}")
+}
+
+/// Suppresses the transient console window on Windows for background subprocesses.
+pub(crate) fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Builds the bounded, retrying `curl` command used to download `install.sh` / `install.ps1`.
+pub fn build_installer_curl_command(url: &str, script_path: &Path) -> std::process::Command {
+    let mut curl_cmd = std::process::Command::new("curl");
+    curl_cmd
+        .args([
+            "-fsSL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "-w",
+            "%{http_code}",
+            url,
+            "-o",
+        ])
+        .arg(script_path)
+        .stdin(std::process::Stdio::null());
+    hide_console_window(&mut curl_cmd);
+    curl_cmd
+}
+
+/// Returns `true` when `curl -w %{http_code}` reported HTTP 404.
+pub fn is_curl_404(out: &std::process::Output) -> bool {
+    let code = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    code.trim() == "404" || stderr.contains("404")
+}
+
+/// Downloads an installer script using the shared bounded/retrying `curl` command.
+pub fn fetch_installer_script(
+    url: &str,
+    script_path: &Path,
+) -> std::io::Result<(String, std::process::Output)> {
+    let mut curl_cmd = build_installer_curl_command(url, script_path);
+    let shown = format!("{curl_cmd:?}");
+    let out = curl_cmd.output()?;
+    Ok((shown, out))
+}
+
 /// Runs self-update from the CLI.
 pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
     if let Some(v) = target_version {
@@ -101,12 +208,11 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
     let path_str = exe.to_string_lossy();
     if path_str.contains(".cargo") {
         let tag = target_version.map(|v| format!("v{}", v.trim_start_matches('v')));
-        let mut cmd = std::process::Command::new("cargo");
-        cmd.args(["install", "--locked", "--git", "https://github.com/s0lda/hadron.git"]);
-        if let Some(t) = &tag {
-            cmd.args(["--tag", t]);
-        }
-        cmd.arg("hadron");
+        let argv = cargo_install_argv(tag.as_deref(), update_build_dir().as_deref());
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0");
         term::info(Source::Chamber, &format!("Executing cargo: {:?}", cmd));
         let status = cmd.status().map_err(|e| format!("Failed to run cargo: {e}"))?;
         if status.success() {
@@ -117,8 +223,7 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
         }
     } else {
         let parent = exe.parent().ok_or_else(|| "Failed to resolve binary directory".to_string())?;
-        let update_dir = hadron_lattice::user_hadron_dir()
-            .map(|p| p.join("update"))
+        let update_dir = update_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("hadron-update"));
         std::fs::create_dir_all(&update_dir)
             .map_err(|e| format!("Failed to create update directory: {e}"))?;
@@ -128,21 +233,45 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
         let script_path = update_dir.join(script_filename);
 
         term::info(Source::Chamber, "Downloading installer script...");
-        let curl_out = std::process::Command::new("curl")
-            .args([
-                "-fsSL",
-                &format!("https://raw.githubusercontent.com/s0lda/hadron/main/{script_filename}"),
-                "-o",
-            ])
-            .arg(&script_path)
-            .output()
-            .map_err(|e| format!("Failed to invoke curl: {e}"))?;
-
-        if !curl_out.status.success() {
-            return Err(format!(
-                "Failed to download installer: {}",
-                String::from_utf8_lossy(&curl_out.stderr)
-            ));
+        if let Some(v) = target_version {
+            let (tagged_url, fallback_url) =
+                installer_script_urls(v.trim_start_matches('v'), script_filename);
+            match fetch_installer_script(&tagged_url, &script_path) {
+                Ok((_, ref o)) if o.status.success() => {}
+                Ok((_, o)) if is_curl_404(&o) => {
+                    term::warn(
+                        Source::Chamber,
+                        &format!(
+                            "Tag-pinned installer {tagged_url} returned 404; falling back to {fallback_url}"
+                        ),
+                    );
+                    let (_, fb_out) = fetch_installer_script(&fallback_url, &script_path)
+                        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+                    if !fb_out.status.success() {
+                        return Err(format!(
+                            "Failed to download installer: {}",
+                            String::from_utf8_lossy(&fb_out.stderr)
+                        ));
+                    }
+                }
+                Ok((_, o)) => {
+                    return Err(format!(
+                        "Failed to download installer: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    ));
+                }
+                Err(e) => return Err(format!("Failed to invoke curl: {e}")),
+            }
+        } else {
+            let url = installer_main_url(script_filename);
+            let (_, curl_out) = fetch_installer_script(&url, &script_path)
+                .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+            if !curl_out.status.success() {
+                return Err(format!(
+                    "Failed to download installer: {}",
+                    String::from_utf8_lossy(&curl_out.stderr)
+                ));
+            }
         }
 
         let mut cmd = if is_windows {
@@ -168,6 +297,7 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
             c
         };
         cmd.stdin(std::process::Stdio::null());
+        hide_console_window(&mut cmd);
         term::info(Source::Chamber, &format!("Executing installer: {:?}", cmd));
         let status = cmd.status().map_err(|e| format!("Failed to run installer: {e}"))?;
         if status.success() {
@@ -607,6 +737,51 @@ mod tests {
         assert!(validate_version_string("0.31.1 | sh").is_err());
         assert!(validate_version_string("0.31.1`whoami`").is_err());
         assert!(validate_version_string("0.31.1$(id)").is_err());
+    }
+
+    #[test]
+    fn test_cargo_install_argv_places_tag_and_target_dir_before_package() {
+        let build_dir = PathBuf::from("/home/user/.hadron/update/build");
+        let argv = cargo_install_argv(Some("v0.33.74"), Some(&build_dir));
+        assert_eq!(argv.last().map(String::as_str), Some("hadron"));
+        let tag_pos = argv.iter().position(|a| a == "--tag").expect("--tag present");
+        assert_eq!(argv.get(tag_pos + 1).map(String::as_str), Some("v0.33.74"));
+        let dir_pos = argv
+            .iter()
+            .position(|a| a == "--target-dir")
+            .expect("--target-dir present");
+        assert_eq!(
+            argv.get(dir_pos + 1).map(String::as_str),
+            Some("/home/user/.hadron/update/build")
+        );
+        assert!(dir_pos + 1 < argv.len() - 1);
+    }
+
+    #[test]
+    fn test_cargo_install_argv_without_tag_still_builds_off_tmpfs() {
+        let build_dir = PathBuf::from("/home/user/.hadron/update/build");
+        let argv = cargo_install_argv(None, Some(&build_dir));
+        assert!(!argv.iter().any(|a| a == "--tag"));
+        assert!(argv.windows(2).any(|w| w[0] == "--target-dir" && w[1] == "/home/user/.hadron/update/build"));
+        assert_eq!(argv.last().map(String::as_str), Some("hadron"));
+    }
+
+    #[test]
+    fn test_build_installer_curl_command_sets_timeouts_retries_and_output() {
+        let url = "https://raw.githubusercontent.com/s0lda/hadron/v0.33.74/install.sh";
+        let out = PathBuf::from("/tmp/hadron-install.sh");
+        let cmd = build_installer_curl_command(url, &out);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd.get_program().to_string_lossy(), "curl");
+        assert!(args.windows(2).any(|w| w[0] == "--retry" && w[1] == "2"));
+        assert!(args.windows(2).any(|w| w[0] == "--connect-timeout" && w[1] == "10"));
+        assert!(args.windows(2).any(|w| w[0] == "--max-time" && w[1] == "30"));
+        assert!(args.windows(2).any(|w| w[0] == "-w" && w[1] == "%{http_code}"));
+        assert!(args.contains(&url.to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == "/tmp/hadron-install.sh"));
     }
 }
 
