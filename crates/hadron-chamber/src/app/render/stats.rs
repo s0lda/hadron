@@ -994,7 +994,7 @@ impl super::Chamber {
             for bucket in quota {
                 let frac = (bucket.remaining_fraction as f32).clamp(0.0, 1.0);
                 let q_bar_color = if frac < 0.20 {
-                    theme::halo_error()
+                    theme::error().into()
                 } else if frac < 0.50 {
                     theme::warning().into()
                 } else {
@@ -1093,12 +1093,7 @@ impl super::Chamber {
             .map(|c| c.report.clone());
         let dream_summary = self.cached_dream_summary.as_ref();
         let (badge_text, badge_level) = eval_health_badge(eval_report.as_ref(), dream_summary);
-        let badge_color = match badge_level {
-            EvalHealthLevel::Evaluating => theme::text_muted().into(),
-            EvalHealthLevel::Healthy => theme::success(),
-            EvalHealthLevel::Warning => theme::warning(),
-            EvalHealthLevel::Alert => theme::danger(),
-        };
+        let badge_color = eval_health_level_color(badge_level);
 
         let mut card = session_card().gap_3().child(
             h_flex()
@@ -1134,7 +1129,7 @@ impl super::Chamber {
             let reliability_issues = reliability_issue_count(&report.reliability);
             let reliability_display = eval_reliability_display(&report.reliability);
             let reliability_color = if has_severe_reliability_error(&report.reliability) {
-                theme::danger()
+                theme::error()
             } else if reliability_issues > 0 {
                 theme::warning()
             } else {
@@ -1160,7 +1155,7 @@ impl super::Chamber {
                             if dw_count == 0 {
                                 theme::success()
                             } else {
-                                theme::danger()
+                                theme::error()
                             },
                         ))
                         .child(stat_tile_with_note(
@@ -1221,12 +1216,7 @@ impl super::Chamber {
                 );
 
             for (level, line) in reliability_display.items {
-                let item_color = match level {
-                    EvalHealthLevel::Alert => theme::danger(),
-                    EvalHealthLevel::Warning => theme::warning(),
-                    EvalHealthLevel::Healthy => theme::success(),
-                    EvalHealthLevel::Evaluating => theme::text_muted().into(),
-                };
+                let item_color = eval_health_level_color(level);
                 card = card.child(div().text_xs().text_color(item_color).child(line));
             }
 
@@ -1234,7 +1224,7 @@ impl super::Chamber {
                 card = card.child(
                     div()
                         .text_xs()
-                        .text_color(theme::danger())
+                        .text_color(theme::error())
                         .child(format!("• Double-wake ({}): {}", inc.actor.as_str(), inc.reason)),
                 );
             }
@@ -1294,6 +1284,15 @@ enum EvalHealthLevel {
     Healthy,
     Warning,
     Alert,
+}
+
+fn eval_health_level_color(level: EvalHealthLevel) -> gpui::Rgba {
+    match level {
+        EvalHealthLevel::Evaluating => theme::text_muted(),
+        EvalHealthLevel::Healthy => theme::success(),
+        EvalHealthLevel::Warning => theme::warning(),
+        EvalHealthLevel::Alert => theme::error(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2054,5 +2053,34 @@ mod tests {
         assert!(alert_display.summary.contains("1 worktree err"));
         assert!(alert_display.summary.contains("3 liveness adv"));
         assert!(alert_display.summary.contains("1 evidence adv"));
+    }
+
+    #[test]
+    fn eval_health_level_color_uses_theme_error_not_danger() {
+        use super::{eval_health_level_color, EvalHealthLevel};
+        use crate::theme;
+
+        let evaluating = eval_health_level_color(EvalHealthLevel::Evaluating);
+        let healthy = eval_health_level_color(EvalHealthLevel::Healthy);
+        let warning = eval_health_level_color(EvalHealthLevel::Warning);
+        let alert = eval_health_level_color(EvalHealthLevel::Alert);
+
+        assert_ne!(alert, theme::danger(), "Stats alerts must use theme::error(), never window-close theme::danger()");
+        assert_ne!(alert, healthy);
+        assert_ne!(alert, warning);
+        assert_ne!(alert, evaluating);
+        // Alert resolves to a palette error token (never window-close #ef4444), even across presets.
+        assert!(
+            [
+                gpui::rgb(0xe06c75),
+                gpui::rgb(0xf7768e),
+                gpui::rgb(0xbf616a),
+                gpui::rgb(0xf38ba8),
+                gpui::rgb(0xfb4934),
+                gpui::rgb(0xe11d48),
+            ]
+            .contains(&alert),
+            "unexpected alert color: {alert:?}"
+        );
     }
 }

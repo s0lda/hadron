@@ -127,7 +127,7 @@ impl super::Chamber {
                         div()
                             .text_xs()
                             .text_color(match self.settings_secret_status {
-                                SecretStatus::Unavailable => theme::danger(),
+                                SecretStatus::Unavailable => theme::error(),
                                 _ => theme::text_muted(),
                             })
                             .child(match self.settings_secret_status {

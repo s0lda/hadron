@@ -2873,8 +2873,8 @@ impl super::Chamber {
         body: &str,
         ent: Entity<Self>,
     ) -> impl IntoElement {
-        let button = |id: &str, label: &'static str, danger: bool| {
-            let color = if danger { theme::danger() } else { theme::accent() };
+        let button = |id: &str, label: &'static str, is_error: bool| {
+            let color = if is_error { theme::error() } else { theme::accent() };
             h_flex()
                 .id(SharedString::from(format!("gate-triage-{id}-{ix}")))
                 .cursor_pointer()

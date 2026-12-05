@@ -14,13 +14,6 @@ pub(super) enum DiffPanel {
 /// Lane colours, cycled by rail column, so the commit graph reads as coloured lanes
 /// rather than monochrome ASCII. Distinct on the near-black field.
 const LANE_COLORS: [u32; 6] = [0x62c073, 0xc778dd, 0xe5c07b, 0xa87ffb, 0x2dd4bf, 0xe06c75];
-/// A commit that has landed in `main` (green) vs one still in flight (rose); a
-/// detached / unknown HEAD is neutral (it has no branch to be merged).
-const MERGED_COLOR: u32 = 0x62c073;
-const UNMERGED_COLOR: u32 = 0xe06c75;
-const NEUTRAL_COLOR: u32 = 0x8e8e8e;
-const ADD_COLOR: u32 = 0x62c073;
-const DEL_COLOR: u32 = 0xe06c75;
 /// One graph rail column width in px when painting vector lanes.
 const LANE_W: f32 = 16.0;
 /// Cap for a `--decorate` ref chip so it cannot squeeze the subject out.
@@ -336,15 +329,29 @@ impl super::Chamber {
         div().text_color(theme::text_muted()).child(text)
     }
 
+    /// Theme-aware commit status color: merged (`success`), unmerged (`error`), or detached (`text_muted`).
+    pub(super) fn branch_status_color(merged: Option<bool>) -> gpui::Rgba {
+        match merged {
+            Some(true) => theme::success(),
+            Some(false) => theme::error(),
+            None => theme::text_muted(),
+        }
+    }
+
+    /// Theme-aware diff delta colors (`(added, removed)`).
+    pub(super) fn diff_stat_colors() -> (gpui::Rgba, gpui::Rgba) {
+        (theme::success(), theme::error())
+    }
+
     /// A commit marker: a filled dot plus the short hash, both in `color`. The shared
     /// motif across branches, worktrees and the graph — status lives in the colour.
-    fn commit_token(head: &str, color: u32, mono_font: &gpui::SharedString) -> impl IntoElement {
+    fn commit_token(head: &str, color: gpui::Rgba, mono_font: &gpui::SharedString) -> impl IntoElement {
         let short: String = head.chars().take(7).collect();
         h_flex()
             .flex_none()
             .gap_1()
             .items_center()
-            .text_color(gpui::rgb(color))
+            .text_color(color)
             .child(div().child("●"))
             .child(div().font_family(mono_font.clone()).child(short))
     }
@@ -371,7 +378,7 @@ impl super::Chamber {
         mono_font: &gpui::SharedString,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let color = if branch.merged { MERGED_COLOR } else { UNMERGED_COLOR };
+        let color = Self::branch_status_color(Some(branch.merged));
         let is_selected = self.git_selected_branch.as_deref() == Some(branch.name.as_str());
         let name = branch.name.clone();
         let is_cursor = self.git_cursor_branch == Some(cursor_ix);
@@ -740,6 +747,7 @@ impl super::Chamber {
                     let added: usize = files.iter().map(|f| f.added).sum();
                     let removed: usize = files.iter().map(|f| f.removed).sum();
                     let n = files.len();
+                    let (add_color, del_color) = Self::diff_stat_colors();
                     let stats = h_flex()
                         .gap_2()
                         .items_center()
@@ -749,8 +757,8 @@ impl super::Chamber {
                                 .text_color(theme::text_muted())
                                 .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
                         )
-                        .child(div().text_color(gpui::rgb(ADD_COLOR)).child(format!("+{added}")))
-                        .child(div().text_color(gpui::rgb(DEL_COLOR)).child(format!("−{removed}")));
+                        .child(div().text_color(add_color).child(format!("+{added}")))
+                        .child(div().text_color(del_color).child(format!("−{removed}")));
                     v_flex()
                         .w_full()
                         .gap_1()
@@ -970,6 +978,7 @@ impl super::Chamber {
                     let added: usize = files.iter().map(|f| f.added).sum();
                     let removed: usize = files.iter().map(|f| f.removed).sum();
                     let n = files.len();
+                    let (add_color, del_color) = Self::diff_stat_colors();
                     let stats = h_flex()
                         .gap_2()
                         .items_center()
@@ -979,8 +988,8 @@ impl super::Chamber {
                                 .text_color(theme::text_muted())
                                 .child(format!("{n} file{}", if n == 1 { "" } else { "s" })),
                         )
-                        .child(div().text_color(gpui::rgb(ADD_COLOR)).child(format!("+{added}")))
-                        .child(div().text_color(gpui::rgb(DEL_COLOR)).child(format!("−{removed}")));
+                        .child(div().text_color(add_color).child(format!("+{added}")))
+                        .child(div().text_color(del_color).child(format!("−{removed}")));
                     v_flex()
                         .w_full()
                         .gap_1()
@@ -1158,11 +1167,7 @@ impl super::Chamber {
                 for (ix, wt) in worktrees.iter().enumerate() {
                     // Colour the commit token by the branch's merged status; a
                     // detached HEAD has no branch to be merged, so it stays neutral.
-                    let color = match self.branch_merged(wt.branch.as_deref()) {
-                        Some(true) => MERGED_COLOR,
-                        Some(false) => UNMERGED_COLOR,
-                        None => NEUTRAL_COLOR,
-                    };
+                    let color = Self::branch_status_color(self.branch_merged(wt.branch.as_deref()));
                     let branch_label =
                         wt.branch.clone().unwrap_or_else(|| "detached".to_string());
                     // Parity with a branch row: a worktree row selects its branch and
@@ -1753,7 +1758,7 @@ impl super::Chamber {
                                 .bg(theme::git_added().opacity(0.12))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(gpui::rgb(ADD_COLOR))
+                                .text_color(theme::success())
                                 .child(format!("+{}", file.added)),
                         )
                         .child(
@@ -1764,7 +1769,7 @@ impl super::Chamber {
                                 .bg(theme::git_deleted().opacity(0.12))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(gpui::rgb(DEL_COLOR))
+                                .text_color(theme::error())
                                 .child(format!("−{}", file.removed)),
                         ),
                 );
@@ -1866,7 +1871,7 @@ impl super::Chamber {
                                     div()
                                         .w(px(20.0))
                                         .flex_none()
-                                        .text_color(gpui::rgb(ADD_COLOR))
+                                        .text_color(theme::success())
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .child("+"),
@@ -1889,7 +1894,7 @@ impl super::Chamber {
                                     div()
                                         .w(px(20.0))
                                         .flex_none()
-                                        .text_color(gpui::rgb(DEL_COLOR))
+                                        .text_color(theme::error())
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .child("−"),
@@ -2082,7 +2087,7 @@ impl super::Chamber {
                                 .py_0p5()
                                 .rounded_md()
                                 .bg(theme::bg_surface_raised())
-                                .text_color(gpui::rgb(ADD_COLOR))
+                                .text_color(theme::success())
                                 .child(format!("↑ {} ahead", info.ahead)),
                         )
                         .child(
@@ -2091,7 +2096,7 @@ impl super::Chamber {
                                 .py_0p5()
                                 .rounded_md()
                                 .bg(theme::bg_surface_raised())
-                                .text_color(gpui::rgb(DEL_COLOR))
+                                .text_color(theme::error())
                                 .child(format!("↓ {} behind", info.behind)),
                         )
                 } else if info.tracking_branch.is_some() {
@@ -2763,7 +2768,7 @@ impl super::Chamber {
                                         .flex_shrink_0()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(gpui::rgb(ADD_COLOR))
+                                        .text_color(theme::success())
                                         .child(format!("#{}", pr.number)),
                                 )
                                 .child(
@@ -3112,5 +3117,44 @@ mod tests {
         assert!(msg.is_some());
         assert!(!msg.unwrap().is_empty());
         assert!(diff.is_some());
+    }
+
+    #[test]
+    fn status_and_diff_colors_use_theme_tokens_not_danger() {
+        let merged = Chamber::branch_status_color(Some(true));
+        let unmerged = Chamber::branch_status_color(Some(false));
+        let detached = Chamber::branch_status_color(None);
+        let (added, deleted) = Chamber::diff_stat_colors();
+
+        assert_ne!(unmerged, crate::theme::danger());
+        assert_ne!(deleted, crate::theme::danger());
+        assert_ne!(merged, unmerged);
+        assert_ne!(merged, detached);
+        assert_ne!(unmerged, detached);
+        assert_ne!(added, deleted);
+        assert!(
+            [
+                gpui::rgb(0x62c073),
+                gpui::rgb(0x73daca),
+                gpui::rgb(0xa3be8c),
+                gpui::rgb(0xa6e3a1),
+                gpui::rgb(0xb8bb26),
+                gpui::rgb(0x10b981),
+            ]
+            .contains(&added),
+            "unexpected added color: {added:?}"
+        );
+        assert!(
+            [
+                gpui::rgb(0xe06c75),
+                gpui::rgb(0xf7768e),
+                gpui::rgb(0xbf616a),
+                gpui::rgb(0xf38ba8),
+                gpui::rgb(0xfb4934),
+                gpui::rgb(0xe11d48),
+            ]
+            .contains(&deleted),
+            "unexpected deleted color: {deleted:?}"
+        );
     }
 }
