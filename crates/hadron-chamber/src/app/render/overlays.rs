@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.73",
+        date: Some("2026-12-05"),
+        added: &[
+            "Danger Color Token Merge-Gate Guard (hadron-gatekeeper): Added Danger Color Token Guard in InvariantLinter::lint_diff flagging added production theme::danger() calls in hadron-chamber outside app/widgets.rs and theme.rs while skipping #[cfg(test)], comments, char literals, and string literals",
+        ],
+        changed: &[
+            "Theme-Aligned Error/Git Colors & Off-Thread Base Branch Detection (hadron-chamber): Aligned Stats Eval & Health alerts, gate-triage Abandon button, and Secrets unavailable badges to theme::error(), tokenized git.rs branch/diff colors via theme::success()/error()/text_muted(), and cached Chamber.git_base_branch off-thread via WorkspaceScan::gather across Git, 3-Way Diff, and Mission plan checks",
+        ],
+        fixed: &[
+            "/prune Stale-Branch Reconciliation, /unabandon & Slash-Command Hardening (hadron-chamber): Reconciled /prune with Git > Branches (skipping live worktrees, classifying merged -d vs git cherry patch-equivalent --patch-equivalent with verified archive-tag SHA before -D vs spared unmerged branches, running git worktree prune), fixed /unabandon double quark/ prefixing and wip-<ULID> restoration, rejected unknown /clear flags, stamped Event.skill on /review, bounded /pr gh execution, fixed /nucleus search links, wired real git log --numstat into /timelapse, and made /doctor fonts and /intercom status truthful",
+            "Single-Target Preamble Isolation in Skill Routing (hadron-gluon): Isolated line-start single-target @mention clauses after multi-line preambles in extract_target_segment so orchestrator reports cannot hijack worker skill selection while preserving inline mention evaluation",
+        ],
+    },
+    Release {
         version: "0.33.72",
         date: Some("2026-12-04"),
         added: &[
