@@ -20,6 +20,21 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.74",
+        date: Some("2026-12-05"),
+        added: &[
+            "Autonomous Hard-Quota Cooldown Auto-Benching (hadron-lattice, hadron-gluon): Added deterministic parse_quota_reset_duration / parse_quota_reset_duration_at (clamped [5m, 30d], 6h fallback) and wired Engine::auto_bench_on_hard_quota strictly on hard-quota errors (never 429/TPM/503 capacity) to persist cooldowns, mark seats EnergyState::Depleted, and append /unbench hints",
+            "Expanded Persistence Error-Drop Guard & --lib-Only Claim Diagnostics (hadron-gatekeeper): Extended InvariantLinter's Silent Persistence Error Drop Guard to cover quota::save, prompt_cost::save, write_json_atomic, write_text_atomic, and write_nucleus_lesson, and tightened ClaimAuditor to flag --lib-only scope mismatches when full crate/workspace tests are claimed",
+        ],
+        changed: &[
+            "Unified Nucleus Slug SSOT, Pure Prompt Rendering & Default Branch Resolution (hadron-lattice, hadron-gluon, hadron-forge, hadron-forge-mcp): Unified nucleus_usage and spec_compiler onto SSOT validate_nucleus_slug (@-slug aware), wired batched record_note_opens into semantic search and once-per-dispatched-turn record_injected_nucleus_opens across CLI/ACP/Local adapters while keeping prompt::build pure, resolved worktree::default_branch in ShadowGate and audit-diff, and cached NucleusIntegrityLinter regexes in OnceLock",
+        ],
+        fixed: &[
+            "CLI Updater Invariant Parity & Bounded git ls-remote Polling (hadron-chamber): Consolidated off-tmpfs --target-dir, tag-pinned v{clean} installer fetch with logged 404 fallback, bounded curl timeouts/retries, and Windows CREATE_NO_WINDOW in headless_runner.rs/update.rs, and bounded update.rs git ls-remote polling with run_bounded (25s timeout) and http.lowSpeedLimit/Time",
+            "using-git-worktrees Misfire Suppression, DreamDaemon Cold-Note Guard & Lock/Persistence Hardening (hadron-gluon, hadron-forge): Promoted is_non_worktree_turn SSOT to suppress non-explicit using-git-worktrees misfires, guarded DreamDaemon against uninitialized/zero-open usage.json ledgers, replaced 23 production .lock().unwrap() calls with poison-resilient recovery and non-UTF8-safe staging_path handling, logged/surfaced remaining silent persistence and transaction rollback drops, and bounded loader.rs curl",
+        ],
+    },
+    Release {
         version: "0.33.73",
         date: Some("2026-12-05"),
         added: &[

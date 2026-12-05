@@ -71,7 +71,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/mode` | `/mode [@Quark] <ask\|write\|auto\|bypass>` | Set execution permission mode for a seat or global default. | `/mode @Quark bypass` |
 | `/toggle` | `/toggle @Quark` | Park or unpark a Quark — retains seat configuration while skipping turns. | `/toggle @Quark` |
 | `/bench` | `/bench <quark> [duration] [reason]` | Bench a Quark for a cooldown window (`<N>m\|h\|d\|w` or RFC3339 timestamp; default `24h`) until its quota resets. | `/bench @Quark 2d quota limit` |
-| `/unbench` | `/unbench <quark>` | Clear an active cooldown / bench for a Quark immediately. | `/unbench @Quark` |
+| `/unbench` | `/unbench <quark>` | Clear an active manual or auto-benched hard-quota cooldown for a Quark immediately. | `/unbench @Quark` |
 | `/reboot` | `/reboot [@Quark \| all]` | Force-restart resident ACP / CLI agent subprocesses. | `/reboot @Quark` |
 | `/bridge` | `/bridge [status \| update]` | Manage Antigravity Python bridge dependencies and evaluate virtual environment health. | `/bridge update` |
 | `/stop` | `/stop [@Quark \| all]` | Stop a Quark's in-flight turn and clear its queued work. | `/stop @Quark` |

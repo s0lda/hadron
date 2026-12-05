@@ -5,6 +5,31 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.74] - 2026-12-05
+
+### Added
+- **Autonomous Hard-Quota Cooldown Auto-Benching (`hadron-lattice`, `hadron-gluon`)**:
+  - Added deterministic reset-duration parsing (`parse_quota_reset_duration` / `parse_quota_reset_duration_at`, supporting phrases such as `"6 days and 30 min"`, `"2h 15m"`, `"in 45 minutes"`, `"resets in 3 hours"`, and future RFC3339 timestamps, clamped to `[300s, 30d]`) plus `DEFAULT_HARD_QUOTA_COOLDOWN_SECS` (`6h`) in `crates/hadron-lattice/src/quota.rs`.
+  - Wired `Engine::auto_bench_on_hard_quota` in `crates/hadron-gluon/src/engine/run.rs` strictly gated on `is_hard_quota_error` (never benching transient `429`, TPM, or `503 No capacity` errors), persisting via `quota::set_cooldown` with Rule 8 error logging, calling `refresh_roster_energy` to transition the seat to `EnergyState::Depleted`, and appending the cooldown duration and `/unbench <id>` hint to the error notice.
+- **Expanded Persistence Error-Drop Guard & `--lib`-Only Claim Diagnostics (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter`'s `Silent Persistence Error Drop Guard` to block production `let _ =` discards on `quota::save(`, `prompt_cost::save(`, `write_json_atomic(`, `write_text_atomic(`, and `write_nucleus_lesson(` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Tightened `ClaimAuditor` to emit a scope-mismatch diagnostic whenever a turn claims full crate or workspace test passage while its highest recorded ledger or prose command is `--lib`-only (omitting `--doc` and integration targets) (`crates/hadron-gatekeeper/src/claim_auditor.rs`).
+
+### Changed
+- **Unified Nucleus Slug SSOT, Pure Prompt Rendering & Default Branch Resolution (`hadron-lattice`, `hadron-gluon`, `hadron-forge`, `hadron-forge-mcp`)**:
+  - Replaced duplicated slug validators in `crates/hadron-lattice/src/nucleus_usage.rs` and `crates/hadron-forge/src/spec_compiler.rs` with SSOT `hadron_lattice::promoter::validate_nucleus_slug`, handling `@`-slugs identically everywhere.
+  - Added batched `hadron_lattice::nucleus_usage::record_note_opens` wired into `hadron_forge_nucleus_semantic_search` (`crates/hadron-forge-mcp/src/tools/nucleus.rs`) and once-per-dispatched-turn `record_injected_nucleus_opens` across `CliQuark::excite`, `AcpQuark::excite`, and `LocalQuark::excite` while keeping `prompt::build` and `fit_projection_to_budget` pure with zero disk I/O (`crates/hadron-gluon/src/adapter/{prompt/mod,cli,acp/session,local}.rs`).
+  - Replaced remaining hardcoded `"main"` defaults in `Engine::with_git` (`ShadowGate::new`) and `hadron-gluon audit-diff` (`--base` optional) with `worktree::default_branch` (`crates/hadron-gluon/src/{engine,cli}.rs`), and cached the three `NucleusIntegrityLinter` regexes in `OnceLock` (`crates/hadron-gatekeeper/src/nucleus_linter.rs`).
+
+### Fixed
+- **CLI Updater Invariant Parity & Bounded `git ls-remote` Polling (`hadron-chamber`)**:
+  - Consolidated off-tmpfs `--target-dir ~/.hadron/update/build`, tag-pinned `v{clean}` standalone installer URL construction (with logged 404 fallback to `main`), bounded `curl` timeouts/retries (`Stdio::null()`), and Windows `CREATE_NO_WINDOW` handling as SSOT in `crates/hadron-chamber/src/headless_runner.rs` shared with `crates/hadron-chamber/src/app/update.rs`.
+  - Bounded `update.rs::poll_for_updates` `git ls-remote` via `hadron_lattice::wsl::git_command`, `-c http.lowSpeedLimit=1 -c http.lowSpeedTime=15`, `GIT_TERMINAL_PROMPT=0`, and `hadron_forge::exec::run_bounded` (25s process-group timeout).
+- **`using-git-worktrees` Misfire Suppression, `DreamDaemon` Cold-Note Guard & Runtime Lock/Persistence Hardening (`hadron-gluon`, `hadron-forge`)**:
+  - Promoted `is_non_worktree_turn` and `has_explicit_worktree_skill` SSOT into `crates/hadron-gluon/src/skills/select.rs` (reused by `eval.rs`), suppressed non-explicit `using-git-worktrees` on non-worktree turns, and removed the overly broad `"isolated workspace"` trigger in `crates/hadron-gluon/src/skills.rs`.
+  - Guarded `DreamDaemon::run_cycle_at` so missing, empty, or zero-open `usage.json` ledgers report `cold_notes: vec![]` instead of flagging the entire nucleus cold (`crates/hadron-gluon/src/dream_daemon.rs`).
+  - Replaced all 23 production `.lock().unwrap()` calls in `adapter/acp/{mod,session}.rs` and `engine/merge.rs` with poison-resilient `.lock().unwrap_or_else(|e| e.into_inner())`, eliminated `staging_path.to_str().unwrap()` in `merge.rs`, logged/surfaced remaining silent `let _ =` persistence and rollback drops across `adapter/{acp/session,cli,local,bridge,registry/loader}.rs`, `engine/merge.rs`, and `crates/hadron-forge/src/transaction.rs`, and added `--connect-timeout 5`, `Stdio::null()`, and Windows `CREATE_NO_WINDOW` to `loader.rs` `curl`.
+
 ## [0.33.73] - 2026-12-05
 
 ### Added
