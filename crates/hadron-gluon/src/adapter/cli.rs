@@ -277,6 +277,13 @@ pub fn fit_projection_to_budget(
             return (p, out);
         }
     }
+    if !p.project_gate_rules.is_empty() {
+        p.project_gate_rules.clear();
+        out = render(&p);
+        if out.len() <= max_bytes {
+            return (p, out);
+        }
+    }
     if p.active_skill.is_some() {
         p.active_skill = None;
         out = render(&p);

@@ -70,6 +70,8 @@ pub(super) enum PreGateOutcome {
         /// when no lines were streamed (fast path, non-streaming runners), in which
         /// case baseline counts fall back to parsing `tail`.
         tally: Option<crate::merge::GateTestTally>,
+        /// Non-blocking `Warn` project gate rule violations from `.hadron/rules.json`.
+        rule_warnings: Vec<hadron_gatekeeper::InvariantViolation>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     },
 }
@@ -584,12 +586,13 @@ pub(super) fn find_turn_claim_message<'a>(
     })
 }
 
-/// Format non-blocking Rule 1 Liveness & Evidence Claim advisories for a merge-gate run.
-/// Returns `None` when neither auditor found anything actionable.
+/// Format non-blocking Rule 1 Liveness, Evidence Claim, and Project Gate Rule
+/// advisories for a merge-gate run. Returns `None` when none found anything actionable.
 pub(super) fn format_gate_advisory(
     quark: &str,
     liveness: Option<&hadron_gatekeeper::LivenessReport>,
     claim: Option<&hadron_gatekeeper::ClaimAuditReport>,
+    project_rule_warnings: &[hadron_gatekeeper::InvariantViolation],
 ) -> Option<String> {
     let mut notes = Vec::new();
     if let Some(liv) = liveness {
@@ -624,6 +627,29 @@ pub(super) fn format_gate_advisory(
                 clm.detail
             ));
         }
+    }
+    if !project_rule_warnings.is_empty() {
+        const MAX_LISTED: usize = 8;
+        let items: Vec<String> = project_rule_warnings
+            .iter()
+            .take(MAX_LISTED)
+            .map(|w| {
+                format!(
+                    "`{}` at `{}:{}` ({})",
+                    w.rule_name, w.file_path, w.line_number, w.snippet
+                )
+            })
+            .collect();
+        let extra = if project_rule_warnings.len() > MAX_LISTED {
+            format!(" (+{} more)", project_rule_warnings.len() - MAX_LISTED)
+        } else {
+            String::new()
+        };
+        notes.push(format!(
+            "- **Project Gate Rule Advisory** (non-blocking): {} warning(s): {}{extra}.",
+            project_rule_warnings.len(),
+            items.join("; ")
+        ));
     }
     if notes.is_empty() {
         None
@@ -817,9 +843,16 @@ impl super::Engine {
         // Fail fast: the static diff audit takes milliseconds, the suite takes minutes.
         // `land` audits again (Rule 4) in case `base` moves before landing.
         heartbeat.set_stage("auditing branch diff");
-        if let Some(reason) = crate::merge::audit_pre_land_diff(&t.wt, &t.base) {
-            return Ok(PreGateOutcome::Conflicted(reason));
-        }
+        let rule_warnings = match crate::merge::audit_branch_diff(&t.wt.path, &t.base, &t.wt.branch) {
+            crate::merge::DiffAudit::Clean => Vec::new(),
+            crate::merge::DiffAudit::CleanWithWarnings(warnings) => warnings,
+            other => {
+                if let Some(reason) = other.rejection() {
+                    return Ok(PreGateOutcome::Conflicted(reason));
+                }
+                Vec::new()
+            }
+        };
 
         let head_sha = crate::worktree::head(&t.wt.path).unwrap_or_default();
         let cached_result = {
@@ -870,6 +903,7 @@ impl super::Engine {
             passed,
             tail,
             tally,
+            rule_warnings,
             permit,
         })
     }
@@ -913,7 +947,7 @@ impl super::Engine {
         };
 
         let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
-        let (state, tests_passed, tail, tally, _gate_permit) = match outcome {
+        let (state, tests_passed, tail, tally, rule_warnings, _gate_permit) = match outcome {
             // Nothing to land (a pure-conversation turn): quiesce normally, silently.
             PreGateOutcome::NoCommits => return Ok(false),
             PreGateOutcome::Conflicted(err) => {
@@ -979,8 +1013,9 @@ impl super::Engine {
                 passed,
                 tail,
                 tally,
+                rule_warnings,
                 permit,
-            } => (state, passed, tail, tally, permit),
+            } => (state, passed, tail, tally, rule_warnings, permit),
         };
 
         if crate::bakeoff::BakeOffManager::active_path(&hadron_dir).is_file() {
@@ -1134,18 +1169,6 @@ impl super::Engine {
                 &evidence_entries,
             )
         });
-        if let Some(advisory) = format_gate_advisory(
-            target.as_str(),
-            liveness_report.as_ref(),
-            claim_report.as_ref(),
-        ) {
-            self.append(
-                Event::new(Actor::Gluon, None, Kind::Message { body: advisory })
-                    .with_severity(hadron_lattice::Severity::Warning),
-            )
-            .await?;
-        }
-
         let op = hadron_gatekeeper::merge_op(&t.wt.branch, &t.base);
 
         // Approval: an explicit human grant for THIS branch, or the mode ladder saying
@@ -1182,6 +1205,19 @@ impl super::Engine {
             hadron_gatekeeper::Decision::AutoApprove
         );
         let approved = delegated || hadron_gatekeeper::merge_approved(&events, target, &op);
+
+        if let Some(advisory) = format_gate_advisory(
+            target.as_str(),
+            liveness_report.as_ref(),
+            claim_report.as_ref(),
+            if tests_passed && approved { &rule_warnings } else { &[] },
+        ) {
+            self.append(
+                Event::new(Actor::Gluon, None, Kind::Message { body: advisory })
+                    .with_severity(hadron_lattice::Severity::Warning),
+            )
+            .await?;
+        }
 
         match hadron_gatekeeper::merge_decision(tests_passed, approved, &state) {
             MergeVerdict::Merge => {
@@ -2015,7 +2051,7 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
             claimed_command: Some("cargo test".into()),
             detail: "report claims a pass; gate passed".into(),
         };
-        assert!(format_gate_advisory("q", Some(&clean_liv), Some(&verified_claim)).is_none());
+        assert!(format_gate_advisory("q", Some(&clean_liv), Some(&verified_claim), &[]).is_none());
 
         let unwired_liv = hadron_gatekeeper::LivenessReport {
             checked_symbols: 3,
@@ -2032,13 +2068,21 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
             claimed_command: Some("cargo test -p x".into()),
             detail: "report claims a pass but the gate FAILED".into(),
         };
-        let msg = format_gate_advisory("q", Some(&unwired_liv), Some(&bad_claim))
+        let rule_warn = vec![hadron_gatekeeper::InvariantViolation {
+            rule_name: "Flag FIXME".into(),
+            file_path: "src/lib.rs".into(),
+            line_number: 9,
+            snippet: "// FIXME: fix — Track FIXME".into(),
+        }];
+        let msg = format_gate_advisory("q", Some(&unwired_liv), Some(&bad_claim), &rule_warn)
             .expect("advisory expected");
         assert!(msg.contains("Rule 1 Liveness Advisory"));
         assert!(msg.contains("dead_helper"));
         assert!(msg.contains("(re-exported only)"));
         assert!(msg.contains("Evidence Claim Advisory"));
         assert!(msg.contains("gate FAILED"));
+        assert!(msg.contains("Project Gate Rule Advisory"));
+        assert!(msg.contains("Flag FIXME"));
     }
 
     #[test]
@@ -2200,6 +2244,115 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             runner.calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "the audit must fail fast, before paying for a test run"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_gate_blocks_custom_block_rule_and_surfaces_warn_rule_advisory_on_land() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let repo = crate::worktree::tests::git_repo();
+        save_project_rules(
+            repo.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![
+                    ProjectGateRule {
+                        id: "warn-fixme".into(),
+                        name: "Flag FIXME".into(),
+                        enabled: true,
+                        pattern: r"\bFIXME\b".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Warn,
+                        message: "Track FIXME".into(),
+                    },
+                    ProjectGateRule {
+                        id: "block-todo".into(),
+                        name: "No todo!".into(),
+                        enabled: true,
+                        pattern: r"\btodo!\(".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Block,
+                        message: "Finish implementation".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let field_path = repo.path().join(".hadron").join("field.jsonl");
+        let q = QuarkId::new("opus");
+        let assign_ev = Event::new(
+            Actor::Human,
+            Some(q.clone()),
+            Kind::Assign {
+                task: "Add helper".into(),
+                invariants: vec![],
+            },
+        );
+        let mode_ev = Event::new(
+            Actor::Human,
+            Some(q.clone()),
+            Kind::ModeSet {
+                mode: hadron_gatekeeper::Mode::Bypass,
+            },
+        );
+        hadron_lattice::io::append_event(&field_path, &assign_ev).unwrap();
+        hadron_lattice::io::append_event(&field_path, &mode_ev).unwrap();
+
+        let wt_warn = crate::worktree::ensure(repo.path(), &q, "01GATEWARN").unwrap();
+        std::fs::create_dir_all(wt_warn.path.join("src")).unwrap();
+        std::fs::write(wt_warn.path.join("src/warn.rs"), "// FIXME: later\npub fn ok() -> u8 { 1 }\n").unwrap();
+        crate::worktree::commit_turn(&wt_warn, "opus: warn").unwrap();
+
+        let runner = Arc::new(CountingRunner { calls: std::sync::atomic::AtomicUsize::new(0), pass_on_call: 1 });
+        let engine = Engine::new(field_path.clone(), vec![], 10)
+            .with_git(repo.path().to_path_buf())
+            .with_merge_gate(runner.clone());
+
+        let tree_warn = TurnTree {
+            wt: wt_warn.clone(),
+            base: "main".into(),
+            head_before: None,
+            assignment: assign_ev.id,
+        };
+        let parked = engine.merge_gate(&q, &tree_warn).await.unwrap();
+        assert!(!parked, "Warn rule must allow clean land");
+
+        let events = crate::field::read_events(&field_path).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.severity == Some(hadron_lattice::Severity::Warning)
+                    && matches!(&e.kind, Kind::Message { body } if body.contains("Project Gate Rule Advisory") && body.contains("Flag FIXME"))
+            }),
+            "expected Project Gate Rule Advisory warning event in field, got: {events:?}"
+        );
+
+        // Now a Block rule must stop at run_pre_gate before invoking tests.
+        let wt_block = crate::worktree::ensure(repo.path(), &q, "01GATEBLK").unwrap();
+        std::fs::create_dir_all(wt_block.path.join("src")).unwrap();
+        std::fs::write(wt_block.path.join("src/block.rs"), "pub fn bad() { todo!(); }\n").unwrap();
+        crate::worktree::commit_turn(&wt_block, "opus: block").unwrap();
+
+        let tree_block = TurnTree {
+            wt: wt_block.clone(),
+            base: "main".into(),
+            head_before: None,
+            assignment: assign_ev.id,
+        };
+        let calls_before = runner.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let parked_block = engine.merge_gate(&q, &tree_block).await.unwrap();
+        assert!(parked_block, "Block rule must park/hand back the branch");
+        assert_eq!(
+            runner.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before,
+            "Block rule must reject before running tests"
         );
     }
 

@@ -650,6 +650,18 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
         }
     }
 
+    // Declarative Project Gate Rules (.hadron/rules.json) — zero token tax when empty
+    if !projection.project_gate_rules.is_empty() {
+        p.push_str("# Project Gate Rules\n");
+        p.push_str("Changes touching matching paths must satisfy these project merge-gate rules:\n");
+        for rule_line in &projection.project_gate_rules {
+            p.push_str("- ");
+            p.push_str(rule_line);
+            p.push('\n');
+        }
+        p.push('\n');
+    }
+
     // Peer skill restrictions (for orchestrator dispatch awareness)
     if is_orchestrator(projection, self_id) {
         if !projection.roster.is_empty() {
@@ -841,6 +853,7 @@ fn extract_injected_nucleus_slugs(rendered_prompt: &str) -> Vec<&str> {
                     | "# Peer Worktree Activity"
                     | "# Cached Gate Baseline"
                     | "# Last Turn Outcome"
+                    | "# Project Gate Rules"
                     | "# Roster"
                     | "# Peer Skill Restrictions"
                     | "# Direct Conversational Message"
@@ -1121,5 +1134,47 @@ mod roster_energy_tests {
         assert!(prompt2.contains("worktree-isolation"));
         record_injected_nucleus_opens(&notes_dir, &prompt2, &quark);
         assert!(std::fs::read_to_string(&usage_path).unwrap().contains("\"schema_version\":99"));
+    }
+
+    #[test]
+    fn project_gate_rules_section_renders_only_when_non_empty() {
+        let mut proj = Projection {
+            task: "Implement feature".into(),
+            invariants: String::new(),
+            available_invariants: vec![],
+            nucleus_digest: String::new(),
+            nucleus_index: String::new(),
+            nucleus_index_path: std::path::PathBuf::new(),
+            nucleus_index_truncated: false,
+            nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
+            nucleus_notes_dir: std::path::PathBuf::new(),
+            roster: vec![],
+            live_activities: vec![],
+            field_window: vec![],
+            field_truncated: false,
+            git_diff: String::new(),
+            isolated: true,
+            cwd: std::path::PathBuf::from("/repo"),
+            mode: Mode::Bypass,
+            active_skill: None,
+            named_specifically: true,
+            from_human_directly: false,
+            has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
+            project_gate_rules: vec![],
+        };
+        let q = QuarkId::new("acp-agy");
+        let without = build(&proj, &q);
+        assert!(!without.contains("# Project Gate Rules"));
+
+        proj.project_gate_rules = vec![
+            "[BLOCK] `no-todo` (No todo!): forbid `todo!(` — Finish implementation".to_string(),
+        ];
+        let with_rules = build(&proj, &q);
+        assert!(with_rules.contains("# Project Gate Rules"));
+        assert!(with_rules.contains("[BLOCK] `no-todo`"));
     }
 }

@@ -485,6 +485,17 @@ pub(crate) fn audit_diff_outcome(audit: crate::merge::DiffAudit, base: &str) -> 
             0,
             format!("audit-diff: clean — RedTeamAuditor and InvariantLinter found nothing blocking in `{base}...HEAD`."),
         ),
+        DiffAudit::CleanWithWarnings(warnings) => {
+            let bullets = crate::merge::format_project_rule_warning_bullets(&warnings, usize::MAX);
+            (
+                0,
+                format!(
+                    "audit-diff: clean (with {} non-blocking warning(s)) in `{base}...HEAD`:\n{}",
+                    warnings.len(),
+                    bullets.join("\n")
+                ),
+            )
+        }
         DiffAudit::Rejected(reason) => (1, reason),
         unavailable @ DiffAudit::Unavailable(_) => (3, unavailable.rejection().unwrap_or_default()),
     }
@@ -1286,6 +1297,62 @@ mod tests {
             audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "no-such-ref", "HEAD"), "no-such-ref");
         assert_eq!(code, 3, "fail closed: {report}");
         assert!(report.contains("fail-closed"), "{report}");
+    }
+
+    #[test]
+    fn audit_diff_prints_non_blocking_project_rule_warnings_with_exit_0_and_blocks_on_block_rule() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let repo = crate::worktree::tests::git_repo();
+        save_project_rules(
+            repo.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![
+                    ProjectGateRule {
+                        id: "warn-fixme".into(),
+                        name: "Flag FIXME".into(),
+                        enabled: true,
+                        pattern: r"\bFIXME\b".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Warn,
+                        message: "Track FIXME".into(),
+                    },
+                    ProjectGateRule {
+                        id: "block-todo".into(),
+                        name: "No todo!".into(),
+                        enabled: true,
+                        pattern: r"\btodo!\(".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Block,
+                        message: "Finish it".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLIRULE").unwrap();
+        std::fs::write(wt.path.join("warn.rs"), "// FIXME: revisit\npub fn x() -> u8 { 1 }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: warn").unwrap();
+        let (code, report) =
+            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        assert_eq!(code, 0, "warn rule must exit 0: {report}");
+        assert!(report.contains("non-blocking warning(s)"), "{report}");
+        assert!(report.contains("Flag FIXME"), "{report}");
+
+        std::fs::write(wt.path.join("block.rs"), "pub fn y() { todo!(); }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: block").unwrap();
+        let (code, report) =
+            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        assert_eq!(code, 1, "block rule must exit 1: {report}");
+        assert!(report.contains("No todo!"), "{report}");
     }
 
     #[test]

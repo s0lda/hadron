@@ -1086,6 +1086,23 @@ impl super::Engine {
         let nucleus_digest =
             filter_nucleus_digest_for_task(&self.nucleus_digest, &task_desc, slim_turn);
 
+        let project_gate_rules = if slim_turn {
+            Vec::new()
+        } else {
+            match hadron_lattice::gate_rules::load_project_rules(&hadron_dir) {
+                Ok(rules_file) => hadron_lattice::gate_rules::format_rules_for_prompt(&rules_file, 20),
+                Err(e) => {
+                    super::merge::warn_state_io_failure_sync(
+                        &self.field_path,
+                        &format!(
+                            "loading project gate rules failed (non-fatal for prompt; merge gate remains fail-closed): {e}"
+                        ),
+                    );
+                    Vec::new()
+                }
+            }
+        };
+
         let enabled_roster: Vec<QuarkCard> = self
             .roster
             .iter()
@@ -1125,7 +1142,7 @@ impl super::Engine {
             last_turn_outcome,
             rotation_handoff,
             peer_touched_files,
-            project_gate_rules: Vec::new(),
+            project_gate_rules,
         }
     }
 }
@@ -1195,5 +1212,61 @@ mod live_forge_tools_tests {
         forge.store(false, Ordering::Relaxed);
         let p2 = engine.projection_for(&[], &target, None, String::new(), None);
         assert!(!p2.has_forge_tools);
+    }
+
+    #[test]
+    fn projection_loads_project_gate_rules_and_degrades_safely_on_corrupt_rules_file() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        let target = QuarkId::new("acp-worker");
+        let q = Box::new(DynamicForgeQuark {
+            id: target.clone(),
+            forge: Arc::new(AtomicBool::new(false)),
+        });
+        let engine = Engine::new(field.clone(), vec![q], 10);
+
+        // Absent rules.json -> empty vec, zero token tax.
+        let p_absent = engine.projection_for(&[], &target, None, String::new(), None);
+        assert!(p_absent.project_gate_rules.is_empty());
+
+        // Valid rules.json -> formatted lines injected.
+        save_project_rules(
+            dir.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![ProjectGateRule {
+                    id: "no-todo".into(),
+                    name: "No todo!".into(),
+                    enabled: true,
+                    pattern: r"\btodo!\(".into(),
+                    path_globs: vec!["**/*.rs".into()],
+                    exclude_globs: vec![],
+                    skip_tests: true,
+                    severity: RuleSeverity::Block,
+                    message: "Finish implementation".into(),
+                }],
+            },
+        )
+        .unwrap();
+        let p_loaded = engine.projection_for(&[], &target, None, String::new(), None);
+        assert_eq!(p_loaded.project_gate_rules.len(), 1);
+        assert!(p_loaded.project_gate_rules[0].contains("no-todo"));
+        let rendered = crate::adapter::prompt::build(&p_loaded, &target);
+        assert!(rendered.contains("# Project Gate Rules"));
+        assert!(rendered.contains("Finish implementation"));
+
+        // Corrupt rules.json -> non-fatal empty projection + warning event (never panics).
+        std::fs::write(dir.path().join(".hadron").join("rules.json"), "{corrupt").unwrap();
+        let p_corrupt = engine.projection_for(&[], &target, None, String::new(), None);
+        assert!(p_corrupt.project_gate_rules.is_empty());
+        let events = crate::field::read_events(&field).unwrap();
+        assert!(events.iter().any(|e| {
+            e.severity == Some(hadron_lattice::Severity::Warning)
+                && matches!(&e.kind, Kind::Message { body } if body.contains("loading project gate rules failed"))
+        }));
     }
 }

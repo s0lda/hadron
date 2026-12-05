@@ -997,6 +997,8 @@ pub(crate) use hadron_lattice::sys::kill_process_group;
 pub enum DiffAudit {
     /// Neither auditor found anything blocking (or the branch has no diff).
     Clean,
+    /// No blocking issues, though non-blocking project gate rule warnings fired.
+    CleanWithWarnings(Vec<hadron_gatekeeper::InvariantViolation>),
     /// [`hadron_gatekeeper::RedTeamAuditor`] or the invariant linter rejected the diff.
     Rejected(String),
     /// The diff could not be computed, so nothing was audited. Callers must treat
@@ -1011,7 +1013,7 @@ impl DiffAudit {
     /// never as a rebase conflict.
     pub fn rejection(self) -> Option<String> {
         match self {
-            DiffAudit::Clean => None,
+            DiffAudit::Clean | DiffAudit::CleanWithWarnings(_) => None,
             DiffAudit::Rejected(reason) => Some(reason),
             DiffAudit::Unavailable(err) => Some(format!(
                 "Merge gate rejected: the branch diff could not be computed, so it was not \
@@ -1019,21 +1021,48 @@ impl DiffAudit {
             )),
         }
     }
+
+    /// Non-blocking project gate rule warnings produced by [`audit_branch_diff`].
+    pub fn warnings(&self) -> &[hadron_gatekeeper::InvariantViolation] {
+        match self {
+            DiffAudit::CleanWithWarnings(warnings) => warnings.as_slice(),
+            _ => &[],
+        }
+    }
+}
+
+/// Format non-blocking project gate rule warnings into concise bullet lines.
+pub(crate) fn format_project_rule_warning_bullets(
+    warnings: &[hadron_gatekeeper::InvariantViolation],
+    max_items: usize,
+) -> Vec<String> {
+    warnings
+        .iter()
+        .take(max_items)
+        .map(|w| {
+            format!(
+                "- Rule `{}` in `{}:{}`: {}",
+                w.rule_name, w.file_path, w.line_number, w.snippet
+            )
+        })
+        .collect()
 }
 
 /// The single static diff audit, shared by the pre-gate (before tests), every
 /// [`MergeStrategy`] land path, and `hadron-gluon audit-diff`: audits
-/// `git diff <base>...<head>` in `repo` via [`hadron_gatekeeper::audit_diff_text`],
-/// failing closed when the diff cannot be computed — including when `base` or `head`
-/// is not a [`hadron_gatekeeper::is_safe_git_ref`] (`--output=<path>` would make
-/// `git diff` write a file instead of auditing anything).
+/// `git diff <base>...<head>` in `repo` via [`hadron_gatekeeper::audit_diff_text_for_repo`],
+/// enforcing both built-in guards and `.hadron/rules.json`, and failing closed when the
+/// diff or rules cannot be loaded — including when `base` or `head` is not a
+/// [`hadron_gatekeeper::is_safe_git_ref`] (`--output=<path>` would make `git diff` write a
+/// file instead of auditing anything).
 pub fn audit_branch_diff(repo: &Path, base: &str, head: &str) -> DiffAudit {
     if let Some(bad) = [base, head].into_iter().find(|r| !hadron_gatekeeper::is_safe_git_ref(r)) {
         return DiffAudit::Unavailable(format!("refusing to diff unsafe git ref {bad:?}"));
     }
     match git(repo, &["diff", &format!("{base}...{head}"), "--"]) {
-        Ok(diff) => match hadron_gatekeeper::audit_diff_text(&diff, "Merge gate") {
-            Ok(()) => DiffAudit::Clean,
+        Ok(diff) => match hadron_gatekeeper::audit_diff_text_for_repo(repo, &diff, "Merge gate") {
+            Ok(warnings) if warnings.is_empty() => DiffAudit::Clean,
+            Ok(warnings) => DiffAudit::CleanWithWarnings(warnings),
             Err(reason) => DiffAudit::Rejected(reason),
         },
         Err(e) => DiffAudit::Unavailable(format!("git diff {base}...{head} failed: {e:#}")),
@@ -2610,6 +2639,77 @@ mod tests {
             RebasePreview::Conflicts { details, .. } if details.contains("refusing unsafe git ref")
         ));
         assert!(!marker.exists(), "unsafe git ref must never be handed to git");
+    }
+
+    #[test]
+    fn audit_branch_diff_enforces_project_rules_in_worktree_for_warn_block_and_corrupt() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let repo = git_repo();
+        let rules = ProjectRulesFile {
+            schema_version: RULES_SCHEMA_VERSION,
+            rules: vec![
+                ProjectGateRule {
+                    id: "no-console".into(),
+                    name: "No console.log".into(),
+                    enabled: true,
+                    pattern: r"console\.log\(".into(),
+                    path_globs: vec!["**/*.ts".into()],
+                    exclude_globs: vec![],
+                    skip_tests: true,
+                    severity: RuleSeverity::Warn,
+                    message: "Use structured logger".into(),
+                },
+                ProjectGateRule {
+                    id: "no-todo".into(),
+                    name: "No todo!".into(),
+                    enabled: true,
+                    pattern: r"\btodo!\(".into(),
+                    path_globs: vec!["**/*.rs".into()],
+                    exclude_globs: vec![],
+                    skip_tests: true,
+                    severity: RuleSeverity::Block,
+                    message: "Implement before landing".into(),
+                },
+            ],
+        };
+        save_project_rules(repo.path(), &rules).unwrap();
+
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01PRJRULES").unwrap();
+        std::fs::create_dir_all(wt.path.join("src")).unwrap();
+        std::fs::write(wt.path.join("src/ui.ts"), "console.log('hi');\n").unwrap();
+        worktree::commit_turn(&wt, "opus: warn rule").unwrap();
+
+        let audit_warn = audit_branch_diff(&wt.path, "main", "HEAD");
+        assert!(matches!(audit_warn, DiffAudit::CleanWithWarnings(ref w) if w.len() == 1 && w[0].rule_name == "No console.log"), "got: {audit_warn:?}");
+        assert_eq!(audit_warn.warnings().len(), 1);
+        assert_eq!(audit_warn.rejection(), None);
+        assert_eq!(audit_pre_land_diff(&wt, "main"), None);
+
+        std::fs::write(wt.path.join("src/lib.rs"), "pub fn work() { todo!(); }\n").unwrap();
+        worktree::commit_turn(&wt, "opus: block rule").unwrap();
+
+        let audit_block = audit_branch_diff(&wt.path, "main", "HEAD");
+        match audit_block {
+            DiffAudit::Rejected(msg) => {
+                assert!(msg.contains("Merge gate rejected by InvariantLinter"), "got: {msg}");
+                assert!(msg.contains("No todo!"), "got: {msg}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+        assert!(audit_pre_land_diff(&wt, "main").is_some());
+
+        // Corrupt .hadron/rules.json must fail closed.
+        std::fs::write(repo.path().join(".hadron").join("rules.json"), "{bad json").unwrap();
+        let audit_corrupt = audit_branch_diff(&wt.path, "main", "HEAD");
+        match audit_corrupt {
+            DiffAudit::Rejected(msg) => {
+                assert!(msg.contains("ProjectRules"), "got: {msg}");
+            }
+            other => panic!("corrupt rules.json must fail closed, got {other:?}"),
+        }
     }
 }
 

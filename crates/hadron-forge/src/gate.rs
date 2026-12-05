@@ -32,6 +32,8 @@ pub struct GatePreflightReport {
     pub audit_passed: bool,
     #[serde(default)]
     pub audit_findings: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit_warnings: Vec<String>,
     pub touched_entrypoints: Vec<String>,
     pub test_passed: bool,
     pub summary: String,
@@ -144,9 +146,10 @@ fn validate_base_ref(base_branch: &str) -> Result<(), ForgeError> {
     Ok(())
 }
 
-/// Run the shared fail-closed [`hadron_gatekeeper::audit_diff_text`] over
+/// Run the shared fail-closed [`hadron_gatekeeper::audit_diff_text_for_repo`] over
 /// `git diff <base_branch>...HEAD --` using the full, untruncated diff bytes.
-fn audit_preflight_diff(root: &Root, base_branch: &str) -> Result<(), String> {
+/// Returns formatted non-blocking `Warn` rule findings on pass.
+fn audit_preflight_diff(root: &Root, base_branch: &str) -> Result<Vec<String>, String> {
     let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| format!("Pre-flight audit failed to resolve worktree root: {e}"))?;
     let range = format!("{base_branch}...HEAD");
@@ -160,7 +163,15 @@ fn audit_preflight_diff(root: &Root, base_branch: &str) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    hadron_gatekeeper::audit_diff_text(&String::from_utf8_lossy(&out.stdout), "Pre-flight gate")
+    let warnings = hadron_gatekeeper::audit_diff_text_for_repo(
+        &cwd,
+        &String::from_utf8_lossy(&out.stdout),
+        "Pre-flight gate",
+    )?;
+    Ok(warnings
+        .into_iter()
+        .map(|w| format!("[{}] {}:{} — {}", w.rule_name, w.file_path, w.line_number, w.snippet))
+        .collect())
 }
 
 /// Run the pre-flight gate check against `base` branch (defaults to "main").
@@ -210,23 +221,27 @@ pub fn run_preflight_gate(
         _ => true,
     };
 
-    // 5. Fail-fast, fail-closed RedTeam + InvariantLinter audit before compiling or testing
-    if let Err(findings) = audit_preflight_diff(root, base_branch) {
-        return Ok(GatePreflightReport {
-            ok: false,
-            branch,
-            base: base_branch.to_string(),
-            commits_ahead,
-            is_dirty,
-            rebase_clean,
-            audit_passed: false,
-            audit_findings: Some(findings.clone()),
-            touched_entrypoints: Vec::new(),
-            test_passed: false,
-            summary: "Pre-flight gate FAILED: diff audit rejected changes before running tests".to_string(),
-            output_tail: findings,
-        });
-    }
+    // 5. Fail-fast, fail-closed RedTeam + InvariantLinter + ProjectRules audit before compiling or testing
+    let audit_warnings = match audit_preflight_diff(root, base_branch) {
+        Ok(warnings) => warnings,
+        Err(findings) => {
+            return Ok(GatePreflightReport {
+                ok: false,
+                branch,
+                base: base_branch.to_string(),
+                commits_ahead,
+                is_dirty,
+                rebase_clean,
+                audit_passed: false,
+                audit_findings: Some(findings.clone()),
+                audit_warnings: Vec::new(),
+                touched_entrypoints: Vec::new(),
+                test_passed: false,
+                summary: "Pre-flight gate FAILED: diff audit rejected changes before running tests".to_string(),
+                output_tail: findings,
+            });
+        }
+    };
 
     // 6. Invalidate stale .rlib by touching crate entrypoints
     let touched_entrypoints = touch_crate_entrypoints(root)?;
@@ -248,6 +263,11 @@ pub fn run_preflight_gate(
         "Pre-flight gate WARNING: uncommitted dirty changes present in worktree".to_string()
     } else if !rebase_clean {
         format!("Pre-flight gate WARNING: merge conflict detected when rebasing onto '{base_branch}'")
+    } else if !audit_warnings.is_empty() {
+        format!(
+            "Pre-flight gate PASSED (with {} audit warning(s)): {commits_ahead} commit(s) ahead of '{base_branch}'",
+            audit_warnings.len()
+        )
     } else {
         format!("Pre-flight gate PASSED: {commits_ahead} commit(s) ahead of '{base_branch}', audit & suite green")
     };
@@ -267,6 +287,7 @@ pub fn run_preflight_gate(
         rebase_clean,
         audit_passed: true,
         audit_findings: None,
+        audit_warnings,
         touched_entrypoints,
         test_passed,
         summary,
@@ -495,6 +516,81 @@ mod tests {
         }
         assert!(!target.exists() && !out.path().join("escape...HEAD").exists(), "no file outside the jail");
         assert!(!dir.path().join("escape...HEAD").exists(), "no file inside the jail either");
+    }
+
+    #[test]
+    fn preflight_gate_surfaces_project_rule_warnings_and_blocks_on_block_rule() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let dir = fixture_repo();
+        save_project_rules(
+            dir.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![
+                    ProjectGateRule {
+                        id: "warn-fixme".into(),
+                        name: "Flag FIXME".into(),
+                        enabled: true,
+                        pattern: r"\bFIXME\b".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Warn,
+                        message: "Track FIXME".into(),
+                    },
+                    ProjectGateRule {
+                        id: "block-todo".into(),
+                        name: "No todo!".into(),
+                        enabled: true,
+                        pattern: r"\btodo!\(".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Block,
+                        message: "Finish implementation".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        run_git(dir.path(), &["checkout", "-q", "-b", "feat/warn"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "// FIXME: refine later\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "src/lib.rs"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "warn commit"]);
+
+        let root = Root::new(dir.path());
+        let warn_report = run_preflight_gate(&root, Some("main"), true).unwrap();
+        assert!(warn_report.ok, "Warn rule must not fail preflight: {warn_report:?}");
+        assert!(warn_report.audit_passed);
+        assert!(warn_report.audit_findings.is_none());
+        assert_eq!(warn_report.audit_warnings.len(), 1);
+        assert!(warn_report.audit_warnings[0].contains("Flag FIXME"));
+        assert!(warn_report.summary.contains("1 audit warning(s)"));
+
+        // Now add a Block rule violation -> fails fast before touching entrypoints or running cargo.
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { todo!() }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "src/lib.rs"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "block commit"]);
+
+        let block_report = run_preflight_gate(&root, Some("main"), false).unwrap();
+        assert!(!block_report.ok);
+        assert!(!block_report.audit_passed);
+        assert!(block_report.touched_entrypoints.is_empty());
+        assert!(!block_report.test_passed);
+        let findings = block_report.audit_findings.as_deref().unwrap_or("");
+        assert!(findings.contains("No todo!"), "got: {findings}");
     }
 
     #[test]
