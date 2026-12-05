@@ -1963,12 +1963,26 @@ impl super::Chamber {
                             let from_id = this.resolve_identity(&m.from);
                             let to_id = m.to.as_deref().map(|t| this.resolve_identity(t));
                             let human_name = this.resolve_identity("human").name;
-                            let repo_root = crate::vcs::repo_root_of(&this.path);
-                            let resolved_body = resolve_mention_names_with_human(
-                                &m.body,
+                            let file_link_hex = crate::theme::file_link_hex();
+                            let identity_fp = compute_markdown_identity_fingerprint(
                                 &this.view.roster,
-                                Some(repo_root),
-                                Some(&human_name),
+                                &human_name,
+                                &file_link_hex,
+                            );
+                            let resolved_body = this.log_resolved_mentions.borrow_mut().get_or_resolve(
+                                ix,
+                                &m.body,
+                                identity_fp,
+                                || {
+                                    let repo_root = crate::vcs::repo_root_of(&this.path);
+                                    resolve_mention_names_with_files(
+                                        &m.body,
+                                        &this.view.roster,
+                                        Some(repo_root),
+                                        Some(&human_name),
+                                        &this.file_tree_paths,
+                                    )
+                                },
                             );
                             let entity = view.clone();
                             let msg_body = m.body.clone();
@@ -2256,7 +2270,13 @@ impl super::Chamber {
         let mut cache = self.parsed_markdown.borrow_mut();
         let content = cache.get_or_resolve(ix, body, identity_fp, || {
             let repo_root = crate::vcs::repo_root_of(&self.path);
-            let resolved = resolve_mention_names_with_human(body, roster, Some(repo_root), Some(&human_name));
+            let resolved = resolve_mention_names_with_files(
+                body,
+                roster,
+                Some(repo_root),
+                Some(&human_name),
+                &self.file_tree_paths,
+            );
             crate::syntax::annotate_bare_code_fences(&resolved)
         });
 

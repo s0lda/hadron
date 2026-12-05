@@ -74,7 +74,9 @@ use toasts::{ToastKind, ToastManager};
 
 mod mentions;
 pub(crate) use mentions::StepStatus;
-use mentions::{parse_plan_overview, parse_plan_tasks, resolve_mention_names_with_human};
+use mentions::{parse_plan_overview, parse_plan_tasks, resolve_mention_names_with_files};
+#[cfg(test)]
+use mentions::resolve_mention_names_with_human;
 
 mod identity;
 use identity::{
@@ -365,6 +367,8 @@ struct Chamber {
     git_branch_diff_seq: u64,
     git_branch_diff_loading: bool,
     git_branch_open_ixs: std::collections::HashSet<usize>,
+    git_working_diff_seq: u64,
+    git_worktrees_refresh_seq: u64,
     pub git_selected_commit: Option<String>,
     pub git_commit_message: Option<String>,
     pub git_commit_diff: Option<Vec<crate::vcs::FileDiff>>,
@@ -437,6 +441,9 @@ struct Chamber {
     /// Cache of parsed Markdown to HTML, keyed by message index and invalidated
     /// automatically when roster/human display names or file-link colors change.
     parsed_markdown: std::cell::RefCell<render::chat::ParsedMarkdownCache>,
+    /// Cache of resolved Event Log message bodies, keyed by message index so
+    /// per-frame Event Log renders never re-scan mentions or touch disk.
+    log_resolved_mentions: std::cell::RefCell<render::chat::ParsedMarkdownCache>,
     /// Memoized turn summary (thought duration, tool count) keyed by message index.
     turn_summaries: std::cell::RefCell<std::collections::HashMap<usize, Option<(i64, usize)>>>,
     /// Cached aggregated statistics and spend timeline per time window.
@@ -766,6 +773,7 @@ struct Chamber {
     pub(super) events: Vec<Event>,
     pub(super) field_write_queue: reload::FieldWriteQueue,
     pub(super) cached_skill_ids: Vec<String>,
+    pub(super) cached_skill_corpus: Vec<hadron_gluon::skills::ResolvedSkill>,
     pub(super) startup_skills_loaded: bool,
     pub(super) startup_first_poll_applied: bool,
     pub(super) startup_workspace_scan_applied: bool,
@@ -1239,6 +1247,7 @@ impl Chamber {
                 let val = selected.as_ref().map(|v| v.as_ref()).unwrap_or("");
                 if let Some(choice) = crate::sys::EDITOR_LADDER.iter().find(|e| e.label() == val) {
                     this.prefs.editor = choice.clone();
+                    set_link_editor_choice(choice.clone());
                     this.save_prefs_in_background(cx);
                 }
                 cx.notify();
@@ -1709,6 +1718,9 @@ impl Chamber {
                     selected_worktree_path,
                     chamber.file_tree_refresh_seq,
                     chamber.startup_skills_loaded,
+                    chamber.git_branch_diff_seq,
+                    chamber.git_working_diff_seq,
+                    chamber.git_worktrees_refresh_seq,
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -1754,6 +1766,9 @@ impl Chamber {
                         state.16.as_deref(),
                         state.17,
                         state.18,
+                        state.19,
+                        state.20,
+                        state.21,
                     )
                 })
                 .await;
@@ -1893,11 +1908,16 @@ impl Chamber {
             })
             .collect();
 
-        let cached_skill_ids = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            Vec::new()
-        } else {
-            crate::text::custom_skill_names(Some(&repo_root))
-        };
+        set_link_editor_choice(prefs.editor.clone());
+        let (cached_skill_ids, cached_skill_corpus) =
+            if workspace_mode == WorkspaceMode::Selector || is_wsl {
+                (Vec::new(), hadron_gluon::skills::builtins())
+            } else {
+                (
+                    crate::text::custom_skill_names(Some(&repo_root)),
+                    actions::resolve_skill_corpus_for_field(&path),
+                )
+            };
         let cached_custom_themes = if workspace_mode == WorkspaceMode::Selector || is_wsl {
             Vec::new()
         } else {
@@ -2088,6 +2108,8 @@ impl Chamber {
             git_branch_diff_seq: 0,
             git_branch_diff_loading: false,
             git_branch_open_ixs: Default::default(),
+            git_working_diff_seq: 0,
+            git_worktrees_refresh_seq: 0,
             git_selected_commit: None,
             git_commit_message: None,
             git_commit_diff: None,
@@ -2132,6 +2154,7 @@ impl Chamber {
             log_kind_filter: model::LogKindFilter::All,
             stats_scroll,
             parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
+            log_resolved_mentions: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
             turn_summaries: std::cell::RefCell::new(std::collections::HashMap::new()),
             cached_stats: std::cell::RefCell::new(std::collections::HashMap::new()),
             stats_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -2320,6 +2343,7 @@ impl Chamber {
             events,
             field_write_queue: reload::FieldWriteQueue::new(),
             cached_skill_ids,
+            cached_skill_corpus,
             startup_skills_loaded: sync_startup_ready,
             startup_first_poll_applied: sync_startup_ready,
             startup_workspace_scan_applied: sync_startup_ready,
@@ -2365,17 +2389,27 @@ impl Chamber {
     }
 
     pub(super) fn refresh_custom_skill_ids_in_background(&self, cx: &mut Context<Self>) {
+        let field_path = self.path.clone();
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         cx.spawn(async move |this, cx| {
-            let skills = cx
+            let (skills, corpus) = cx
                 .background_executor()
-                .spawn(async move { crate::text::custom_skill_names(Some(&root)) })
+                .spawn(async move {
+                    (
+                        crate::text::custom_skill_names(Some(&root)),
+                        actions::resolve_skill_corpus_for_field(&field_path),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
                 let mut changed = !chamber.startup_skills_loaded;
                 chamber.startup_skills_loaded = true;
                 if chamber.cached_skill_ids != skills {
                     chamber.cached_skill_ids = skills;
+                    changed = true;
+                }
+                if chamber.cached_skill_corpus != corpus {
+                    chamber.cached_skill_corpus = corpus;
                     changed = true;
                 }
                 if changed {
@@ -2723,12 +2757,25 @@ impl Chamber {
 
 static LINK_WORKSPACE_PATH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
+static LINK_EDITOR_CHOICE: std::sync::OnceLock<std::sync::Mutex<crate::sys::EditorChoice>> =
+    std::sync::OnceLock::new();
 
 pub(crate) fn set_link_workspace_path(path: PathBuf) {
     let lock = LINK_WORKSPACE_PATH.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some(path);
-    }
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+pub(crate) fn set_link_editor_choice(choice: crate::sys::EditorChoice) {
+    let lock = LINK_EDITOR_CHOICE
+        .get_or_init(|| std::sync::Mutex::new(crate::sys::EditorChoice::default()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = choice;
+}
+
+fn link_editor_choice() -> crate::sys::EditorChoice {
+    LINK_EDITOR_CHOICE
+        .get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, Option<u32>)> {
@@ -2742,8 +2789,9 @@ pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, O
 /// Link click handler wired to `TextView::on_link_click` across chat and log views.
 ///
 /// Routes `file://` URLs through [`crate::sys::resolve_file_url_for_workspace`] and opens
-/// them in the configured editor (`chamber.json`), falling back to `open_path_or_url`
-/// for web links or if editor launch fails.
+/// them in the cached configured editor (synced from `Chamber::prefs.editor`, avoiding
+/// UI-thread `config::load()`), falling back to `open_path_or_url` for web links or if
+/// editor launch fails.
 pub(crate) fn handle_chat_link_click(
     url: &gpui::SharedString,
     event: &gpui::ClickEvent,
@@ -2755,7 +2803,8 @@ pub(crate) fn handle_chat_link_click(
         return;
     }
     if let Some((path, line)) = resolve_link_for_active_workspace(url.as_ref()) {
-        if crate::sys::spawn_editor(&config::load().editor, &path, line).is_err() {
+        let editor = link_editor_choice();
+        if crate::sys::spawn_editor(&editor, &path, line).is_err() {
             cx.open_url(url.as_ref());
         }
     } else {
@@ -2823,16 +2872,8 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         gpui_component::init(cx);
         crate::sys::init_windows_app_icon();
         crate::sys::set_windows_console_visible(prefs.show_console_window);
-        // A `file://` link in a chat message is a SOURCE FILE, not a document for the
-        // desktop to guess about: without this it reaches `xdg-open` and lands in
-        // whatever the system association says (Vim, here). Declining anything that
-        // is not a local file keeps `https://` links going to the browser.
-        //
-        // The choice is re-read from disk per click rather than captured here: the
-        // Settings picker writes `chamber.json` on click, so reading it at click time
-        // keeps ONE home for the setting instead of a second cached copy that could
-        // drift. A click is rare and the file is tiny.
         set_link_workspace_path(field_path.clone());
+        set_link_editor_choice(prefs.editor.clone());
         Theme::change(ThemeMode::Dark, None, cx);
         // Registered BEFORE `font_family_with_a_real_bold` probes: the probe asks
         // the text system what it can already resolve, so a face added after it
@@ -3213,6 +3254,9 @@ mod tests {
             resolve_link_for_active_workspace("https://github.com/zed-industries/zed"),
             None
         );
+        set_link_editor_choice(crate::sys::EditorChoice::Cursor);
+        assert_eq!(link_editor_choice(), crate::sys::EditorChoice::Cursor);
+        set_link_editor_choice(crate::sys::EditorChoice::System);
     }
 
     fn roster_row_with_flavor(

@@ -181,6 +181,8 @@ impl super::Chamber {
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.git_subtab = GitSubtab::from_index(ix);
                         if this.git_subtab == GitSubtab::Changes {
+                            this.git_working_diff_seq = this.git_working_diff_seq.wrapping_add(1);
+                            let seq = this.git_working_diff_seq;
                             let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
                             cx.spawn(async move |this, cx| {
                                 let diff = cx
@@ -188,8 +190,10 @@ impl super::Chamber {
                                     .spawn(async move { crate::vcs::working_diff(&root) })
                                     .await;
                                 let _ = this.update(cx, |chamber, cx| {
-                                    chamber.working_diff = diff;
-                                    cx.notify();
+                                    if chamber.git_working_diff_seq == seq {
+                                        chamber.working_diff = diff;
+                                        cx.notify();
+                                    }
                                 });
                             })
                             .detach();
@@ -541,6 +545,8 @@ impl super::Chamber {
                     return;
                 }
                 this.git_fetching_remotes = true;
+                this.git_worktrees_refresh_seq = this.git_worktrees_refresh_seq.wrapping_add(1);
+                let worktrees_seq = this.git_worktrees_refresh_seq;
                 cx.notify();
                 let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
                 cx.spawn(async move |this, cx| {
@@ -560,14 +566,16 @@ impl super::Chamber {
                         .await;
                     let _ = this.update(cx, |chamber, cx| {
                         chamber.git_fetching_remotes = false;
-                        chamber.git_branch_fingerprint = Some(fp);
-                        chamber.git_base_branch = base;
-                        chamber.git_branches = Some(branches);
-                        chamber.git_remote_branches = Some(remote_branches);
-                        chamber.git_worktrees = Some(worktrees);
-                        chamber.git_log_graph = graph;
-                        chamber.git_remote_info = Some(remote_info);
-                        chamber.rebuild_graph_rows();
+                        if chamber.git_worktrees_refresh_seq == worktrees_seq {
+                            chamber.git_branch_fingerprint = Some(fp);
+                            chamber.git_base_branch = base;
+                            chamber.git_branches = Some(branches);
+                            chamber.git_remote_branches = Some(remote_branches);
+                            chamber.git_worktrees = Some(worktrees);
+                            chamber.git_log_graph = graph;
+                            chamber.git_remote_info = Some(remote_info);
+                            chamber.rebuild_graph_rows();
+                        }
                         match fetch_res {
                             Ok(msg) => {
                                 chamber.toast_manager.push(ToastKind::Success, msg, None);
@@ -921,6 +929,15 @@ impl super::Chamber {
             .or_else(|| self.git_selected_commit.clone())
             .unwrap_or_else(|| "HEAD".to_string());
 
+        self.git_working_diff_seq = self.git_working_diff_seq.wrapping_add(1);
+        let working_seq = self.git_working_diff_seq;
+        self.git_commit_diff_seq = self.git_commit_diff_seq.wrapping_add(1);
+        let commit_seq = self.git_commit_diff_seq;
+        self.git_selected_commit = Some(target_sha.clone());
+        self.git_commit_diff = None;
+        self.git_commit_message = None;
+        self.git_commit_diff_loading = true;
+
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         cx.spawn(async move |this, cx| {
             let sha_bg = target_sha.clone();
@@ -939,33 +956,43 @@ impl super::Chamber {
                         || path.ends_with(&format!("/{filter}"))
                         || path.ends_with(&format!("\\{filter}"))
                 };
-                if let Some(ref files) = w_diff {
-                    chamber.changes_open_ixs.clear();
-                    for (i, d) in files.iter().enumerate() {
-                        if file_filter.as_deref().is_none_or(|f| matches_filter(&d.path, f)) {
-                            chamber.changes_open_ixs.insert(i);
+                let mut updated = false;
+                if chamber.git_working_diff_seq == working_seq {
+                    if let Some(ref files) = w_diff {
+                        chamber.changes_open_ixs.clear();
+                        for (i, d) in files.iter().enumerate() {
+                            if file_filter.as_deref().is_none_or(|f| matches_filter(&d.path, f)) {
+                                chamber.changes_open_ixs.insert(i);
+                            }
                         }
                     }
+                    chamber.working_diff = w_diff;
+                    updated = true;
                 }
-                chamber.working_diff = w_diff;
 
-                if let Some(ref files) = c_diff {
-                    chamber.git_commit_open_ixs.clear();
-                    for (i, d) in files.iter().enumerate() {
-                        if file_filter.as_deref().is_none_or(|f| matches_filter(&d.path, f)) {
-                            chamber.git_commit_open_ixs.insert(i);
+                if chamber.git_commit_diff_seq == commit_seq {
+                    if let Some(ref files) = c_diff {
+                        chamber.git_commit_open_ixs.clear();
+                        for (i, d) in files.iter().enumerate() {
+                            if file_filter.as_deref().is_none_or(|f| matches_filter(&d.path, f)) {
+                                chamber.git_commit_open_ixs.insert(i);
+                            }
+                        }
+                        if chamber.git_commit_open_ixs.is_empty() {
+                            for i in 0..files.len() {
+                                chamber.git_commit_open_ixs.insert(i);
+                            }
                         }
                     }
-                    if chamber.git_commit_open_ixs.is_empty() {
-                        for i in 0..files.len() {
-                            chamber.git_commit_open_ixs.insert(i);
-                        }
-                    }
+                    chamber.git_selected_commit = Some(target_sha);
+                    chamber.git_commit_diff = c_diff;
+                    chamber.git_commit_message = c_msg;
+                    chamber.git_commit_diff_loading = false;
+                    updated = true;
                 }
-                chamber.git_selected_commit = Some(target_sha);
-                chamber.git_commit_diff = c_diff;
-                chamber.git_commit_message = c_msg;
-                cx.notify();
+                if updated {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1110,6 +1137,9 @@ impl super::Chamber {
     /// Refresh worktrees, local/remote branches, and the active selected branch/worktree diff
     /// asynchronously on the background executor.
     pub(crate) fn refresh_git_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.git_worktrees_refresh_seq = self.git_worktrees_refresh_seq.wrapping_add(1);
+        let worktrees_seq = self.git_worktrees_refresh_seq;
+        let branch_seq = self.git_branch_diff_seq;
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let selected_branch = self.git_selected_branch.clone();
         let selected_wt_path = self
@@ -1140,18 +1170,30 @@ impl super::Chamber {
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
-                chamber.git_branch_fingerprint = Some(fp);
-                chamber.git_base_branch = base;
-                chamber.git_branches = Some(branches);
-                chamber.git_remote_branches = Some(remote_branches);
-                chamber.git_worktrees = Some(worktrees);
+                let mut updated = false;
+                if chamber.git_worktrees_refresh_seq == worktrees_seq {
+                    chamber.git_branch_fingerprint = Some(fp);
+                    chamber.git_base_branch = base;
+                    chamber.git_branches = Some(branches);
+                    chamber.git_remote_branches = Some(remote_branches);
+                    chamber.git_worktrees = Some(worktrees);
+                    updated = true;
+                }
                 if let Some((b, diff)) = branch_diff_update {
-                    if chamber.git_selected_branch.is_some() {
+                    if crate::app::reload::should_apply_branch_diff_update(
+                        branch_seq,
+                        chamber.git_branch_diff_seq,
+                        chamber.git_selected_branch.is_some(),
+                        chamber.git_branch_diff_loading,
+                    ) {
                         chamber.git_selected_branch = Some(b);
                         chamber.git_branch_diff = diff;
+                        updated = true;
                     }
                 }
-                cx.notify();
+                if updated {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1436,8 +1478,8 @@ impl super::Chamber {
                     .py_0p5()
                     .rounded_md()
                     .text_xs()
-                    .bg(gpui::rgba(0x94a3b822))
-                    .text_color(gpui::rgb(0x94a3b8))
+                    .bg(theme::text_muted().opacity(0.14))
+                    .text_color(theme::text_muted())
                     .tooltip(move |window, cx| {
                         let decos = overflow_decos.clone();
                         Tooltip::element(move |_window, _cx| {
@@ -3161,5 +3203,18 @@ mod tests {
         assert_eq!(deleted, crate::theme::error());
         assert_ne!(unmerged, crate::theme::danger());
         assert_ne!(deleted, crate::theme::danger());
+    }
+
+    #[test]
+    fn branch_diff_sequence_guard_rejects_stale_or_closed_selections() {
+        use crate::app::reload::should_apply_branch_diff_update;
+        // Matching sequence + active selected branch + not loading -> apply
+        assert!(should_apply_branch_diff_update(5, 5, true, false));
+        // Stale sequence (user clicked another branch and its load finished) -> reject
+        assert!(!should_apply_branch_diff_update(4, 5, true, false));
+        // User closed branch panel while scan was in flight -> reject
+        assert!(!should_apply_branch_diff_update(5, 5, false, false));
+        // Another branch diff is currently loading -> reject
+        assert!(!should_apply_branch_diff_update(5, 5, true, true));
     }
 }

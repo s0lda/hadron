@@ -984,9 +984,9 @@ impl super::Chamber {
                     };
 
                     let star_color = match star.color_type {
-                        0 => gpui::rgb(0xa87ffb).opacity(0.35 * depth_a * shimmer),
-                        1 => gpui::rgb(0xc778dd).opacity(0.28 * depth_a * shimmer),
-                        _ => gpui::rgb(0xededed).opacity(0.45 * depth_a * shimmer),
+                        0 => theme::accent().opacity(0.35 * depth_a * shimmer),
+                        1 => theme::info().opacity(0.28 * depth_a * shimmer),
+                        _ => theme::text().opacity(0.45 * depth_a * shimmer),
                     };
 
                     window.paint_quad(fill(star_bounds, star_color).corner_radii(star_r));
@@ -1005,7 +1005,7 @@ impl super::Chamber {
                     size: size(r_nebula * 2.0, r_nebula * 2.0),
                 };
                 window.paint_quad(
-                    fill(nebula_bounds, gpui::rgb(0x262626).opacity(0.22 * core_pulse)).corner_radii(r_nebula),
+                    fill(nebula_bounds, theme::bg_surface_raised().opacity(0.22 * core_pulse)).corner_radii(r_nebula),
                 );
 
                 // Layer B: Cosmic Energy Corona
@@ -1015,7 +1015,7 @@ impl super::Chamber {
                     size: size(r_corona * 2.0, r_corona * 2.0),
                 };
                 window.paint_quad(
-                    fill(corona_bounds, gpui::rgb(0xa87ffb).opacity(0.18 * core_pulse)).corner_radii(r_corona),
+                    fill(corona_bounds, theme::accent().opacity(0.18 * core_pulse)).corner_radii(r_corona),
                 );
 
                 // Layer C: Inner Quantum Radiant Core
@@ -1025,7 +1025,7 @@ impl super::Chamber {
                     size: size(r_inner * 2.0, r_inner * 2.0),
                 };
                 window.paint_quad(
-                    fill(inner_bounds, gpui::rgb(0xc778dd).opacity(0.32 * core_pulse)).corner_radii(r_inner),
+                    fill(inner_bounds, theme::info().opacity(0.32 * core_pulse)).corner_radii(r_inner),
                 );
 
                 // Layer D: White Singularity Point
@@ -1035,7 +1035,7 @@ impl super::Chamber {
                     size: size(r_center * 2.0, r_center * 2.0),
                 };
                 window.paint_quad(
-                    fill(center_bounds, gpui::rgb(0xededed).opacity(0.65 * core_pulse)).corner_radii(r_center),
+                    fill(center_bounds, theme::text().opacity(0.65 * core_pulse)).corner_radii(r_center),
                 );
 
                 // -------------------------------------------------------------
@@ -1072,12 +1072,12 @@ impl super::Chamber {
 
                 if has_back {
                     if let Ok(path) = back_builder.build() {
-                        window.paint_path(path, gpui::rgb(0xa87ffb).opacity(0.06));
+                        window.paint_path(path, theme::accent().opacity(0.06));
                     }
                 }
                 if has_front {
                     if let Ok(path) = front_builder.build() {
-                        window.paint_path(path, gpui::rgb(0xc778dd).opacity(0.14));
+                        window.paint_path(path, theme::info().opacity(0.14));
                     }
                 }
 
@@ -1101,17 +1101,17 @@ impl super::Chamber {
                             size: size(halo_r * 2.0, halo_r * 2.0),
                         };
                         window.paint_quad(
-                            fill(halo_bounds, gpui::rgb(0xa87ffb).opacity(0.22 * depth_factor * shimmer))
+                            fill(halo_bounds, theme::accent().opacity(0.22 * depth_factor * shimmer))
                                 .corner_radii(halo_r),
                         );
                         window.paint_quad(
-                            fill(dot_bounds, gpui::rgb(0xededed).opacity(0.80 * depth_factor))
+                            fill(dot_bounds, theme::text().opacity(0.80 * depth_factor))
                                 .corner_radii(dot_r),
                         );
                     } else {
                         // Back-facing subtle node
                         window.paint_quad(
-                            fill(dot_bounds, gpui::rgb(0x8e8e8e).opacity(0.28 * depth_factor))
+                            fill(dot_bounds, theme::text_muted().opacity(0.28 * depth_factor))
                                 .corner_radii(dot_r),
                         );
                     }
@@ -1135,7 +1135,7 @@ impl super::Chamber {
                     }
                 }
                 if let Ok(path) = lat_builder.build() {
-                    window.paint_path(path, gpui::rgb(0xa87ffb).opacity(0.11));
+                    window.paint_path(path, theme::accent().opacity(0.11));
                 }
 
                 let mut mer_builder = PathBuilder::stroke(px(0.85));
@@ -1153,7 +1153,7 @@ impl super::Chamber {
                     }
                 }
                 if let Ok(path) = mer_builder.build() {
-                    window.paint_path(path, gpui::rgb(0xa87ffb).opacity(0.09));
+                    window.paint_path(path, theme::accent().opacity(0.09));
                 }
 
                 // -------------------------------------------------------------
@@ -1172,7 +1172,7 @@ impl super::Chamber {
                     }
                 }
                 if let Ok(path) = belt_builder.build() {
-                    window.paint_path(path, gpui::rgb(0xc778dd).opacity(0.18));
+                    window.paint_path(path, theme::info().opacity(0.18));
                 }
 
                 // Traveling quantum photons along the inclined celestial ring
@@ -1195,7 +1195,7 @@ impl super::Chamber {
                         size: size(halo_r * 2.0, halo_r * 2.0),
                     };
                     window.paint_quad(
-                        fill(halo_bounds, gpui::rgb(0xa87ffb).opacity(0.25 * depth_factor)).corner_radii(halo_r),
+                        fill(halo_bounds, theme::accent().opacity(0.25 * depth_factor)).corner_radii(halo_r),
                     );
 
                     let photon_bounds = Bounds {
@@ -1203,7 +1203,7 @@ impl super::Chamber {
                         size: size(photon_r * 2.0, photon_r * 2.0),
                     };
                     window.paint_quad(
-                        fill(photon_bounds, gpui::rgb(0xededed).opacity(0.90 * depth_factor)).corner_radii(photon_r),
+                        fill(photon_bounds, theme::text().opacity(0.90 * depth_factor)).corner_radii(photon_r),
                     );
                 }
 
@@ -1248,7 +1248,7 @@ impl super::Chamber {
                         );
 
                         if let Ok(path) = builder.build() {
-                            let link_color = gpui::rgb(0xa87ffb).opacity(0.55);
+                            let link_color = theme::accent().opacity(0.55);
                             window.paint_path(path, link_color);
                         }
 
@@ -1406,7 +1406,7 @@ impl super::Chamber {
                             size: size(spec_r * 1.4, spec_r * 1.4),
                         };
                         window.paint_quad(
-                            fill(spec_bounds, gpui::rgb(0xffffff).opacity(0.65 * depth_alpha)).corner_radii(spec_r),
+                            fill(spec_bounds, theme::text().opacity(0.65 * depth_alpha)).corner_radii(spec_r),
                         );
                     }
                 }
@@ -2210,11 +2210,11 @@ impl super::Chamber {
                                 let edge_color = if is_sel_edge {
                                     theme::accent().opacity(0.90)
                                 } else if direct_mod.contains(&edge.target_id) {
-                                    gpui::rgb(0xe5c07b).opacity(0.8)
+                                    theme::warning().opacity(0.8)
                                 } else if downstream_imp.contains(&edge.source_id) {
-                                    gpui::rgb(0x61afef).opacity(0.7)
+                                    theme::info().opacity(0.7)
                                 } else {
-                                    gpui::rgb(0xa87ffb).opacity(0.40)
+                                    theme::accent().opacity(0.40)
                                 };
                                 window.paint_path(path, edge_color);
                             }

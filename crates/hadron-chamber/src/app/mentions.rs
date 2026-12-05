@@ -455,11 +455,22 @@ pub(super) fn resolve_mention_names(
     resolve_mention_names_with_human(body, roster, repo_root, None)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_mention_names_with_human(
     body: &str,
     roster: &[crate::model::RosterRow],
     repo_root: Option<&std::path::Path>,
     human_name: Option<&str>,
+) -> String {
+    resolve_mention_names_with_files(body, roster, repo_root, human_name, &[])
+}
+
+pub(super) fn resolve_mention_names_with_files(
+    body: &str,
+    roster: &[crate::model::RosterRow],
+    repo_root: Option<&std::path::Path>,
+    human_name: Option<&str>,
+    file_tree_paths: &[(String, bool)],
 ) -> String {
     let preprocessed_callouts = format_markdown_callouts(body);
     let preprocessed = crate::mermaid::plugin::format_html_wrappers(&preprocessed_callouts);
@@ -702,30 +713,24 @@ pub(super) fn resolve_mention_names_with_human(
                         || (path_str.starts_with('.') && path_str.len() > 1);
                     let has_slash = path_str.contains('/') || path_str.contains('\\');
 
-                    let exists_on_disk = if path_str.starts_with('/') {
-                        std::path::Path::new(path_str).exists()
-                    } else if let Some(root) = repo_root {
-                        root.join(path_str).exists()
-                    } else {
-                        false
-                    };
+                    let exists_in_tree = in_file_tree(path_str, repo_root, file_tree_paths);
 
-                    let is_file_m = is_file_mention(test_token, repo_root);
+                    let is_file_m = is_file_mention_in_tree(test_token, repo_root, file_tree_paths);
                     let ends_with_ext = has_recognized_extension(path_str);
 
                     if w_idx == 0 {
-                        if is_file_m || exists_on_disk {
+                        if is_file_m || exists_in_tree {
                             best_match = Some((test_token.to_string(), test_trailing.clone(), current_sub.len()));
                         } else if !has_slash && !starts_path {
                             break;
                         }
-                        if (ends_with_ext && !exists_on_disk) || !test_trailing.is_empty() || (!has_slash && !starts_path) {
+                        if (ends_with_ext && !exists_in_tree) || !test_trailing.is_empty() || (!has_slash && !starts_path) {
                             break;
                         }
                     } else {
-                        if exists_on_disk || ((has_slash || starts_path) && ends_with_ext) {
+                        if exists_in_tree || ((has_slash || starts_path) && ends_with_ext) {
                             best_match = Some((test_token.to_string(), test_trailing.clone(), current_sub.len()));
-                            if !exists_on_disk || !test_trailing.is_empty() {
+                            if !exists_in_tree || !test_trailing.is_empty() {
                                 break;
                             }
                         } else if !test_trailing.is_empty() {
@@ -764,7 +769,7 @@ pub(super) fn resolve_mention_names_with_human(
 
             let token = raw_token.as_str();
 
-            if is_file_mention(token, repo_root) {
+            if is_file_mention_in_tree(token, repo_root, file_tree_paths) {
                 let (path_str, line_frag, line_display) = parse_line_fragment(token);
                 let is_dir = path_str.ends_with('/') || path_str.ends_with('\\');
                 let bare_path = path_str.trim_end_matches(['/', '\\']);
@@ -883,7 +888,48 @@ fn has_recognized_extension(path_str: &str) -> bool {
     }
 }
 
-fn is_file_mention(token: &str, repo_root: Option<&std::path::Path>) -> bool {
+/// Pure in-memory check whether `path_str` matches a file or directory in `file_tree_paths`
+/// (avoiding synchronous UI-thread `Path::exists()` `stat()` calls).
+fn in_file_tree(
+    path_str: &str,
+    repo_root: Option<&std::path::Path>,
+    file_tree_paths: &[(String, bool)],
+) -> bool {
+    if file_tree_paths.is_empty() || path_str.is_empty() {
+        return false;
+    }
+    let normalized = path_str.replace('\\', "/");
+    let rel_owned: String;
+    let rel: &str = if normalized.starts_with('/') || crate::wsl::is_wsl_unc_path(std::path::Path::new(path_str)) {
+        let Some(root) = repo_root else {
+            return false;
+        };
+        let Ok(stripped) = std::path::Path::new(path_str).strip_prefix(root) else {
+            return false;
+        };
+        rel_owned = stripped.to_string_lossy().replace('\\', "/");
+        &rel_owned
+    } else {
+        normalized.strip_prefix("./").unwrap_or(&normalized)
+    };
+    let bare = rel.trim_end_matches('/');
+    if bare.is_empty() || bare == "." || bare == ".." {
+        return false;
+    }
+    file_tree_paths.iter().any(|(entry, _)| {
+        let entry_bare = entry.trim_end_matches(['/', '\\']);
+        entry_bare == bare
+            || (entry_bare.len() > bare.len()
+                && entry_bare.as_bytes().get(bare.len()) == Some(&b'/')
+                && entry_bare.starts_with(bare))
+    })
+}
+
+fn is_file_mention_in_tree(
+    token: &str,
+    repo_root: Option<&std::path::Path>,
+    file_tree_paths: &[(String, bool)],
+) -> bool {
     let (path_str, _, _) = parse_line_fragment(token);
     if path_str.is_empty() || path_str == "." || path_str == ".." {
         return false;
@@ -902,12 +948,7 @@ fn is_file_mention(token: &str, repo_root: Option<&std::path::Path>) -> bool {
             return true;
         }
     }
-    if let Some(root) = repo_root {
-        if root.join(path_str).exists() {
-            return true;
-        }
-    }
-    false
+    in_file_tree(path_str, repo_root, file_tree_paths)
 }
 
 #[cfg(test)]
@@ -1417,6 +1458,31 @@ Some table notes.
         assert_eq!(
             code_formatted,
             "```markdown\n> [!NOTE]\n> Inside code\n```\n> **Note:**\n> Outside code"
+        );
+    }
+
+    #[test]
+    fn in_memory_file_tree_resolves_extensionless_and_spaced_mentions_without_disk_stat() {
+        let root = std::path::Path::new("/nonexistent-workspace-for-test");
+        let hex = crate::theme::file_link_hex();
+        let tree = vec![
+            ("Makefile".to_string(), false),
+            ("docs/My Notes".to_string(), false),
+            ("crates/hadron-chamber/src/lib.rs".to_string(), false),
+        ];
+
+        assert_eq!(
+            resolve_mention_names_with_files("Check @Makefile and @crates and @unknownword", &[], Some(root), None, &tree),
+            format!(
+                "Check [<span style=\"color: {hex}\">Makefile</span>](file:///nonexistent-workspace-for-test/Makefile \"Makefile\") and [<span style=\"color: {hex}\">crates</span>](file:///nonexistent-workspace-for-test/crates \"crates\") and @unknownword"
+            )
+        );
+
+        assert_eq!(
+            resolve_mention_names_with_files("Read @docs/My Notes please", &[], Some(root), None, &tree),
+            format!(
+                "Read [<span style=\"color: {hex}\">My Notes</span>](file:///nonexistent-workspace-for-test/docs/My%20Notes \"docs/My Notes\") please"
+            )
         );
     }
 }

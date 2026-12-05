@@ -438,6 +438,7 @@ pub(super) struct FieldPoll {
     pub(super) global_team: Option<Team>,
     pub(super) is_over_budget: bool,
     pub(super) custom_skill_ids: Option<Vec<String>>,
+    pub(super) skill_corpus: Option<Vec<hadron_gluon::skills::ResolvedSkill>>,
     pub(super) custom_themes: Option<Vec<crate::config::ThemeDefinition>>,
     pub(super) scan: Option<WorkspaceScan>,
     pub(super) live_activities: Vec<(String, Option<hadron_lattice::live::Activity>)>,
@@ -451,6 +452,9 @@ pub(super) struct FieldPoll {
     pub(super) hadron_processes: Option<Vec<hadron_lattice::sys::inspect::ProcessInfo>>,
     pub(super) rpc_endpoint: Option<hadron_lattice::wire::RpcEndpointMetadata>,
     pub(super) file_tree_refresh_seq: u64,
+    pub(super) git_branch_diff_seq: u64,
+    pub(super) git_working_diff_seq: u64,
+    pub(super) git_worktrees_refresh_seq: u64,
 }
 
 pub(super) fn should_scan_skills_on_poll(
@@ -467,6 +471,15 @@ pub(super) fn gather_custom_skill_ids_for_poll(
 ) -> Option<Vec<String>> {
     should_scan_skills_on_poll(do_workspace_scan, skills_loaded_yet)
         .then(|| crate::text::custom_skill_names(Some(root)))
+}
+
+pub(super) fn gather_skill_corpus_for_poll(
+    field_path: &Path,
+    do_workspace_scan: bool,
+    skills_loaded_yet: bool,
+) -> Option<Vec<hadron_gluon::skills::ResolvedSkill>> {
+    should_scan_skills_on_poll(do_workspace_scan, skills_loaded_yet)
+        .then(|| super::actions::resolve_skill_corpus_for_field(field_path))
 }
 
 impl FieldPoll {
@@ -492,6 +505,9 @@ impl FieldPoll {
         selected_worktree_path: Option<&str>,
         file_tree_refresh_seq: u64,
         skills_loaded_yet: bool,
+        git_branch_diff_seq: u64,
+        git_working_diff_seq: u64,
+        git_worktrees_refresh_seq: u64,
     ) -> Self {
         let (events, field_epoch) = field_write_queue.read_events_if_quiescent(path);
         let read_strict = |p: &std::path::Path| -> Option<Team> {
@@ -519,6 +535,8 @@ impl FieldPoll {
         );
         let custom_skill_ids =
             gather_custom_skill_ids_for_poll(root, do_workspace_scan, skills_loaded_yet);
+        let skill_corpus =
+            gather_skill_corpus_for_poll(path, do_workspace_scan, skills_loaded_yet);
         let custom_themes = do_workspace_scan
             .then(|| crate::theme::load_custom_themes_for_field(Some(path)));
 
@@ -584,6 +602,7 @@ impl FieldPoll {
             global_team,
             is_over_budget,
             custom_skill_ids,
+            skill_corpus,
             custom_themes,
             scan,
             live_activities,
@@ -595,6 +614,9 @@ impl FieldPoll {
             hadron_processes,
             rpc_endpoint,
             file_tree_refresh_seq,
+            git_branch_diff_seq,
+            git_working_diff_seq,
+            git_worktrees_refresh_seq,
         }
     }
 }
@@ -926,6 +948,12 @@ impl super::Chamber {
                 changed = true;
             }
         }
+        if let Some(corpus) = poll.skill_corpus {
+            if corpus != self.cached_skill_corpus {
+                self.cached_skill_corpus = corpus;
+                changed = true;
+            }
+        }
         if let Some(custom_themes) = poll.custom_themes {
             if self.apply_cached_custom_themes(custom_themes) {
                 changed = true;
@@ -1014,6 +1042,8 @@ impl super::Chamber {
                     // Gitignored entries included, mirroring `new` — see the note there.
                     *self.completion_files.borrow_mut() = scan.files.clone();
                     self.file_tree_paths = scan.files;
+                    self.parsed_markdown.borrow_mut().clear();
+                    self.log_resolved_mentions.borrow_mut().clear();
                     if self.right_rail_tab == RightRailTab::Visualizer {
                         self.warm_visualizer_graphs(cx);
                     }
@@ -1063,13 +1093,17 @@ impl super::Chamber {
                 // Not-scanned is "the Changes pane wasn't on screen", not "there is no
                 // diff" — leave the stored diff alone then, exactly as the old inline
                 // `if tab == Changes` guard did.
-                if scan.working_diff.is_some() && scan.working_diff != self.working_diff {
+                if poll.git_working_diff_seq == self.git_working_diff_seq
+                    && scan.working_diff.is_some()
+                    && scan.working_diff != self.working_diff
+                {
                     self.working_diff = scan.working_diff;
                     *self.cached_three_way_diff.borrow_mut() = None;
                     changed = true;
                 }
 
-                if scan.git_branch_fingerprint.is_some()
+                if poll.git_worktrees_refresh_seq == self.git_worktrees_refresh_seq
+                    && scan.git_branch_fingerprint.is_some()
                     && (scan.git_branch_fingerprint != self.git_branch_fingerprint
                         || self.git_branches.is_none()
                         || self.git_remote_branches.is_none())
@@ -1098,7 +1132,12 @@ impl super::Chamber {
                 }
 
                 if let Some((branch, diff)) = scan.selected_branch_diff {
-                    if self.git_selected_branch.is_some() && !self.git_branch_diff_loading {
+                    if should_apply_branch_diff_update(
+                        poll.git_branch_diff_seq,
+                        self.git_branch_diff_seq,
+                        self.git_selected_branch.is_some(),
+                        self.git_branch_diff_loading,
+                    ) {
                         if self.git_selected_branch.as_deref() != Some(branch.as_str()) {
                             self.git_selected_branch = Some(branch);
                             changed = true;
@@ -1749,6 +1788,17 @@ pub(crate) fn build_plan_dropdown_items(
     }
 
     dropdown_items
+}
+
+/// Pure sequence-guard predicate shared by `refresh_git_worktrees` and `WorkspaceScan`
+/// so stale background branch-diff replies cannot overwrite a newer selection or closed panel.
+pub(in crate::app) fn should_apply_branch_diff_update(
+    expected_seq: u64,
+    current_seq: u64,
+    selected_branch_is_some: bool,
+    branch_diff_loading: bool,
+) -> bool {
+    expected_seq == current_seq && selected_branch_is_some && !branch_diff_loading
 }
 
 fn gluon_running_edge(last: bool, now: bool) -> Option<bool> {
@@ -2428,5 +2478,30 @@ mod tests {
         assert!(scan.plan_landed_commits.contains(&merged_sha));
         assert!(scan.plan_landed_commits.contains(&base_sha));
         assert!(!scan.plan_landed_commits.contains(&unmerged_sha));
+    }
+
+    #[test]
+    fn gather_skill_corpus_for_poll_caches_custom_skill_triggers_off_ui_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let skills_dir = temp.path().join(".hadron").join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("custom-audit.md"),
+            "---\nname: custom-audit\ndescription: Custom audit skill\ntriggers: run custom audit\n---\nBody\n",
+        )
+        .unwrap();
+        let field_path = temp.path().join(".hadron").join("field.jsonl");
+
+        assert!(
+            gather_skill_corpus_for_poll(&field_path, false, true).is_none(),
+            "light polls must skip disk skill corpus scan once skills are loaded"
+        );
+        let corpus = gather_skill_corpus_for_poll(&field_path, true, true)
+            .expect("workspace scan tick must gather skill corpus");
+        let custom = corpus
+            .iter()
+            .find(|s| s.id == "custom-audit")
+            .expect("custom-audit should be in gathered skill corpus");
+        assert_eq!(custom.triggers, vec!["run custom audit".to_string()]);
     }
 }

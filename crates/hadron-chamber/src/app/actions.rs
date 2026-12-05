@@ -215,6 +215,7 @@ impl Chamber {
         self.log_message_ixs = self.filtered_log_ixs();
         self.log_list_state.reset(self.log_message_ixs.len());
         self.parsed_markdown.borrow_mut().clear();
+        self.log_resolved_mentions.borrow_mut().clear();
         self.turn_summaries.borrow_mut().clear();
         self.cached_stats.borrow_mut().clear();
         *self.cached_eval_report.borrow_mut() = None;
@@ -689,16 +690,58 @@ impl Chamber {
         cx.notify();
     }
 
-    /// The skill corpus the engine would load for this workspace: built-ins, then
-    /// `~/.hadron/skills`, then `<repo>/.hadron/skills`, last wins by id.
-    ///
-    /// Deliberately the **same pair of directories** the daemon passes
-    /// (`hadron-gluon.rs:429` for the global, `engine/routing.rs:71` for the repo).
-    /// A `/skills` listing that read a different pair would be a confident lie about
-    /// what the quarks actually have.
-    fn skill_corpus(&self) -> Vec<hadron_gluon::skills::ResolvedSkill> {
-        resolve_skill_corpus_for_field(&self.path)
+    /// Return the cached skill corpus for this workspace without hitting disk on the UI thread.
+    fn skill_corpus(&self) -> &[hadron_gluon::skills::ResolvedSkill] {
+        &self.cached_skill_corpus
     }
+}
+
+/// Fast-reject slash tokens that are filesystem paths or empty before skill/command lookup.
+pub(super) fn is_fast_rejected_command(cmd: &str) -> bool {
+    cmd.is_empty() || cmd.contains('/') || cmd.contains('\\')
+}
+
+/// Resolve a slash command name to `(skill_id, canonical_trigger)` using only in-memory
+/// cached skill metadata (zero filesystem walks).
+pub(super) fn resolve_skill_command_trigger(
+    cmd: &str,
+    corpus: &[hadron_gluon::skills::ResolvedSkill],
+    cached_skill_ids: &[String],
+) -> Option<(String, String)> {
+    if is_fast_rejected_command(cmd) {
+        return None;
+    }
+    let aliased = match cmd {
+        "brainstorm" => Some("brainstorming"),
+        "team-debate" | "debate" => Some("debate"),
+        "security" => Some("security-review"),
+        "arch" => Some("architecture-audit"),
+        "code-review" => Some("reviewing-work"),
+        "chaos-test" | "test-engineering" => Some("chaos-testing"),
+        "perf-audit" | "optimize" => Some("performance-audit"),
+        "simplify" | "refactor" => Some("code-simplification"),
+        "contract" => Some("api-design"),
+        "triage" | "investigate" => Some("incident-investigation"),
+        "curate-memory" => Some("memory-curation"),
+        "deprecate" => Some("migration-deprecation"),
+        "benchmark" => Some("benchmarking"),
+        "team-brainstorm" => Some("team-brainstorm"),
+        _ => None,
+    };
+    let is_known = aliased.is_some()
+        || corpus.iter().any(|s| s.id == cmd)
+        || crate::text::is_custom_skill_in_list(cmd, cached_skill_ids);
+    if !is_known {
+        return None;
+    }
+    let skill_id = aliased.unwrap_or(cmd);
+    let trigger = corpus
+        .iter()
+        .find(|s| s.id == skill_id)
+        .and_then(|s| s.triggers.first().cloned())
+        .or_else(|| hadron_gluon::skills::canonical_trigger(skill_id).map(String::from))
+        .unwrap_or_else(|| skill_id.to_string());
+    Some((skill_id.to_string(), trigger))
 }
 
 /// Resolve the skill corpus for a field path (built-ins, `~/.hadron/skills`, WSL home
@@ -993,6 +1036,9 @@ impl Chamber {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if is_fast_rejected_command(cmd) {
+            return false;
+        }
         match cmd {
             "exit" | "quit" => {
                 cx.quit();
@@ -1605,51 +1651,14 @@ impl Chamber {
                 );
                 true
             }
-            cmd if cmd == "team-brainstorm"
-                || cmd == "brainstorm"
-                || cmd == "team-debate"
-                || cmd == "debate"
-                || cmd == "security"
-                || cmd == "arch"
-                || cmd == "code-review"
-                || cmd == "chaos-test"
-                || cmd == "test-engineering"
-                || cmd == "perf-audit"
-                || cmd == "optimize"
-                || cmd == "simplify"
-                || cmd == "refactor"
-                || cmd == "contract"
-                || cmd == "triage"
-                || cmd == "investigate"
-                || cmd == "curate-memory"
-                || cmd == "deprecate"
-                || cmd == "benchmark"
-                || self.skill_corpus().iter().any(|s| s.id == cmd)
-                || crate::text::is_custom_skill_in_list(cmd, &self.cached_skill_ids) =>
+            cmd if resolve_skill_command_trigger(cmd, self.skill_corpus(), &self.cached_skill_ids)
+                .is_some() =>
             {
-                let skill_id = match cmd {
-                    "brainstorm" => "brainstorming",
-                    "team-debate" | "debate" => "debate",
-                    "security" => "security-review",
-                    "arch" => "architecture-audit",
-                    "code-review" => "reviewing-work",
-                    "chaos-test" | "test-engineering" => "chaos-testing",
-                    "perf-audit" | "optimize" => "performance-audit",
-                    "simplify" | "refactor" => "code-simplification",
-                    "contract" => "api-design",
-                    "triage" | "investigate" => "incident-investigation",
-                    "curate-memory" => "memory-curation",
-                    "deprecate" => "migration-deprecation",
-                    "benchmark" => "benchmarking",
-                    other => other,
+                let Some((skill_id, trigger)) =
+                    resolve_skill_command_trigger(cmd, self.skill_corpus(), &self.cached_skill_ids)
+                else {
+                    return false;
                 };
-                let corpus = self.skill_corpus();
-                let trigger = corpus
-                    .iter()
-                    .find(|s| s.id == skill_id)
-                    .and_then(|s| s.triggers.first().cloned())
-                    .or_else(|| hadron_gluon::skills::canonical_trigger(skill_id).map(String::from))
-                    .unwrap_or_else(|| skill_id.to_string());
 
                 let (target, task) = if cmd == "team-brainstorm" || cmd == "team-debate" {
                     (hadron_gluon::router::TEAM_ALIAS, args.trim())
@@ -1660,7 +1669,7 @@ impl Chamber {
                 // The human's own words after the skill's trigger, with the skill id
                 // stamped as data so the engine selects it deterministically.
                 let body = crate::text::skill_command_body(&trigger, target, task);
-                self.post_skill_command_message(skill_id, body, cx);
+                self.post_skill_command_message(&skill_id, body, cx);
                 true
             }
             // Renders the nucleus file verbatim rather than a table built here.
@@ -3875,13 +3884,16 @@ impl Chamber {
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let full_path = repo_root.join(path);
-                let target = if full_path.is_file() {
-                    full_path.parent().unwrap_or(&full_path).to_path_buf()
-                } else {
-                    full_path
-                };
-
-                crate::sys::open_path_or_url(&target.display().to_string());
+                cx.background_executor()
+                    .spawn(async move {
+                        let target = if full_path.is_file() {
+                            full_path.parent().unwrap_or(&full_path).to_path_buf()
+                        } else {
+                            full_path
+                        };
+                        crate::sys::open_path_or_url(&target.display().to_string());
+                    })
+                    .detach();
             }
             ContextMenuAction::CopyRelativePath(path) => {
                 let rel = path.trim_matches('/').to_string();
@@ -4095,6 +4107,8 @@ impl Chamber {
             self.file_tree_paths = paths;
             self.git_statuses = statuses;
             *self.completion_files.borrow_mut() = self.file_tree_paths.clone();
+            self.parsed_markdown.borrow_mut().clear();
+            self.log_resolved_mentions.borrow_mut().clear();
         } else if rescan_if_superseded {
             self.refresh_file_tree(cx);
         }
@@ -8678,6 +8692,46 @@ HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
                 0,
                 "Bob".to_string()
             )
+        );
+    }
+
+    #[test]
+    fn skill_command_fast_rejects_paths_and_resolves_cached_corpus_without_disk_io() {
+        assert!(is_fast_rejected_command(""));
+        assert!(is_fast_rejected_command("foo/bar"));
+        assert!(is_fast_rejected_command("crates/hadron-chamber/src/lib.rs"));
+        assert!(is_fast_rejected_command(r"foo\bar"));
+        assert!(!is_fast_rejected_command("brainstorm"));
+
+        let corpus = vec![hadron_gluon::skills::ResolvedSkill {
+            id: "my-cached-skill".to_string(),
+            triggers: vec!["cached trigger phrase".to_string()],
+            body: String::new(),
+            description: None,
+            tools: Vec::new(),
+            min_mode: hadron_lattice::Mode::Ask,
+        }];
+        let cached_ids = vec!["my-cached-skill".to_string()];
+
+        assert_eq!(
+            resolve_skill_command_trigger("foo/bar", &corpus, &cached_ids),
+            None
+        );
+        assert_eq!(
+            resolve_skill_command_trigger("my-cached-skill", &corpus, &cached_ids),
+            Some((
+                "my-cached-skill".to_string(),
+                "cached trigger phrase".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_skill_command_trigger("brainstorm", &corpus, &cached_ids)
+                .map(|(id, _)| id),
+            Some("brainstorming".to_string())
+        );
+        assert_eq!(
+            resolve_skill_command_trigger("nonexistent", &corpus, &cached_ids),
+            None
         );
     }
 }
