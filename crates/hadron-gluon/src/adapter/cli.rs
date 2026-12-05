@@ -734,7 +734,12 @@ impl<R: CliRunner> CliQuark<R> {
         }
         if !tel.usage.quota.is_empty() {
             outcome.usage.quota = tel.usage.quota.clone();
-            let _ = hadron_lattice::quota::save(&dir.join("quota"), &self.id, &tel.usage.quota);
+            if let Err(e) = hadron_lattice::quota::save(&dir.join("quota"), &self.id, &tel.usage.quota) {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Gluon,
+                    &format!("{}: saving quota failed (non-fatal): {e:#}", self.id.as_str()),
+                );
+            }
         }
     }
 
@@ -1265,7 +1270,12 @@ impl<R: CliRunner> Quark for CliQuark<R> {
             if attempt == 0 {
                 if let Some(dir) = &self.prompt_cost_dir {
                     let breakdown = crate::adapter::prompt::measure(&fitted_turn, &self.id);
-                    let _ = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown);
+                    if let Err(e) = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown) {
+                        hadron_lattice::term::warn(
+                            hadron_lattice::term::Source::Gluon,
+                            &format!("{}: saving prompt cost failed (non-fatal): {e:#}", self.id.as_str()),
+                        );
+                    }
                 }
             }
 

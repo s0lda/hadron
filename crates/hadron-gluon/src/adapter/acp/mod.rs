@@ -216,7 +216,12 @@ impl AcpQuark {
     /// two of which are in files another quark is mid-write in. It lands next, on a
     /// tree that is not moving.
     pub fn running_model(&self) -> Option<String> {
-        self.session.as_ref()?.model.lock().unwrap().clone()
+        self.session
+            .as_ref()?
+            .model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Keep `cancel_slot`'s content in sync with whatever session (if any) is

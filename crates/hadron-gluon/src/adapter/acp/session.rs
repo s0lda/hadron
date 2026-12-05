@@ -369,7 +369,12 @@ pub(super) fn merge_and_persist_bucket(
         None => quota.push(bucket),
     }
     if let Some(d) = dir {
-        let _ = hadron_lattice::quota::save(d, quark, quota);
+        if let Err(e) = hadron_lattice::quota::save(d, quark, quota) {
+            term::warn(
+                Source::Acp,
+                &format!("{}: saving quota failed (non-fatal): {e:#}", quark.as_str()),
+            );
+        }
     }
 }
 
@@ -711,7 +716,7 @@ impl LiveFeed {
     /// bubble of last turn's reply.
     pub(super) fn set_active(&self, active: bool) {
         self.active.store(active, std::sync::atomic::Ordering::Relaxed);
-        *self.draft.lock().unwrap() = None;
+        *self.draft.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(super) fn publish(&self, doing: Doing, detail: &str) {
@@ -728,7 +733,7 @@ impl LiveFeed {
     /// payload GROWS, so an unthrottled version would rewrite an ever-larger file
     /// hundreds of times a turn.
     pub(super) fn publish_draft(&self, message: &str) {
-        *self.draft.lock().unwrap() = Some(message.to_string());
+        *self.draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.to_string());
         self.emit(Doing::Speaking, |quark| Activity::speaking(quark, message));
     }
 
@@ -746,7 +751,7 @@ impl LiveFeed {
         }
         let forced = matches!(doing, Doing::Working | Doing::Planning);
         {
-            let mut last = self.last.lock().unwrap();
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             match *last {
                 Some(t) if !forced && now.duration_since(t) < Self::THROTTLE => return,
@@ -755,7 +760,7 @@ impl LiveFeed {
         }
         let mut activity = build(self.quark.clone());
         if activity.full.is_none() {
-            activity.full = self.draft.lock().unwrap().clone();
+            activity.full = self.draft.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         crate::adapter::telemetry::TurnTelemetrySink::publish_activity(&self.dir, &mut activity);
     }
@@ -963,7 +968,9 @@ impl super::AcpQuark {
                                                 // does keep the lock over a file write,
                                                 // so the clone is taken and dropped first.
                                                 let draft = {
-                                                    let mut t_lock = transcript.lock().unwrap();
+                                                    let mut t_lock = transcript
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
                                                     let (ref mut buf, ref mut step_break) = *t_lock;
                                                     crate::adapter::telemetry::append_message_chunk_with_step_break(
                                                         buf,
@@ -980,7 +987,8 @@ impl super::AcpQuark {
                                         // Real context numbers, including the window SIZE
                                         // — which the claude CLI never reports.
                                         SessionUpdate::UsageUpdate(u) => {
-                                            *context.lock().unwrap() = Some((u.used, u.size));
+                                            *context.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                Some((u.used, u.size));
                                             if let Some(feed) = &live {
                                                 let _ = live::touch_heartbeat(&feed.dir, &feed.quark);
                                             }
@@ -988,7 +996,7 @@ impl super::AcpQuark {
                                                 u.meta.as_ref().and_then(parse_claude_rate_limit)
                                             {
                                                 merge_and_persist_bucket(
-                                                    &mut quota.lock().unwrap(),
+                                                    &mut quota.lock().unwrap_or_else(|e| e.into_inner()),
                                                     bucket,
                                                     quota_dir.as_deref(),
                                                     &quark,
@@ -1000,7 +1008,9 @@ impl super::AcpQuark {
                                         // never written to the field.
                                         SessionUpdate::AgentThoughtChunk(chunk) => {
                                             {
-                                                let mut t_lock = transcript.lock().unwrap();
+                                                let mut t_lock = transcript
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
                                                 if !t_lock.0.is_empty() {
                                                     t_lock.1 = true;
                                                 }
@@ -1019,7 +1029,9 @@ impl super::AcpQuark {
                                         // throttled away.
                                         SessionUpdate::ToolCall(call) => {
                                             {
-                                                let mut t_lock = transcript.lock().unwrap();
+                                                let mut t_lock = transcript
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
                                                 if !t_lock.0.is_empty() {
                                                     t_lock.1 = true;
                                                 }
@@ -1041,7 +1053,9 @@ impl super::AcpQuark {
                                         // than the static title `ToolCall` published at start.
                                         SessionUpdate::ToolCallUpdate(update) => {
                                             {
-                                                let mut t_lock = transcript.lock().unwrap();
+                                                let mut t_lock = transcript
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
                                                 if !t_lock.0.is_empty() {
                                                     t_lock.1 = true;
                                                 }
@@ -1054,7 +1068,9 @@ impl super::AcpQuark {
                                         }
                                         SessionUpdate::Plan(plan) => {
                                             {
-                                                let mut t_lock = transcript.lock().unwrap();
+                                                let mut t_lock = transcript
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
                                                 if !t_lock.0.is_empty() {
                                                     t_lock.1 = true;
                                                 }
@@ -1092,7 +1108,7 @@ impl super::AcpQuark {
                         .on_receive_request(
                             async move |req: RequestPermissionRequest, responder, _cx| {
                                 let want = permission_choice(
-                                    *handler_mode.lock().unwrap(),
+                                    *handler_mode.lock().unwrap_or_else(|e| e.into_inner()),
                                     classify_request(&req),
                                 );
                                 let chosen = req
@@ -1218,7 +1234,10 @@ impl super::AcpQuark {
                                             match set {
                                                 Ok(resp) => {
                                                     offered = resp.config_options;
-                                                    *pump_model.lock().unwrap() = Some(value.clone());
+                                                    *pump_model
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) =
+                                                        Some(value.clone());
                                                     term::info(
                                                         Source::Acp,
                                                         &format!(
@@ -1240,7 +1259,9 @@ impl super::AcpQuark {
                                             // Either the seat asked for nothing, or it asked
                                             // for the model already running, or it asked for
                                             // one this agent does not have.
-                                            *pump_model.lock().unwrap() =
+                                            *pump_model
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) =
                                                 Some(selector.current.clone());
                                             if !want_model.trim().is_empty()
                                                 && inferred_effort.is_none()
@@ -1320,11 +1341,13 @@ impl super::AcpQuark {
                                 while cancels_rx.try_recv().is_ok() {}
 
                                 {
-                                    let mut t_lock = pump_transcript.lock().unwrap();
+                                    let mut t_lock = pump_transcript
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     t_lock.0.clear();
                                     t_lock.1 = false;
                                 }
-                                *pump_context.lock().unwrap() = None;
+                                *pump_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 *pump_loop_guard.lock().unwrap_or_else(|e| e.into_inner()) = AcpLoopGuard::default();
                                 pump_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
 
@@ -1369,10 +1392,19 @@ impl super::AcpQuark {
                                     .map(str::to_string);
                                 let reply = match sent {
                                     Ok(resp) => Ok(TurnReply {
-                                        text: pump_transcript.lock().unwrap().0.clone(),
+                                        text: pump_transcript
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .0
+                                            .clone(),
                                         usage: resp.usage.clone(),
-                                        context: *pump_context.lock().unwrap(),
-                                        quota: pump_quota.lock().unwrap().clone(),
+                                        context: *pump_context
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()),
+                                        quota: pump_quota
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone(),
                                         stop: resp.stop_reason,
                                         loop_diagnostic: loop_diag,
                                     }),
@@ -1485,7 +1517,7 @@ impl super::AcpQuark {
         let session = self.session.as_ref().expect("just booted");
 
         // The posture the permission handler will apply for this turn.
-        *session.mode.lock().unwrap() = mode;
+        *session.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
 
         // A resident agent that dies must not wedge the quark forever. Both failure
         // paths below mean the pump is gone, so drop the session: the NEXT turn then
@@ -1548,7 +1580,10 @@ impl super::AcpQuark {
                 context_window_size: size.min(u32::MAX as u64) as u32,
                 used_percentage: if size > 0 { (used as f64 / size as f64) * 100.0 } else { 0.0 },
             }),
-            model: self.session.as_ref().and_then(|s| s.model.lock().unwrap().clone()),
+            model: self
+                .session
+                .as_ref()
+                .and_then(|s| s.model.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             quota: reply.quota,
         };
 

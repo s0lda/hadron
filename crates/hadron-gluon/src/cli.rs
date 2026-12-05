@@ -426,14 +426,14 @@ const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref>] [-
 
 const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter) over\n\
 `git diff <base>...HEAD` in <path>, exactly as the gate does before testing and landing.\n\
-  --base <ref>   base ref to diff against (default: main)\n\
+  --base <ref>   base ref to diff against (default: repository default branch)\n\
   --repo <path>  repository or worktree to audit (default: current directory)\n\
 Exit status: 0 clean, 1 rejected, 2 usage error, 3 the diff could not be computed\n\
 (fail-closed: an un-auditable branch is never reported clean).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditDiffArgs {
-    base: String,
+    base: Option<String>,
     repo: Option<PathBuf>,
     help: bool,
 }
@@ -443,7 +443,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
 ) -> Result<AuditDiffArgs, String> {
     let mut it = args.into_iter();
     let _subcmd = it.next();
-    let mut parsed = AuditDiffArgs { base: "main".to_string(), repo: None, help: false };
+    let mut parsed = AuditDiffArgs { base: None, repo: None, help: false };
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
@@ -461,7 +461,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                     if !hadron_gatekeeper::is_safe_git_ref(&value) {
                         return Err(format!("--base {value:?} is not a safe git ref"));
                     }
-                    parsed.base = value;
+                    parsed.base = Some(value);
                 } else {
                     parsed.repo = Some(PathBuf::from(value));
                 }
@@ -470,6 +470,11 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
         }
     }
     Ok(parsed)
+}
+
+pub(crate) fn resolve_audit_diff_base(base: Option<&str>, repo: &Path) -> String {
+    base.map(str::to_string)
+        .unwrap_or_else(|| crate::worktree::default_branch(repo))
 }
 
 /// Map an audit verdict to `(exit code, report)` for `hadron-gluon audit-diff`.
@@ -501,8 +506,9 @@ fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let repo = parsed
         .repo
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let base = resolve_audit_diff_base(parsed.base.as_deref(), &repo);
     let (code, report) =
-        audit_diff_outcome(crate::merge::audit_branch_diff(&repo, &parsed.base, "HEAD"), &parsed.base);
+        audit_diff_outcome(crate::merge::audit_branch_diff(&repo, &base, "HEAD"), &base);
     println!("{report}");
     code
 }
@@ -1234,10 +1240,19 @@ mod tests {
         assert!(!is_audit_diff_invocation(argv(&["eval", "audit-diff"])));
 
         let d = parse_audit_diff_args(argv(&["audit-diff"])).unwrap();
-        assert_eq!(d, AuditDiffArgs { base: "main".into(), repo: None, help: false });
+        assert_eq!(d, AuditDiffArgs { base: None, repo: None, help: false });
 
         let p = parse_audit_diff_args(argv(&["audit-diff", "--base", "dev", "--repo=/tmp/r"])).unwrap();
-        assert_eq!(p, AuditDiffArgs { base: "dev".into(), repo: Some(PathBuf::from("/tmp/r")), help: false });
+        assert_eq!(
+            p,
+            AuditDiffArgs { base: Some("dev".into()), repo: Some(PathBuf::from("/tmp/r")), help: false }
+        );
+
+        let master_repo = tempdir().unwrap();
+        std::fs::create_dir_all(master_repo.path().join(".git/refs/heads")).unwrap();
+        std::fs::write(master_repo.path().join(".git/refs/heads/master"), "0123456789abcdef\n").unwrap();
+        assert_eq!(resolve_audit_diff_base(None, master_repo.path()), "master");
+        assert_eq!(resolve_audit_diff_base(Some("dev"), master_repo.path()), "dev");
         assert!(parse_audit_diff_args(argv(&["audit-diff", "-h"])).unwrap().help);
 
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base"])).is_err());

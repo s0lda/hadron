@@ -149,7 +149,12 @@ pub fn materialize_script() -> anyhow::Result<PathBuf> {
     let reqs_content = REQUIRED_PACKAGES.join("\n") + "\n";
     let reqs_stale = std::fs::read_to_string(&reqs_path).map(|existing| existing != reqs_content).unwrap_or(true);
     if reqs_stale {
-        let _ = std::fs::write(&reqs_path, reqs_content);
+        if let Err(e) = std::fs::write(&reqs_path, reqs_content) {
+            hadron_lattice::term::warn(
+                hadron_lattice::term::Source::Acp,
+                &format!("writing bridge requirements.txt failed (non-fatal): {e}"),
+            );
+        }
     }
 
     Ok(path)
@@ -209,7 +214,12 @@ pub fn provision_venv() -> anyhow::Result<PathBuf> {
     let python = venv_python()?;
     if python.exists() {
         if !is_bridge_up_to_date() {
-            let _ = upgrade_venv();
+            if let Err(e) = upgrade_venv() {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Acp,
+                    &format!("upgrading bridge venv failed (non-fatal): {e:#}"),
+                );
+            }
         }
         return Ok(python);
     }
@@ -272,7 +282,12 @@ pub fn provision_venv() -> anyhow::Result<PathBuf> {
         last_updated_secs: now,
         script_hash: compute_script_hash(),
     };
-    let _ = write_manifest(&manifest);
+    if let Err(e) = write_manifest(&manifest) {
+        hadron_lattice::term::warn(
+            hadron_lattice::term::Source::Acp,
+            &format!("writing bridge manifest failed (non-fatal): {e:#}"),
+        );
+    }
 
     Ok(python)
 }

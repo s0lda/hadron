@@ -281,22 +281,54 @@ pub fn save_cached_registry(data: &AcpRegistryData) -> Result<(), std::io::Error
     hadron_lattice::json_store::write_json_atomic(&cp, data).map_err(std::io::Error::other)
 }
 
+fn build_registry_curl_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sSL", "--connect-timeout", "5", "--max-time", "5", REGISTRY_URL])
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Fetch latest registry from CDN via `curl` subprocess, cache to `~/.hadron/acp_registry.json`,
 /// falling back to cached disk data if offline or fetch fails.
 pub fn fetch_and_cache_registry() -> Option<AcpRegistryData> {
-    let output = std::process::Command::new("curl")
-        .args(["-sSL", "--max-time", "5", REGISTRY_URL])
-        .output();
+    let output = build_registry_curl_command().output();
 
     if let Ok(out) = output {
         if out.status.success() {
             if let Ok(text) = std::str::from_utf8(&out.stdout) {
                 if let Ok(data) = parse_registry_json(text) {
-                    let _ = save_cached_registry(&data);
+                    if let Err(e) = save_cached_registry(&data) {
+                        hadron_lattice::term::warn(
+                            hadron_lattice::term::Source::Acp,
+                            &format!("saving cached ACP registry failed (non-fatal): {e}"),
+                        );
+                    }
                     return Some(data);
                 }
             }
         }
     }
     load_cached_registry()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_curl_command_sets_connect_and_max_timeouts() {
+        let cmd = build_registry_curl_command();
+        assert_eq!(cmd.get_program(), "curl");
+        let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            vec!["-sSL", "--connect-timeout", "5", "--max-time", "5", REGISTRY_URL]
+        );
+    }
 }

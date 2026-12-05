@@ -1395,13 +1395,23 @@ impl super::Engine {
                                 term::info(Source::Gluon, &format!("Distilled failure recovery lesson `{}` to `{}`", lesson.slug, path.display()));
                                 let existing = crate::engine::nucleus::read_nucleus_lesson(root, &lesson.slug).await;
                                 if existing.is_err() {
-                                    let _ = crate::engine::nucleus::write_nucleus_lesson(
+                                    if let Err(e) = crate::engine::nucleus::write_nucleus_lesson(
                                         root,
                                         &lesson.slug,
                                         &lesson.fact_markdown,
                                         &lesson.description,
                                         "Apply fix pattern when compiler error pattern matches",
-                                    ).await;
+                                    )
+                                    .await
+                                    {
+                                        term::warn(
+                                            Source::Gluon,
+                                            &format!(
+                                                "writing distilled nucleus lesson `{}` failed (non-fatal): {e:#}",
+                                                lesson.slug
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1593,7 +1603,7 @@ impl super::Engine {
             loop {
                 tokio::time::sleep(GATE_HEARTBEAT_INTERVAL).await;
                 let detail = {
-                    let s = task_stage.lock().unwrap();
+                    let s = task_stage.lock().unwrap_or_else(|e| e.into_inner());
                     if s.is_empty() {
                         task_branch.clone()
                     } else {
@@ -1635,9 +1645,7 @@ pub(super) struct GateHeartbeat {
 
 impl GateHeartbeat {
     pub fn set_stage(&self, stage_text: &str) {
-        if let Ok(mut g) = self.stage.lock() {
-            *g = stage_text.to_string();
-        }
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage_text.to_string();
         let detail = if stage_text.is_empty() {
             self.branch.clone()
         } else {

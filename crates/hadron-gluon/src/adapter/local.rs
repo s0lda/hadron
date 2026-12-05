@@ -740,7 +740,12 @@ impl Quark for LocalQuark {
         }
         if let Some(dir) = &self.prompt_cost_dir {
             let breakdown = crate::adapter::prompt::measure(&turn, &self.id);
-            let _ = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown);
+            if let Err(e) = hadron_lattice::prompt_cost::save(dir, &self.id, &breakdown) {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Gluon,
+                    &format!("{}: saving prompt cost failed (non-fatal): {e:#}", self.id.as_str()),
+                );
+            }
         }
         let mut messages = vec![
             json!({ "role": "system", "content": system_prompt }),

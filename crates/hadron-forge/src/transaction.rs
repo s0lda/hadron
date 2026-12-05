@@ -117,21 +117,29 @@ impl BatchEditTransaction {
         for op in &self.edits {
             if let Some(parent) = op.path.parent() {
                 if let Err(e) = fs::create_dir_all(parent) {
-                    self.rollback(&applied_paths, &original_backups);
+                    let (restored, rollback_errors) = self.rollback(&applied_paths, &original_backups);
+                    let mut reason = format!("Failed to create parent directory: {}", e);
+                    if !rollback_errors.is_empty() {
+                        reason.push_str(&format!("; rollback errors: {}", rollback_errors.join("; ")));
+                    }
                     return Err(BatchEditRollbackError {
                         failed_path: op.path.clone(),
-                        reason: format!("Failed to create parent directory: {}", e),
-                        restored_paths: applied_paths,
+                        reason,
+                        restored_paths: restored,
                     });
                 }
             }
 
             if let Err(e) = fs::write(&op.path, &op.new_content) {
-                self.rollback(&applied_paths, &original_backups);
+                let (restored, rollback_errors) = self.rollback(&applied_paths, &original_backups);
+                let mut reason = format!("Write failed: {}", e);
+                if !rollback_errors.is_empty() {
+                    reason.push_str(&format!("; rollback errors: {}", rollback_errors.join("; ")));
+                }
                 return Err(BatchEditRollbackError {
                     failed_path: op.path.clone(),
-                    reason: format!("Write failed: {}", e),
-                    restored_paths: applied_paths,
+                    reason,
+                    restored_paths: restored,
                 });
             }
 
@@ -149,15 +157,59 @@ impl BatchEditTransaction {
         &self,
         applied: &[PathBuf],
         backups: &[(PathBuf, Option<String>)],
-    ) {
+    ) -> (Vec<PathBuf>, Vec<String>) {
+        let mut restored = Vec::new();
+        let mut errors = Vec::new();
         for path in applied {
             if let Some((_, orig)) = backups.iter().find(|(p, _)| p == path) {
-                if let Some(ref content) = orig {
-                    let _ = fs::write(path, content);
+                let res = if let Some(ref content) = orig {
+                    fs::write(path, content)
                 } else {
-                    let _ = fs::remove_file(path);
+                    fs::remove_file(path)
+                };
+                match res {
+                    Ok(()) => restored.push(path.clone()),
+                    Err(e) => {
+                        let msg = format!("{}: {}", path.display(), e);
+                        eprintln!("hadron-forge: transaction rollback failed for {msg}");
+                        errors.push(msg);
+                    }
                 }
             }
         }
+        (restored, errors)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn rollback_reports_restored_paths_and_surfaces_restore_failures() {
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        fs::write(&existing, "modified").unwrap();
+        let created = dir.path().join("created.txt");
+        fs::write(&created, "new").unwrap();
+        // A directory cannot be overwritten by `fs::write`, forcing a deterministic rollback error.
+        let blocked_dir = dir.path().join("blocked_as_dir");
+        fs::create_dir(&blocked_dir).unwrap();
+
+        let tx = BatchEditTransaction::new();
+        let applied = vec![existing.clone(), created.clone(), blocked_dir.clone()];
+        let backups = vec![
+            (existing.clone(), Some("original".to_string())),
+            (created.clone(), None),
+            (blocked_dir.clone(), Some("original-content".to_string())),
+        ];
+
+        let (restored, errors) = tx.rollback(&applied, &backups);
+        assert_eq!(restored, vec![existing.clone(), created.clone()]);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "original");
+        assert!(!created.exists());
+        assert_eq!(errors.len(), 1, "expected 1 rollback error, got {errors:?}");
+        assert!(errors[0].contains("blocked_as_dir"), "{}", errors[0]);
     }
 }

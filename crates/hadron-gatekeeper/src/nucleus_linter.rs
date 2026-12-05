@@ -1,6 +1,22 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use regex::Regex;
+
+fn index_md_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]\((notes/[^\)]+\.md)\)").expect("static regex"))
+}
+
+fn index_wiki_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[\[([^\]]+)\]\]").expect("static regex"))
+}
+
+fn invariant_note_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"notes/([a-zA-Z0-9_\-\.]+\.md)").expect("static regex"))
+}
 
 /// Health report returned by the Nucleus integrity linter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,8 +155,8 @@ impl NucleusIntegrityLinter {
                 index_bytes = metadata.len() as usize;
             }
             if let Ok(content) = std::fs::read_to_string(&index_path) {
-                let re_md = Regex::new(r"\[([^\]]+)\]\((notes/[^\)]+\.md)\)").unwrap();
-                let re_wiki = Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
+                let re_md = index_md_link_re();
+                let re_wiki = index_wiki_link_re();
                 for line in content.lines() {
                     let trimmed = line.trim();
                     // Real lesson pointers start with a list item: `- [...]` or `* [...]`
@@ -189,7 +205,7 @@ impl NucleusIntegrityLinter {
 
         // Scan invariants for referenced notes (e.g. `invariants/always.md` or `invariants/*.md`).
         // Lessons promoted to permanent invariants per Rule 9 keep their notes in notes/.
-        let inv_re = Regex::new(r"notes/([a-zA-Z0-9_\-\.]+\.md)").unwrap();
+        let inv_re = invariant_note_re();
         let mut invariant_files = Vec::new();
         let invariants_dir = nucleus_dir.join("invariants");
         if invariants_dir.exists() && invariants_dir.is_dir() {

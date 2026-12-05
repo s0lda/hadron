@@ -1173,6 +1173,17 @@ impl Engine {
     /// Opt in to git safety: snapshot the target repo before each excite and feed
     /// the working diff into the projection. Additive — off by default.
     pub fn with_git(mut self, repo_root: PathBuf) -> Self {
+        let base = crate::worktree::default_branch(&repo_root);
+        let updated = match self.shadow_gate.try_lock() {
+            Ok(mut gate) => {
+                gate.base_branch = base.clone();
+                true
+            }
+            Err(_) => false,
+        };
+        if !updated {
+            self.shadow_gate = Arc::new(AsyncMutex::new(ShadowGate::new(&base)));
+        }
         self.repo_root = Some(repo_root);
         self
     }
@@ -1411,6 +1422,24 @@ fn format_reset_eta(
         format!("in {}h {}m ({})", mins / 60, mins % 60, until.format("%H:%MZ"))
     } else {
         format!("in {mins}m ({})", until.format("%H:%MZ"))
+    }
+}
+
+#[cfg(test)]
+mod shadow_gate_default_branch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn with_git_resolves_non_main_default_branch_for_shadow_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dot_git = dir.path().join(".git");
+        std::fs::create_dir_all(dot_git.join("refs").join("heads")).unwrap();
+        std::fs::write(dot_git.join("refs").join("heads").join("master"), "0123456789abcdef\n").unwrap();
+
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        let engine = Engine::new(field, vec![], 4).with_git(dir.path().to_path_buf());
+        let gate = engine.shadow_gate();
+        assert_eq!(gate.lock().await.base_branch, "master");
     }
 }
 

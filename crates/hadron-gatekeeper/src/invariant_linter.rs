@@ -136,19 +136,30 @@ fn has_silent_persistence_error_drop(trimmed: &str) -> bool {
     const DISK_CACHE_SAVE: &str = concat!("disk_cache.", "save(");
     const SAVE_TO_FILE: &str = concat!(".save_to_", "file(");
     const SAVE_TO_PATH: &str = concat!(".save_to_", "path(");
-    trimmed.contains(LET_DISCARD)
-        && (trimmed.contains(SECRET_SET)
-            || trimmed.contains(SECRET_DELETE)
-            || trimmed.contains(SAVE_TASK_MD)
-            || trimmed.contains(REG_SAVE)
-            || trimmed.contains(REGISTRY_SAVE)
-            || trimmed.contains(SAVE_TEAM)
-            || trimmed.contains(CONFIG_SAVE)
-            || trimmed.contains(SAVE_TO)
-            || trimmed.contains(SAVE_CUSTOM_THEME)
-            || trimmed.contains(DISK_CACHE_SAVE)
-            || trimmed.contains(SAVE_TO_FILE)
-            || trimmed.contains(SAVE_TO_PATH))
+    const QUOTA_SAVE: &str = concat!("quota::", "save(");
+    const PROMPT_COST_SAVE: &str = concat!("prompt_cost::", "save(");
+    const WRITE_JSON_ATOMIC: &str = concat!("write_json_", "atomic(");
+    const WRITE_TEXT_ATOMIC: &str = concat!("write_text_", "atomic(");
+    const WRITE_NUCLEUS_LESSON: &str = concat!("write_nucleus_", "lesson(");
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(LET_DISCARD)
+        && (code.contains(SECRET_SET)
+            || code.contains(SECRET_DELETE)
+            || code.contains(SAVE_TASK_MD)
+            || code.contains(REG_SAVE)
+            || code.contains(REGISTRY_SAVE)
+            || code.contains(SAVE_TEAM)
+            || code.contains(CONFIG_SAVE)
+            || code.contains(SAVE_TO)
+            || code.contains(SAVE_CUSTOM_THEME)
+            || code.contains(DISK_CACHE_SAVE)
+            || code.contains(SAVE_TO_FILE)
+            || code.contains(SAVE_TO_PATH)
+            || code.contains(QUOTA_SAVE)
+            || code.contains(PROMPT_COST_SAVE)
+            || code.contains(WRITE_JSON_ATOMIC)
+            || code.contains(WRITE_TEXT_ATOMIC)
+            || code.contains(WRITE_NUCLEUS_LESSON))
 }
 
 fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) -> bool {
@@ -1227,6 +1238,42 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
             violations.len(),
             11,
             "expected 11 Silent Persistence Error Drop Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Silent Persistence Error Drop Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_promoted_gluon_persistence_drops_and_ignores_inline_comments() {
+        let linter = InvariantLinter::new();
+        let drop_quota = concat!("let ", "_ = hadron_lattice::quota::", "save(d, quark, quota);");
+        let drop_cost = concat!("let ", "_ = hadron_lattice::prompt_cost::", "save(dir, &self.id, &b);");
+        let drop_json = concat!("let ", "_ = json_store::write_json_", "atomic(&path, &val);");
+        let drop_text = concat!("let ", "_ = json_store::write_text_", "atomic(&path, &text);");
+        let drop_lesson = concat!("let ", "_ = crate::engine::nucleus::write_nucleus_", "lesson(root, slug, fact, desc, how).await;");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-gluon/src/adapter/cli.rs b/crates/hadron-gluon/src/adapter/cli.rs\n\
+             +++ b/crates/hadron-gluon/src/adapter/cli.rs\n\
+             @@ -730,1 +730,12 @@ fn persist()\n\
+             +    {drop_quota}\n\
+             +    {drop_cost}\n\
+             +    {drop_json}\n\
+             +    {drop_text}\n\
+             +    {drop_lesson}\n\
+             +    let ok = true; // never write {drop_quota}\n\
+             +    let msg = \"{drop_cost}\";\n\
+             +    if let Err(e) = hadron_lattice::quota::save(d, quark, quota) {{ eprintln!(\"{{e}}\"); }}\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn ok_in_test() {{ {drop_quota} {drop_json} }}\n\
+             +}}\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            5,
+            "expected 5 promoted Silent Persistence Error Drop Guard violations, got: {violations:?}"
         );
         assert!(violations
             .iter()

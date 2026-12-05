@@ -79,14 +79,55 @@ fn is_bin_only_command(cmd: &str) -> bool {
     has_bin && !has_broader_targets
 }
 
+fn is_lib_only_command(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let has_lib = tokens.iter().any(|&t| t == "--lib");
+    let has_broader_targets = tokens.iter().any(|&t| {
+        matches!(t, "--doc" | "--tests" | "--test" | "--all-targets")
+            || t.starts_with("--test=")
+    });
+    has_lib && !has_broader_targets
+}
+
 fn command_rank(cmd: &str) -> u8 {
     if is_compile_only_command(cmd) {
         0
     } else if is_bin_only_command(cmd) {
         1
-    } else {
+    } else if is_lib_only_command(cmd) {
         2
+    } else {
+        3
     }
+}
+
+fn ledger_entry_command(entry: &hadron_lattice::evidence::EvidenceEntry) -> String {
+    if entry.args.is_empty() {
+        entry.program.clone()
+    } else {
+        format!("{} {}", entry.program, entry.args.join(" "))
+    }
+}
+
+/// Highest-ranked succeeded test-runner command among `entries`, if any.
+fn highest_succeeded_test_command(
+    entries: &[&hadron_lattice::evidence::EvidenceEntry],
+) -> Option<(String, u8)> {
+    let mut best: Option<(String, u8)> = None;
+    for entry in entries {
+        if !entry.succeeded() {
+            continue;
+        }
+        let cmd = ledger_entry_command(entry);
+        if !TEST_RUNNERS.iter().any(|r| cmd.contains(r)) {
+            continue;
+        }
+        let rank = command_rank(&cmd);
+        if best.as_ref().is_none_or(|(_, best_rank)| rank > *best_rank) {
+            best = Some((cmd, rank));
+        }
+    }
+    best
 }
 
 fn claimed_command(evidence: &str) -> Option<String> {
@@ -138,6 +179,10 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
                 detail.push_str(&format!(
                     "; report ran `--bin`-only `{cmd}` (omits lib/doc/integration tests), gate ran `{gate_command}`"
                 ));
+            } else if is_lib_only_command(cmd) && !is_lib_only_command(gate_command) {
+                detail.push_str(&format!(
+                    "; report ran `--lib`-only `{cmd}` (omits doc/integration tests), gate ran `{gate_command}`"
+                ));
             } else {
                 detail.push_str(&format!("; report ran `{cmd}`, gate ran `{gate_command}`"));
             }
@@ -161,14 +206,45 @@ pub fn audit_evidence_claims_with_ledger(
     gate_command: &str,
     entries: &[hadron_lattice::evidence::EvidenceEntry],
 ) -> ClaimAuditReport {
-    let base = audit_evidence_claims(message_body, gate_passed, gate_command);
+    let mut base = audit_evidence_claims(message_body, gate_passed, gate_command);
     let evidence = evidence_section(message_body);
+    let claims_success = !fail_re().is_match(evidence);
+    let claims_full_pass = claims_success
+        && pass_re().is_match(evidence)
+        && base
+            .claimed_command
+            .as_deref()
+            .is_some_and(|cmd| command_rank(cmd) >= 3);
+
     let cited = hadron_lattice::evidence::extract_evidence_ids(evidence);
+    let lookup = |id: &str| entries.iter().find(|e| e.id == id);
+
+    // Surface a scope-mismatch diagnostic when the report claims a full crate/workspace
+    // pass while the highest succeeded ledger test command is `--lib`-only.
+    let scope_note = if claims_full_pass {
+        let scope_pool: Vec<&hadron_lattice::evidence::EvidenceEntry> = if !cited.is_empty() {
+            cited.iter().filter_map(|id| lookup(id)).collect()
+        } else {
+            entries.iter().collect()
+        };
+        highest_succeeded_test_command(&scope_pool).and_then(|(ledger_cmd, _)| {
+            is_lib_only_command(&ledger_cmd).then(|| {
+                format!(
+                    "; scope mismatch: highest recorded ledger command is `--lib`-only `{ledger_cmd}` (omits doc/integration tests)"
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    if let Some(note) = &scope_note {
+        base.detail.push_str(note);
+    }
+
     if cited.is_empty() {
         return base;
     }
-    let claims_success = !fail_re().is_match(evidence);
-    let lookup = |id: &str| entries.iter().find(|e| e.id == id);
     let missing: Vec<&str> = cited.iter().map(String::as_str).filter(|id| lookup(id).is_none()).collect();
     let failed: Vec<String> = cited
         .iter()
@@ -329,5 +405,45 @@ mod tests {
         let r_both = audit_evidence_claims(&both, true, "cargo test -p hadron");
         assert_eq!(r_both.claimed_command.as_deref(), Some("cargo test -p hadron"));
         assert!(!r_both.detail.contains("`--bin`-only"), "{}", r_both.detail);
+    }
+
+    #[test]
+    fn flags_lib_only_prose_and_ledger_scope_mismatch() {
+        let lib_prose = report("`cargo test -p hadron --lib` → test result: ok. 740 passed; 0 failed");
+        let r = audit_evidence_claims(&lib_prose, false, "cargo test -p hadron");
+        assert_eq!(r.verdict, ClaimVerdict::Contradicted);
+        assert_eq!(r.claimed_command.as_deref(), Some("cargo test -p hadron --lib"));
+        assert!(r.detail.contains("`--lib`-only"), "{}", r.detail);
+        assert!(r.detail.contains("omits doc/integration tests"), "{}", r.detail);
+
+        // When both --lib and full-crate commands appear in prose, prefer the full-crate command.
+        let both = report(
+            "`cargo test -p hadron --lib` (740 passed) and `cargo test -p hadron` (test result: ok; 0 failed)",
+        );
+        let r_both = audit_evidence_claims(&both, true, "cargo test -p hadron");
+        assert_eq!(r_both.claimed_command.as_deref(), Some("cargo test -p hadron"));
+        assert!(!r_both.detail.contains("`--lib`-only"), "{}", r_both.detail);
+
+        // Prose claims full crate/workspace pass, while the ledger only recorded `--lib`-only.
+        let mut lib_entry = ev("ev-1", Some(0), false);
+        lib_entry.args = vec!["test".into(), "-p".into(), "hadron".into(), "--lib".into()];
+        let full_claim = report("`cargo test -p hadron` → test result: ok. 740 passed; 0 failed");
+        let r_ledger = audit_evidence_claims_with_ledger(&full_claim, false, "cargo test -p hadron", &[lib_entry.clone()]);
+        assert_eq!(r_ledger.verdict, ClaimVerdict::Contradicted);
+        assert!(r_ledger.detail.contains("scope mismatch"), "{}", r_ledger.detail);
+        assert!(r_ledger.detail.contains("`cargo test -p hadron --lib`"), "{}", r_ledger.detail);
+
+        // Same mismatch surfaced even with explicit [ev-1] citation and passing gate.
+        let cited_claim = report("[ev-1] `cargo test --workspace` → test result: ok. 740 passed; 0 failed");
+        let r_cited = audit_evidence_claims_with_ledger(&cited_claim, true, GATE, &[lib_entry.clone()]);
+        assert_eq!(r_cited.verdict, ClaimVerdict::Verified);
+        assert!(r_cited.detail.contains("scope mismatch"), "{}", r_cited.detail);
+
+        // No scope mismatch once a full-crate/workspace command also succeeded in the ledger.
+        let mut full_entry = ev("ev-2", Some(0), false);
+        full_entry.args = vec!["test".into(), "-p".into(), "hadron".into()];
+        let r_full = audit_evidence_claims_with_ledger(&full_claim, true, "cargo test -p hadron", &[lib_entry, full_entry]);
+        assert_eq!(r_full.verdict, ClaimVerdict::Verified);
+        assert!(!r_full.detail.contains("scope mismatch"), "{}", r_full.detail);
     }
 }

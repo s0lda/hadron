@@ -1366,16 +1366,21 @@ pub async fn land_coupled_branches(
     let staging_tag = ulid::Ulid::new().to_string();
     let staging_branch = format!("quark/staging-coupled-{staging_tag}");
 
+    // Validate UTF-8 staging path before creating branches or directories.
+    let staging_path = std::env::temp_dir().join(format!("hadron-staging-{staging_tag}"));
+    let staging_path_str = staging_path.to_str().ok_or_else(|| {
+        anyhow::anyhow!("staging worktree path is not valid UTF-8: {}", staging_path.display())
+    })?;
+
     // Create staging branch off base
     git(repo_root, &["branch", &staging_branch, base])?;
 
     // Create a temporary staging worktree directory
-    let staging_path = std::env::temp_dir().join(format!("hadron-staging-{staging_tag}"));
     let _ = std::fs::create_dir_all(&staging_path);
 
     if let Err(e) = git(
         repo_root,
-        &["worktree", "add", "-q", staging_path.to_str().unwrap(), &staging_branch],
+        &["worktree", "add", "-q", staging_path_str, &staging_branch],
     ) {
         let _ = git(repo_root, &["branch", "-D", &staging_branch]);
         let _ = std::fs::remove_dir_all(&staging_path);
@@ -1387,7 +1392,7 @@ pub async fn land_coupled_branches(
         if let Err(e) = git(&staging_path, &["merge", "--no-edit", branch]) {
             // Abort merge, cleanup worktree and branch
             let _ = git(&staging_path, &["merge", "--abort"]);
-            let _ = git(repo_root, &["worktree", "remove", "-f", staging_path.to_str().unwrap()]);
+            let _ = git(repo_root, &["worktree", "remove", "-f", staging_path_str]);
             let _ = git(repo_root, &["branch", "-D", &staging_branch]);
             let _ = std::fs::remove_dir_all(&staging_path);
             return Ok(CoupledLanded::Conflicted {
@@ -1407,7 +1412,7 @@ pub async fn land_coupled_branches(
     let (tests_passed, out) = runner.tests(&wt).await?;
 
     // Remove worktree
-    let _ = git(repo_root, &["worktree", "remove", "-f", staging_path.to_str().unwrap()]);
+    let _ = git(repo_root, &["worktree", "remove", "-f", staging_path_str]);
     let _ = std::fs::remove_dir_all(&staging_path);
 
     if !tests_passed {
