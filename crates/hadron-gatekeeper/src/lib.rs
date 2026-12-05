@@ -23,9 +23,10 @@ pub use matrix::{
     AllowRules, Decision, DenyRules,
 };
 pub use merge::{
-    audit_diff_text, distill_failure_recovery_lesson, is_safe_git_ref, lint_candidate_diff,
-    merge_approved, merge_decision, merge_op,
-    BlockReason, BranchState, MergeVerdict,
+    audit_diff_text, audit_diff_text_for_repo, audit_diff_text_with_rules,
+    distill_failure_recovery_lesson, is_safe_git_ref, lint_candidate_diff,
+    lint_candidate_diff_with_rules, merge_approved, merge_decision, merge_op, BlockReason,
+    BranchState, MergeVerdict,
 };
 pub use invariant_synthesis::*;
 pub use sandbox::*;

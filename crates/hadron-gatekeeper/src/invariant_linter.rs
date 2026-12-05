@@ -1,7 +1,10 @@
 use crate::cfg_test::{count_code_braces, hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
-use regex::Regex;
+use hadron_lattice::gate_rules::{glob_matches, ProjectGateRule, RuleSeverity};
+use regex::{Regex, RegexBuilder};
 
-#[derive(Debug, Clone)]
+const PROJECT_RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvariantViolation {
     pub rule_name: String,
     pub file_path: String,
@@ -9,8 +12,88 @@ pub struct InvariantViolation {
     pub snippet: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomRuleEvaluation {
+    pub blocks: Vec<InvariantViolation>,
+    pub warnings: Vec<InvariantViolation>,
+}
+
+struct CompiledProjectRule {
+    id: String,
+    name: String,
+    regex: Regex,
+    path_globs: Vec<String>,
+    exclude_globs: Vec<String>,
+    skip_tests: bool,
+    severity: RuleSeverity,
+    message: String,
+}
+
 pub struct InvariantLinter {
     rules: Vec<(String, Regex)>,
+    project_rules: Vec<CompiledProjectRule>,
+}
+
+fn is_common_test_path(path: &str) -> bool {
+    if is_test_or_build_path(path)
+        && !path.ends_with("/build.rs")
+        && path != "build.rs"
+        && !path.contains("/examples/")
+    {
+        return true;
+    }
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("/test/")
+        || norm.starts_with("test/")
+        || norm.contains("/__tests__/")
+        || norm.starts_with("__tests__/")
+        || norm.contains("/spec/")
+        || norm.starts_with("spec/")
+    {
+        return true;
+    }
+    const TEST_SUFFIXES: [&str; 13] = [
+        "_test.rs",
+        ".test.ts",
+        ".test.tsx",
+        ".test.js",
+        ".test.jsx",
+        ".test.mjs",
+        ".test.cjs",
+        ".spec.ts",
+        ".spec.tsx",
+        ".spec.js",
+        ".spec.jsx",
+        "_test.go",
+        "_test.py",
+    ];
+    if TEST_SUFFIXES.iter().any(|s| norm.ends_with(s)) {
+        return true;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    file_name.starts_with("test_") && file_name.ends_with(".py")
+}
+
+fn rule_applies_to_file(
+    rule: &CompiledProjectRule,
+    file_path: &str,
+    in_test_context: bool,
+) -> bool {
+    if file_path == "/dev/null" {
+        return false;
+    }
+    if rule.skip_tests && in_test_context {
+        return false;
+    }
+    if !rule.path_globs.is_empty()
+        && !rule.path_globs.iter().any(|g| glob_matches(g, file_path))
+    {
+        return false;
+    }
+    if rule.exclude_globs.iter().any(|g| glob_matches(g, file_path)) {
+        return false;
+    }
+    true
 }
 
 fn is_test_or_build_path(path: &str) -> bool {
@@ -465,9 +548,18 @@ fn has_prod_danger_token_call(trimmed: &str) -> bool {
     code.contains(DANGER_CALL)
 }
 
+impl Default for InvariantLinter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InvariantLinter {
     pub fn new() -> Self {
-        Self { rules: Vec::new() }
+        Self {
+            rules: Vec::new(),
+            project_rules: Vec::new(),
+        }
     }
 
     pub fn add_forbidden_pattern(&mut self, rule_name: &str, pattern: &str) {
@@ -476,8 +568,45 @@ impl InvariantLinter {
         }
     }
 
+    /// Compile and register declarative project gate rules using bounded `RegexBuilder` limits.
+    /// Disabled rules are skipped; invalid regexes or empty patterns fail closed with `Err`.
+    pub fn add_project_rules(&mut self, rules: &[ProjectGateRule]) -> Result<(), String> {
+        for rule in rules {
+            if !rule.enabled {
+                continue;
+            }
+            if rule.pattern.trim().is_empty() {
+                return Err(format!(
+                    "invalid empty regex pattern in project gate rule {:?}",
+                    rule.id
+                ));
+            }
+            let regex = RegexBuilder::new(&rule.pattern)
+                .size_limit(PROJECT_RULE_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(PROJECT_RULE_REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|e| format!("invalid regex in project gate rule {:?}: {e}", rule.id))?;
+            self.project_rules.push(CompiledProjectRule {
+                id: rule.id.clone(),
+                name: rule.name.clone(),
+                regex,
+                path_globs: rule.path_globs.clone(),
+                exclude_globs: rule.exclude_globs.clone(),
+                skip_tests: rule.skip_tests,
+                severity: rule.severity,
+                message: rule.message.clone(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn lint_diff(&self, diff: &str) -> Vec<InvariantViolation> {
+        self.lint_diff_split(diff).blocks
+    }
+
+    pub fn lint_diff_split(&self, diff: &str) -> CustomRuleEvaluation {
         let mut violations = Vec::new();
+        let mut warnings = Vec::new();
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
         let mut cfg_test = CfgTestTracker::new();
@@ -795,6 +924,39 @@ impl InvariantLinter {
                         });
                     }
                 }
+
+                // 12. Declarative project gate rules (.hadron/rules.json)
+                if !self.project_rules.is_empty() {
+                    let in_test_context = is_common_test_path(&current_file)
+                        || (current_file.ends_with(".rs") && in_cfg_test);
+                    for rule in &self.project_rules {
+                        if !rule_applies_to_file(rule, &current_file, in_test_context) {
+                            continue;
+                        }
+                        if rule.regex.is_match(trimmed) {
+                            let rule_name = if rule.name.trim().is_empty() {
+                                rule.id.clone()
+                            } else {
+                                rule.name.clone()
+                            };
+                            let snippet = if rule.message.trim().is_empty() {
+                                trimmed.to_string()
+                            } else {
+                                format!("{trimmed} — {}", rule.message.trim())
+                            };
+                            let violation = InvariantViolation {
+                                rule_name,
+                                file_path: current_file.clone(),
+                                line_number: current_line,
+                                snippet,
+                            };
+                            match rule.severity {
+                                RuleSeverity::Block => violations.push(violation),
+                                RuleSeverity::Warn => warnings.push(violation),
+                            }
+                        }
+                    }
+                }
             }
 
             if !is_comment_or_string_line(trimmed) && (event_handler_pending || event_handler_depth > 0) {
@@ -816,7 +978,10 @@ impl InvariantLinter {
             cfg_test.finish_line(brace_scan_text);
         }
 
-        violations
+        CustomRuleEvaluation {
+            blocks: violations,
+            warnings,
+        }
     }
 
     pub fn lint_file(&self, path: &str, content: &str) -> Vec<InvariantViolation> {
@@ -826,8 +991,10 @@ impl InvariantLinter {
         }
 
         let mut violations = Vec::new();
+        let mut cfg_test = CfgTestTracker::new();
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
+            let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(line);
 
             if path.ends_with(".rs") && !path.contains("tests/") && !path.contains("benches/") {
                 if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
@@ -855,6 +1022,36 @@ impl InvariantLinter {
                     });
                 }
             }
+
+            if !self.project_rules.is_empty() {
+                let in_test_context =
+                    is_common_test_path(path) || (path.ends_with(".rs") && in_cfg_test);
+                for rule in &self.project_rules {
+                    if rule.severity != RuleSeverity::Block
+                        || !rule_applies_to_file(rule, path, in_test_context)
+                    {
+                        continue;
+                    }
+                    if rule.regex.is_match(trimmed) {
+                        violations.push(InvariantViolation {
+                            rule_name: if rule.name.trim().is_empty() {
+                                rule.id.clone()
+                            } else {
+                                rule.name.clone()
+                            },
+                            file_path: path.to_string(),
+                            line_number: idx + 1,
+                            snippet: if rule.message.trim().is_empty() {
+                                trimmed.to_string()
+                            } else {
+                                format!("{trimmed} — {}", rule.message.trim())
+                            },
+                        });
+                    }
+                }
+            }
+
+            cfg_test.finish_line(brace_scan_text);
         }
         violations
     }
@@ -1577,5 +1774,125 @@ diff --git a/crates/hadron-chamber/src/app/render/chat.rs b/crates/hadron-chambe
         assert!(violations
             .iter()
             .all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+    }
+
+    #[test]
+    fn test_project_rules_block_warn_globs_and_skip_tests() {
+        let rules = vec![
+            ProjectGateRule {
+                id: "no-todo".to_string(),
+                name: "No todo!()".to_string(),
+                enabled: true,
+                pattern: r"\btodo!\s*\(".to_string(),
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: vec!["**/examples/**".to_string()],
+                skip_tests: true,
+                severity: RuleSeverity::Block,
+                message: "Implement before merge".to_string(),
+            },
+            ProjectGateRule {
+                id: "no-console".to_string(),
+                name: "No console.log".to_string(),
+                enabled: true,
+                pattern: r"\bconsole\.log\s*\(".to_string(),
+                path_globs: vec!["**/*.ts".to_string()],
+                exclude_globs: Vec::new(),
+                skip_tests: true,
+                severity: RuleSeverity::Warn,
+                message: "Remove debug log".to_string(),
+            },
+            ProjectGateRule {
+                id: "disabled-invalid".to_string(),
+                name: "Disabled".to_string(),
+                enabled: false,
+                pattern: "[unclosed".to_string(),
+                path_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Block,
+                message: String::new(),
+            },
+        ];
+
+        let mut linter = InvariantLinter::new();
+        linter.add_project_rules(&rules).unwrap();
+
+        let diff = "\
+diff --git a/crates/app/src/lib.rs b/crates/app/src/lib.rs
++++ b/crates/app/src/lib.rs
+@@ -1,1 +1,7 @@
++pub fn prod() { todo!(); }
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn test_ok() { todo!(); }
++}
+diff --git a/crates/app/examples/demo.rs b/crates/app/examples/demo.rs
++++ b/crates/app/examples/demo.rs
+@@ -1,1 +1,2 @@
++fn main() { todo!(); }
+diff --git a/web/src/app.ts b/web/src/app.ts
++++ b/web/src/app.ts
+@@ -1,1 +1,2 @@
++console.log('hi');
+diff --git a/web/src/app.test.ts b/web/src/app.test.ts
++++ b/web/src/app.test.ts
+@@ -1,1 +1,2 @@
++console.log('test log allowed');
+";
+
+        let eval = linter.lint_diff_split(diff);
+        assert_eq!(eval.blocks.len(), 1, "blocks: {:?}", eval.blocks);
+        assert_eq!(eval.blocks[0].rule_name, "No todo!()");
+        assert_eq!(eval.blocks[0].file_path, "crates/app/src/lib.rs");
+        assert!(eval.blocks[0].snippet.contains("Implement before merge"));
+
+        assert_eq!(eval.warnings.len(), 1, "warnings: {:?}", eval.warnings);
+        assert_eq!(eval.warnings[0].rule_name, "No console.log");
+        assert_eq!(eval.warnings[0].file_path, "web/src/app.ts");
+        assert!(eval.warnings[0].snippet.contains("Remove debug log"));
+    }
+
+    #[test]
+    fn test_add_project_rules_rejects_invalid_and_oversized_regexes() {
+        let mut linter = InvariantLinter::new();
+        let bad = ProjectGateRule {
+            id: "bad-regex".to_string(),
+            name: "Bad".to_string(),
+            enabled: true,
+            pattern: "[unclosed".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Block,
+            message: String::new(),
+        };
+        assert!(linter.add_project_rules(&[bad]).is_err());
+
+        let empty_pat = ProjectGateRule {
+            id: "empty-pat".to_string(),
+            name: "Empty".to_string(),
+            enabled: true,
+            pattern: "   ".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Block,
+            message: String::new(),
+        };
+        assert!(linter.add_project_rules(&[empty_pat]).is_err());
+
+        let oversized = ProjectGateRule {
+            id: "huge".to_string(),
+            name: "Huge".to_string(),
+            enabled: true,
+            pattern: "(a{100}){1000}".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Block,
+            message: String::new(),
+        };
+        assert!(linter.add_project_rules(&[oversized]).is_err());
     }
 }

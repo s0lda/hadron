@@ -1125,6 +1125,7 @@ impl super::Engine {
             last_turn_outcome,
             rotation_handoff,
             peer_touched_files,
+            project_gate_rules: Vec::new(),
         }
     }
 }

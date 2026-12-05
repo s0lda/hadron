@@ -93,6 +93,18 @@ pub fn lint_candidate_diff(
     linter.lint_diff(diff)
 }
 
+/// Lint candidate unified git diff against built-in invariants plus declarative project rules.
+pub fn lint_candidate_diff_with_rules(
+    diff: &str,
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+) -> Result<crate::invariant_linter::CustomRuleEvaluation, String> {
+    let mut linter = crate::invariant_linter::InvariantLinter::new();
+    linter.add_forbidden_pattern("One Font Family", r#"font_family\s*=\s*.*,"#);
+    linter.add_forbidden_pattern("No Raw HTML Font Tags", r#"<\x66ont[^>]*>"#);
+    linter.add_project_rules(rules)?;
+    Ok(linter.lint_diff_split(diff))
+}
+
 /// True when `r` may be handed to `git` as a revision without being read as an option or
 /// a range: non-empty, no leading `-` (`--output=<path>` turns `git diff` into a file
 /// write), no leading `/` or `\`, no `..` (range syntax), no `:` (`<rev>:<path>`), and no
@@ -110,8 +122,21 @@ pub fn is_safe_git_ref(r: &str) -> bool {
 /// [`lint_candidate_diff`], over an already computed unified diff. `Err` carries the
 /// rejection reason, opening with `"{gate_label} rejected by ..."`; an empty diff is clean.
 pub fn audit_diff_text(diff: &str, gate_label: &str) -> Result<(), String> {
+    audit_diff_text_with_rules(diff, gate_label, &[]).map(|_| ())
+}
+
+/// Static diff audit evaluating [`crate::RedTeamAuditor`] plus built-in and declarative
+/// project gate rules. Returns non-blocking `Warn` rule findings on pass, or `Err` on
+/// RedTeam / blocking violation / invalid rule regex.
+pub fn audit_diff_text_with_rules(
+    diff: &str,
+    gate_label: &str,
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
+    let eval = lint_candidate_diff_with_rules(diff, rules)
+        .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
     if diff.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let report = crate::RedTeamAuditor::new().audit_diff(diff);
     if let crate::AuditVerdict::Rejected { critical_count, high_count } = report.verdict {
@@ -120,9 +145,9 @@ pub fn audit_diff_text(diff: &str, gate_label: &str) -> Result<(), String> {
             report.to_markdown().trim()
         ));
     }
-    let violations = lint_candidate_diff(diff);
-    if !violations.is_empty() {
-        let details = violations
+    if !eval.blocks.is_empty() {
+        let details = eval
+            .blocks
             .iter()
             .map(|v| {
                 format!(
@@ -134,7 +159,19 @@ pub fn audit_diff_text(diff: &str, gate_label: &str) -> Result<(), String> {
             .join("\n");
         return Err(format!("{gate_label} rejected by InvariantLinter:\n{details}"));
     }
-    Ok(())
+    Ok(eval.warnings)
+}
+
+/// Load `<repo>/.hadron/rules.json` fail-closed (resolving across isolated worktrees)
+/// and run [`audit_diff_text_with_rules`].
+pub fn audit_diff_text_for_repo(
+    repo_or_worktree: &std::path::Path,
+    diff: &str,
+    gate_label: &str,
+) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
+    let rules_file = hadron_lattice::gate_rules::load_project_rules(repo_or_worktree)
+        .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
+    audit_diff_text_with_rules(diff, gate_label, &rules_file.rules)
 }
 
 /// Distill and persist a failure recovery lesson into the nucleus if candidate matches failure pattern.
@@ -206,6 +243,67 @@ mod tests {
         let leaked = "diff --git a/.hadron/leaked.md b/.hadron/leaked.md\nnew file mode 100644\n--- /dev/null\n+++ b/.hadron/leaked.md\n@@ -0,0 +1 @@\n+oops\n";
         let err = audit_diff_text(leaked, "Pre-flight gate").unwrap_err();
         assert!(err.starts_with("Pre-flight gate rejected by InvariantLinter"), "got: {err}");
+    }
+
+    #[test]
+    fn audit_diff_text_for_repo_blocks_warns_and_fails_closed_on_corrupt_rules() {
+        use hadron_lattice::gate_rules::{
+            rules_file_path, save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity,
+            RULES_SCHEMA_VERSION,
+        };
+
+        let repo = tempfile::tempdir().unwrap();
+        let wt = repo.path().join(".hadron").join("trees").join("acp-agy");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let rules = ProjectRulesFile {
+            schema_version: RULES_SCHEMA_VERSION,
+            rules: vec![
+                ProjectGateRule {
+                    id: "block-unwrap".to_string(),
+                    name: "No unwrap()".to_string(),
+                    enabled: true,
+                    pattern: r"\.unwrap\(\)".to_string(),
+                    path_globs: vec!["**/*.rs".to_string()],
+                    exclude_globs: Vec::new(),
+                    skip_tests: true,
+                    severity: RuleSeverity::Block,
+                    message: "Handle errors explicitly".to_string(),
+                },
+                ProjectGateRule {
+                    id: "warn-fixme".to_string(),
+                    name: "Flag FIXME".to_string(),
+                    enabled: true,
+                    pattern: r"\bFIXME\b".to_string(),
+                    path_globs: Vec::new(),
+                    exclude_globs: Vec::new(),
+                    skip_tests: false,
+                    severity: RuleSeverity::Warn,
+                    message: "Track FIXME".to_string(),
+                },
+            ],
+        };
+        save_project_rules(repo.path(), &rules).unwrap();
+
+        let warn_only_diff = "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n+// FIXME: clean up\n";
+        let warnings = audit_diff_text_for_repo(&wt, warn_only_diff, "Merge gate").unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].rule_name, "Flag FIXME");
+
+        let block_diff = "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n+let x = res.unwrap();\n";
+        let err = audit_diff_text_for_repo(&wt, block_diff, "Merge gate").unwrap_err();
+        assert!(err.starts_with("Merge gate rejected by InvariantLinter"), "got: {err}");
+        assert!(err.contains("No unwrap()"), "got: {err}");
+
+        // Built-in guards remain active alongside custom rules (Rule 4).
+        let leaked = "diff --git a/.hadron/oops.md b/.hadron/oops.md\n+++ b/.hadron/oops.md\n@@ -1,1 +1,2 @@\n+oops\n";
+        let err = audit_diff_text_for_repo(&wt, leaked, "Merge gate").unwrap_err();
+        assert!(err.contains("Untracked .hadron/ Guard"), "got: {err}");
+
+        // Corrupt rules.json fails closed even on clean/empty diffs.
+        std::fs::write(rules_file_path(repo.path()), "{corrupt").unwrap();
+        let err = audit_diff_text_for_repo(&wt, "", "Merge gate").unwrap_err();
+        assert!(err.starts_with("Merge gate rejected by ProjectRules"), "got: {err}");
     }
 
     fn q(id: &str) -> QuarkId {

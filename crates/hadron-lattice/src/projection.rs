@@ -140,6 +140,9 @@ pub struct Projection {
     /// Active modified/ahead files across sibling quark worktrees `(peer_id, files)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_touched_files: Vec<(String, Vec<String>)>,
+    /// Declarative project gate rules formatted for prompt injection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_gate_rules: Vec<String>,
 }
 
 /// Returns `true` when a human-authored message is a casual greeting, sign-off,
@@ -310,6 +313,7 @@ mod tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             peer_touched_files: vec![],
+            project_gate_rules: vec![],
         };
         assert_eq!(proj.cwd, std::path::Path::new("/tmp/wt"));
         assert_eq!(proj.roster.len(), 1);
