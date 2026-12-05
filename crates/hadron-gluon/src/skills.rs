@@ -37,9 +37,9 @@ mod select;
 mod tests;
 
 pub use select::{
-    description, index, is_implementation_gated_skill, plan_author, plan_ref, research_ref, render,
-    select, select_for_target, select_for_turn, select_for_turn_with_explicit, Handoff, Match,
-    TurnPosture,
+    description, has_explicit_worktree_skill, index, is_implementation_gated_skill,
+    is_non_worktree_turn, plan_author, plan_ref, research_ref, render, select, select_for_target,
+    select_for_turn, select_for_turn_with_explicit, Handoff, Match, TurnPosture,
 };
 // `pub`, not `pub(crate)`: `/add-skill` (hadron-chamber) needs to inspect a
 // candidate skill's front-matter (the `tools:` warning, spec §10) before writing
@@ -217,14 +217,15 @@ pub const SKILLS: &[Skill] = &[
     },
     Skill {
         id: "using-git-worktrees",
-        // No bare "git worktree": engine-managed worktrees are routine in reports and
-        // Risks bullets, so prose mentions must not hijack `executing-plans`.
+        // No bare "git worktree" or "isolated workspace": engine-managed worktrees are
+        // routine in reports, prompts, and Risks bullets, so prose mentions must not
+        // hijack `executing-plans`.
         triggers: &[
             "use worktree",
             "create worktree",
             "create a worktree",
             "isolated worktree",
-            "isolated workspace",
+            "new worktree",
             "/using-git-worktrees",
         ],
         body: include_str!("../invariants/skills/using-git-worktrees.md"),

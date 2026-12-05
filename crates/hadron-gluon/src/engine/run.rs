@@ -370,7 +370,66 @@ pub fn should_gate_superseded_branch(
     !matches!(last_status, Some(QuarkState::Error))
 }
 
+fn format_cooldown_duration_label(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        match (hours, mins) {
+            (0, 0) => format!("{days}d"),
+            (h, 0) => format!("{days}d {h}h"),
+            (0, m) => format!("{days}d {m}m"),
+            (h, m) => format!("{days}d {h}h {m}m"),
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{}m", mins.max(1))
+    }
+}
+
 impl super::Engine {
+    fn auto_bench_on_hard_quota(&mut self, target: &QuarkId, err_str: &str) -> Option<String> {
+        if !crate::adapter::cli::is_hard_quota_error(err_str) {
+            return None;
+        }
+        let now = chrono::Utc::now();
+        let cooldown_secs = hadron_lattice::quota::parse_quota_reset_duration_at(err_str, now)
+            .unwrap_or(hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS);
+        let until = now + chrono::Duration::seconds(cooldown_secs as i64);
+        let quota_dir = hadron_lattice::quota::quota_dir(&self.field_path);
+        match hadron_lattice::quota::set_cooldown(
+            &quota_dir,
+            target,
+            until,
+            "auto-benched: hard quota / credits exhausted",
+        ) {
+            Ok(()) => {
+                self.refresh_roster_energy();
+                let dur_label = format_cooldown_duration_label(cooldown_secs);
+                let eta = super::format_reset_eta(until, now);
+                Some(format!(
+                    "Auto-benched `{id}` for {dur_label} (resets {eta}). Run `/unbench {id}` to clear early.",
+                    id = target.as_str(),
+                ))
+            }
+            Err(persist_err) => {
+                term::warn(
+                    Source::Gluon,
+                    &format!(
+                        "failed to persist auto-bench cooldown for {}: {persist_err}",
+                        target.as_str()
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     fn format_error_message(&self, quark_id: &QuarkId, err: &anyhow::Error) -> String {
         let err_text = super::quote_paths(&format!("{err:#}"));
         let orchestrator = self.roster.iter().find(|c| c.flavor == Flavor::Orchestrator);
@@ -1842,14 +1901,28 @@ impl super::Engine {
                                 "WIP checkpoint before turn error",
                             );
                         }
+                        let auto_bench_note = self.auto_bench_on_hard_quota(&target, &err_str);
                         let err_to = self.orchestrator_id().filter(|orch_id| orch_id != &target);
-                        let err_msg = self.format_error_message(&target, &err);
-                        let _ = self
+                        let mut err_msg = self.format_error_message(&target, &err);
+                        if let Some(note) = auto_bench_note {
+                            err_msg.push_str("\n\n");
+                            err_msg.push_str(&note);
+                        }
+                        if let Err(io_err) = self
                             .append(
                                 Event::new(Actor::Gluon, err_to, Kind::Message { body: err_msg })
                                     .with_severity(hadron_lattice::Severity::Error),
                             )
-                            .await;
+                            .await
+                        {
+                            term::warn(
+                                Source::Gluon,
+                                &format!(
+                                    "failed to append turn error notice for {}: {io_err:#}",
+                                    target.as_str()
+                                ),
+                            );
+                        }
                         let grounded = self
                             .append(
                                 Event::new(
@@ -3344,6 +3417,191 @@ mod tests {
                     && matches!(&e.kind, Kind::Message { body } if body.contains("worker-depleted") && body.contains("is depleted/benched"))
             }),
             "directly naming a depleted seat must still emit Gluon warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn hard_quota_error_auto_benches_while_transient_429_tpm_and_503_do_not() {
+        struct ErrorQuark {
+            id: QuarkId,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            error_msg: String,
+        }
+        #[async_trait::async_trait]
+        impl crate::quark::Quark for ErrorQuark {
+            fn id(&self) -> QuarkId {
+                self.id.clone()
+            }
+            fn flavor(&self) -> Flavor {
+                Flavor::Worker
+            }
+            fn energy(&self) -> hadron_lattice::EnergyState {
+                hadron_lattice::EnergyState::Available
+            }
+            async fn excite(
+                &mut self,
+                _turn: hadron_lattice::Projection,
+            ) -> anyhow::Result<TurnOutcome> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("{}", self.error_msg);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field.parent().unwrap()).unwrap();
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+
+        let orch = QuarkId::new("orch");
+        let w_hard = QuarkId::new("cli-agy-2");
+        let w_default_dur = QuarkId::new("cli-agy-3");
+        let w_429 = QuarkId::new("w-429");
+        let w_tpm = QuarkId::new("w-tpm");
+        let w_503 = QuarkId::new("w-503");
+
+        let hard_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let default_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c429 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctpm = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c503 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut engine = Engine::new(
+            field.clone(),
+            vec![
+                Box::new(crate::mock::MockQuark::repeating(
+                    orch.clone(),
+                    Flavor::Orchestrator,
+                    "Acknowledged.",
+                )),
+                Box::new(ErrorQuark {
+                    id: w_hard.clone(),
+                    calls: hard_calls.clone(),
+                    error_msg: "Your AI credits balance is too low to continue. Resets in 6 days and 30 min.".to_string(),
+                }),
+                Box::new(ErrorQuark {
+                    id: w_default_dur.clone(),
+                    calls: default_calls.clone(),
+                    error_msg: "Your AI credits balance is too low to continue.".to_string(),
+                }),
+                Box::new(ErrorQuark {
+                    id: w_429.clone(),
+                    calls: c429,
+                    error_msg: "429 Too Many Requests".to_string(),
+                }),
+                Box::new(ErrorQuark {
+                    id: w_tpm.clone(),
+                    calls: ctpm,
+                    error_msg: "RESOURCE_EXHAUSTED: tokens per minute".to_string(),
+                }),
+                Box::new(ErrorQuark {
+                    id: w_503.clone(),
+                    calls: c503,
+                    error_msg: "transport error (Unavailable, HTTP 503): No capacity available for model".to_string(),
+                }),
+            ],
+            16,
+        );
+
+        for target in [&w_hard, &w_default_dur, &w_429, &w_tpm, &w_503] {
+            crate::field::append_event(
+                &field,
+                &Event::new(
+                    Actor::Human,
+                    None,
+                    Kind::Message {
+                        body: format!("@{} run check", target.as_str()),
+                    },
+                ),
+            )
+            .unwrap();
+        }
+        assert!(
+            engine.run_until_quiesce().await.is_err(),
+            "turn errors should return first_err from run_until_quiesce"
+        );
+
+        let now = chrono::Utc::now();
+        let cd_hard = hadron_lattice::quota::active_cooldown(&quota_dir, &w_hard, now)
+            .expect("hard quota error must auto-bench");
+        let rem_hard = (cd_hard.until - now).num_seconds();
+        assert!(
+            (6 * 86_400 + 29 * 60..=6 * 86_400 + 31 * 60).contains(&rem_hard),
+            "expected ~6d 30m cooldown, got {rem_hard}s"
+        );
+
+        let cd_default = hadron_lattice::quota::active_cooldown(&quota_dir, &w_default_dur, now)
+            .expect("hard quota without reset window must auto-bench with 6h default");
+        let rem_default = (cd_default.until - now).num_seconds();
+        let expected_default = hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS as i64;
+        assert!(
+            (expected_default - 60..=expected_default + 60).contains(&rem_default),
+            "expected ~6h default cooldown, got {rem_default}s"
+        );
+
+        // Transient 429, TPM, and 503 capacity errors must NEVER auto-bench.
+        for transient in [&w_429, &w_tpm, &w_503] {
+            assert_eq!(
+                hadron_lattice::quota::active_cooldown(&quota_dir, transient, now),
+                None,
+                "transient error must not auto-bench {}",
+                transient.as_str()
+            );
+            assert_eq!(
+                engine.roster.iter().find(|c| &c.id == transient).unwrap().energy,
+                hadron_lattice::EnergyState::Available
+            );
+        }
+
+        assert_eq!(
+            engine.roster.iter().find(|c| c.id == w_hard).unwrap().energy,
+            hadron_lattice::EnergyState::Depleted
+        );
+        assert_eq!(
+            engine.roster.iter().find(|c| c.id == w_default_dur).unwrap().energy,
+            hadron_lattice::EnergyState::Depleted
+        );
+
+        let events = read_events(&field).unwrap();
+        let hard_notice = events
+            .iter()
+            .find_map(|e| match (&e.from, e.severity, &e.kind) {
+                (Actor::Gluon, Some(hadron_lattice::Severity::Error), Kind::Message { body })
+                    if body.contains("cli-agy-2") =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .expect("error notice for cli-agy-2");
+        assert!(hard_notice.contains("Auto-benched"), "{hard_notice}");
+        assert!(hard_notice.contains("6d 30m"), "{hard_notice}");
+        assert!(hard_notice.contains("/unbench cli-agy-2"), "{hard_notice}");
+
+        // Subsequent @team broadcast skips the auto-benched seats without exciting them again.
+        let before_hard_calls = hard_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let before_default_calls = default_calls.load(std::sync::atomic::Ordering::SeqCst);
+        crate::field::append_event(
+            &field,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@team quick status".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(
+            engine.run_until_quiesce().await.is_err(),
+            "turn errors should return first_err from run_until_quiesce"
+        );
+        assert_eq!(
+            hard_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_hard_calls
+        );
+        assert_eq!(
+            default_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_default_calls
         );
     }
 }

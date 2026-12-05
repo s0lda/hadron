@@ -16,12 +16,11 @@ use ulid::Ulid;
 
 use crate::engine::GATE_HANDBACK_MARKER;
 use crate::router::{
-    extract_target_segment, human_mentions, is_broadcast_turn, parse_all_addressees,
-    strip_markdown_code, task_names_card_specifically,
+    human_mentions, is_broadcast_turn, parse_all_addressees, task_names_card_specifically,
 };
 use crate::skills::{
-    is_implementation_gated_skill, load_skills, select, select_for_turn_with_explicit,
-    ResolvedSkill, TurnPosture,
+    has_explicit_worktree_skill, is_implementation_gated_skill, is_non_worktree_turn, load_skills,
+    select, select_for_turn_with_explicit, ResolvedSkill, TurnPosture,
 };
 
 /// Schema version for serialized [`TrajectoryEvalReport`] JSON baselines.
@@ -893,57 +892,6 @@ fn expected_explicit_skill<'a>(
             .map(|s| s.id.as_str());
     }
     None
-}
-
-fn has_explicit_worktree_skill(
-    task: &str,
-    trigger_body: Option<&str>,
-    explicit_skill: Option<&str>,
-) -> bool {
-    if explicit_skill.is_some_and(|s| s.eq_ignore_ascii_case("using-git-worktrees")) {
-        return true;
-    }
-    let contains_cmd = |text: &str| {
-        strip_markdown_code(text)
-            .to_ascii_lowercase()
-            .contains("/using-git-worktrees")
-    };
-    contains_cmd(task) || trigger_body.is_some_and(contains_cmd)
-}
-
-fn is_non_worktree_turn(task: &str, target: &QuarkId, roster: &[QuarkCard]) -> bool {
-    let segment = extract_target_segment(task, target, roster);
-    let scope = if segment.trim().is_empty() {
-        task
-    } else {
-        segment.as_str()
-    };
-    let lower = strip_markdown_code(scope).to_ascii_lowercase();
-    let conflicting_workflow = [
-        "executing-plans",
-        "writing-plans",
-        "reviewing-work",
-        "requesting-code-review",
-        "systematic-debugging",
-        "read-only",
-        "do not edit",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-        || (lower.contains("execute ") && lower.contains("task ") && lower.contains(".hadron/docs/plans/"));
-    if conflicting_workflow {
-        return true;
-    }
-    let requests_worktree = [
-        "use worktree",
-        "create worktree",
-        "create a worktree",
-        "isolated worktree",
-        "new worktree",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-    !requests_worktree
 }
 
 fn evaluate_skills(

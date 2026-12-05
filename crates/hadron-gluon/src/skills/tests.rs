@@ -1082,3 +1082,111 @@ fn no_built_in_skill_carries_a_known_contradiction() {
         }
     }
 }
+
+#[test]
+fn non_worktree_turn_suppresses_using_git_worktrees_unless_explicit() {
+    let builtins = builtins();
+    let me = QuarkId::new("opus");
+    let default_posture = TurnPosture::default();
+
+    // 1. Overly broad "isolated workspace" trigger removed and suppressed on non-worktree turns.
+    assert_eq!(
+        select_for_turn_with_explicit(
+            "@opus execute Task 1 of .hadron/docs/plans/plan.md (executing-plans) in isolated workspace",
+            &me,
+            &[],
+            &builtins,
+            true,
+            default_posture,
+        )
+        .map(|m| m.id)
+        .as_deref(),
+        Some("executing-plans")
+    );
+
+    // 2. Even with "isolated worktree" early in the task, a conflicting workflow suppresses
+    //    `using-git-worktrees` and falls through to `executing-plans`.
+    assert_eq!(
+        select_for_turn_with_explicit(
+            "@opus in isolated worktree, execute Task 1 of .hadron/docs/plans/plan.md",
+            &me,
+            &[],
+            &builtins,
+            true,
+            default_posture,
+        )
+        .map(|m| m.id)
+        .as_deref(),
+        Some("executing-plans")
+    );
+
+    // 3. Bare "isolated workspace" and worktree negations select no worktree skill.
+    assert!(
+        select_for_turn_with_explicit(
+            "@opus work in your isolated workspace on the parser",
+            &me,
+            &[],
+            &builtins,
+            true,
+            default_posture,
+        )
+        .is_none()
+    );
+    assert!(
+        select_for_turn_with_explicit(
+            "@opus do not use worktree for this refactor",
+            &me,
+            &[],
+            &builtins,
+            true,
+            default_posture,
+        )
+        .is_none()
+    );
+
+    // 4. Explicit worktree-creation prompts still select `using-git-worktrees`.
+    for prompt in [
+        "@opus create a worktree for spike",
+        "@opus set up an isolated worktree before coding",
+    ] {
+        assert_eq!(
+            select_for_turn_with_explicit(prompt, &me, &[], &builtins, true, default_posture)
+                .map(|m| m.id)
+                .as_deref(),
+            Some("using-git-worktrees"),
+            "{prompt}"
+        );
+    }
+
+    // 5. Explicit `/using-git-worktrees` (via prose command or `explicit_skill`) overrides non-worktree suppression.
+    assert_eq!(
+        select_for_turn_with_explicit(
+            "@opus /using-git-worktrees on .hadron/docs/plans/plan.md",
+            &me,
+            &[],
+            &builtins,
+            true,
+            default_posture,
+        )
+        .map(|m| m.id)
+        .as_deref(),
+        Some("using-git-worktrees")
+    );
+    let explicit_posture = TurnPosture {
+        explicit_skill: Some("using-git-worktrees"),
+        ..TurnPosture::default()
+    };
+    assert_eq!(
+        select_for_turn_with_explicit(
+            "@opus execute Task 1 of .hadron/docs/plans/plan.md",
+            &me,
+            &[],
+            &builtins,
+            true,
+            explicit_posture,
+        )
+        .map(|m| m.id)
+        .as_deref(),
+        Some("using-git-worktrees")
+    );
+}

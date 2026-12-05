@@ -22,6 +22,16 @@ use std::path::{Path, PathBuf};
 /// On-disk schema version for `<quota_dir>/cooldowns.json`.
 pub const COOLDOWN_SCHEMA_VERSION: u32 = 1;
 
+/// Conservative fallback cooldown (6 hours) applied when a hard-quota /
+/// credit-exhaustion error does not include a parseable reset window.
+pub const DEFAULT_HARD_QUOTA_COOLDOWN_SECS: u64 = 6 * 3600;
+
+/// Minimum auto-bench duration (5 minutes) after clamping parsed reset windows.
+pub const MIN_HARD_QUOTA_COOLDOWN_SECS: u64 = 300;
+
+/// Maximum auto-bench duration (30 days) after clamping parsed reset windows.
+pub const MAX_HARD_QUOTA_COOLDOWN_SECS: u64 = 30 * 86_400;
+
 fn default_cooldown_schema_version() -> u32 {
     COOLDOWN_SCHEMA_VERSION
 }
@@ -239,6 +249,147 @@ pub fn parse_cooldown_duration(spec: &str, now: DateTime<Utc>) -> Result<DateTim
         return Err(format!("cooldown timestamp must be in the future: '{trimmed}'"));
     }
     Ok(utc)
+}
+
+fn quota_unit_multiplier(unit: &str) -> Option<u64> {
+    match unit {
+        "w" | "wk" | "wks" | "week" | "weeks" => Some(7 * 86_400),
+        "d" | "day" | "days" => Some(86_400),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+        _ => None,
+    }
+}
+
+fn parse_duration_term(b: &[u8], pos: usize, chained_from_unit: bool) -> Option<(u64, usize)> {
+    if pos >= b.len() || !b[pos].is_ascii_digit() {
+        return None;
+    }
+    if !chained_from_unit
+        && pos > 0
+        && (b[pos - 1].is_ascii_alphanumeric()
+            || matches!(b[pos - 1], b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    let mut num_end = pos;
+    let mut value = 0u64;
+    while num_end < b.len() && b[num_end].is_ascii_digit() {
+        let digit = (b[num_end] - b'0') as u64;
+        value = value.saturating_mul(10).saturating_add(digit);
+        num_end += 1;
+    }
+    let mut u_start = num_end;
+    while u_start < b.len() && matches!(b[u_start], b' ' | b'\t') {
+        u_start += 1;
+    }
+    let mut u_end = u_start;
+    while u_end < b.len() && b[u_end].is_ascii_alphabetic() {
+        u_end += 1;
+    }
+    if u_end == u_start {
+        return None;
+    }
+    let unit = std::str::from_utf8(&b[u_start..u_end]).ok()?;
+    let mult = quota_unit_multiplier(unit)?;
+    if u_end < b.len() {
+        let next = b[u_end];
+        if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'-') {
+            let compact_chain =
+                u_end - u_start == 1 && next.is_ascii_digit() && parse_duration_term(b, u_end, true).is_some();
+            if !compact_chain {
+                return None;
+            }
+        }
+    }
+    Some((value.saturating_mul(mult), u_end))
+}
+
+/// Deterministically parse a quota-reset duration phrase (in seconds) from an
+/// error message, clamped to `[MIN_HARD_QUOTA_COOLDOWN_SECS, MAX_HARD_QUOTA_COOLDOWN_SECS]`.
+///
+/// Supports forms like `"6 days and 30 min"`, `"2h 15m"`, `"2h15m"`,
+/// `"in 45 minutes"`, and `"resets in 3 hours"`, while ignoring bare HTTP status
+/// codes (`429`, `503`), hyphenated window names (`"5-hour limit"`), and
+/// non-duration units (`"100ms"`, `"3pm"`). Returns `None` when no positive
+/// duration is found.
+pub fn parse_quota_reset_duration(msg: &str) -> Option<u64> {
+    let lower = msg.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some((first_secs, mut cursor)) = parse_duration_term(b, i, false) {
+            let mut total_secs = first_secs;
+            loop {
+                if cursor < b.len() && b[cursor].is_ascii_digit() {
+                    if let Some((next_secs, next_cursor)) = parse_duration_term(b, cursor, true) {
+                        total_secs = total_secs.saturating_add(next_secs);
+                        cursor = next_cursor;
+                        continue;
+                    }
+                    break;
+                }
+                let mut sep = cursor;
+                let mut saw_sep = false;
+                while sep < b.len() && matches!(b[sep], b' ' | b'\t' | b',' | b';' | b'+') {
+                    saw_sep = true;
+                    sep += 1;
+                }
+                if saw_sep && b[sep..].starts_with(b"and") {
+                    let after_and = sep + 3;
+                    if after_and < b.len() && matches!(b[after_and], b' ' | b'\t') {
+                        let mut after_ws = after_and;
+                        while after_ws < b.len() && matches!(b[after_ws], b' ' | b'\t') {
+                            after_ws += 1;
+                        }
+                        sep = after_ws;
+                    }
+                }
+                if saw_sep {
+                    if let Some((next_secs, next_cursor)) = parse_duration_term(b, sep, false) {
+                        total_secs = total_secs.saturating_add(next_secs);
+                        cursor = next_cursor;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if total_secs > 0 {
+                return Some(
+                    total_secs.clamp(MIN_HARD_QUOTA_COOLDOWN_SECS, MAX_HARD_QUOTA_COOLDOWN_SECS),
+                );
+            }
+            i = cursor;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse a quota-reset duration from `msg` relative to `now`, checking
+/// [`parse_quota_reset_duration`] first and falling back to any future RFC3339
+/// timestamp token in `msg`, clamped to
+/// `[MIN_HARD_QUOTA_COOLDOWN_SECS, MAX_HARD_QUOTA_COOLDOWN_SECS]`.
+pub fn parse_quota_reset_duration_at(msg: &str, now: DateTime<Utc>) -> Option<u64> {
+    if let Some(secs) = parse_quota_reset_duration(msg) {
+        return Some(secs);
+    }
+    for tok in msg.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')) {
+        let trimmed = tok.trim_end_matches('.');
+        if !trimmed.contains('T') {
+            continue;
+        }
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+            let utc = parsed.with_timezone(&Utc);
+            if utc > now {
+                let secs = (utc - now).num_seconds().max(1) as u64;
+                return Some(secs.clamp(MIN_HARD_QUOTA_COOLDOWN_SECS, MAX_HARD_QUOTA_COOLDOWN_SECS));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -465,5 +616,68 @@ mod tests {
         assert!(parse_cooldown_duration("2026-11-30T12:00:00Z", now).is_err());
         assert!(parse_cooldown_duration("2026-11-29T12:00:00Z", now).is_err());
         assert!(parse_cooldown_duration("not-a-duration", now).is_err());
+    }
+
+    #[test]
+    fn parse_quota_reset_duration_parses_clamps_and_ignores_noise() {
+        assert_eq!(
+            parse_quota_reset_duration("Quota resets in 6 days and 30 min."),
+            Some(6 * 86_400 + 30 * 60)
+        );
+        assert_eq!(
+            parse_quota_reset_duration("Try again in 2h 15m"),
+            Some(2 * 3_600 + 15 * 60)
+        );
+        assert_eq!(
+            parse_quota_reset_duration("Retry in 2h15m30s"),
+            Some(2 * 3_600 + 15 * 60 + 30)
+        );
+        assert_eq!(
+            parse_quota_reset_duration("Try again in 45 minutes"),
+            Some(45 * 60)
+        );
+        assert_eq!(
+            parse_quota_reset_duration("Limit resets in 3 hours"),
+            Some(3 * 3_600)
+        );
+        // Clamping bounds: [300, 30 * 86_400].
+        assert_eq!(
+            parse_quota_reset_duration("Resets in 10 seconds"),
+            Some(MIN_HARD_QUOTA_COOLDOWN_SECS)
+        );
+        assert_eq!(
+            parse_quota_reset_duration("Resets in 60 days"),
+            Some(MAX_HARD_QUOTA_COOLDOWN_SECS)
+        );
+        // Noise & hyphenated window descriptions must not false-match.
+        assert_eq!(
+            parse_quota_reset_duration(
+                "Your AI credits balance is too low (code 429). error_id: 23078bca-1-2008"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_quota_reset_duration("You've hit your 5-hour limit; resets 3pm (100ms)"),
+            None
+        );
+        assert_eq!(
+            parse_quota_reset_duration("You've hit your 5-hour limit; try again in 1 hour 20 mins"),
+            Some(3_600 + 20 * 60)
+        );
+        assert_eq!(parse_quota_reset_duration("resets in 0 minutes"), None);
+
+        // RFC3339 fallback in `parse_quota_reset_duration_at`.
+        let now = DateTime::parse_from_rfc3339("2026-12-05T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_quota_reset_duration_at("Rate limit resets at 2026-12-05T14:30:00Z.", now),
+            Some(4 * 3_600 + 30 * 60)
+        );
+        assert_eq!(
+            parse_quota_reset_duration_at("Rate limit resets at 2026-12-05T09:00:00Z", now),
+            None
+        );
+        assert_eq!(DEFAULT_HARD_QUOTA_COOLDOWN_SECS, 6 * 3_600);
     }
 }

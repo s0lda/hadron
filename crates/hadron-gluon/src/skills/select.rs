@@ -147,13 +147,83 @@ pub struct TurnPosture<'a> {
     pub from_worker_reply: bool,
 }
 
+/// Whether the caller explicitly requested `/using-git-worktrees` (either via
+/// `explicit_skill` or an unquoted `/using-git-worktrees` command in the task or
+/// driving message body).
+pub fn has_explicit_worktree_skill(
+    task: &str,
+    trigger_body: Option<&str>,
+    explicit_skill: Option<&str>,
+) -> bool {
+    if explicit_skill.is_some_and(|s| s.eq_ignore_ascii_case("using-git-worktrees")) {
+        return true;
+    }
+    let contains_cmd = |text: &str| {
+        crate::router::strip_markdown_code(text)
+            .to_ascii_lowercase()
+            .contains("/using-git-worktrees")
+    };
+    contains_cmd(task) || trigger_body.is_some_and(contains_cmd)
+}
+
+/// Returns `true` when `target`'s slice is a non-worktree workflow turn (plan
+/// execution/writing, code review, debugging, read-only research, negation, or
+/// general work without an explicit worktree-provisioning request).
+///
+/// SSOT shared by [`select_for_turn_with_explicit`] and `crate::eval` so
+/// prose mentions of worktrees/workspaces never hijack non-worktree turns.
+pub fn is_non_worktree_turn(task: &str, target: &QuarkId, roster: &[QuarkCard]) -> bool {
+    let segment = crate::router::extract_target_segment(task, target, roster);
+    let scope = if segment.trim().is_empty() {
+        task
+    } else {
+        segment.as_str()
+    };
+    let lower = crate::router::strip_markdown_code(scope).to_ascii_lowercase();
+    let conflicting_workflow = [
+        "executing-plans",
+        "writing-plans",
+        "reviewing-work",
+        "requesting-code-review",
+        "systematic-debugging",
+        "read-only",
+        "do not edit",
+        "do not use worktree",
+        "do not use a worktree",
+        "no worktree",
+        "execute the plan",
+        "execute this plan",
+        "execute plan",
+        "implement the plan",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (lower.contains("execute ")
+            && lower.contains("task ")
+            && lower.contains(".hadron/docs/plans/"));
+    if conflicting_workflow {
+        return true;
+    }
+    let requests_worktree = [
+        "use worktree",
+        "create worktree",
+        "create a worktree",
+        "isolated worktree",
+        "new worktree",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    !requests_worktree
+}
+
 /// [`select_for_turn`] with the engine-resolved [`TurnPosture`].
 ///
 /// Order of precedence:
 /// 1. `explicit_skill`, when it names a skill in `skills` — the human typed the command.
 /// 2. Worker replies to the orchestrator (`from_worker_reply`) receive no prose-matched skill.
 /// 3. Casual human greetings receive no skill.
-/// 4. Prose triggers ([`select_for_target`]).
+/// 4. Prose triggers ([`select_for_target`]), suppressing `using-git-worktrees` when
+///    [`is_non_worktree_turn`] is true without an explicit `/using-git-worktrees`.
 ///
 /// On a broadcast or broadcast fan-in, implementation-gated skills are suppressed
 /// whichever way they were reached — except that `brainstorming` becomes the read-only
@@ -185,7 +255,18 @@ pub fn select_for_turn_with_explicit(
             if posture.from_human_directly && hadron_lattice::is_conversational_human_turn(task) {
                 return None;
             }
-            select_for_target(task, target, roster, skills)?
+            let suppress_worktree = !has_explicit_worktree_skill(task, None, posture.explicit_skill)
+                && is_non_worktree_turn(task, target, roster);
+            if suppress_worktree {
+                let filtered: Vec<ResolvedSkill> = skills
+                    .iter()
+                    .filter(|s| !s.id.eq_ignore_ascii_case("using-git-worktrees"))
+                    .cloned()
+                    .collect();
+                select_for_target(task, target, roster, &filtered)?
+            } else {
+                select_for_target(task, target, roster, skills)?
+            }
         }
     };
     if !think_not_do || !is_implementation_gated_skill(&matched.id) {
