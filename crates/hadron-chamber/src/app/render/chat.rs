@@ -2544,36 +2544,15 @@ impl super::Chamber {
                 ));
                 menu.item(PopupMenuItem::new("Promote to Nucleus Lesson").on_click(
                     move |_, window, cx| {
-                        let first_line = text.lines().next().unwrap_or("lesson").trim();
-                        let slug = first_line
-                            .chars()
-                            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-')
-                            .collect::<String>()
-                            .split_whitespace()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .join("-")
-                            .to_ascii_lowercase();
-                        let desc = if first_line.len() > 80 {
-                            format!("{}…", &first_line[..80])
-                        } else {
-                            first_line.to_string()
-                        };
+                        let (slug, desc) =
+                            promote_lesson_fields(&text, chrono::Utc::now().timestamp());
                         ent.update(cx, |this, cx| {
                             this.handle_context_menu_action(
                                 ContextMenuAction::PromoteToNucleus {
-                                    slug: if slug.is_empty() {
-                                        format!("lesson-{}", chrono::Utc::now().timestamp())
-                                    } else {
-                                        slug
-                                    },
+                                    slug,
                                     fact: text.clone(),
-                                    description: if desc.is_empty() {
-                                        "Lesson learned".to_string()
-                                    } else {
-                                        desc
-                                    },
-                                    },
+                                    description: desc,
+                                },
                                 cx,
                             );
                         });
@@ -3050,6 +3029,36 @@ fn severity_accent(severity: Option<hadron_lattice::Severity>) -> Option<gpui::R
         hadron_lattice::Severity::Warning => Some(crate::theme::warning()),
         hadron_lattice::Severity::Info => Some(crate::theme::info()),
     }
+}
+
+fn promote_lesson_fields(text: &str, fallback_ts: i64) -> (String, String) {
+    let first_line = text.lines().next().unwrap_or("lesson").trim();
+    let slug = first_line
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-')
+        .collect::<String>()
+        .split_whitespace()
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let desc = if first_line.len() > 80 {
+        format!("{}…", crate::vcs::truncate_utf8_bytes(first_line, 80))
+    } else {
+        first_line.to_string()
+    };
+    (
+        if slug.is_empty() {
+            format!("lesson-{fallback_ts}")
+        } else {
+            slug
+        },
+        if desc.is_empty() {
+            "Lesson learned".to_string()
+        } else {
+            desc
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3770,6 +3779,22 @@ mod milestone_3_tests {
         assert!(renamed_human.contains("@Alice"));
         assert!(!renamed_human.contains("@Jake"));
         assert_eq!(resolve_calls, 3);
+    }
+
+    #[test]
+    fn promote_lesson_fields_clips_multibyte_utf8_on_char_boundary() {
+        // 79 ASCII bytes + a 3-byte em-dash ('—') puts byte 80 strictly mid-character.
+        let prefix = "a".repeat(79);
+        let text = format!("{prefix}—tail beyond eighty bytes");
+        assert!(!text.is_char_boundary(80));
+        let (slug, desc) = super::promote_lesson_fields(&text, 42);
+        assert_eq!(slug, format!("{prefix}tail-beyond-eighty-bytes"));
+        assert_eq!(desc, format!("{prefix}…"));
+
+        // Empty/whitespace message falls back safely without panicking.
+        let (empty_slug, empty_desc) = super::promote_lesson_fields("   \nsecond line", 99);
+        assert_eq!(empty_slug, "lesson-99");
+        assert_eq!(empty_desc, "Lesson learned");
     }
 }
 

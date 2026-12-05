@@ -584,22 +584,70 @@ pub fn list_remote_branches(repo_root: &Path, target: &str) -> Vec<BranchInfo> {
     parse_remote_branches(&refs, &merged)
 }
 
-/// Fetch and prune remote-tracking branches (`git fetch --all --prune`).
-pub fn fetch_remotes(repo_root: &Path) -> Result<String, String> {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["fetch", "--all", "--prune"])
-        .output()
-        .map_err(|e| format!("Failed to invoke git fetch: {e}"))?;
-    if !out.status.success() {
-        let stderr = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stderr))
+const FETCH_REMOTES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+const GH_COMMAND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn interpret_bounded_vcs_output(
+    out: &hadron_forge::exec::BoundedOutput,
+    default_fail_msg: &str,
+) -> Result<String, String> {
+    if out.timed_out || !out.success() {
+        let stderr = hadron_lattice::wsl::strip_wsl_noise(&out.stderr_lossy())
             .trim()
             .to_string();
         return Err(if stderr.is_empty() {
-            "git fetch --all --prune exited with non-zero status".to_string()
+            default_fail_msg.to_string()
         } else {
             stderr
         });
     }
+    Ok(hadron_lattice::wsl::strip_wsl_noise(
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+fn run_vcs_bounded(
+    mut cmd: std::process::Command,
+    deadline: std::time::Duration,
+    label: &str,
+    invoke_err_prefix: &str,
+    default_fail_msg: &str,
+) -> Result<String, String> {
+    cmd.stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, deadline, label)
+        .map_err(|e| format!("{invoke_err_prefix}: {e}"))?;
+    interpret_bounded_vcs_output(&out, default_fail_msg)
+}
+
+fn run_gh_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    label: &str,
+    default_fail_msg: &str,
+) -> Result<String, String> {
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh");
+    cmd.env("GH_PROMPT_DISABLED", "1").args(args);
+    run_vcs_bounded(
+        cmd,
+        GH_COMMAND_DEADLINE,
+        label,
+        "GitHub CLI (`gh`) execution failed",
+        default_fail_msg,
+    )
+}
+
+/// Fetch and prune remote-tracking branches (`git fetch --all --prune`).
+pub fn fetch_remotes(repo_root: &Path) -> Result<String, String> {
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args(["fetch", "--all", "--prune"]);
+    run_vcs_bounded(
+        cmd,
+        FETCH_REMOTES_DEADLINE,
+        "git fetch --all --prune",
+        "Failed to invoke git fetch",
+        "git fetch --all --prune exited with non-zero status",
+    )?;
     Ok("Fetched and pruned remote-tracking branches.".to_string())
 }
 
@@ -1824,24 +1872,8 @@ pub fn get_remote_tracking_info(repo_root: &Path) -> RemoteTrackingInfo {
     }
 }
 
-/// Fetch open GitHub issues via the `gh` CLI in `repo_root`.
-pub fn fetch_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueInfo>, String> {
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["issue", "list", "--limit", "25", "--json", "number,title,author,state,url,createdAt"])
-        .output();
-
-    let output = match output {
-        Ok(out) => out,
-        Err(e) => {
-            return Err(format!("GitHub CLI (`gh`) execution failed: {e}"));
-        }
-    };
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() { "gh returned non-zero exit status".to_string() } else { err });
-    }
-
+/// Parse `gh issue list --json number,title,author,state,url,createdAt` JSON into [`GitHubIssueInfo`] rows.
+pub fn parse_github_issues_json(bytes: &[u8]) -> Result<Vec<GitHubIssueInfo>, String> {
     #[derive(serde::Deserialize)]
     struct RawAuthor {
         login: Option<String>,
@@ -1857,37 +1889,45 @@ pub fn fetch_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueInfo>, Str
         created_at: Option<String>,
     }
 
-    let raw: Vec<RawIssue> = serde_json::from_slice(&output.stdout)
+    let raw: Vec<RawIssue> = serde_json::from_slice(bytes)
         .map_err(|e| format!("Failed to parse gh output: {e}"))?;
 
-    Ok(raw.into_iter().map(|i| GitHubIssueInfo {
-        number: i.number,
-        title: i.title,
-        author: i.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
-        state: i.state.unwrap_or_else(|| "OPEN".to_string()),
-        url: i.url.unwrap_or_default(),
-        created_at: i.created_at.map(|d| d.chars().take(10).collect()).unwrap_or_default(),
-    }).collect())
+    Ok(raw
+        .into_iter()
+        .map(|i| GitHubIssueInfo {
+            number: i.number,
+            title: i.title,
+            author: i.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
+            state: i.state.unwrap_or_else(|| "OPEN".to_string()),
+            url: i.url.unwrap_or_default(),
+            created_at: i
+                .created_at
+                .map(|d| d.chars().take(10).collect())
+                .unwrap_or_default(),
+        })
+        .collect())
 }
 
-/// Fetch open GitHub pull requests via the `gh` CLI in `repo_root`.
-pub fn fetch_github_prs(repo_root: &Path) -> Result<Vec<GitHubPrInfo>, String> {
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["pr", "list", "--limit", "25", "--json", "number,title,author,state,url,headRefName"])
-        .output();
+/// Fetch open GitHub issues via the `gh` CLI in `repo_root`.
+pub fn fetch_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueInfo>, String> {
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
+            "issue",
+            "list",
+            "--limit",
+            "25",
+            "--json",
+            "number,title,author,state,url,createdAt",
+        ],
+        "gh issue list",
+        "gh returned non-zero exit status",
+    )?;
+    parse_github_issues_json(cleaned.as_bytes())
+}
 
-    let output = match output {
-        Ok(out) => out,
-        Err(e) => {
-            return Err(format!("GitHub CLI (`gh`) execution failed: {e}"));
-        }
-    };
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() { "gh returned non-zero exit status".to_string() } else { err });
-    }
-
+/// Parse `gh pr list --json number,title,author,state,url,headRefName` JSON into [`GitHubPrInfo`] rows.
+pub fn parse_github_prs_json(bytes: &[u8]) -> Result<Vec<GitHubPrInfo>, String> {
     #[derive(serde::Deserialize)]
     struct RawAuthor {
         login: Option<String>,
@@ -1903,20 +1943,41 @@ pub fn fetch_github_prs(repo_root: &Path) -> Result<Vec<GitHubPrInfo>, String> {
         head_ref_name: Option<String>,
     }
 
-    let raw: Vec<RawPr> = serde_json::from_slice(&output.stdout)
+    let raw: Vec<RawPr> = serde_json::from_slice(bytes)
         .map_err(|e| format!("Failed to parse gh output: {e}"))?;
 
-    Ok(raw.into_iter().map(|p| GitHubPrInfo {
-        number: p.number,
-        title: p.title,
-        author: p.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
-        state: p.state.unwrap_or_else(|| "OPEN".to_string()),
-        url: p.url.unwrap_or_default(),
-        head_branch: p.head_ref_name.unwrap_or_default(),
-    }).collect())
+    Ok(raw
+        .into_iter()
+        .map(|p| GitHubPrInfo {
+            number: p.number,
+            title: p.title,
+            author: p.author.and_then(|a| a.login).unwrap_or_else(|| "ghost".to_string()),
+            state: p.state.unwrap_or_else(|| "OPEN".to_string()),
+            url: p.url.unwrap_or_default(),
+            head_branch: p.head_ref_name.unwrap_or_default(),
+        })
+        .collect())
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+/// Fetch open GitHub pull requests via the `gh` CLI in `repo_root`.
+pub fn fetch_github_prs(repo_root: &Path) -> Result<Vec<GitHubPrInfo>, String> {
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
+            "pr",
+            "list",
+            "--limit",
+            "25",
+            "--json",
+            "number,title,author,state,url,headRefName",
+        ],
+        "gh pr list",
+        "gh returned non-zero exit status",
+    )?;
+    parse_github_prs_json(cleaned.as_bytes())
+}
+
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -1965,29 +2026,18 @@ pub fn fetch_github_issue_detail(
     number: u64,
 ) -> Result<GitHubIssueDetail, String> {
     let num_arg = number.to_string();
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
             "issue",
             "view",
             &num_arg,
             "--json",
             "number,title,body,url,labels",
-        ])
-        .output()
-        .map_err(|e| format!("GitHub CLI (`gh`) execution failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stderr))
-            .trim()
-            .to_string();
-        return Err(if err.is_empty() {
-            format!("gh issue view #{number} returned non-zero exit status")
-        } else {
-            err
-        });
-    }
-
-    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
+        ],
+        "gh issue view",
+        &format!("gh issue view #{number} returned non-zero exit status"),
+    )?;
     parse_github_issue_detail_json(cleaned.as_bytes())
 }
 
@@ -2118,29 +2168,18 @@ pub fn fetch_github_pr_review_context(
     number: u64,
 ) -> Result<GitHubPrReviewContext, String> {
     let num_arg = number.to_string();
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
             "pr",
             "view",
             &num_arg,
             "--json",
             "number,title,body,url,headRefName,reviews,comments,statusCheckRollup",
-        ])
-        .output()
-        .map_err(|e| format!("GitHub CLI (`gh`) execution failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stderr))
-            .trim()
-            .to_string();
-        return Err(if err.is_empty() {
-            format!("gh pr view #{number} returned non-zero exit status")
-        } else {
-            err
-        });
-    }
-
-    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
+        ],
+        "gh pr view",
+        &format!("gh pr view #{number} returned non-zero exit status"),
+    )?;
     parse_github_pr_review_context_json(cleaned.as_bytes())
 }
 
@@ -2270,28 +2309,20 @@ pub fn parse_github_actions_json(bytes: &[u8]) -> Result<Vec<GitHubWorkflowRunIn
 
 /// Fetch recent GitHub Actions workflow runs via the `gh` CLI in `repo_root`.
 pub fn fetch_github_actions(repo_root: &Path) -> Result<Vec<GitHubWorkflowRunInfo>, String> {
-    let output = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
+    let cleaned = run_gh_bounded(
+        repo_root,
+        &[
             "run",
             "list",
             "--limit",
             "10",
             "--json",
             "databaseId,displayTitle,workflowName,headBranch,status,conclusion,event,url,createdAt",
-        ])
-        .output()
-        .map_err(|e| format!("GitHub CLI (`gh`) execution failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "gh run list returned non-zero exit status".to_string()
-        } else {
-            err
-        });
-    }
-
-    parse_github_actions_json(&output.stdout)
+        ],
+        "gh run list",
+        "gh run list returned non-zero exit status",
+    )?;
+    parse_github_actions_json(cleaned.as_bytes())
 }
 
 /// Parse GitHub Code Scanning (`code-scanning/alerts`) JSON array into [`GitHubSecurityAlertInfo`] rows.
@@ -2735,27 +2766,30 @@ pub fn close_github_security_alert(
         )
     };
 
-    let out = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args([
-            "api",
-            "--method",
-            "PATCH",
-            &endpoint,
-            "-f",
-            "state=dismissed",
-            "-f",
-            &format!("dismissed_reason={reason}"),
-            "-f",
-            &format!("dismissed_comment={comment}"),
-        ])
-        .output()
-        .map_err(|e| format!("Failed to invoke gh api to close alert #{alert_number}: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("gh api PATCH {endpoint} failed: {stderr}"));
-    }
-    Ok(())
+    let reason_arg = format!("dismissed_reason={reason}");
+    let comment_arg = format!("dismissed_comment={comment}");
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh");
+    cmd.env("GH_PROMPT_DISABLED", "1").args([
+        "api",
+        "--method",
+        "PATCH",
+        &endpoint,
+        "-f",
+        "state=dismissed",
+        "-f",
+        &reason_arg,
+        "-f",
+        &comment_arg,
+    ]);
+    run_vcs_bounded(
+        cmd,
+        GH_COMMAND_DEADLINE,
+        "gh api security alert dismiss",
+        &format!("Failed to invoke gh api to close alert #{alert_number}"),
+        &format!("gh api PATCH {endpoint} returned non-zero exit status"),
+    )
+    .map(|_| ())
+    .map_err(|err| format!("gh api PATCH {endpoint} failed: {err}"))
 }
 
 /// Fetch open GitHub security warnings (CodeQL code-scanning + Dependabot alerts) via `gh api`.
@@ -2771,37 +2805,59 @@ pub fn fetch_github_security_alerts(
     };
 
     let mut alerts = Vec::new();
+    let mut any_ok = false;
+    let mut errors = Vec::new();
 
-    if let Ok(out) = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["api", &format!("repos/{slug}/code-scanning/alerts?state=open")])
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(mut cs) = parse_code_scanning_alerts_json(&out.stdout) {
-                alerts.append(&mut cs);
+    match run_gh_bounded(
+        repo_root,
+        &[
+            "api",
+            &format!("repos/{slug}/code-scanning/alerts?state=open"),
+        ],
+        "gh api code-scanning alerts",
+        "gh api code-scanning alerts returned non-zero exit status",
+    ) {
+        Ok(cleaned) => {
+            any_ok = true;
+            match parse_code_scanning_alerts_json(cleaned.as_bytes()) {
+                Ok(mut cs) => alerts.append(&mut cs),
+                Err(e) => errors.push(e),
             }
         }
+        Err(e) => errors.push(e),
     }
 
-    if let Ok(out) = hadron_lattice::wsl::wsl_aware_command(repo_root, "gh")
-        .args(["api", &format!("repos/{slug}/dependabot/alerts?state=open")])
-        .output()
-    {
-        if out.status.success() {
-            for num in remediated_dependabot_alert_numbers(&out.stdout, repo_root) {
-                let _ = close_github_security_alert(
+    match run_gh_bounded(
+        repo_root,
+        &["api", &format!("repos/{slug}/dependabot/alerts?state=open")],
+        "gh api dependabot alerts",
+        "gh api dependabot alerts returned non-zero exit status",
+    ) {
+        Ok(cleaned) => {
+            any_ok = true;
+            for num in remediated_dependabot_alert_numbers(cleaned.as_bytes(), repo_root) {
+                if let Err(e) = close_github_security_alert(
                     repo_root,
                     Some(&slug),
                     "Dependabot",
                     num,
                     "Remediated in local Cargo.lock (upgraded to patched version).",
-                );
+                ) {
+                    eprintln!(
+                        "chamber: failed to auto-close remediated Dependabot alert #{num}: {e}"
+                    );
+                }
             }
-            if let Ok(mut dep) = parse_dependabot_alerts_json_for_repo(&out.stdout, Some(repo_root))
-            {
-                alerts.append(&mut dep);
+            match parse_dependabot_alerts_json_for_repo(cleaned.as_bytes(), Some(repo_root)) {
+                Ok(mut dep) => alerts.append(&mut dep),
+                Err(e) => errors.push(e),
             }
         }
+        Err(e) => errors.push(e),
+    }
+
+    if !any_ok && !errors.is_empty() {
+        return Err(errors.join("; "));
     }
 
     Ok(alerts)
@@ -4018,6 +4074,82 @@ index a1b2c3d..e4f5g6h 100644
             remaining.iter().any(|b| b.name == "quark/b/01COLLIDE00000000000000000"),
             "branch must remain intact when archive tag SHA mismatches"
         );
+    }
+
+    #[test]
+    fn interpret_bounded_vcs_output_strips_wsl_noise_and_surfaces_timeouts_and_errors() {
+        let noisy_ok = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: b"wsl: Failed to mount D:\\\n[{\"number\":42,\"title\":\"Fix crash\",\"author\":{\"login\":\"alice\"},\"state\":\"OPEN\",\"url\":\"https://example.com/42\",\"createdAt\":\"2026-12-05T10:00:00Z\"}]\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        let cleaned = interpret_bounded_vcs_output(&noisy_ok, "fallback").unwrap();
+        let issues = parse_github_issues_json(cleaned.as_bytes()).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 42);
+        assert_eq!(issues[0].author, "alice");
+
+        let noisy_prs = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: b"wsl: Unknown key in /etc/wsl.conf\n[{\"number\":7,\"title\":\"Hardening\",\"author\":{\"login\":\"bob\"},\"state\":\"OPEN\",\"url\":\"https://example.com/7\",\"headRefName\":\"fix/hardening\"}]\n".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        let cleaned_prs = interpret_bounded_vcs_output(&noisy_prs, "fallback").unwrap();
+        let prs = parse_github_prs_json(cleaned_prs.as_bytes()).unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].head_branch, "fix/hardening");
+
+        let timed_out = hadron_forge::exec::BoundedOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"gh issue list timed out after 30s and its process group was killed".to_vec(),
+            timed_out: true,
+        };
+        let err = interpret_bounded_vcs_output(&timed_out, "default err").unwrap_err();
+        assert!(err.contains("timed out"), "err: {err}");
+
+        let empty_err = hadron_forge::exec::BoundedOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"wsl: Failed to mount C:\\\n".to_vec(),
+            timed_out: false,
+        };
+        assert_eq!(
+            interpret_bounded_vcs_output(&empty_err, "default err").unwrap_err(),
+            "default err"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_vcs_bounded_kills_stalled_subprocess_on_deadline() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let err = run_vcs_bounded(
+            cmd,
+            std::time::Duration::from_millis(50),
+            "test sleep",
+            "invoke failed",
+            "default fail",
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+    }
+
+    #[test]
+    fn fetch_github_security_alerts_requires_repo_slug_and_errors_without_gh_success() {
+        let dir = tempfile::tempdir().unwrap();
+        // No git remote -> explicit slug error.
+        let no_slug = fetch_github_security_alerts(dir.path(), None).unwrap_err();
+        assert!(no_slug.contains("No GitHub repository slug"), "{no_slug}");
+
+        // Explicit fake slug in empty dir -> `gh` fails (unauthenticated / missing / non-repo)
+        // and both endpoints fail, so error is surfaced instead of silently returning Ok([]).
+        let err = fetch_github_security_alerts(dir.path(), Some("nonexistent-owner/nonexistent-repo"))
+            .unwrap_err();
+        assert!(!err.is_empty());
     }
 }
 

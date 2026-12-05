@@ -55,9 +55,14 @@ impl super::Chamber {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let qid = self.info_panel.as_ref().unwrap().clone();
-        let roster_row = self.view.roster.iter().find(|r| r.id == qid).unwrap().clone();
+    ) -> gpui::AnyElement {
+        let Some(qid) = self.info_panel.clone() else {
+            return gpui::div().into_any_element();
+        };
+        let Some(roster_row) = self.view.roster.iter().find(|r| r.id == qid).cloned() else {
+            self.info_panel = None;
+            return gpui::div().into_any_element();
+        };
         let q_color = self.color_for(&qid);
         let resolved = self.resolve_identity(&qid);
 
@@ -603,6 +608,7 @@ impl super::Chamber {
                     .child(info_tabs)
                     .child(body),
             )
+            .into_any_element()
     }
 
     /// The Session / Week / Month / All-time selector shared by the chat Stats tab and

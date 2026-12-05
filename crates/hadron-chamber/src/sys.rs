@@ -1026,7 +1026,15 @@ pub fn open_path_or_url(target: &str) {
     if trimmed.is_empty() {
         return;
     }
+    let target = trimmed.to_string();
+    // Launch off the GPUI UI thread: WSL `wslpath` + `powershell.exe` + `child.wait()`
+    // and Linux `wslview` can block 1–3+ seconds per click.
+    std::thread::spawn(move || {
+        open_path_or_url_blocking(&target);
+    });
+}
 
+fn open_path_or_url_blocking(trimmed: &str) {
     #[cfg(target_os = "linux")]
     {
         if is_wsl() {
@@ -1051,6 +1059,7 @@ pub fn open_path_or_url(target: &str) {
                 let win_path = Command::new("wslpath")
                     .arg("-w")
                     .arg(file_target)
+                    .stdin(std::process::Stdio::null())
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
