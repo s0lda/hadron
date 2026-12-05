@@ -279,17 +279,34 @@ fn has_window_state_hook(trimmed: &str) -> bool {
     trimmed.contains("use_state(") || trimmed.contains("use_keyed_state(")
 }
 
+/// Strip comments (`//`, inline `/* ... */`) from a single source line while preserving
+/// string and char literals so allowlisted string arguments remain inspectable.
+fn strip_line_comments_only(line: &str) -> String {
+    strip_line_impl(line, false)
+}
+
 /// Strip comments (`//`, inline `/* ... */`) and string literals (`"..."`, `r#"..."#`)
 /// from a single source line so prose/changelog mentions never trigger code token guards.
 fn strip_line_comments_and_strings(line: &str) -> String {
+    strip_line_impl(line, true)
+}
+
+fn strip_line_impl(line: &str, strip_strings: bool) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     let mut in_string = false;
 
     while let Some(c) = chars.next() {
         if in_string {
+            if !strip_strings {
+                out.push(c);
+            }
             if c == '\\' {
-                let _ = chars.next();
+                if let Some(esc) = chars.next() {
+                    if !strip_strings {
+                        out.push(esc);
+                    }
+                }
             } else if c == '"' {
                 in_string = false;
             }
@@ -314,10 +331,20 @@ fn strip_line_comments_and_strings(line: &str) -> String {
                     hashes += 1;
                 }
                 if lookahead.peek() == Some(&'"') {
+                    if !strip_strings {
+                        out.push(c);
+                    }
                     for _ in 0..=hashes {
-                        let _ = chars.next();
+                        if let Some(ch) = chars.next() {
+                            if !strip_strings {
+                                out.push(ch);
+                            }
+                        }
                     }
                     while let Some(rc) = chars.next() {
+                        if !strip_strings {
+                            out.push(rc);
+                        }
                         if rc == '"' {
                             let mut end_lookahead = chars.clone();
                             let mut matched = 0usize;
@@ -327,7 +354,11 @@ fn strip_line_comments_and_strings(line: &str) -> String {
                             }
                             if matched == hashes {
                                 for _ in 0..hashes {
-                                    let _ = chars.next();
+                                    if let Some(ch) = chars.next() {
+                                        if !strip_strings {
+                                            out.push(ch);
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -355,18 +386,77 @@ fn strip_line_comments_and_strings(line: &str) -> String {
                     _ => {}
                 }
                 if consumed > 0 {
+                    if !strip_strings {
+                        out.push(c);
+                    }
                     for _ in 0..consumed {
-                        let _ = chars.next();
+                        if let Some(ch) = chars.next() {
+                            if !strip_strings {
+                                out.push(ch);
+                            }
+                        }
                     }
                 } else {
                     out.push(c);
                 }
             }
-            '"' => in_string = true,
+            '"' => {
+                in_string = true;
+                if !strip_strings {
+                    out.push(c);
+                }
+            }
             _ => out.push(c),
         }
     }
     out
+}
+
+fn has_sync_path_stat(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    const PATH_STAT_CALLS: [&str; 6] = [
+        ".exists()",
+        ".is_file()",
+        ".is_dir()",
+        ".metadata()",
+        ".symlink_metadata()",
+        ".read_dir()",
+    ];
+    PATH_STAT_CALLS.iter().any(|needle| code.contains(needle))
+}
+
+fn has_prod_lock_unwrap_or_expect(trimmed: &str) -> bool {
+    let code: String = strip_line_comments_and_strings(trimmed)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    const PATTERNS: [&str; 6] = [
+        ".lock().unwrap()",
+        ".lock().expect(",
+        ".read().unwrap()",
+        ".read().expect(",
+        ".write().unwrap()",
+        ".write().expect(",
+    ];
+    PATTERNS.iter().any(|pat| code.contains(pat))
+}
+
+fn is_mcp_tools_path(path: &str) -> bool {
+    path.ends_with(".rs") && path.contains("crates/hadron-forge-mcp/src/tools/")
+}
+
+fn is_mcp_root_join_exempt_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-forge-mcp/src/tools/inspect.rs")
+        || path.ends_with("crates/hadron-forge-mcp/src/tools/screenshot.rs")
+}
+
+fn has_unjailed_mcp_root_join(trimmed: &str) -> bool {
+    let no_comments = strip_line_comments_only(trimmed);
+    let sanitized = no_comments
+        .replace("self.root.path().join(\".hadron\")", "__ALLOWLISTED_HADRON_JOIN__")
+        .replace("self.root.join(\".hadron\")", "__ALLOWLISTED_HADRON_JOIN__");
+    let code = strip_line_comments_and_strings(&sanitized);
+    code.contains("self.root.join(") || code.contains("self.root.path().join(")
 }
 
 fn has_prod_danger_token_call(trimmed: &str) -> bool {
@@ -556,6 +646,7 @@ impl InvariantLinter {
                         || (in_ui_render_fn
                             && !in_background_exec
                             && (has_sync_fs_io(trimmed)
+                                || has_sync_path_stat(trimmed)
                                 || has_raw_command_new(trimmed)
                                 || has_available_parallelism(trimmed))))
                 {
@@ -659,7 +750,38 @@ impl InvariantLinter {
                     });
                 }
 
-                // 7. Any additional custom regex rules registered in self.rules
+                // 9. Production Lock Unwrap/Expect Guard: production mutex/rwlock calls must
+                // recover from poisoning (`.unwrap_or_else(|e| e.into_inner())` or `?`),
+                // never panic via `.unwrap()` / `.expect(...)`.
+                if is_prod_rs
+                    && !is_comment_or_string_line(trimmed)
+                    && has_prod_lock_unwrap_or_expect(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Production Lock Unwrap/Expect Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 10. MCP Tool Root Jail Guard: `hadron-forge-mcp/src/tools/` must route paths
+                // through `resolve_jailed_path*`, never raw `self.root.join(...)` / `self.root.path().join(...)`.
+                if is_prod_rs
+                    && is_mcp_tools_path(&current_file)
+                    && !is_mcp_root_join_exempt_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unjailed_mcp_root_join(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "MCP Tool Root Jail Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 11. Any additional custom regex rules registered in self.rules
                 for (name, re) in &self.rules {
                     if name == "Ban Allow Dead Code" || name == "One Font Family" {
                         continue;
@@ -1331,5 +1453,129 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/render/stats.rs");
         assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
         assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_prod_lock_unwrap_expect_and_allows_recovery_comments_and_tests() {
+        let linter = InvariantLinter::new();
+        let lock_unwrap = concat!(".lock()", ".unwrap()");
+        let lock_expect = concat!(".lock()", ".expect(\"poisoned\")");
+        let read_unwrap = concat!(".read()", ".unwrap()");
+        let read_expect = concat!(".read()", ".expect(\"poisoned\")");
+        let write_unwrap = concat!(".write()", ".unwrap()");
+        let write_expect = concat!(".write()", ".expect(\"poisoned\")");
+        let diff = format!(
+            "\ndiff --git a/crates/hadron-gluon/src/ledger.rs b/crates/hadron-gluon/src/ledger.rs\n\
+             +++ b/crates/hadron-gluon/src/ledger.rs\n\
+             @@ -90,1 +90,14 @@ fn record()\n\
+             +    let a = m{lock_unwrap};\n\
+             +    let b = m{lock_expect};\n\
+             +    let c = r{read_unwrap};\n\
+             +    let d = r{read_expect};\n\
+             +    let e = w{write_unwrap};\n\
+             +    let f = w{write_expect};\n\
+             +    let ok_recover = m.lock().unwrap_or_else(|e| e.into_inner());\n\
+             +    // Never call m{lock_unwrap} or w{write_expect}\n\
+             +    let msg = \"never call r{read_unwrap}\";\n\
+             +#[cfg(test)]\n\
+             +mod tests {{\n\
+             +    fn ok_test() {{ let _ = m{lock_unwrap}; let _ = w{write_expect}; }}\n\
+             +}}\n\
+             diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smoke.rs\n\
+             +++ b/crates/hadron-gluon/tests/smoke.rs\n\
+             @@ -1,1 +1,2 @@\n\
+             +    let _ = m{lock_expect};\n"
+        );
+        let violations = linter.lint_diff(&diff);
+        assert_eq!(
+            violations.len(),
+            6,
+            "expected 6 Production Lock Unwrap/Expect Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Production Lock Unwrap/Expect Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_unjailed_mcp_tool_root_join_and_allows_exempts_and_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-forge-mcp/src/tools/edit.rs b/crates/hadron-forge-mcp/src/tools/edit.rs
++++ b/crates/hadron-forge-mcp/src/tools/edit.rs
+@@ -90,1 +90,10 @@ fn write_file(&self, path: &str)
++    let p1 = self.root.join(path);
++    let p2 = self.root.path().join(path);
++    let ok_hadron = self.root.path().join(\".hadron\").join(\"screenshots\");
++    let ok_hadron_direct = self.root.join(\".hadron\");
++    // Never write self.root.join(path)
++    let msg = \"avoid self.root.path().join(path)\";
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = self.root.path().join(\"tmp\"); }
++}
+diff --git a/crates/hadron-forge-mcp/src/tools/inspect.rs b/crates/hadron-forge-mcp/src/tools/inspect.rs
++++ b/crates/hadron-forge-mcp/src/tools/inspect.rs
+@@ -60,1 +60,2 @@ fn inspect_path(&self, path: &str)
++    let p = self.root.path().join(path);
+diff --git a/crates/hadron-forge-mcp/src/tools/screenshot.rs b/crates/hadron-forge-mcp/src/tools/screenshot.rs
++++ b/crates/hadron-forge-mcp/src/tools/screenshot.rs
+@@ -80,1 +80,2 @@ fn load_shot(&self, rel: &str)
++    let p = self.root.path().join(rel);
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            2,
+            "expected 2 MCP Tool Root Jail Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "MCP Tool Root Jail Guard"));
+        assert_eq!(violations[0].file_path, "crates/hadron-forge-mcp/src/tools/edit.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-forge-mcp/src/tools/edit.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_ui_render_thread_path_stats_and_allows_bg_and_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/actions.rs b/crates/hadron-chamber/src/app/actions.rs
++++ b/crates/hadron-chamber/src/app/actions.rs
+@@ -2060,1 +2060,18 @@ fn handle_chat_command(&mut self, cx: &mut Context<Self>)
++    if wt_path.exists() {}
++    if p.is_file() {}
++    if p.is_dir() {}
++    let _ = p.metadata();
++    let _ = p.symlink_metadata();
++    let _ = p.read_dir();
++    // Never call wt_path.exists() on the UI thread
++    let s = \"do not call p.is_file()\";
++    self.spawn_background_command_notice(move || {
++        if wt_path.exists() {}
++        let _ = p.metadata();
++        String::new()
++    }, cx);
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = p.exists(); }
++}
+diff --git a/crates/hadron-chamber/src/app/render/chat.rs b/crates/hadron-chamber/src/app/render/chat.rs
++++ b/crates/hadron-chamber/src/app/render/chat.rs
+@@ -100,1 +100,4 @@ fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let _ = path.exists();
++    cx.background_executor().spawn(async move {
++        let _ = path.is_dir();
++    });
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            7,
+            "expected 7 UI Render-Thread I/O Guard path-stat violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
     }
 }

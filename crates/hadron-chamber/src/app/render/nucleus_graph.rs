@@ -641,7 +641,7 @@ impl super::Chamber {
         let cache_ref = self.cached_nucleus_graph.borrow();
         let mode_switcher = self.visualizer_mode_switcher_header(cx);
 
-        if cache_ref.is_none() {
+        let Some(cached) = cache_ref.as_ref() else {
             return v_flex()
                 .id("nucleus-graph-container")
                 .size_full()
@@ -671,9 +671,7 @@ impl super::Chamber {
                         ),
                 )
                 .into_any_element();
-        }
-
-        let cached = cache_ref.as_ref().unwrap();
+        };
 
         let selected_note = self.visualizer_selected_note.clone();
         let hovered_note = self.nucleus_graph_hovered_note.clone();

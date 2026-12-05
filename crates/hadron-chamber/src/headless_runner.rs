@@ -180,15 +180,39 @@ pub fn is_curl_404(out: &std::process::Output) -> bool {
     code.trim() == "404" || stderr.contains("404")
 }
 
+const INSTALLER_FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn bounded_output_to_process_output(out: hadron_forge::exec::BoundedOutput) -> std::process::Output {
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        match out.code {
+            Some(c) if !out.timed_out => std::process::ExitStatus::from_raw((c & 0xff) << 8),
+            _ => std::process::ExitStatus::from_raw(9),
+        }
+    };
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        let code = if out.timed_out { 1 } else { out.code.unwrap_or(1) };
+        std::process::ExitStatus::from_raw(code as u32)
+    };
+    std::process::Output {
+        status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
 /// Downloads an installer script using the shared bounded/retrying `curl` command.
 pub fn fetch_installer_script(
     url: &str,
     script_path: &Path,
 ) -> std::io::Result<(String, std::process::Output)> {
-    let mut curl_cmd = build_installer_curl_command(url, script_path);
+    let curl_cmd = build_installer_curl_command(url, script_path);
     let shown = format!("{curl_cmd:?}");
-    let out = curl_cmd.output()?;
-    Ok((shown, out))
+    let out = hadron_forge::exec::run_bounded(curl_cmd, INSTALLER_FETCH_DEADLINE, "curl installer")?;
+    Ok((shown, bounded_output_to_process_output(out)))
 }
 
 /// Runs self-update from the CLI.
@@ -782,6 +806,38 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-w" && w[1] == "%{http_code}"));
         assert!(args.contains(&url.to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == "/tmp/hadron-install.sh"));
+    }
+
+    #[test]
+    fn test_bounded_output_to_process_output_preserves_exit_and_timeout_status() {
+        let ok = bounded_output_to_process_output(hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: b"200".to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+        });
+        assert!(ok.status.success());
+        assert_eq!(ok.stdout, b"200");
+
+        let err = bounded_output_to_process_output(hadron_forge::exec::BoundedOutput {
+            code: Some(22),
+            stdout: Vec::new(),
+            stderr: b"404".to_vec(),
+            timed_out: false,
+        });
+        assert!(!err.status.success());
+        assert_eq!(err.status.code(), Some(22));
+        assert!(is_curl_404(&err));
+
+        let timed_out = bounded_output_to_process_output(hadron_forge::exec::BoundedOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"curl installer timed out after 30s".to_vec(),
+            timed_out: true,
+        });
+        assert!(!timed_out.status.success());
+        assert!(!is_curl_404(&timed_out));
+        assert!(String::from_utf8_lossy(&timed_out.stderr).contains("timed out"));
     }
 }
 

@@ -2038,7 +2038,7 @@ impl super::Chamber {
         let cache_ref = self.cached_crate_graph.borrow();
         let mode_switcher = self.visualizer_mode_switcher_header(cx);
 
-        if cache_ref.is_none() {
+        let Some(cached) = cache_ref.as_ref() else {
             return v_flex()
                 .id("crates-modules-container")
                 .size_full()
@@ -2068,9 +2068,7 @@ impl super::Chamber {
                         ),
                 )
                 .into_any_element();
-        }
-
-        let cached = cache_ref.as_ref().unwrap();
+        };
         let selected_crate = self.visualizer_selected_crate.clone();
         let is_revalidating = self.cached_crate_graph_loading.get();
 

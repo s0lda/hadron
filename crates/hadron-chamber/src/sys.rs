@@ -25,6 +25,17 @@ fn is_heavy_ignored_dir(rel_path: &str) -> bool {
     false
 }
 
+const GIT_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn run_git_list_bounded(mut cmd: Command, label: &str) -> Option<String> {
+    cmd.stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, GIT_LIST_DEADLINE, label).ok()?;
+    if out.timed_out || !out.success() {
+        return None;
+    }
+    Some(hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// Ignored entries, with wholly-ignored heavy directories collapsed to a single entry.
 /// Non-heavy gitignored directories (e.g. `.hadron/docs/plans/`, `.hadron/nucleus/`, `assets/screenshots/`)
 /// are automatically expanded without 9P stat storms by running a single `git ls-files` pass
@@ -38,36 +49,28 @@ pub fn list_workspace_files(
 
     // Files tracked in the index that have been deleted from the working tree.
     // Querying git once avoids a per-file `stat` across 600+ files over WSL 9P.
-    let deleted: std::collections::HashSet<String> = hadron_lattice::wsl::git_command(repo_root)
-        .args(["ls-files", "--deleted"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&o.stdout))
-                .lines()
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut deleted_cmd = hadron_lattice::wsl::git_command(repo_root);
+    deleted_cmd.args(["ls-files", "--deleted"]);
+    let deleted: std::collections::HashSet<String> = run_git_list_bounded(
+        deleted_cmd,
+        "git ls-files --deleted",
+    )
+    .map(|cleaned| cleaned.lines().map(|s| s.to_string()).collect())
+    .unwrap_or_default();
 
     // Tracked ∪ untracked, minus ignored — the real, editable files.
-    if let Ok(output) = hadron_lattice::wsl::git_command(repo_root)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--deduplicate",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
-            for line in cleaned.lines() {
-                if !line.is_empty() && !deleted.contains(line) {
-                    files.push((line.to_string(), false));
-                }
+    let mut tracked_cmd = hadron_lattice::wsl::git_command(repo_root);
+    tracked_cmd.args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deduplicate",
+    ]);
+    if let Some(cleaned) = run_git_list_bounded(tracked_cmd, "git ls-files --cached") {
+        for line in cleaned.lines() {
+            if !line.is_empty() && !deleted.contains(line) {
+                files.push((line.to_string(), false));
             }
         }
     }
@@ -75,31 +78,27 @@ pub fn list_workspace_files(
     // Ignored directory-level entries (collapsed heavy directories and top-level ignored entries)
     let mut ignored_dirs_to_expand = Vec::new();
     let mut non_heavy_ignored_roots = Vec::new();
-    if let Ok(output) = hadron_lattice::wsl::git_command(repo_root)
-        .args([
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "--deduplicate",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
-            for line in cleaned.lines() {
-                let bare = line.trim_end_matches('/');
-                if !bare.is_empty() && !line.starts_with(".git/") {
-                    files.push((line.to_string(), true));
-                    if line.ends_with('/') {
-                        let path_str = bare.to_string();
-                        if !is_heavy_ignored_dir(&path_str) {
-                            non_heavy_ignored_roots.push(path_str.clone());
-                        }
-                        if expanded_dirs.contains(&path_str) {
-                            ignored_dirs_to_expand.push(path_str);
-                        }
+    let mut ignored_cmd = hadron_lattice::wsl::git_command(repo_root);
+    ignored_cmd.args([
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "--deduplicate",
+    ]);
+    if let Some(cleaned) = run_git_list_bounded(ignored_cmd, "git ls-files --ignored --directory") {
+        for line in cleaned.lines() {
+            let bare = line.trim_end_matches('/');
+            if !bare.is_empty() && !line.starts_with(".git/") {
+                files.push((line.to_string(), true));
+                if line.ends_with('/') {
+                    let path_str = bare.to_string();
+                    if !is_heavy_ignored_dir(&path_str) {
+                        non_heavy_ignored_roots.push(path_str.clone());
+                    }
+                    if expanded_dirs.contains(&path_str) {
+                        ignored_dirs_to_expand.push(path_str);
                     }
                 }
             }
@@ -150,37 +149,34 @@ pub fn list_workspace_files(
             ":(exclude).hadron/archive",
             ":(exclude).hadron/ledgers",
         ]);
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
-                for line in cleaned.lines() {
-                    if line.is_empty() || line.starts_with(".git/") {
-                        continue;
+        if let Some(cleaned) = run_git_list_bounded(cmd, "git ls-files --ignored roots") {
+            for line in cleaned.lines() {
+                if line.is_empty() || line.starts_with(".git/") {
+                    continue;
+                }
+                if is_heavy_ignored_dir(line) {
+                    let parts: Vec<&str> = line.split('/').collect();
+                    let mut running = String::new();
+                    for part in parts {
+                        running.push_str(part);
+                        running.push('/');
+                        if is_heavy_ignored_dir(part) {
+                            files.push((running, true));
+                            break;
+                        }
                     }
-                    if is_heavy_ignored_dir(line) {
-                        let parts: Vec<&str> = line.split('/').collect();
-                        let mut running = String::new();
-                        for part in parts {
+                    continue;
+                }
+                files.push((line.to_string(), true));
+                // Synthesize intermediate ignored directory entries with trailing '/' so both folders and files autocomplete
+                let parts: Vec<&str> = line.split('/').collect();
+                if parts.len() > 1 {
+                    let mut running = String::new();
+                    for part in &parts[..parts.len() - 1] {
+                        if !part.is_empty() {
                             running.push_str(part);
                             running.push('/');
-                            if is_heavy_ignored_dir(part) {
-                                files.push((running, true));
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    files.push((line.to_string(), true));
-                    // Synthesize intermediate ignored directory entries with trailing '/' so both folders and files autocomplete
-                    let parts: Vec<&str> = line.split('/').collect();
-                    if parts.len() > 1 {
-                        let mut running = String::new();
-                        for part in &parts[..parts.len() - 1] {
-                            if !part.is_empty() {
-                                running.push_str(part);
-                                running.push('/');
-                                files.push((running.clone(), true));
-                            }
+                            files.push((running.clone(), true));
                         }
                     }
                 }
@@ -1732,6 +1728,21 @@ mod tests {
     #[test]
     fn a_blank_custom_command_falls_back_to_the_platform() {
         assert_eq!(editor_argv(&EditorChoice::Custom("   ".into()), Path::new("/tmp/a.rs"), None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_git_list_bounded_returns_none_on_nonzero_and_strips_wsl_noise() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 'wsl: Failed to mount\\nsrc/lib.rs\\n'"]);
+        assert_eq!(
+            run_git_list_bounded(ok_cmd, "test-ok").as_deref(),
+            Some("src/lib.rs")
+        );
+
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        assert_eq!(run_git_list_bounded(fail_cmd, "test-fail"), None);
     }
 
     /// The picker's ladder and the labels are one decision, not two.

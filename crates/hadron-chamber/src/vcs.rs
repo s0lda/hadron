@@ -33,19 +33,49 @@ pub enum DiffLine {
     Removed(String),
 }
 
+const GIT_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_git_cmd_bounded(
+    mut cmd: std::process::Command,
+    label: &str,
+) -> Option<hadron_forge::exec::BoundedOutput> {
+    cmd.stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, GIT_QUERY_DEADLINE, label).ok()?;
+    if out.timed_out {
+        return None;
+    }
+    Some(out)
+}
+
+fn run_git_raw_stdout_bounded(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.args(args);
+    let label = format!("git {}", args.first().copied().unwrap_or(""));
+    let out = run_git_cmd_bounded(cmd, &label)?;
+    if !out.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_git_stdout_bounded(repo_root: &Path, args: &[&str]) -> Option<String> {
+    run_git_raw_stdout_bounded(repo_root, args)
+        .map(|raw| hadron_lattice::wsl::strip_wsl_noise(&raw))
+}
+
+fn run_git_ok_bounded(repo_root: &Path, args: &[&str]) -> bool {
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.args(args);
+    let label = format!("git {}", args.first().copied().unwrap_or(""));
+    run_git_cmd_bounded(cmd, &label).is_some_and(|o| o.success())
+}
+
 /// `git diff HEAD` for the working tree — what the Changes rail shows.
 ///
 /// A repository with no commits yet has no HEAD to diff against, so it has no changes
 /// to show rather than an error to report.
 pub fn working_diff(repo_root: &Path) -> Option<Vec<FileDiff>> {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["diff", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", "HEAD"])?;
     Some(parse_diff(&raw))
 }
 
@@ -68,14 +98,8 @@ pub fn branch_diff(repo_root: &Path, base: &str, branch: &str) -> Option<Vec<Fil
             }
         }
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["diff", &format!("{base}...{branch}")])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let range = format!("{base}...{branch}");
+    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", &range])?;
     Some(parse_diff(&raw))
 }
 
@@ -85,57 +109,36 @@ pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<
     if !hadron_gatekeeper::is_safe_git_ref(base) {
         return None;
     }
-    let mb_out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["-C", wt_path, "merge-base", base, "HEAD"])
-        .output()
-        .ok()?;
-    let merge_base = if mb_out.status.success() {
-        let mb = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&mb_out.stdout))
-            .trim()
-            .to_string();
+    let mb_raw = run_git_stdout_bounded(repo_root, &["-C", wt_path, "merge-base", base, "HEAD"])?;
+    let merge_base = {
+        let mb = mb_raw.trim().to_string();
         if mb.is_empty() || !hadron_gatekeeper::is_safe_git_ref(&mb) {
             base.to_string()
         } else {
             mb
         }
-    } else {
-        base.to_string()
     };
 
-    let diff_out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["-C", wt_path, "diff", &merge_base])
-        .output()
-        .ok()?;
-    if !diff_out.status.success() {
-        return None;
-    }
-    let mut diffs = parse_diff(&String::from_utf8_lossy(&diff_out.stdout));
+    let diff_raw = run_git_raw_stdout_bounded(repo_root, &["-C", wt_path, "diff", &merge_base])?;
+    let mut diffs = parse_diff(&diff_raw);
 
-    if let Ok(untracked_out) = hadron_lattice::wsl::git_command(repo_root)
-        .args(["-C", wt_path, "ls-files", "--others", "--exclude-standard"])
-        .output()
+    if let Some(untracked_raw) =
+        run_git_stdout_bounded(repo_root, &["-C", wt_path, "ls-files", "--others", "--exclude-standard"])
     {
-        if untracked_out.status.success() {
-            let untracked_raw = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(
-                &untracked_out.stdout,
-            ));
-            for rel in untracked_raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                if rel == ".hadron" || rel.starts_with(".hadron/") || rel.starts_with(".hadron\\")
-                {
-                    continue;
-                }
-                if diffs.iter().any(|d| d.path == rel) {
-                    continue;
-                }
-                if let Ok(no_idx) = hadron_lattice::wsl::git_command(repo_root)
-                    .args(["-C", wt_path, "diff", "--no-index", "--", "/dev/null", rel])
-                    .output()
-                {
-                    if matches!(no_idx.status.code(), Some(0) | Some(1)) {
-                        for mut fd in parse_diff(&String::from_utf8_lossy(&no_idx.stdout)) {
-                            fd.path = rel.to_string();
-                            diffs.push(fd);
-                        }
+        for rel in untracked_raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if rel == ".hadron" || rel.starts_with(".hadron/") || rel.starts_with(".hadron\\") {
+                continue;
+            }
+            if diffs.iter().any(|d| d.path == rel) {
+                continue;
+            }
+            let mut no_idx_cmd = hadron_lattice::wsl::git_command(repo_root);
+            no_idx_cmd.args(["-C", wt_path, "diff", "--no-index", "--", "/dev/null", rel]);
+            if let Some(no_idx) = run_git_cmd_bounded(no_idx_cmd, "git diff --no-index") {
+                if matches!(no_idx.code, Some(0) | Some(1)) {
+                    for mut fd in parse_diff(&String::from_utf8_lossy(&no_idx.stdout)) {
+                        fd.path = rel.to_string();
+                        diffs.push(fd);
                     }
                 }
             }
@@ -151,14 +154,7 @@ pub fn commits_ahead(wt_path: &Path, base: &str) -> Option<usize> {
         return None;
     }
     let range = format!("{base}..HEAD");
-    let out = hadron_lattice::wsl::git_command(wt_path)
-        .args(["rev-list", "--count", &range])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout))
+    run_git_stdout_bounded(wt_path, &["rev-list", "--count", &range])?
         .trim()
         .parse()
         .ok()
@@ -169,14 +165,8 @@ pub fn commit_diff(repo_root: &Path, commit: &str) -> Option<Vec<FileDiff>> {
     if !hadron_gatekeeper::is_safe_git_ref(commit) {
         return None;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["show", "--patch", commit])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(parse_diff(&String::from_utf8_lossy(&out.stdout)))
+    let raw = run_git_raw_stdout_bounded(repo_root, &["show", "--patch", commit])?;
+    Some(parse_diff(&raw))
 }
 
 type MergeCacheKey = (std::path::PathBuf, String, String);
@@ -240,11 +230,10 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
         }
     }
 
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["merge-base", "--is-ancestor", clean_commit, target_branch])
-        .output()
-        .ok();
-    let merged = out.map(|o| o.status.success()).unwrap_or(false);
+    let merged = run_git_ok_bounded(
+        repo_root,
+        &["merge-base", "--is-ancestor", clean_commit, target_branch],
+    );
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, (merged, now));
     }
@@ -256,14 +245,8 @@ pub fn commit_message(repo_root: &Path, commit: &str) -> Option<String> {
     if !hadron_gatekeeper::is_safe_git_ref(commit) {
         return None;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["show", "-s", "--format=%B", commit])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    run_git_raw_stdout_bounded(repo_root, &["show", "-s", "--format=%B", commit])
+        .map(|s| s.trim_end().to_string())
 }
 
 /// Read a file's content at a specific git ref (`git show <ref>:<path>`).
@@ -276,14 +259,7 @@ pub fn show_file_at_ref(repo_root: &Path, git_ref: &str, file_path: &str) -> Opt
         return None;
     }
     let spec = format!("{git_ref}:{file_path}");
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["show", &spec])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    run_git_raw_stdout_bounded(repo_root, &["show", &spec])
 }
 
 pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
@@ -764,10 +740,7 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
     let tag = archive_tag_name(branch);
     let existing = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag]).trim().to_string();
     if existing.is_empty() {
-        let ok = hadron_lattice::wsl::git_command(repo_root)
-            .args(["tag", &tag, &sha])
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let ok = run_git_ok_bounded(repo_root, &["tag", &tag, &sha]);
         if !ok {
             return format!("`{branch}` — could not create archive tag `{tag}`; nothing deleted.");
         }
@@ -778,20 +751,14 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
         );
     }
 
-    let detached = hadron_lattice::wsl::git_command(wt_path)
-        .args(["checkout", "--detach", "-q"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let detached = run_git_ok_bounded(wt_path, &["checkout", "--detach", "-q"]);
     if !detached {
         return format!(
             "`{branch}` — tagged `{tag}` ({sha}), but could not detach its worktree; branch left in place."
         );
     }
 
-    let deleted_d = hadron_lattice::wsl::git_command(repo_root)
-        .args(["branch", "-d", branch])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let deleted_d = run_git_ok_bounded(repo_root, &["branch", "-d", branch]);
     if deleted_d {
         return format!("`{branch}` abandoned — tagged `{tag}` ({sha}), then deleted (`-d`, already merged).");
     }
@@ -805,10 +772,7 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
         );
     }
 
-    let deleted_big_d = hadron_lattice::wsl::git_command(repo_root)
-        .args(["branch", "-D", branch])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let deleted_big_d = run_git_ok_bounded(repo_root, &["branch", "-D", branch]);
     if deleted_big_d {
         format!(
             "`{branch}` force-abandoned — tagged `{tag}` ({sha}), then deleted (`-D`, confirmed). \
@@ -831,10 +795,7 @@ pub fn abandon_branch(repo_root: &Path, wt_path: &Path, branch: &str, force: boo
 /// Returns a trailing note ONLY on failure (empty string on success), so callers
 /// can append it to their message without adding noise to the common case.
 fn reattach(wt_path: &Path, branch: &str) -> String {
-    let ok = hadron_lattice::wsl::git_command(wt_path)
-        .args(["checkout", branch, "-q"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let ok = run_git_ok_bounded(wt_path, &["checkout", branch, "-q"]);
     if ok {
         String::new()
     } else {
@@ -858,19 +819,15 @@ fn reattach(wt_path: &Path, branch: &str) -> String {
 /// limit here would silently hide history again; cap what is *rendered*, never what
 /// is walked.
 pub fn commit_graph(repo_root: &Path) -> Option<String> {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args([
+    run_git_stdout_bounded(
+        repo_root,
+        &[
             "log",
             "--graph",
             "--all",
             "--pretty=format:%h|%H|%p|%an|%ar|%D|%s",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout)))
+        ],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1028,51 +985,39 @@ pub fn parse_graph(raw: &str) -> Vec<GraphRow> {
 /// callers treat "nothing" the same as "git couldn't answer", never an error to
 /// surface, matching [`get_git_statuses`]'s existing best-effort convention).
 fn run_git(repo_root: &Path, args: &[&str]) -> String {
-    hadron_lattice::wsl::git_command(repo_root)
-        .args(args)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+    run_git_stdout_bounded(repo_root, args).unwrap_or_default()
 }
 
 pub fn get_git_statuses(repo_root: &Path) -> std::collections::HashMap<String, GitStatus> {
     let mut statuses = std::collections::HashMap::new();
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["status", "--porcelain"])
-        .output();
-    if let Ok(output) = out {
-        if output.status.success() {
-            let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
-            for line in cleaned.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let code = &line[0..2];
-                let path_part = &line[3..];
-                let path = if code.starts_with('R') {
-                    if let Some(pos) = path_part.find(" -> ") {
-                        &path_part[pos + 4..]
-                    } else {
-                        path_part
-                    }
+    if let Some(cleaned) = run_git_stdout_bounded(repo_root, &["status", "--porcelain"]) {
+        for line in cleaned.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let code = &line[0..2];
+            let path_part = &line[3..];
+            let path = if code.starts_with('R') {
+                if let Some(pos) = path_part.find(" -> ") {
+                    &path_part[pos + 4..]
                 } else {
                     path_part
-                };
-                let path = path.trim_matches('"').to_string();
+                }
+            } else {
+                path_part
+            };
+            let path = path.trim_matches('"').to_string();
 
-                let status = if code.contains('D') {
-                    GitStatus::Deleted
-                } else if code.contains('A') || code.contains('?') {
-                    GitStatus::Added
-                } else if code.contains('M') || code.contains('R') || code.contains('T') {
-                    GitStatus::Modified
-                } else {
-                    continue;
-                };
-                statuses.insert(path, status);
-            }
+            let status = if code.contains('D') {
+                GitStatus::Deleted
+            } else if code.contains('A') || code.contains('?') {
+                GitStatus::Added
+            } else if code.contains('M') || code.contains('R') || code.contains('T') {
+                GitStatus::Modified
+            } else {
+                continue;
+            };
+            statuses.insert(path, status);
         }
     }
     statuses
@@ -1119,14 +1064,7 @@ fn count_unpicked_cherry_commits(repo_root: &Path, base: &str, branch: &str) -> 
     if !hadron_gatekeeper::is_safe_git_ref(base) || !hadron_gatekeeper::is_safe_git_ref(branch) {
         return None;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["cherry", base, branch])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
+    let cleaned = run_git_stdout_bounded(repo_root, &["cherry", base, branch])?;
     let unpicked = cleaned
         .lines()
         .filter(|line| line.trim_start().starts_with('+'))
@@ -1273,10 +1211,7 @@ pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String
         return msg;
     }
 
-    let worktree_pruned = hadron_lattice::wsl::git_command(repo_root)
-        .args(["worktree", "prune"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let worktree_pruned = run_git_ok_bounded(repo_root, &["worktree", "prune"]);
 
     let mut pruned_count = 0usize;
     let mut details = Vec::new();
@@ -1297,14 +1232,9 @@ pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String
             .trim()
             .to_string();
         if !sha.is_empty() {
-            let _ = hadron_lattice::wsl::git_command(repo_root)
-                .args(["tag", &tag, &sha])
-                .output();
+            let _ = run_git_ok_bounded(repo_root, &["tag", &tag, &sha]);
         }
-        let del = hadron_lattice::wsl::git_command(repo_root)
-            .args(["branch", "-d", &b.name])
-            .output();
-        if del.is_ok_and(|o| o.status.success()) {
+        if run_git_ok_bounded(repo_root, &["branch", "-d", &b.name]) {
             pruned_count += 1;
             details.push(format!("- `{}` -> archived as `{tag}` & deleted (`-d`)", b.name));
         } else {
@@ -1334,9 +1264,7 @@ pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String
                 details.push(format!("- `{}` -> skipped (could not resolve commit SHA)", b.name));
                 continue;
             }
-            let _ = hadron_lattice::wsl::git_command(repo_root)
-                .args(["tag", &tag, &sha])
-                .output();
+            let _ = run_git_ok_bounded(repo_root, &["tag", &tag, &sha]);
             let tag_commit_ref = format!("refs/tags/{tag}^{{commit}}");
             let verified_tag = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag_commit_ref])
                 .trim()
@@ -1349,10 +1277,7 @@ pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String
                 ));
                 continue;
             }
-            let del = hadron_lattice::wsl::git_command(repo_root)
-                .args(["branch", "-D", &b.name])
-                .output();
-            if del.is_ok_and(|o| o.status.success()) {
+            if run_git_ok_bounded(repo_root, &["branch", "-D", &b.name]) {
                 pruned_count += 1;
                 details.push(format!(
                     "- `{}` -> archived as `{tag}` & deleted (`-D`, `git cherry` patch-equivalent)",
@@ -1395,10 +1320,7 @@ pub fn revert_last_landed_commit(repo_root: &Path) -> String {
     if last_sha.is_empty() {
         return "No commit found on HEAD to revert.".to_string();
     }
-    let revert = hadron_lattice::wsl::git_command(repo_root)
-        .args(["revert", "--no-edit", &last_sha])
-        .output();
-    if revert.is_ok_and(|o| o.status.success()) {
+    if run_git_ok_bounded(repo_root, &["revert", "--no-edit", &last_sha]) {
         format!("Successfully created revert commit for `{last_sha}`.")
     } else {
         format!("`git revert` failed for `{last_sha}` — resolve merge conflicts manually.")
@@ -1477,10 +1399,7 @@ pub fn unabandon_branch(repo_root: &Path, slug: &str) -> String {
     if !hadron_gatekeeper::is_safe_git_ref(&branch_name) {
         return format!("Refused unsafe restored branch name `{branch_name}`.");
     }
-    let res = hadron_lattice::wsl::git_command(repo_root)
-        .args(["branch", &branch_name, &tag])
-        .output();
-    if res.is_ok_and(|o| o.status.success()) {
+    if run_git_ok_bounded(repo_root, &["branch", &branch_name, &tag]) {
         format!("Restored branch `{branch_name}` at `{tag}` ({tag_sha}).")
     } else {
         format!("Could not create branch `{branch_name}` from `{tag}` — branch may already exist.")
@@ -1492,28 +1411,13 @@ pub fn is_git_repo(repo_root: &Path) -> bool {
     if repo_root.join(".git").exists() {
         return true;
     }
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
-    match out {
-        Ok(o) => {
-            o.status.success()
-                && hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&o.stdout)).trim()
-                    == "true"
-        }
-        Err(_) => false,
-    }
+    run_git_stdout_bounded(repo_root, &["rev-parse", "--is-inside-work-tree"])
+        .is_some_and(|s| s.trim() == "true")
 }
 
 /// True if HEAD points to a valid commit (repository has at least one commit).
 pub fn has_commits(repo_root: &Path) -> bool {
-    let out = hadron_lattice::wsl::git_command(repo_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output();
-    match out {
-        Ok(o) => o.status.success(),
-        Err(_) => false,
-    }
+    run_git_ok_bounded(repo_root, &["rev-parse", "--verify", "HEAD"])
 }
 
 /// Initialize a git repository in `repo_root` if not already initialized, seed a `.gitignore`,
@@ -1525,18 +1429,8 @@ pub fn init_repository(repo_root: &Path) -> anyhow::Result<String> {
 
     let is_repo = is_git_repo(repo_root);
     if !is_repo {
-        let init_main = hadron_lattice::wsl::git_command(repo_root)
-            .args(["init", "-b", "main"])
-            .output();
-        let init_ok = match init_main {
-            Ok(ref o) if o.status.success() => true,
-            _ => {
-                let init_plain = hadron_lattice::wsl::git_command(repo_root)
-                    .arg("init")
-                    .output();
-                init_plain.is_ok_and(|o| o.status.success())
-            }
-        };
+        let init_ok = run_git_ok_bounded(repo_root, &["init", "-b", "main"])
+            || run_git_ok_bounded(repo_root, &["init"]);
         if !init_ok {
             anyhow::bail!("`git init` failed in {}", repo_root.display());
         }
@@ -1570,32 +1464,27 @@ pub fn init_repository(repo_root: &Path) -> anyhow::Result<String> {
     }
 
     if !has_commits(repo_root) {
-        let _ = hadron_lattice::wsl::git_command(repo_root)
-            .args(["checkout", "-B", "main"])
-            .output();
+        let _ = run_git_ok_bounded(repo_root, &["checkout", "-B", "main"]);
+        let _ = run_git_ok_bounded(repo_root, &["add", ".gitignore"]);
 
-        let _ = hadron_lattice::wsl::git_command(repo_root)
-            .args(["add", ".gitignore"])
-            .output();
-
-        let commit_res = hadron_lattice::wsl::git_command(repo_root)
+        let mut commit_cmd = hadron_lattice::wsl::git_command(repo_root);
+        commit_cmd
             .env("GIT_AUTHOR_NAME", "hadron")
             .env("GIT_AUTHOR_EMAIL", "hadron@localhost")
             .env("GIT_COMMITTER_NAME", "hadron")
             .env("GIT_COMMITTER_EMAIL", "hadron@localhost")
-            .args(["commit", "-m", "chore: initialize repository for Hadron"])
-            .output();
+            .args(["commit", "-m", "chore: initialize repository for Hadron"]);
+        let commit_ok = run_git_cmd_bounded(commit_cmd, "git commit").is_some_and(|o| o.success());
 
-        if let Ok(out) = commit_res {
-            if !out.status.success() {
-                let _ = hadron_lattice::wsl::git_command(repo_root)
-                    .env("GIT_AUTHOR_NAME", "hadron")
-                    .env("GIT_AUTHOR_EMAIL", "hadron@localhost")
-                    .env("GIT_COMMITTER_NAME", "hadron")
-                    .env("GIT_COMMITTER_EMAIL", "hadron@localhost")
-                    .args(["commit", "--allow-empty", "-m", "chore: initialize repository for Hadron"])
-                    .output();
-            }
+        if !commit_ok {
+            let mut empty_cmd = hadron_lattice::wsl::git_command(repo_root);
+            empty_cmd
+                .env("GIT_AUTHOR_NAME", "hadron")
+                .env("GIT_AUTHOR_EMAIL", "hadron@localhost")
+                .env("GIT_COMMITTER_NAME", "hadron")
+                .env("GIT_COMMITTER_EMAIL", "hadron@localhost")
+                .args(["commit", "--allow-empty", "-m", "chore: initialize repository for Hadron"]);
+            let _ = run_git_cmd_bounded(empty_cmd, "git commit --allow-empty");
         }
         Ok("Initialized Git repository on branch `main` with `.gitignore` and initial commit.".to_string())
     } else if !is_repo {
@@ -2792,6 +2681,50 @@ pub fn close_github_security_alert(
     .map_err(|err| format!("gh api PATCH {endpoint} failed: {err}"))
 }
 
+fn fold_security_alert_responses(
+    cs_res: Result<String, String>,
+    dep_res: Result<String, String>,
+    repo_root: Option<&Path>,
+    mut on_remediated_dependabot: impl FnMut(u64),
+) -> Result<Vec<GitHubSecurityAlertInfo>, String> {
+    let mut alerts = Vec::new();
+    let mut any_ok = false;
+    let mut errors = Vec::new();
+
+    match cs_res {
+        Ok(cleaned) => match parse_code_scanning_alerts_json(cleaned.as_bytes()) {
+            Ok(mut cs) => {
+                any_ok = true;
+                alerts.append(&mut cs);
+            }
+            Err(e) => errors.push(e),
+        },
+        Err(e) => errors.push(e),
+    }
+
+    match dep_res {
+        Ok(cleaned) => match parse_dependabot_alerts_json_for_repo(cleaned.as_bytes(), repo_root) {
+            Ok(mut dep) => {
+                any_ok = true;
+                if let Some(root) = repo_root {
+                    for num in remediated_dependabot_alert_numbers(cleaned.as_bytes(), root) {
+                        on_remediated_dependabot(num);
+                    }
+                }
+                alerts.append(&mut dep);
+            }
+            Err(e) => errors.push(e),
+        },
+        Err(e) => errors.push(e),
+    }
+
+    if !any_ok && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    Ok(alerts)
+}
+
 /// Fetch open GitHub security warnings (CodeQL code-scanning + Dependabot alerts) via `gh api`.
 pub fn fetch_github_security_alerts(
     repo_root: &Path,
@@ -2804,11 +2737,7 @@ pub fn fetch_github_security_alerts(
             .ok_or_else(|| "No GitHub repository slug resolved for workspace".to_string())?,
     };
 
-    let mut alerts = Vec::new();
-    let mut any_ok = false;
-    let mut errors = Vec::new();
-
-    match run_gh_bounded(
+    let cs_res = run_gh_bounded(
         repo_root,
         &[
             "api",
@@ -2816,51 +2745,25 @@ pub fn fetch_github_security_alerts(
         ],
         "gh api code-scanning alerts",
         "gh api code-scanning alerts returned non-zero exit status",
-    ) {
-        Ok(cleaned) => {
-            any_ok = true;
-            match parse_code_scanning_alerts_json(cleaned.as_bytes()) {
-                Ok(mut cs) => alerts.append(&mut cs),
-                Err(e) => errors.push(e),
-            }
-        }
-        Err(e) => errors.push(e),
-    }
-
-    match run_gh_bounded(
+    );
+    let dep_res = run_gh_bounded(
         repo_root,
         &["api", &format!("repos/{slug}/dependabot/alerts?state=open")],
         "gh api dependabot alerts",
         "gh api dependabot alerts returned non-zero exit status",
-    ) {
-        Ok(cleaned) => {
-            any_ok = true;
-            for num in remediated_dependabot_alert_numbers(cleaned.as_bytes(), repo_root) {
-                if let Err(e) = close_github_security_alert(
-                    repo_root,
-                    Some(&slug),
-                    "Dependabot",
-                    num,
-                    "Remediated in local Cargo.lock (upgraded to patched version).",
-                ) {
-                    eprintln!(
-                        "chamber: failed to auto-close remediated Dependabot alert #{num}: {e}"
-                    );
-                }
-            }
-            match parse_dependabot_alerts_json_for_repo(cleaned.as_bytes(), Some(repo_root)) {
-                Ok(mut dep) => alerts.append(&mut dep),
-                Err(e) => errors.push(e),
-            }
+    );
+
+    fold_security_alert_responses(cs_res, dep_res, Some(repo_root), |num| {
+        if let Err(e) = close_github_security_alert(
+            repo_root,
+            Some(&slug),
+            "Dependabot",
+            num,
+            "Remediated in local Cargo.lock (upgraded to patched version).",
+        ) {
+            eprintln!("chamber: failed to auto-close remediated Dependabot alert #{num}: {e}");
         }
-        Err(e) => errors.push(e),
-    }
-
-    if !any_ok && !errors.is_empty() {
-        return Err(errors.join("; "));
-    }
-
-    Ok(alerts)
+    })
 }
 
 #[cfg(test)]
@@ -4150,6 +4053,38 @@ index a1b2c3d..e4f5g6h 100644
         let err = fetch_github_security_alerts(dir.path(), Some("nonexistent-owner/nonexistent-repo"))
             .unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn fold_security_alert_responses_sets_any_ok_only_after_json_parse_succeeds() {
+        let mut closed = Vec::new();
+        let err = fold_security_alert_responses(
+            Ok("<html>not json</html>".to_string()),
+            Err("403 forbidden".to_string()),
+            None,
+            |num| closed.push(num),
+        )
+        .unwrap_err();
+        assert!(err.contains("403 forbidden"), "got: {err}");
+        assert!(closed.is_empty());
+
+        let err_both_malformed = fold_security_alert_responses(
+            Ok("bad1".to_string()),
+            Ok("bad2".to_string()),
+            None,
+            |num| closed.push(num),
+        )
+        .unwrap_err();
+        assert!(!err_both_malformed.is_empty());
+
+        let ok_one_parse_one_fail = fold_security_alert_responses(
+            Ok("[]".to_string()),
+            Err("dependabot disabled".to_string()),
+            None,
+            |num| closed.push(num),
+        )
+        .unwrap();
+        assert!(ok_one_parse_one_fail.is_empty());
     }
 }
 

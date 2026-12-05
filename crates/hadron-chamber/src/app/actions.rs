@@ -2059,16 +2059,11 @@ impl Chamber {
                 let quark_id = row.id.clone();
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let wt_path = hadron_gluon::worktree::trees_dir(&repo_root).join(&quark_id);
-                if !wt_path.exists() {
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("`{quark_id}` has no worktree — nothing to abandon."),
-                        cx,
-                    );
-                    return true;
-                }
                 self.spawn_background_command_notice(
                     move || {
+                        if !wt_path.exists() {
+                            return format!("`{quark_id}` has no worktree — nothing to abandon.");
+                        }
                         let base = hadron_gluon::worktree::default_branch(&repo_root);
                         match crate::vcs::quark_branch_to_abandon(&repo_root, &wt_path, &quark_id) {
                             Err(msg) => msg,
@@ -2105,17 +2100,11 @@ impl Chamber {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let wt_path = hadron_gluon::worktree::trees_dir(&repo_root).join(&quark_id);
 
-                if !wt_path.exists() {
-                    self.post_chat_message(
-                        Actor::Gluon,
-                        format!("`{quark_id}` has no worktree at {}", wt_path.display()),
-                        cx,
-                    );
-                    return true;
-                }
-
                 self.spawn_background_command_notice(
                     move || {
+                        if !wt_path.exists() {
+                            return format!("`{quark_id}` has no worktree at {}", wt_path.display());
+                        }
                         let base = hadron_gluon::worktree::default_branch(&repo_root);
                         let preview = hadron_gluon::merge::preview_rebase(&wt_path, &base);
 
@@ -5502,8 +5491,7 @@ pub(super) fn parse_schedule_add_args(rest: &str) -> Result<(String, String, Str
         return Err(usage);
     }
 
-    if after_id.starts_with('"') || after_id.starts_with('\'') {
-        let quote = after_id.chars().next().unwrap();
+    if let Some(quote) = after_id.chars().next().filter(|&c| c == '"' || c == '\'') {
         let inner = &after_id[quote.len_utf8()..];
         let Some(end_idx) = inner.find(quote) else {
             return Err(usage);
