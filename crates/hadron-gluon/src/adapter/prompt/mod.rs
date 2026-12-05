@@ -559,6 +559,7 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
                 &projection.task,
                 projection.nucleus_index_budget_bytes,
             );
+            record_recalled_note_opens(&projection.nucleus_notes_dir, &recalled, self_id);
             p.push_str(&recalled);
             p.push_str("\n\n");
         }
@@ -818,6 +819,45 @@ fn field_window_cost(field_window: &[hadron_lattice::Event], roster: &[QuarkCard
         .sum()
 }
 
+/// Extract valid lesson slugs from `rank_lessons` Markdown output and record a single
+/// batched open entry per injected note in `<nucleus_root>/usage.json`. Skips dummy/missing
+/// directories so unit fixtures using synthetic paths like `/repo/.hadron/nucleus/notes`
+/// do not touch disk; logs persistence failures via [`hadron_lattice::term::warn`].
+fn record_recalled_note_opens(
+    notes_dir: &std::path::Path,
+    recalled_markdown: &str,
+    self_id: &QuarkId,
+) {
+    if !notes_dir.is_dir() {
+        return;
+    }
+    let Some(nucleus_root) = notes_dir.parent().filter(|p| p.is_dir()) else {
+        return;
+    };
+    let slugs: Vec<&str> = recalled_markdown
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            let rest = trimmed.strip_prefix("- [")?;
+            let (slug, _) = rest.split_once(']')?;
+            hadron_lattice::promoter::validate_nucleus_slug(slug).ok()
+        })
+        .collect();
+    if slugs.is_empty() {
+        return;
+    }
+    if let Err(e) = hadron_lattice::nucleus_usage::record_note_opens(
+        nucleus_root,
+        slugs,
+        Some(self_id.as_str()),
+    ) {
+        hadron_lattice::term::warn(
+            hadron_lattice::term::Source::Gluon,
+            &format!("recording ranked nucleus lesson opens failed: {e}"),
+        );
+    }
+}
+
 /// Whether this quark holds the orchestrator role. Only it gets the stay-available
 /// clause: a worker grinding through long work blocks nobody's conversation, but the
 /// orchestrator doing the same is the human staring at a silent chat.
@@ -917,5 +957,83 @@ mod roster_energy_tests {
             prompt.contains("- `@Agy` (orchestrator, gemini-4-neon-high) — available"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn prompt_build_records_batched_usage_for_injected_ranked_lessons_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let nucleus_root = temp.path();
+        let notes_dir = nucleus_root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+
+        std::fs::write(
+            notes_dir.join("pinned-@-lesson.md"),
+            "---\ndescription: Pinned lesson with @-slug\n---\nAlways verify caller.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("worktree-isolation.md"),
+            "---\ndescription: Git worktree checkout isolation\n---\nUse isolated worktree.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("unrelated-css.md"),
+            "---\ndescription: CSS flexbox styling\n---\nTailwind classes.",
+        )
+        .unwrap();
+
+        let proj = Projection {
+            task: "Fix git worktree isolation".into(),
+            invariants: String::new(),
+            available_invariants: vec![],
+            nucleus_digest: String::new(),
+            nucleus_index: concat!(
+                "# Memory index\n\n",
+                "## How we get things wrong\n\n",
+                "- [pinned-@-lesson](notes/pinned-@-lesson.md) — Pinned @-slug\n\n",
+                "## Workspace\n\n",
+                "- [worktree-isolation](notes/worktree-isolation.md) — Worktree isolation\n",
+                "- [unrelated-css](notes/unrelated-css.md) — CSS styling\n",
+            )
+            .into(),
+            nucleus_index_path: nucleus_root.join("index.md"),
+            nucleus_index_truncated: false,
+            nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
+            nucleus_notes_dir: notes_dir,
+            roster: vec![],
+            live_activities: vec![],
+            field_window: vec![],
+            field_truncated: false,
+            git_diff: String::new(),
+            isolated: true,
+            cwd: temp.path().to_path_buf(),
+            mode: Mode::Bypass,
+            active_skill: None,
+            named_specifically: true,
+            from_human_directly: false,
+            has_forge_tools: false,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            peer_touched_files: vec![],
+        };
+
+        let prompt = build(&proj, &QuarkId::new("acp-agy"));
+        assert!(prompt.contains("pinned-@-lesson"));
+        assert!(prompt.contains("worktree-isolation"));
+        assert!(!prompt.contains("unrelated-css"));
+
+        let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(nucleus_root).unwrap();
+        assert_eq!(ledger.notes["pinned-@-lesson"].opens, 1);
+        assert_eq!(ledger.notes["pinned-@-lesson"].last_quark.as_deref(), Some("acp-agy"));
+        assert_eq!(ledger.notes["worktree-isolation"].opens, 1);
+        assert!(!ledger.notes.contains_key("unrelated-css"));
+
+        // Corrupt/forward-version usage.json must fail-safe without breaking prompt generation.
+        let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(nucleus_root);
+        std::fs::write(&usage_path, r#"{"schema_version":99,"notes":{}}"#).unwrap();
+        let prompt2 = build(&proj, &QuarkId::new("acp-agy"));
+        assert!(prompt2.contains("worktree-isolation"));
+        assert!(std::fs::read_to_string(&usage_path).unwrap().contains("\"schema_version\":99"));
     }
 }

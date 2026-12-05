@@ -55,12 +55,9 @@ pub struct SpecCompileOutput {
     pub is_valid_dag: bool,
 }
 
-/// Validate that a slug contains only alphanumeric characters and hyphens.
+/// Validate a spec/plan slug using the canonical SSOT slug validator.
 pub fn is_valid_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && slug
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    hadron_lattice::promoter::validate_nucleus_slug(slug).is_ok()
 }
 
 /// Topologically check if the list of tasks forms a valid DAG (no cycles or missing deps).
@@ -325,9 +322,9 @@ pub fn compile_spec_and_plan(
     root: &Root,
     input: &SpecCompileInput,
 ) -> Result<SpecCompileOutput, ForgeError> {
-    if !is_valid_slug(&input.slug) {
+    if let Err(e) = hadron_lattice::promoter::validate_nucleus_slug(&input.slug) {
         return Err(ForgeError::Rejected(format!(
-            "invalid slug {:?}: must be non-empty alphanumeric with hyphens",
+            "invalid slug {:?}: {e}",
             input.slug
         )));
     }
@@ -382,9 +379,37 @@ mod tests {
     fn validates_slug_format() {
         assert!(is_valid_slug("my-feature-plan"));
         assert!(is_valid_slug("auth_system_v2"));
+        assert!(is_valid_slug("actor_str-has-no-@-sigil"));
         assert!(!is_valid_slug(""));
+        assert!(!is_valid_slug("."));
+        assert!(!is_valid_slug(".."));
+        assert!(!is_valid_slug(".hidden"));
+        assert!(!is_valid_slug("a..b"));
+        assert!(!is_valid_slug("---"));
         assert!(!is_valid_slug("invalid/path/traversal"));
         assert!(!is_valid_slug("hello world"));
+
+        // Verify parity with SSOT validate_nucleus_slug
+        for sample in [
+            "my-feature-plan",
+            "actor_str-has-no-@-sigil",
+            "v0.33@spec",
+            "",
+            ".",
+            "..",
+            ".dotfile",
+            "foo..bar",
+            "---",
+            "a/b",
+            r"a\b",
+            "hello world",
+        ] {
+            assert_eq!(
+                is_valid_slug(sample),
+                hadron_lattice::promoter::validate_nucleus_slug(sample).is_ok(),
+                "parity mismatch for {sample:?}"
+            );
+        }
     }
 
     #[test]

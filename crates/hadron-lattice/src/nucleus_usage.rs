@@ -6,7 +6,7 @@
 //! increment (last rename wins), but can never leave a torn file.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,25 +58,60 @@ pub fn load_usage_ledger(nucleus_root: &Path) -> Result<NucleusUsageLedger, Stri
     Ok(ledger)
 }
 
-/// Increment `slug`'s open count and persist atomically (temp file + rename).
-pub fn record_note_open(nucleus_root: &Path, slug: &str, quark: Option<&str>) -> Result<NoteUsageEntry, String> {
-    if !is_valid_slug(slug) {
-        return Err(format!("invalid note slug: {slug:?}"));
-    }
-    let mut ledger = load_usage_ledger(nucleus_root)?;
-    ledger.schema_version = NUCLEUS_USAGE_SCHEMA_VERSION;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+fn apply_note_open(
+    ledger: &mut NucleusUsageLedger,
+    slug: &str,
+    now_epoch_secs: u64,
+    quark: Option<&str>,
+) -> NoteUsageEntry {
     let entry = ledger.notes.entry(slug.to_string()).or_default();
     entry.opens += 1;
-    entry.last_opened_epoch_secs = now;
+    entry.last_opened_epoch_secs = now_epoch_secs;
     if let Some(q) = quark {
         entry.last_quark = Some(q.to_string());
     }
-    let snapshot = entry.clone();
+    entry.clone()
+}
+
+/// Increment `slug`'s open count and persist atomically (temp file + rename).
+pub fn record_note_open(nucleus_root: &Path, slug: &str, quark: Option<&str>) -> Result<NoteUsageEntry, String> {
+    crate::promoter::validate_nucleus_slug(slug)
+        .map_err(|e| format!("invalid note slug {slug:?}: {e}"))?;
+    let mut ledger = load_usage_ledger(nucleus_root)?;
+    ledger.schema_version = NUCLEUS_USAGE_SCHEMA_VERSION;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let snapshot = apply_note_open(&mut ledger, slug, now, quark);
 
     let path = usage_ledger_path(nucleus_root);
     crate::json_store::write_json_atomic(&path, &ledger)?;
     Ok(snapshot)
+}
+
+/// Increment open counts for each unique valid slug in a single atomic ledger write.
+/// Returns the number of distinct note entries updated. If any slug fails
+/// [`crate::promoter::validate_nucleus_slug`], returns `Err` without modifying disk.
+pub fn record_note_opens<'a>(
+    nucleus_root: &Path,
+    slugs: impl IntoIterator<Item = &'a str>,
+    quark: Option<&str>,
+) -> Result<usize, String> {
+    let unique: BTreeSet<&str> = slugs.into_iter().collect();
+    if unique.is_empty() {
+        return Ok(0);
+    }
+    for slug in &unique {
+        crate::promoter::validate_nucleus_slug(slug)
+            .map_err(|e| format!("invalid note slug {slug:?}: {e}"))?;
+    }
+    let mut ledger = load_usage_ledger(nucleus_root)?;
+    ledger.schema_version = NUCLEUS_USAGE_SCHEMA_VERSION;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    for slug in &unique {
+        let _ = apply_note_open(&mut ledger, slug, now, quark);
+    }
+    let path = usage_ledger_path(nucleus_root);
+    crate::json_store::write_json_atomic(&path, &ledger)?;
+    Ok(unique.len())
 }
 
 /// `notes/<slug>.md` (optionally under `.hadron/nucleus/`, any leading dirs, either
@@ -89,13 +124,9 @@ pub fn extract_note_slug_from_path(path: &str) -> Option<String> {
         return None;
     }
     let slug = file.strip_suffix(".md")?;
-    is_valid_slug(slug).then(|| slug.to_string())
-}
-
-fn is_valid_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && !slug.starts_with('.')
-        && slug.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    crate::promoter::validate_nucleus_slug(slug)
+        .is_ok()
+        .then(|| slug.to_string())
 }
 
 #[cfg(test)]
@@ -153,9 +184,36 @@ mod tests {
         ok(".hadron/nucleus/notes/bug-x.md", "bug-x");
         ok("/home/j/dev/hadron/.hadron/nucleus/notes/a_b.md", "a_b");
         ok(r"C:\repo\.hadron\nucleus\notes\win.md", "win");
-        for bad in ["index.md", "notes/x.txt", "notes/.md", "notes/sub/x.md", "x.md", "notes/..md", ""] {
+        for bad in ["index.md", "notes/x.txt", "notes/.md", "notes/sub/x.md", "x.md", "notes/..md", "notes/---.md", "notes/a..b.md", ""] {
             assert_eq!(extract_note_slug_from_path(bad), None, "{bad}");
         }
         assert!(record_note_open(tempfile::tempdir().unwrap().path(), "../escape", None).is_err());
+        assert!(record_note_open(tempfile::tempdir().unwrap().path(), "a..b", None).is_err());
+    }
+
+    #[test]
+    fn supports_at_slugs_and_batched_record_note_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let at_slug = "actor_str-has-no-@-sigil";
+        assert_eq!(
+            extract_note_slug_from_path(&format!(".hadron/nucleus/notes/{at_slug}.md")).as_deref(),
+            Some(at_slug)
+        );
+        // Empty batch must not create usage.json on disk.
+        assert_eq!(record_note_opens(dir.path(), std::iter::empty::<&str>(), Some("orch")).unwrap(), 0);
+        assert!(!usage_ledger_path(dir.path()).exists());
+
+        // Deduplicates repeated slugs in one atomic write and records quark attribution.
+        let updated = record_note_opens(dir.path(), [at_slug, "other-note", at_slug], Some("acp-agy")).unwrap();
+        assert_eq!(updated, 2);
+        let ledger = load_usage_ledger(dir.path()).unwrap();
+        assert_eq!(ledger.notes[at_slug].opens, 1);
+        assert_eq!(ledger.notes[at_slug].last_quark.as_deref(), Some("acp-agy"));
+        assert_eq!(ledger.notes["other-note"].opens, 1);
+
+        // Invalid slug in a batch must fail without partially mutating usage.json.
+        assert!(record_note_opens(dir.path(), ["other-note", "../bad"], Some("acp-agy")).is_err());
+        let unchanged = load_usage_ledger(dir.path()).unwrap();
+        assert_eq!(unchanged.notes["other-note"].opens, 1);
     }
 }

@@ -232,26 +232,33 @@ impl DreamDaemon {
             .cloned()
             .collect();
 
-        // 3. Read `<nucleus_root>/usage.json` via canonical `hadron-lattice` SSOT loader
-        //    (returns default v1 when missing; returns Err on forward schema_version > 1 or malformed JSON).
-        let cold_notes = match hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus_root) {
-            Ok(ledger) => {
-                let threshold_secs = cold_note_days.saturating_mul(86_400);
-                surviving_notes
-                    .iter()
-                    .filter_map(|(slug, mtime_opt)| {
-                        let mtime = (*mtime_opt)?;
-                        let age = now_epoch_secs.saturating_sub(mtime);
-                        let opens = ledger.notes.get(slug).map(|e| e.opens).unwrap_or(0);
-                        if age >= threshold_secs && opens == 0 {
-                            Some(slug.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+        // 3. Read `<nucleus_root>/usage.json` via canonical `hadron-lattice` SSOT loader.
+        //    When `usage.json` is missing, malformed, has a forward schema_version > 1,
+        //    or has zero recorded opens (uninitialized telemetry), report no cold notes
+        //    rather than flagging the entire nucleus as cold.
+        let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(&nucleus_root);
+        let cold_notes = if !usage_path.exists() {
+            Vec::new()
+        } else {
+            match hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus_root) {
+                Ok(ledger) if ledger.notes.values().any(|e| e.opens > 0) => {
+                    let threshold_secs = cold_note_days.saturating_mul(86_400);
+                    surviving_notes
+                        .iter()
+                        .filter_map(|(slug, mtime_opt)| {
+                            let mtime = (*mtime_opt)?;
+                            let age = now_epoch_secs.saturating_sub(mtime);
+                            let opens = ledger.notes.get(slug).map(|e| e.opens).unwrap_or(0);
+                            if age >= threshold_secs && opens == 0 {
+                                Some(slug.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                }
+                Ok(_) | Err(_) => Vec::new(),
             }
-            Err(_) => Vec::new(),
         };
 
         // 4. Inspect worktrees directory
@@ -452,6 +459,50 @@ mod tests {
         assert!(fs::read_to_string(&summary_path)
             .unwrap()
             .contains("\"schema_version\":99"));
+    }
+
+    #[test]
+    fn test_dream_daemon_reports_no_cold_notes_when_usage_ledger_uninitialized_or_empty() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron/nucleus");
+        let notes = nucleus.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("old-note-a.md"), b"lesson a").unwrap();
+        fs::write(notes.join("old-note-b.md"), b"lesson b").unwrap();
+        fs::write(
+            nucleus.join("index.md"),
+            "- [old-note-a](notes/old-note-a.md) — a\n- [old-note-b](notes/old-note-b.md) — b\n",
+        )
+        .unwrap();
+
+        let future_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + (DEFAULT_COLD_NOTE_DAYS + 10) * 86_400;
+
+        // 1. Missing usage.json -> cold_notes must be empty (not all notes).
+        let missing_summary = DreamDaemon::run_cycle_at(root, future_now, DEFAULT_COLD_NOTE_DAYS);
+        assert!(
+            missing_summary.cold_notes.is_empty(),
+            "missing usage.json must yield empty cold_notes, got {:?}",
+            missing_summary.cold_notes
+        );
+
+        // 2. Present usage.json with empty notes map -> cold_notes must be empty.
+        fs::write(nucleus.join("usage.json"), r#"{"schema_version":1,"notes":{}}"#).unwrap();
+        let empty_summary = DreamDaemon::run_cycle_at(root, future_now, DEFAULT_COLD_NOTE_DAYS);
+        assert!(empty_summary.cold_notes.is_empty());
+
+        // 3. Present usage.json where all entries have 0 opens -> cold_notes must be empty.
+        fs::write(
+            nucleus.join("usage.json"),
+            r#"{"schema_version":1,"notes":{"old-note-a":{"opens":0,"last_opened_epoch_secs":0}}}"#,
+        )
+        .unwrap();
+        let zero_opens_summary = DreamDaemon::run_cycle_at(root, future_now, DEFAULT_COLD_NOTE_DAYS);
+        assert!(zero_opens_summary.cold_notes.is_empty());
     }
 
     #[tokio::test]

@@ -69,15 +69,20 @@ fn default_search_limit() -> usize {
     5
 }
 
-/// Record one open per distinct note slug in the usage ledger. Usage is telemetry:
-/// a failed write must not fail the read that triggered it, so it is reported on
-/// stderr (stdout is the MCP channel) rather than returned.
+/// Record one open per distinct valid note slug in the usage ledger via a single
+/// batched atomic write. Usage is telemetry: invalid slugs or failed writes must not
+/// fail the read that triggered them, so errors are reported on stderr (stdout is
+/// the MCP channel) rather than returned.
 pub(super) fn record_note_opens<'a>(nucleus_root: &std::path::Path, slugs: impl IntoIterator<Item = &'a str>) {
-    let unique: std::collections::BTreeSet<&str> = slugs.into_iter().collect();
-    for slug in unique {
-        if let Err(e) = hadron_lattice::nucleus_usage::record_note_open(nucleus_root, slug, None) {
-            eprintln!("[forge] nucleus usage not recorded for {slug:?}: {e}");
+    let mut valid = Vec::new();
+    for slug in slugs {
+        match hadron_lattice::promoter::validate_nucleus_slug(slug) {
+            Ok(s) => valid.push(s),
+            Err(e) => eprintln!("[forge] skipping invalid nucleus slug {slug:?}: {e}"),
         }
+    }
+    if let Err(e) = hadron_lattice::nucleus_usage::record_note_opens(nucleus_root, valid, None) {
+        eprintln!("[forge] nucleus usage not recorded: {e}");
     }
 }
 
@@ -199,6 +204,10 @@ impl ForgeMcpServer {
         let repo_root = self.root.path();
         match hadron_lattice::nucleus_search::query_nucleus_semantic(repo_root, &args.query, args.limit) {
             Ok(results) => {
+                record_note_opens(
+                    self.nucleus_root.path(),
+                    results.iter().map(|r| r.slug.as_str()),
+                );
                 let json = serde_json::to_string_pretty(&results).unwrap_or_default();
                 Json(ToolResponse::success(Some(json)))
             }
@@ -324,5 +333,44 @@ mod tests {
             }))
             .await;
         assert!(res_search.0.ok);
+    }
+
+    #[tokio::test]
+    async fn nucleus_semantic_search_records_note_opens_including_at_slugs() {
+        let worktree_dir = tempfile::tempdir().unwrap();
+        let nucleus_dir = worktree_dir.path().join(".hadron").join("nucleus");
+        let notes_dir = nucleus_dir.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(nucleus_dir.join("index.md"), "# Index\n").unwrap();
+        std::fs::write(
+            notes_dir.join("actor_str-has-no-@-sigil.md"),
+            "---\nname: actor_str-has-no-@-sigil\ndescription: Bare quark id routing without sigil\n---\nAlways inspect bare actor string ids carefully.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("unrelated-note.md"),
+            "---\nname: unrelated-note\ndescription: CSS flexbox wrapping\n---\nUnrelated rendering topic.",
+        )
+        .unwrap();
+
+        let server = ForgeMcpServer::with_nucleus(worktree_dir.path(), nucleus_dir.as_path());
+        let res = server
+            .nucleus_semantic_search(Parameters(NucleusSemanticSearchArgs {
+                query: "quark routing sigil".into(),
+                limit: 5,
+            }))
+            .await;
+        assert!(res.0.ok);
+
+        let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus_dir).unwrap();
+        assert_eq!(
+            ledger.notes.get("actor_str-has-no-@-sigil").map(|e| e.opens),
+            Some(1),
+            "semantic search hit must record note open even for @-slugs"
+        );
+        assert!(
+            !ledger.notes.contains_key("unrelated-note"),
+            "non-matching notes must not be recorded as opened"
+        );
     }
 }
