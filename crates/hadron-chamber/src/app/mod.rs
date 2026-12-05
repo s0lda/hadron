@@ -519,6 +519,17 @@ struct Chamber {
     settings_schedule_prompt: Entity<InputState>,
     settings_schedule_missed_policy: hadron_lattice::MissedPolicy,
     settings_schedule_status_msg: Option<(bool, String)>,
+    /// Declarative gate rule form & live tester inputs in `Settings -> Gate Rules`.
+    settings_rule_id: Entity<InputState>,
+    settings_rule_name: Entity<InputState>,
+    settings_rule_pattern: Entity<InputState>,
+    settings_rule_globs: Entity<InputState>,
+    settings_rule_message: Entity<InputState>,
+    settings_rule_severity: hadron_lattice::gate_rules::RuleSeverity,
+    settings_rule_skip_tests: bool,
+    settings_rule_status_msg: Option<(bool, String)>,
+    settings_rule_test_path: Entity<InputState>,
+    settings_rule_test_snippet: Entity<InputState>,
     /// Live filter for the add-quark preset catalogue (~37 entries): a case-insensitive
     /// substring match on preset name + command, so the list is searchable instead of a
     /// long scroll.
@@ -788,6 +799,8 @@ struct Chamber {
     pub(super) git_ready_verified: bool,
     pub(super) overdue_schedule_jobs: Vec<(String, String, String, String)>,
     pub(super) cached_schedule_registry: hadron_lattice::ScheduleRegistry,
+    pub(super) cached_project_rules: hadron_lattice::gate_rules::ProjectRulesFile,
+    pub(super) cached_project_rules_error: Option<String>,
     pub(super) cached_schedule_due_statuses:
         std::collections::HashMap<String, hadron_lattice::DueStatus>,
     pub(super) cached_artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
@@ -1108,6 +1121,17 @@ impl Chamber {
             s
         });
         let settings_schedule_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Task instructions saved to .hadron/schedules/tasks/<id>/TASK.md..."));
+        let settings_rule_id = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. no-console-log"));
+        let settings_rule_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Ban console.log in production"));
+        let settings_rule_pattern = cx.new(|cx| InputState::new(window, cx).placeholder(r"e.g. \bconsole\.log\s*\("));
+        let settings_rule_globs = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. src/**/*.ts, src/**/*.tsx (blank = all)"));
+        let settings_rule_message = cx.new(|cx| InputState::new(window, cx).placeholder("Remediation hint shown on gate rejection"));
+        let settings_rule_test_path = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("e.g. src/app.ts");
+            s.set_value("src/app.ts", window, cx);
+            s
+        });
+        let settings_rule_test_snippet = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a sample added line to test rules live..."));
         let custom_cli_model = cx.new(|cx| InputState::new(window, cx).placeholder("model name (optional)"));
         let custom_cli_flag = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. --prompt (blank = positional)"));
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
@@ -1125,7 +1149,8 @@ impl Chamber {
                     && key != "execution"
                     && key != "environment"
                     && key != "skills"
-                    && key != "schedules";
+                    && key != "schedules"
+                    && key != "gate_rules";
                 if is_quark {
                     let typed = this.settings_name.read(cx).value().trim().to_string();
                     this.settings_name_error = this
@@ -1158,6 +1183,12 @@ impl Chamber {
             // Re-render the add-quark wizard on every keystroke so the preset list
             // re-filters live as the search box is typed into.
             cx.subscribe_in(&preset_filter, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
+            cx.subscribe_in(&settings_rule_test_path, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
+            cx.subscribe_in(&settings_rule_test_snippet, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
             }),
             cx.subscribe_in(&acp_model_select_state, window, |this, _, event: &SelectEvent<ModelSelectDelegate>, window, cx| {
@@ -2191,6 +2222,16 @@ impl Chamber {
             settings_schedule_prompt,
             settings_schedule_missed_policy: hadron_lattice::MissedPolicy::Ask,
             settings_schedule_status_msg: None,
+            settings_rule_id,
+            settings_rule_name,
+            settings_rule_pattern,
+            settings_rule_globs,
+            settings_rule_message,
+            settings_rule_severity: hadron_lattice::gate_rules::RuleSeverity::Block,
+            settings_rule_skip_tests: true,
+            settings_rule_status_msg: None,
+            settings_rule_test_path,
+            settings_rule_test_snippet,
             preset_filter,
             custom_cli_vendor,
             custom_cli_program,
@@ -2358,6 +2399,8 @@ impl Chamber {
             git_ready_verified,
             overdue_schedule_jobs,
             cached_schedule_registry,
+            cached_project_rules: hadron_lattice::gate_rules::ProjectRulesFile::default(),
+            cached_project_rules_error: None,
             cached_schedule_due_statuses,
             cached_artifacts,
             cached_dream_summary,

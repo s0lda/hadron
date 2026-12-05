@@ -269,6 +269,7 @@ pub(super) enum SettingsTarget {
     Providers,
     Skills,
     Schedules,
+    GateRules,
     Human,
     Quark(String),
 }
@@ -284,6 +285,7 @@ impl SettingsTarget {
             SettingsTarget::Providers => "providers",
             SettingsTarget::Skills => "skills",
             SettingsTarget::Schedules => "schedules",
+            SettingsTarget::GateRules => "gate_rules",
             SettingsTarget::Human => "human",
             SettingsTarget::Quark(id) => id,
         }

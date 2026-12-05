@@ -33,6 +33,7 @@ pub(super) struct WorkspaceScan {
     pub(super) dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     pub(super) wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
     pub(super) auto_test_max_threads: usize,
+    pub(super) project_rules: Result<hadron_lattice::gate_rules::ProjectRulesFile, String>,
 }
 
 /// Resolve the repository's default base branch off the UI thread, falling back
@@ -207,6 +208,7 @@ impl WorkspaceScan {
         let dream_summary = gather_dream_summary(repo_root);
         let wslconfig_advisory = hadron_lattice::wsl::detect_wslconfig_advisory(repo_root);
         let auto_test_max_threads = hadron_lattice::default_auto_test_max_threads();
+        let project_rules = hadron_lattice::gate_rules::load_project_rules(repo_root);
         Some(Self {
             files,
             git_ready,
@@ -231,6 +233,7 @@ impl WorkspaceScan {
             dream_summary,
             wslconfig_advisory,
             auto_test_max_threads,
+            project_rules,
         })
     }
 }
@@ -856,6 +859,52 @@ impl super::Chamber {
         changed
     }
 
+    /// Reload `.hadron/rules.json` off the UI thread.
+    pub(super) fn refresh_project_rules_in_background(&self, cx: &mut Context<Self>) {
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { hadron_lattice::gate_rules::load_project_rules(&root) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                chamber.apply_project_rules_snapshot(snap);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Apply a background-loaded `.hadron/rules.json` result into in-memory Chamber state.
+    pub(super) fn apply_project_rules_snapshot(
+        &mut self,
+        snap: Result<hadron_lattice::gate_rules::ProjectRulesFile, String>,
+    ) -> bool {
+        match snap {
+            Ok(file) => {
+                let mut changed = false;
+                if file != self.cached_project_rules {
+                    self.cached_project_rules = file;
+                    changed = true;
+                }
+                if self.cached_project_rules_error.is_some() {
+                    self.cached_project_rules_error = None;
+                    changed = true;
+                }
+                changed
+            }
+            Err(err) => {
+                let next = Some(err);
+                if self.cached_project_rules_error != next {
+                    self.cached_project_rules_error = next;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     fn calculate_collapsed_tasks(
         tasks: &[(String, Vec<(String, bool)>)],
         plan_collapsed_tasks: &mut std::collections::HashSet<String>,
@@ -1082,6 +1131,10 @@ impl super::Chamber {
 
                 if self.cached_auto_test_max_threads != Some(scan.auto_test_max_threads) {
                     self.cached_auto_test_max_threads = Some(scan.auto_test_max_threads);
+                    changed = true;
+                }
+
+                if self.apply_project_rules_snapshot(scan.project_rules) {
                     changed = true;
                 }
 

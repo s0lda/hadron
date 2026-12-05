@@ -80,6 +80,8 @@ type PrefsSaveCoordinator = SaveLane;
 
 static PREFS_SAVE_COORDINATOR: PrefsSaveCoordinator = PrefsSaveCoordinator::new();
 
+static RULES_SAVE_COORDINATOR: SaveLane = SaveLane::new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeamSaveLane {
     Repo,
@@ -1193,6 +1195,11 @@ impl Chamber {
             "schedule" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.handle_schedule_command(args, &repo_root, cx);
+                true
+            }
+            "rules" => {
+                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+                self.handle_rules_command(args, &repo_root, cx);
                 true
             }
             "goal" => {
@@ -3263,6 +3270,88 @@ impl Chamber {
                     "Usage: `/schedule [list | add <id> <cron> <prompt> | remove <id> | run <id> | skip <id> | enable <id> | disable <id> | settings]`".to_string(),
                     cx,
                 );
+            }
+        }
+    }
+
+    /// Optimistically update in-memory project gate rules and persist `.hadron/rules.json`
+    /// atomically off the UI thread, serialized through [`RULES_SAVE_COORDINATOR`].
+    pub(super) fn save_project_rules_in_background(
+        &mut self,
+        next: hadron_lattice::gate_rules::ProjectRulesFile,
+        status_ok: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cached_project_rules = next.clone();
+        self.cached_project_rules_error = None;
+        if let Some(ref msg) = status_ok {
+            self.settings_rule_status_msg = Some((true, msg.clone()));
+        }
+        cx.notify();
+
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let generation = RULES_SAVE_COORDINATOR.next_generation();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                        hadron_lattice::gate_rules::save_project_rules(&root, &next)
+                            .map_err(std::io::Error::other)
+                    })
+                })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |chamber, cx| {
+                    let msg = format!("Failed to save .hadron/rules.json: {e}");
+                    chamber.settings_rule_status_msg = Some((false, msg.clone()));
+                    chamber.show_toast(toasts::ToastKind::Error, msg, Some(6), cx);
+                    chamber.refresh_project_rules_in_background(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Manage declarative merge-gate rules defined in `.hadron/rules.json` from the Chat Input Area.
+    pub(super) fn handle_rules_command(
+        &mut self,
+        args: &str,
+        repo_root: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::text::parse_rules_subcommand(args) {
+            Err(err) => {
+                self.post_chat_message(Actor::Gluon, err, cx);
+            }
+            Ok(crate::text::RulesSubcommand::Settings) => {
+                self.settings_open = true;
+                self.settings_target = crate::app::providers::SettingsTarget::GateRules;
+                self.refresh_project_rules_in_background(cx);
+                cx.notify();
+            }
+            Ok(_) => {
+                let repo_owned = repo_root.to_path_buf();
+                let args_owned = args.to_string();
+                let generation = RULES_SAVE_COORDINATOR.next_generation();
+                cx.spawn(async move |this, cx| {
+                    let (msg, updated) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            execute_rules_command_with_lane(&repo_owned, &args_owned, generation)
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        if let Some(file) = updated {
+                            chamber.cached_project_rules = file;
+                            chamber.cached_project_rules_error = None;
+                        }
+                        chamber.post_chat_message(Actor::Gluon, msg, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -8017,6 +8106,159 @@ struct ScheduleActionOutcome {
     message: String,
 }
 
+fn execute_rules_command_with_lane(
+    repo_root: &std::path::Path,
+    args: &str,
+    generation: u64,
+) -> (String, Option<hadron_lattice::gate_rules::ProjectRulesFile>) {
+    let parsed = match crate::text::parse_rules_subcommand(args) {
+        Ok(cmd) => cmd,
+        Err(err) => return (err, None),
+    };
+    let mut file = match hadron_lattice::gate_rules::load_project_rules(repo_root) {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                format!("Failed to load `.hadron/rules.json`: {e}"),
+                None,
+            );
+        }
+    };
+
+    match parsed {
+        crate::text::RulesSubcommand::List => {
+            (crate::text::format_rules_list_markdown(&file), Some(file))
+        }
+        crate::text::RulesSubcommand::Settings => {
+            ("Opened Settings → Gate Rules.".to_string(), Some(file))
+        }
+        crate::text::RulesSubcommand::Test { file_path, sample } => {
+            match crate::text::evaluate_live_rule_sample(&file.rules, &file_path, &sample) {
+                Ok(eval) => (
+                    crate::text::format_live_rule_test_markdown(&file_path, &eval),
+                    Some(file),
+                ),
+                Err(e) => (format!("Gate rule test failed: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Preset { name } => {
+            let preset_rules = match hadron_lattice::gate_rules::starter_preset_rules(&name) {
+                Ok(r) => r,
+                Err(e) => return (format!("Unknown preset: {e}"), None),
+            };
+            let (added, skipped) = crate::text::merge_preset_rules(&mut file, preset_rules);
+            if added == 0 {
+                return (
+                    format!(
+                        "Preset `{name}` already applied ({skipped} existing rule(s) kept). Total rules: {}.",
+                        file.rules.len()
+                    ),
+                    Some(file),
+                );
+            }
+            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
+                    .map_err(std::io::Error::other)
+            });
+            match save_res {
+                Ok(_) => (
+                    format!(
+                        "Applied `{name}` preset to `.hadron/rules.json`: added {added} rule(s), skipped {skipped} existing. Total: {}.",
+                        file.rules.len()
+                    ),
+                    Some(file),
+                ),
+                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Add(rule) => {
+            if file.rules.iter().any(|r| r.id == rule.id) {
+                return (
+                    format!(
+                        "Gate rule `{}` already exists. Remove it first with `/rules remove {}`.",
+                        rule.id, rule.id
+                    ),
+                    None,
+                );
+            }
+            let id = rule.id.clone();
+            file.rules.push(rule);
+            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
+                    .map_err(std::io::Error::other)
+            });
+            match save_res {
+                Ok(_) => (
+                    format!(
+                        "Added gate rule `{id}` to `.hadron/rules.json` ({} total).",
+                        file.rules.len()
+                    ),
+                    Some(file),
+                ),
+                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Remove { id } => {
+            let before = file.rules.len();
+            file.rules.retain(|r| r.id != id);
+            if file.rules.len() == before {
+                return (format!("No gate rule found with ID `{id}`."), None);
+            }
+            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
+                    .map_err(std::io::Error::other)
+            });
+            match save_res {
+                Ok(_) => (
+                    format!(
+                        "Removed gate rule `{id}` from `.hadron/rules.json` ({} remaining).",
+                        file.rules.len()
+                    ),
+                    Some(file),
+                ),
+                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Enable { id } => {
+            let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
+                return (format!("No gate rule found with ID `{id}`."), None);
+            };
+            rule.enabled = true;
+            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
+                    .map_err(std::io::Error::other)
+            });
+            match save_res {
+                Ok(_) => (format!("Enabled gate rule `{id}`."), Some(file)),
+                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+            }
+        }
+        crate::text::RulesSubcommand::Disable { id } => {
+            let Some(rule) = file.rules.iter_mut().find(|r| r.id == id) else {
+                return (format!("No gate rule found with ID `{id}`."), None);
+            };
+            rule.enabled = false;
+            let save_res = RULES_SAVE_COORDINATOR.save_if_latest(generation, || {
+                hadron_lattice::gate_rules::save_project_rules(repo_root, &file)
+                    .map_err(std::io::Error::other)
+            });
+            match save_res {
+                Ok(_) => (format!("Disabled gate rule `{id}`."), Some(file)),
+                Err(e) => (format!("Failed to save `.hadron/rules.json`: {e}"), None),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn execute_rules_command(
+    repo_root: &std::path::Path,
+    args: &str,
+) -> (String, Option<hadron_lattice::gate_rules::ProjectRulesFile>) {
+    let gen = RULES_SAVE_COORDINATOR.next_generation();
+    execute_rules_command_with_lane(repo_root, args, gen)
+}
+
 fn execute_schedule_command(repo_root: &std::path::Path, args: &str) -> String {
     let parts: Vec<&str> = args.split_whitespace().collect();
     let sub = parts.first().copied().unwrap_or("list");
@@ -8721,6 +8963,52 @@ HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
             resolve_skill_command_trigger("nonexistent", &corpus, &cached_ids),
             None
         );
+    }
+
+    #[test]
+    fn execute_rules_command_round_trip_and_fail_closed_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (list_empty, _) = execute_rules_command(tmp.path(), "list");
+        assert!(list_empty.contains("No custom rules configured"));
+
+        let (preset_msg, preset_file) = execute_rules_command(tmp.path(), "preset typescript");
+        assert!(preset_msg.contains("Applied `typescript` preset"));
+        assert!(preset_file.is_some());
+
+        let (add_msg, _) = execute_rules_command(
+            tmp.path(),
+            "add no-alert --block --glob src/**/*.ts alert\\( -- Do not use alert()",
+        );
+        assert!(add_msg.contains("Added gate rule `no-alert`"));
+
+        // Duplicate ID rejected cleanly.
+        let (dup_msg, dup_file) = execute_rules_command(tmp.path(), "add no-alert alert\\(");
+        assert!(dup_msg.contains("already exists"));
+        assert!(dup_file.is_none());
+
+        // Live test catches blocking rule.
+        let (test_hit, _) = execute_rules_command(tmp.path(), "test src/ui.ts alert('boom')");
+        assert!(test_hit.contains("[BLOCK]"));
+        assert!(test_hit.contains("no-alert"));
+
+        // Disable rule -> live test passes.
+        let (dis_msg, _) = execute_rules_command(tmp.path(), "disable no-alert");
+        assert!(dis_msg.contains("Disabled gate rule `no-alert`"));
+        let (test_pass, _) = execute_rules_command(tmp.path(), "test src/ui.ts alert('boom')");
+        assert!(test_pass.contains("PASS"));
+
+        // Re-enable and remove.
+        let (en_msg, _) = execute_rules_command(tmp.path(), "enable no-alert");
+        assert!(en_msg.contains("Enabled gate rule `no-alert`"));
+        let (rm_msg, _) = execute_rules_command(tmp.path(), "remove no-alert");
+        assert!(rm_msg.contains("Removed gate rule `no-alert`"));
+
+        // Corrupt rules.json fails closed.
+        let rules_path = hadron_lattice::gate_rules::rules_file_path(tmp.path());
+        std::fs::write(&rules_path, "{ not valid json").unwrap();
+        let (err_msg, err_file) = execute_rules_command(tmp.path(), "list");
+        assert!(err_msg.contains("Failed to load `.hadron/rules.json`"));
+        assert!(err_file.is_none());
     }
 }
 

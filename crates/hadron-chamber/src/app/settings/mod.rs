@@ -54,7 +54,8 @@ impl Chamber {
             | SettingsTarget::Environment
             | SettingsTarget::Providers
             | SettingsTarget::Skills
-            | SettingsTarget::Schedules => None,
+            | SettingsTarget::Schedules
+            | SettingsTarget::GateRules => None,
         }
     }
 
@@ -519,6 +520,12 @@ impl Chamber {
                 self.http_model_probe = None;
                 self.refresh_schedules_in_background(cx);
             }
+            SettingsTarget::GateRules => {
+                self.acp_model_probe = None;
+                self.agy_bridge_probe = None;
+                self.http_model_probe = None;
+                self.refresh_project_rules_in_background(cx);
+            }
             SettingsTarget::Appearance => {
                 self.acp_model_probe = None;
                 self.agy_bridge_probe = None;
@@ -547,7 +554,8 @@ impl Chamber {
             | SettingsTarget::Environment
             | SettingsTarget::Providers
             | SettingsTarget::Skills
-            | SettingsTarget::Schedules => {}
+            | SettingsTarget::Schedules
+            | SettingsTarget::GateRules => {}
         }
         self.load_settings_inputs(window, cx);
         self.save_prefs_in_background(cx);

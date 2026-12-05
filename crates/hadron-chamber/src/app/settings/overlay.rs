@@ -105,6 +105,7 @@ impl super::Chamber {
             .child(self.settings_nav_row(SettingsTarget::Providers, &target, cx))
             .child(self.settings_nav_row(SettingsTarget::Skills, &target, cx))
             .child(self.settings_nav_row(SettingsTarget::Schedules, &target, cx))
+            .child(self.settings_nav_row(SettingsTarget::GateRules, &target, cx))
             .child(
                 div()
                     .px_1()
@@ -299,6 +300,7 @@ impl super::Chamber {
                     SettingsTarget::Providers => "Providers".to_string(),
                     SettingsTarget::Skills => "Skills".to_string(),
                     SettingsTarget::Schedules => "Scheduled Tasks".to_string(),
+                    SettingsTarget::GateRules => "Gate Rules".to_string(),
                     _ => format!("Editing {}", preview.name),
                 },
             ))
@@ -324,6 +326,7 @@ impl super::Chamber {
             SettingsTarget::Providers => self.providers_view(window, cx).into_any_element(),
             SettingsTarget::Skills => self.skills_settings_view(window, cx).into_any_element(),
             SettingsTarget::Schedules => self.schedules_settings_view(window, cx).into_any_element(),
+            SettingsTarget::GateRules => self.gate_rules_settings_view(window, cx).into_any_element(),
             _ => {
                 let is_quark = matches!(target, SettingsTarget::Quark(_));
                 let acp_quark = matches!(&target, SettingsTarget::Quark(id) if self.is_acp_quark(id));
@@ -641,6 +644,7 @@ impl super::Chamber {
                 | SettingsTarget::Providers
                 | SettingsTarget::Skills
                 | SettingsTarget::Schedules
+                | SettingsTarget::GateRules
         ) {
             div().into_any_element()
         } else {
@@ -896,6 +900,17 @@ impl super::Chamber {
                     .into_any_element(),
                 None,
             ),
+            SettingsTarget::GateRules => (
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .text_color(theme::text_muted())
+                    .child(Icon::new(IconName::TriangleAlert).small())
+                    .into_any_element(),
+                None,
+            ),
             SettingsTarget::Human => (
                 identity_avatar(&resolved, 24.0).into_any_element(),
                 None,
@@ -979,6 +994,7 @@ impl super::Chamber {
                                 SettingsTarget::Providers => "Providers".to_string(),
                                 SettingsTarget::Skills => "Skills".to_string(),
                                 SettingsTarget::Schedules => "Schedules".to_string(),
+                                SettingsTarget::GateRules => "Gate Rules".to_string(),
                                 _ => resolved.name.clone(),
                             }),
                     ),
@@ -1845,6 +1861,764 @@ impl super::Chamber {
             .gap_4()
             .child(configured_section)
             .child(create_section)
+    }
+
+    /// Dedicated Gate Rules view (`Settings -> Gate Rules`): browse, toggle, add, delete,
+    /// apply language presets, and live-test `.hadron/rules.json` purely from in-memory state.
+    pub(super) fn gate_rules_settings_view(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rules = self.cached_project_rules.rules.clone();
+        let load_error = self.cached_project_rules_error.clone();
+        let has_load_error = load_error.is_some();
+
+        // 1. Starter Presets row
+        let presets = [
+            ("rust", "Rust"),
+            ("typescript", "TypeScript"),
+            ("python", "Python"),
+            ("general", "General"),
+        ];
+        let mut preset_pills = h_flex().gap_1p5().items_center().flex_wrap();
+        for (idx, (preset_key, label)) in presets.iter().enumerate() {
+            let key_owned = (*preset_key).to_string();
+            preset_pills = preset_pills.child(
+                div()
+                    .id(("gate-rule-preset-btn", idx))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::bg_surface_raised())
+                    .hover(|s| s.border_color(theme::accent()).bg(theme::glass_card()))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(format!("+ {label}"))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        if let Some(ref err) = this.cached_project_rules_error {
+                            this.settings_rule_status_msg = Some((
+                                false,
+                                format!("Fix `.hadron/rules.json` before saving: {err}"),
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                        match hadron_lattice::gate_rules::starter_preset_rules(&key_owned) {
+                            Ok(preset_rules) => {
+                                let mut next = this.cached_project_rules.clone();
+                                let (added, skipped) =
+                                    crate::text::merge_preset_rules(&mut next, preset_rules);
+                                if added == 0 {
+                                    this.settings_rule_status_msg = Some((
+                                        true,
+                                        format!(
+                                            "Preset `{key_owned}` already applied ({skipped} existing rule(s) kept)."
+                                        ),
+                                    ));
+                                    cx.notify();
+                                } else {
+                                    this.save_project_rules_in_background(
+                                        next,
+                                        Some(format!(
+                                            "Applied `{key_owned}` preset (+{added} rule(s), {skipped} existing)."
+                                        )),
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                this.settings_rule_status_msg = Some((false, e));
+                                cx.notify();
+                            }
+                        }
+                    })),
+            );
+        }
+
+        // 2. Active Project Rules card
+        let mut configured_content = v_flex().gap_3().w_full();
+        if let Some(err) = load_error {
+            configured_content = configured_content.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::error())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::error())
+                            .child(format!("Failed to load .hadron/rules.json: {err}")),
+                    )
+                    .child(
+                        div()
+                            .id("gate-rules-reload-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg_base())
+                            .hover(|s| s.border_color(theme::accent()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme::text())
+                            .child("Reload")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.refresh_project_rules_in_background(cx);
+                            })),
+                    ),
+            );
+        }
+
+        configured_content = configured_content.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child("Enforced by Gluon Merge Gate, `hadron-gluon audit-diff`, Forge pre-flight, and `/rules`."),
+                )
+                .child(preset_pills),
+        );
+
+        if rules.is_empty() {
+            configured_content = configured_content.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("No custom project rules in `.hadron/rules.json`. Apply a starter preset above, add one below, or use `/rules preset rust` in Chat."),
+            );
+        } else {
+            for (idx, rule) in rules.iter().enumerate() {
+                let rule_id = rule.id.clone();
+                let rule_id_toggle = rule_id.clone();
+                let rule_id_delete = rule_id.clone();
+                let sev_label = match rule.severity {
+                    hadron_lattice::gate_rules::RuleSeverity::Block => "BLOCK",
+                    hadron_lattice::gate_rules::RuleSeverity::Warn => "WARN",
+                };
+                let sev_color = match rule.severity {
+                    hadron_lattice::gate_rules::RuleSeverity::Block => theme::error(),
+                    hadron_lattice::gate_rules::RuleSeverity::Warn => theme::warning(),
+                };
+                let scope_text = if rule.path_globs.is_empty() {
+                    "*".to_string()
+                } else {
+                    rule.path_globs.join(", ")
+                };
+
+                configured_content = configured_content.child(
+                    v_flex()
+                        .w_full()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(theme::bg_surface_raised())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(sev_color)
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(sev_color)
+                                                .child(sev_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if rule.enabled {
+                                                    theme::text()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(rule.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(format!("({})", rule.id)),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .id(("gate-rule-toggle-btn", idx))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if rule.enabled {
+                                                    theme::success()
+                                                } else {
+                                                    theme::border()
+                                                })
+                                                .bg(theme::bg_base())
+                                                .hover(|s| s.border_color(theme::accent()))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(if rule.enabled {
+                                                    theme::success()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(if rule.enabled { "Enabled" } else { "Disabled" })
+                                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                                    if this.cached_project_rules_error.is_some() {
+                                                        return;
+                                                    }
+                                                    let mut next = this.cached_project_rules.clone();
+                                                    if let Some(target) = next
+                                                        .rules
+                                                        .iter_mut()
+                                                        .find(|r| r.id == rule_id_toggle)
+                                                    {
+                                                        target.enabled = !target.enabled;
+                                                        let state = if target.enabled {
+                                                            "Enabled"
+                                                        } else {
+                                                            "Disabled"
+                                                        };
+                                                        this.save_project_rules_in_background(
+                                                            next,
+                                                            Some(format!("{state} rule `{rule_id_toggle}`.")),
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("gate-rule-delete-btn", idx))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(theme::border())
+                                                .bg(theme::bg_base())
+                                                .hover(|s| s.border_color(theme::error()))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(theme::error())
+                                                .child("Delete")
+                                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                                    if this.cached_project_rules_error.is_some() {
+                                                        return;
+                                                    }
+                                                    let mut next = this.cached_project_rules.clone();
+                                                    let before = next.rules.len();
+                                                    next.rules.retain(|r| r.id != rule_id_delete);
+                                                    if next.rules.len() != before {
+                                                        this.save_project_rules_in_background(
+                                                            next,
+                                                            Some(format!("Deleted rule `{rule_id_delete}`.")),
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::bg_base())
+                                        .text_xs()
+                                        .text_color(theme::accent())
+                                        .child(format!("/{}/", rule.pattern)),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::bg_base())
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("files: {scope_text}")),
+                                )
+                                .when(rule.skip_tests, |row| {
+                                    row.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::bg_base())
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("skip tests"),
+                                    )
+                                }),
+                        )
+                        .when(!rule.message.trim().is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(rule.message.clone()),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let configured_section = settings_card_section(
+            "Project Gate Rules (.hadron/rules.json)",
+            Some(IconName::TriangleAlert),
+            configured_content,
+        );
+
+        // 3. Add Custom Rule form
+        let selected_sev = self.settings_rule_severity;
+        let skip_tests = self.settings_rule_skip_tests;
+        let sev_pills = h_flex()
+            .gap_1p5()
+            .items_center()
+            .child(
+                div()
+                    .id("gate-rule-sev-block")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if selected_sev == hadron_lattice::gate_rules::RuleSeverity::Block {
+                        theme::error()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(if selected_sev == hadron_lattice::gate_rules::RuleSeverity::Block {
+                        theme::glass_card()
+                    } else {
+                        theme::bg_surface_raised().into()
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if selected_sev == hadron_lattice::gate_rules::RuleSeverity::Block {
+                        theme::error()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child("Block Merge")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.settings_rule_severity =
+                            hadron_lattice::gate_rules::RuleSeverity::Block;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("gate-rule-sev-warn")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if selected_sev == hadron_lattice::gate_rules::RuleSeverity::Warn {
+                        theme::warning()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(if selected_sev == hadron_lattice::gate_rules::RuleSeverity::Warn {
+                        theme::glass_card()
+                    } else {
+                        theme::bg_surface_raised().into()
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if selected_sev == hadron_lattice::gate_rules::RuleSeverity::Warn {
+                        theme::warning()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child("Warn Only")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.settings_rule_severity =
+                            hadron_lattice::gate_rules::RuleSeverity::Warn;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("gate-rule-skip-tests-toggle")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if skip_tests {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(if skip_tests {
+                        theme::glass_card()
+                    } else {
+                        theme::bg_surface_raised().into()
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(if skip_tests {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child(if skip_tests {
+                        "Skip Tests: On"
+                    } else {
+                        "Skip Tests: Off"
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.settings_rule_skip_tests = !this.settings_rule_skip_tests;
+                        cx.notify();
+                    })),
+            );
+
+        let status_banner = self.settings_rule_status_msg.as_ref().map(|(ok, msg)| {
+            let color = if *ok { theme::success() } else { theme::error() };
+            div()
+                .w_full()
+                .p_2()
+                .rounded_md()
+                .bg(theme::bg_surface_raised())
+                .border_1()
+                .border_color(color)
+                .text_xs()
+                .text_color(color)
+                .child(msg.clone())
+        });
+
+        let create_content = v_flex()
+            .gap_3()
+            .w_full()
+            .when_some(status_banner, |v, b| v.child(b))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div().flex_1().child(settings_field_stacked(
+                            "Rule ID (slug)",
+                            Input::new(&self.settings_rule_id).w_full().into_any_element(),
+                        )),
+                    )
+                    .child(
+                        div().flex_1().child(settings_field_stacked(
+                            "Display Name (optional)",
+                            Input::new(&self.settings_rule_name).w_full().into_any_element(),
+                        )),
+                    ),
+            )
+            .child(settings_field_stacked(
+                "Forbidden Regex Pattern (Rust linear-time regex)",
+                Input::new(&self.settings_rule_pattern).w_full().into_any_element(),
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div().flex_1().child(settings_field_stacked(
+                            "File Path Globs (comma-separated)",
+                            Input::new(&self.settings_rule_globs).w_full().into_any_element(),
+                        )),
+                    )
+                    .child(
+                        div().flex_1().child(settings_field_stacked(
+                            "Remediation Message",
+                            Input::new(&self.settings_rule_message).w_full().into_any_element(),
+                        )),
+                    ),
+            )
+            .child(settings_field(
+                "Enforcement & Scope",
+                Some("Block rejects the merge gate; Warn emits a non-blocking advisory."),
+                sev_pills.into_any_element(),
+            ))
+            .child(
+                div()
+                    .id("add-gate-rule-btn")
+                    .w_full()
+                    .py_2()
+                    .px_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if has_load_error {
+                        theme::border()
+                    } else {
+                        theme::accent()
+                    })
+                    .bg(theme::bg_surface_raised())
+                    .hover(|s| s.bg(theme::glass_card()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if has_load_error {
+                        theme::text_muted()
+                    } else {
+                        theme::accent()
+                    })
+                    .child("Add Gate Rule")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(ref err) = this.cached_project_rules_error {
+                            this.settings_rule_status_msg = Some((
+                                false,
+                                format!("Fix `.hadron/rules.json` before adding rules: {err}"),
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                        let id = this.settings_rule_id.read(cx).value().trim().to_string();
+                        let name_raw = this.settings_rule_name.read(cx).value().trim().to_string();
+                        let pattern = this.settings_rule_pattern.read(cx).value().trim().to_string();
+                        let globs_raw = this.settings_rule_globs.read(cx).value().to_string();
+                        let msg_raw = this.settings_rule_message.read(cx).value().trim().to_string();
+
+                        if let Err(e) = hadron_lattice::gate_rules::validate_rule_id(&id) {
+                            this.settings_rule_status_msg = Some((false, e));
+                            cx.notify();
+                            return;
+                        }
+                        if pattern.is_empty() {
+                            this.settings_rule_status_msg =
+                                Some((false, "Regex pattern cannot be empty.".to_string()));
+                            cx.notify();
+                            return;
+                        }
+                        if this.cached_project_rules.rules.iter().any(|r| r.id == id) {
+                            this.settings_rule_status_msg = Some((
+                                false,
+                                format!("Rule `{id}` already exists. Delete it first to replace."),
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                        let path_globs: Vec<String> = globs_raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        let candidate = hadron_lattice::gate_rules::ProjectGateRule {
+                            id: id.clone(),
+                            name: if name_raw.is_empty() {
+                                id.clone()
+                            } else {
+                                name_raw
+                            },
+                            enabled: true,
+                            pattern,
+                            path_globs,
+                            exclude_globs: Vec::new(),
+                            skip_tests: this.settings_rule_skip_tests,
+                            severity: this.settings_rule_severity,
+                            message: if msg_raw.is_empty() {
+                                format!("Matched project gate rule `{id}`")
+                            } else {
+                                msg_raw
+                            },
+                        };
+                        if let Err(e) = hadron_gatekeeper::lint_candidate_diff_with_rules(
+                            "",
+                            std::slice::from_ref(&candidate),
+                        ) {
+                            this.settings_rule_status_msg = Some((false, e));
+                            cx.notify();
+                            return;
+                        }
+                        let mut next = this.cached_project_rules.clone();
+                        next.rules.push(candidate);
+                        this.settings_rule_id.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_rule_name.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_rule_pattern.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_rule_globs.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_rule_message.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.save_project_rules_in_background(
+                            next,
+                            Some(format!("Added gate rule `{id}`.")),
+                            cx,
+                        );
+                    })),
+            );
+
+        let create_section = settings_card_section(
+            "Add Custom Rule",
+            Some(IconName::Plus),
+            create_content,
+        );
+
+        // 4. Pure In-Memory Live Rule Tester
+        let test_path = self.settings_rule_test_path.read(cx).value().trim().to_string();
+        let test_snippet = self.settings_rule_test_snippet.read(cx).value().to_string();
+        let live_result = if test_snippet.trim().is_empty() {
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("Enter a file path and sample code line to test active rules live in memory.")
+                .into_any_element()
+        } else {
+            match crate::text::evaluate_live_rule_sample(
+                &self.cached_project_rules.rules,
+                &test_path,
+                &test_snippet,
+            ) {
+                Ok(eval) if eval.blocks.is_empty() && eval.warnings.is_empty() => div()
+                    .w_full()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::success())
+                    .text_xs()
+                    .text_color(theme::success())
+                    .child(format!("PASS — no rules matched in `{test_path}`."))
+                    .into_any_element(),
+                Ok(eval) => {
+                    let mut rows = v_flex().gap_1p5().w_full();
+                    for v in eval.blocks {
+                        rows = rows.child(
+                            div()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .bg(theme::bg_surface_raised())
+                                .border_1()
+                                .border_color(theme::error())
+                                .text_xs()
+                                .text_color(theme::error())
+                                .child(format!(
+                                    "[BLOCK] {} (line {}): {}",
+                                    v.rule_name, v.line_number, v.snippet
+                                )),
+                        );
+                    }
+                    for v in eval.warnings {
+                        rows = rows.child(
+                            div()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .bg(theme::bg_surface_raised())
+                                .border_1()
+                                .border_color(theme::warning())
+                                .text_xs()
+                                .text_color(theme::warning())
+                                .child(format!(
+                                    "[WARN] {} (line {}): {}",
+                                    v.rule_name, v.line_number, v.snippet
+                                )),
+                        );
+                    }
+                    rows.into_any_element()
+                }
+                Err(err) => div()
+                    .w_full()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::error())
+                    .text_xs()
+                    .text_color(theme::error())
+                    .child(err)
+                    .into_any_element(),
+            }
+        };
+
+        let tester_content = v_flex()
+            .gap_3()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div().flex_1().child(settings_field_stacked(
+                            "Sample File Path",
+                            Input::new(&self.settings_rule_test_path)
+                                .w_full()
+                                .into_any_element(),
+                        )),
+                    )
+                    .child(
+                        div().flex_1().child(settings_field_stacked(
+                            "Sample Added Line",
+                            Input::new(&self.settings_rule_test_snippet)
+                                .w_full()
+                                .into_any_element(),
+                        )),
+                    ),
+            )
+            .child(live_result);
+
+        let tester_section = settings_card_section(
+            "Live Rule Tester (In-Memory)",
+            Some(IconName::Eye),
+            tester_content,
+        );
+
+        v_flex()
+            .gap_4()
+            .child(configured_section)
+            .child(create_section)
+            .child(tester_section)
     }
 }
 

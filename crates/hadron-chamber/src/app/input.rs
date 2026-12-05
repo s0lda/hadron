@@ -1037,6 +1037,7 @@ mod tests {
             "preview-rebase",
             "scout",
             "clip",
+            "rules",
         ];
         for cmd in crate::text::COMMANDS {
             assert!(
