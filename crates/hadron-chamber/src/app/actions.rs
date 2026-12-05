@@ -1021,8 +1021,14 @@ impl Chamber {
                 true
             }
             "clear" => {
-                let trimmed_flag = args.trim();
-                if trimmed_flag == "--soft" {
+                let clear_mode = match parse_clear_mode(args) {
+                    Ok(mode) => mode,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
+                if clear_mode == ClearMode::Soft {
                     // Soft clear: reset field and in-memory chat view projection without resetting worktrees or archiving
                     let post_events = build_post_clear_events(
                         "soft",
@@ -1045,7 +1051,7 @@ impl Chamber {
                     return true;
                 }
 
-                let keep_context = trimmed_flag == "--keep-context";
+                let keep_context = clear_mode == ClearMode::KeepContext;
                 let plan_info = if keep_context {
                     self.last_plan_path
                         .as_ref()
@@ -1153,9 +1159,9 @@ impl Chamber {
                     );
                 } else {
                     let msg = format!(
-                        "@orchestrator /writing-plans /executing-plans /goal Objective: {trimmed}\n\nExecute this end-to-end goal autonomously across the swarm: research context, write design spec in `.hadron/docs/specs/`, create actionable plan in `.hadron/docs/plans/`, dispatch tasks across available worker quarks (`@<quark>`), verify each task, and drive to 100% completion."
+                        "@orchestrator /writing-plans Objective: {trimmed}\n\nExecute this end-to-end goal autonomously across the swarm: research context, write design spec in `.hadron/docs/specs/`, create actionable plan in `.hadron/docs/plans/`, dispatch tasks across available worker quarks (`@<quark>`), verify each task, and drive to 100% completion."
                     );
-                    self.post_chat_message(Actor::Human, msg, cx);
+                    self.post_skill_command_message("writing-plans", msg, cx);
                 }
                 true
             }
@@ -1187,9 +1193,9 @@ impl Chamber {
                     format!("branch `{target_branch}`")
                 };
                 let msg = format!(
-                    "@{target} /team-review /reviewing-work /security-review /architecture-audit /code-simplification\n\nRun multi-quark peer review board on {branch_info}. Inspect code changes across Security (Rule 7), Architecture & SSOT (Rules 3, 8), and Code Simplicity (Rule 10), and provide line annotations with synthesized verdict."
+                    "@{target} /reviewing-work\n\nRun multi-quark peer review board on {branch_info}. Inspect code changes across Security (Rule 7), Architecture & SSOT (Rules 3, 8), and Code Simplicity (Rule 10), and provide line annotations with synthesized verdict."
                 );
-                self.post_chat_message(Actor::Human, msg, cx);
+                self.post_skill_command_message("reviewing-work", msg, cx);
                 true
             }
             "bakeoff" => {
@@ -1211,7 +1217,7 @@ impl Chamber {
                         .map(|s| s.id.as_str().to_string())
                         .collect();
                     let msg = format!(
-                        "@orchestrator /bakeoff /dispatching-parallel-agents Task: {trimmed}\n\nExecute speculative tournament: spawn 2-3 candidate quarks with isolated worktree branches exploring alternative implementations, benchmark via Merge Gate, evaluate WinnerReport, and fast-forward winning solution."
+                        "@orchestrator /dispatching-parallel-agents Task: {trimmed}\n\nExecute speculative tournament bake-off: spawn 2-3 candidate quarks with isolated worktree branches exploring alternative implementations, benchmark via Merge Gate, evaluate WinnerReport, and fast-forward winning solution."
                     );
                     cx.spawn(async move |this, cx| {
                         let save_res = cx
@@ -1230,7 +1236,7 @@ impl Chamber {
                                     cx,
                                 );
                             } else {
-                                this.post_chat_message(Actor::Human, msg, cx);
+                                this.post_skill_command_message("dispatching-parallel-agents", msg, cx);
                             }
                         });
                     })
@@ -1362,7 +1368,7 @@ impl Chamber {
                             quark_id: speaker.clone(),
                             timestamp_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
                             sample_rate: 16_000,
-                            samples: vec![0.12, -0.08, 0.24, -0.15],
+                            samples: Vec::new(),
                         });
                         audio_intercom::IntercomStatus::Speaking(speaker)
                     }
@@ -1380,7 +1386,7 @@ impl Chamber {
                 self.post_chat_message(
                     Actor::Gluon,
                     format!(
-                        "Audio Intercom Bridge: Status transitioned to `{:?}` (Speaking: {}, Audio queue depth: {} packets).",
+                        "Audio Intercom (local software queue — no OS audio I/O bridge connected): Status `{:?}` (Speaking: {}, Queued markers: {}).",
                         next_status,
                         speaking_flag,
                         self.audio_intercom.queue_len()
@@ -1438,20 +1444,28 @@ impl Chamber {
                 self.spawn_background_command_notice(
                     move || {
                         let out = hadron_lattice::wsl::git_command(&repo_root)
-                            .args(["log", "-n", "5", "--pretty=format:%h%x09%s"])
+                            .args([
+                                "log",
+                                "-n",
+                                "5",
+                                "--numstat",
+                                "--pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s",
+                            ])
                             .output();
                         let frames = match out {
                             Ok(res) if res.status.success() => {
-                                let stdout = String::from_utf8_lossy(&res.stdout);
-                                let mut tuples: Vec<(String, String, usize, Vec<String>)> = Vec::new();
-                                for line in stdout.lines() {
-                                    if let Some((hash, subj)) = line.split_once('\t') {
-                                        tuples.push((hash.to_string(), subj.to_string(), 1, vec!["@swarm".to_string()]));
-                                    }
-                                }
-                                let commit_refs: Vec<(&str, &str, usize, &[&str])> = tuples
+                                let stdout = hadron_lattice::wsl::strip_wsl_noise(
+                                    &String::from_utf8_lossy(&res.stdout),
+                                );
+                                let entries = parse_timelapse_git_log(&stdout);
+                                let author_slices: Vec<[&str; 1]> =
+                                    entries.iter().map(|(_, _, _, author)| [author.as_str()]).collect();
+                                let commit_refs: Vec<(&str, &str, usize, &[&str])> = entries
                                     .iter()
-                                    .map(|(h, s, n, _)| (h.as_str(), s.as_str(), *n, &["@swarm"][..]))
+                                    .zip(author_slices.iter())
+                                    .map(|((h, s, n, _), authors)| {
+                                        (h.as_str(), s.as_str(), *n, authors.as_slice())
+                                    })
                                     .collect();
                                 hadron_forge::timelapse::TimelapseGenerator::generate_frames(&commit_refs)
                             }
@@ -2538,7 +2552,7 @@ impl Chamber {
                                 out.push_str("_No matching nucleus notes found._\n");
                             } else {
                                 for (score, slug, desc) in scored.into_iter().take(5) {
-                                    out.push_str(&format!("- [{}] `{}` (score: {:.1})\n", slug, desc, score));
+                                    out.push_str(&format_nucleus_search_hit(&slug, &desc, score));
                                 }
                             }
                             return out;
@@ -2766,8 +2780,20 @@ impl Chamber {
             "doctor" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let roster = self.view.roster.clone();
+                let ui_font = self
+                    .prefs
+                    .ui_font_family
+                    .as_deref()
+                    .unwrap_or(crate::fonts::UI_FAMILY)
+                    .to_string();
+                let mono_font = self
+                    .prefs
+                    .mono_font_family
+                    .as_deref()
+                    .unwrap_or(crate::fonts::MONO_FAMILY)
+                    .to_string();
                 self.spawn_background_command_notice(
-                    move || crate::text::doctor_body(&repo_root, &roster),
+                    move || crate::text::doctor_body_with_fonts(&repo_root, &roster, &ui_font, &mono_font),
                     cx,
                 );
                 true
@@ -2815,10 +2841,16 @@ impl Chamber {
                 true
             }
             "prune" => {
-                let confirm = args.trim().eq_ignore_ascii_case("confirm");
+                let mode = match crate::vcs::parse_prune_args(args) {
+                    Ok(m) => m,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.spawn_background_command_notice(
-                    move || crate::vcs::prune_merged_worktrees_and_branches(&repo_root, confirm),
+                    move || crate::vcs::prune_worktrees_and_branches(&repo_root, mode),
                     cx,
                 );
                 true
@@ -2934,11 +2966,21 @@ impl Chamber {
                         };
                         let mut cmd = hadron_lattice::wsl::wsl_aware_command(&repo_root, "gh");
                         cmd.args(&pr_args);
-                        match cmd.output() {
+                        match hadron_forge::exec::run_bounded(
+                            cmd,
+                            std::time::Duration::from_secs(30),
+                            "gh pr create",
+                        ) {
                             Ok(out) => {
-                                let stdout = String::from_utf8_lossy(&out.stdout);
-                                let stderr = String::from_utf8_lossy(&out.stderr);
-                                if out.status.success() {
+                                let stdout = hadron_lattice::wsl::strip_wsl_noise(
+                                    &String::from_utf8_lossy(&out.stdout),
+                                );
+                                let stderr = hadron_lattice::wsl::strip_wsl_noise(
+                                    &String::from_utf8_lossy(&out.stderr),
+                                );
+                                if out.timed_out {
+                                    format!("GitHub PR creation timed out:\n```text\n{}\n```", stderr.trim())
+                                } else if out.code == Some(0) {
                                     format!("### GitHub PR Created\n{}", stdout.trim())
                                 } else {
                                     format!("GitHub PR creation failed:\n```text\n{}\n```", stderr.trim())
@@ -2986,11 +3028,11 @@ impl Chamber {
                 let (named, task) = crate::text::split_target(args);
                 let target = named.unwrap_or(hadron_gluon::router::ORCHESTRATOR_ALIAS);
                 let body = if task.is_empty() {
-                    format!("@{target} please review the active branch and record verdict.")
+                    format!("@{target} /reviewing-work please review the active branch and record verdict.")
                 } else {
-                    format!("@{target} please review the active branch: {task}")
+                    format!("@{target} /reviewing-work please review the active branch: {task}")
                 };
-                self.post_chat_message(Actor::Human, body, cx);
+                self.post_skill_command_message("reviewing-work", body, cx);
                 true
             }
             "replay" => {
@@ -8531,5 +8573,106 @@ fn collect_drift_diff_for_radar(
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearMode {
+    Full,
+    Soft,
+    KeepContext,
+}
+
+fn parse_clear_mode(args: &str) -> Result<ClearMode, String> {
+    match args.trim() {
+        "" => Ok(ClearMode::Full),
+        "--soft" => Ok(ClearMode::Soft),
+        "--keep-context" => Ok(ClearMode::KeepContext),
+        other => Err(format!(
+            "Unknown `/clear` flag `{other}`. Supported: `/clear`, `/clear --soft`, `/clear --keep-context`."
+        )),
+    }
+}
+
+fn format_nucleus_search_hit(slug: &str, desc: &str, score: f32) -> String {
+    format!("- [{slug}](notes/{slug}.md) — `{desc}` (score: {score:.1})\n")
+}
+
+/// Parse `git log --numstat --pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s` output
+/// into `(hash, subject, files_changed, author)` tuples.
+fn parse_timelapse_git_log(raw: &str) -> Vec<(String, String, usize, String)> {
+    let mut entries: Vec<(String, String, usize, String)> = Vec::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("HADRON_COMMIT\t") {
+            let mut parts = rest.splitn(3, '\t');
+            let hash = parts.next().unwrap_or("").trim();
+            let author = parts.next().unwrap_or("").trim();
+            let subject = parts.next().unwrap_or("").trim();
+            if !hash.is_empty() {
+                let author_label = if author.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    author.to_string()
+                };
+                entries.push((hash.to_string(), subject.to_string(), 0, author_label));
+            }
+        } else if !line.trim().is_empty() && line.contains('\t') {
+            if let Some(last) = entries.last_mut() {
+                last.2 += 1;
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod slash_command_audit_tests {
+    use super::*;
+
+    #[test]
+    fn parse_clear_mode_rejects_unknown_flags() {
+        assert_eq!(parse_clear_mode(""), Ok(ClearMode::Full));
+        assert_eq!(parse_clear_mode("  --soft "), Ok(ClearMode::Soft));
+        assert_eq!(parse_clear_mode("--keep-context"), Ok(ClearMode::KeepContext));
+        let err = parse_clear_mode("--help").unwrap_err();
+        assert!(err.contains("Unknown `/clear` flag `--help`"), "err: {err}");
+        assert!(parse_clear_mode("--hard").is_err());
+    }
+
+    #[test]
+    fn format_nucleus_search_hit_includes_note_markdown_link() {
+        let line = format_nucleus_search_hit("my-lesson", "short desc", 5.5);
+        assert_eq!(line, "- [my-lesson](notes/my-lesson.md) — `short desc` (score: 5.5)\n");
+    }
+
+    #[test]
+    fn parse_timelapse_git_log_extracts_real_file_counts_and_authors() {
+        let sample = "\
+HADRON_COMMIT\tabc1234\tAlice\tfix(chamber): align palette
+10\t2\tcrates/hadron-chamber/src/app/render/stats.rs
+4\t1\tcrates/hadron-chamber/src/app/render/git.rs
+
+HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
+";
+        let parsed = parse_timelapse_git_log(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            (
+                "abc1234".to_string(),
+                "fix(chamber): align palette".to_string(),
+                2,
+                "Alice".to_string()
+            )
+        );
+        assert_eq!(
+            parsed[1],
+            (
+                "def5678".to_string(),
+                "chore: empty commit".to_string(),
+                0,
+                "Bob".to_string()
+            )
+        );
+    }
 }
 

@@ -196,7 +196,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "retry", detail: "Re-dispatch the last failed message or turn for a seat or global", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "doctor", detail: "Run automated system diagnostics on daemon, locks, nucleus, fonts, and git worktrees", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "bridge", detail: "Manage Antigravity Python bridge dependencies (status | update)", arity: Arity::Line, arg: ArgSource::None, listed: true },
-    Command { name: "prune", detail: "Preview or clean up merged/stale quark worktrees and branches safely", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "prune", detail: "Preview or clean up merged/patch-equivalent quark branches (/prune [confirm [--patch-equivalent]])", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "compact-nucleus", detail: "Audit and compact nucleus index against target budget limit", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "stop", detail: "Stop a quark's in-flight turn and clear its queued work (e.g. /stop @Quark or /stop all)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "kill", detail: "Immediately force-kill a quark's subprocess group", arity: Arity::Line, arg: ArgSource::Quark, listed: false },
@@ -214,7 +214,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "research", detail: "Research a topic or architecture and save findings to .hadron/docs/research/", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "home", detail: "Open Quark personal home & telemetry dashboard (e.g. /home @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "canvas", detail: "Open interactive GPUI canvas preview", arity: Arity::None, arg: ArgSource::None, listed: true },
-    Command { name: "intercom", detail: "Toggle audio intercom voice bridge (e.g. /intercom or /intercom @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "intercom", detail: "Cycle local software intercom queue state (no OS audio I/O bridge yet; e.g. /intercom @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "dream", detail: "Trigger an immediate idle workspace maintenance cycle", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "timelapse", detail: "Generate visual architectural feature time-lapse", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "radar", detail: "Run human intent drift radar against in-flight git diff (e.g. /radar or /radar @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -1025,8 +1025,18 @@ pub fn health_body(
     )
 }
 
-/// Format `/doctor` diagnostic suite output.
+/// Format `/doctor` diagnostic suite output using default bundled fonts.
 pub fn doctor_body(repo_root: &std::path::Path, roster: &[crate::model::RosterRow]) -> String {
+    doctor_body_with_fonts(repo_root, roster, crate::fonts::UI_FAMILY, crate::fonts::MONO_FAMILY)
+}
+
+/// Format `/doctor` diagnostic suite output with the active configured UI and monospace font families.
+pub fn doctor_body_with_fonts(
+    repo_root: &std::path::Path,
+    roster: &[crate::model::RosterRow],
+    ui_font: &str,
+    mono_font: &str,
+) -> String {
     let mut out = String::from("**Hadron Diagnostics System Report**\n\n");
 
     // 1. Daemon lock check
@@ -1051,8 +1061,29 @@ pub fn doctor_body(repo_root: &std::path::Path, roster: &[crate::model::RosterRo
     };
     out.push_str(&format!("- **Nucleus**: {}\n", nucleus_status));
 
-    // 3. Font boldness resolution
-    out.push_str("- **Fonts**: [ok] System font bold face resolved\n");
+    // 3. Configured font validation (One Font Family invariant + bundled Regular/Bold check)
+    let ui_trimmed = ui_font.trim();
+    let mono_trimmed = mono_font.trim();
+    let font_status = if ui_trimmed.is_empty() || mono_trimmed.is_empty() {
+        format!("[warn] Empty font family configured (UI: `{ui_trimmed}`, Mono: `{mono_trimmed}`)")
+    } else if ui_trimmed.contains(',') || mono_trimmed.contains(',') {
+        format!(
+            "[warn] Comma-separated font stack violates GPUI single-family rule (UI: `{ui_trimmed}`, Mono: `{mono_trimmed}`)"
+        )
+    } else {
+        let ui_kind = if crate::fonts::BUNDLED_UI_FAMILIES.contains(&ui_trimmed) {
+            "bundled Regular+Bold"
+        } else {
+            "custom system font"
+        };
+        let mono_kind = if crate::fonts::BUNDLED_MONO_FAMILIES.contains(&mono_trimmed) {
+            "bundled Regular+Bold"
+        } else {
+            "custom system font"
+        };
+        format!("[ok] UI `{ui_trimmed}` ({ui_kind}) · Mono `{mono_trimmed}` ({mono_kind})")
+    };
+    out.push_str(&format!("- **Fonts**: {}\n", font_status));
 
     // 4. Active seats
     let active_seats = roster.iter().filter(|r| r.adopted).count();
@@ -3532,6 +3563,26 @@ mod tests {
         assert!(body.contains("Daemon"));
         assert!(body.contains("Nucleus"));
         assert!(body.contains("Fonts"));
+        assert!(body.contains("bundled Regular+Bold"), "body:\n{body}");
+
+        let comma = doctor_body_with_fonts(
+            std::path::Path::new("/tmp"),
+            &[],
+            "Inter, sans-serif",
+            "Cascadia Code",
+        );
+        assert!(
+            comma.contains("[warn] Comma-separated font stack"),
+            "comma-list font must warn:\n{comma}"
+        );
+
+        let custom = doctor_body_with_fonts(
+            std::path::Path::new("/tmp"),
+            &[],
+            "MyCustomUI",
+            "Cascadia Code",
+        );
+        assert!(custom.contains("custom system font"), "custom:\n{custom}");
     }
 
     #[test]

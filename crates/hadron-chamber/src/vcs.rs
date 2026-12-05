@@ -1024,51 +1024,313 @@ pub fn get_git_statuses(repo_root: &Path) -> std::collections::HashMap<String, G
     statuses
 }
 
-/// Preview or perform safe cleanup of merged quark branches.
-pub fn prune_merged_worktrees_and_branches(repo_root: &Path, confirm: bool) -> String {
+/// Operational mode for `/prune`, enforcing the `-d`-by-default branch deletion invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneMode {
+    /// Read-only preview of merged, patch-equivalent, active, and unmerged `quark/*` branches.
+    Preview,
+    /// Prune stale worktree admin metadata and archive-tag + `git branch -d` merged `quark/*` branches only.
+    ConfirmMergedOnly,
+    /// Additionally archive-tag (`archive/<slug>`) and `git branch -D` `git cherry`-proven
+    /// patch-equivalent `quark/*` branches (zero unique `+` commits not on the default branch).
+    ConfirmPatchEquivalent,
+}
+
+/// Parse `/prune` command arguments into a typed [`PruneMode`].
+pub fn parse_prune_args(args: &str) -> Result<PruneMode, String> {
+    let tokens: Vec<String> = args
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    match tokens.as_slice() {
+        [] => Ok(PruneMode::Preview),
+        [a] if a == "confirm" => Ok(PruneMode::ConfirmMergedOnly),
+        [a, b]
+            if (a == "confirm" && b == "--patch-equivalent")
+                || (a == "--patch-equivalent" && b == "confirm") =>
+        {
+            Ok(PruneMode::ConfirmPatchEquivalent)
+        }
+        _ => Err(
+            "Unknown `/prune` arguments. Usage: `/prune` (preview), `/prune confirm` (delete merged branches with `git branch -d` + `git worktree prune`), or `/prune confirm --patch-equivalent` (also archive-tag and remove `git cherry`-verified already-landed branches)."
+                .to_string(),
+        ),
+    }
+}
+
+/// Counts commits on `branch` whose patch-id is not yet on `base` via `git cherry <base> <branch>`.
+/// Returns `Some(0)` when every commit on `branch` is already patch-equivalent on `base`,
+/// `Some(n)` when `n` unique commits remain, or `None` if `git cherry` fails (fail closed).
+fn count_unpicked_cherry_commits(repo_root: &Path, base: &str, branch: &str) -> Option<usize> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) || !hadron_gatekeeper::is_safe_git_ref(branch) {
+        return None;
+    }
+    let out = hadron_lattice::wsl::git_command(repo_root)
+        .args(["cherry", base, branch])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
+    let unpicked = cleaned
+        .lines()
+        .filter(|line| line.trim_start().starts_with('+'))
+        .count();
+    Some(unpicked)
+}
+
+/// Preview or perform safe cleanup of merged and `git cherry`-proven patch-equivalent quark branches.
+///
+/// Strictly upholds the `Branch Deletion Uses -d` invariant:
+/// - Active branches checked out in live worktrees are never tagged or deleted.
+/// - Plain `/prune confirm` deletes strictly via `git branch -d` (plus `git worktree prune`).
+/// - `/prune confirm --patch-equivalent` requires explicit human authorization, re-verifies
+///   `git cherry <base> <branch>` has zero unpicked `+` commits, creates and verifies an
+///   `archive/<slug>` tag, and only then runs `git branch -D`.
+/// - Unmerged `quark/*` branches with unique commits are always spared and reported with guidance.
+pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String {
     let base = hadron_gluon::worktree::default_branch(repo_root);
     let branches = list_branches(repo_root, &base);
-    let merged_branches: Vec<&BranchInfo> = branches
-        .iter()
-        .filter(|b| b.merged && b.name.starts_with("quark/"))
+    let checked_out: std::collections::HashSet<String> = list_worktrees(repo_root)
+        .into_iter()
+        .filter_map(|w| w.branch)
         .collect();
 
-    if merged_branches.is_empty() {
-        return "No merged `quark/*` branches found to prune.".to_string();
+    let mut active_quark: Vec<&BranchInfo> = Vec::new();
+    let mut merged_branches: Vec<&BranchInfo> = Vec::new();
+    let mut patch_equivalent: Vec<&BranchInfo> = Vec::new();
+    let mut unmerged_quark: Vec<(&BranchInfo, Option<usize>)> = Vec::new();
+    let mut unmerged_non_quark: Vec<&BranchInfo> = Vec::new();
+
+    for b in &branches {
+        if b.name.starts_with("quark/") {
+            if checked_out.contains(&b.name) {
+                active_quark.push(b);
+            } else if b.merged {
+                merged_branches.push(b);
+            } else {
+                match count_unpicked_cherry_commits(repo_root, &base, &b.name) {
+                    Some(0) => patch_equivalent.push(b),
+                    other => unmerged_quark.push((b, other)),
+                }
+            }
+        } else if !b.merged && b.name != base {
+            unmerged_non_quark.push(b);
+        }
     }
 
-    if !confirm {
-        let mut msg = format!("**`/prune` Preview ({} merged branches found)**\n\n", merged_branches.len());
-        for b in &merged_branches {
-            msg.push_str(&format!("- `{}` (merged into `{base}`)\n", b.name));
+    if mode == PruneMode::Preview {
+        if merged_branches.is_empty()
+            && patch_equivalent.is_empty()
+            && unmerged_quark.is_empty()
+            && active_quark.is_empty()
+        {
+            return if unmerged_non_quark.is_empty() {
+                "No `quark/*` branches found to prune.".to_string()
+            } else {
+                format!(
+                    "No `quark/*` branches found to prune ({} non-quark unmerged branch(es) untouched).",
+                    unmerged_non_quark.len()
+                )
+            };
         }
-        msg.push_str("\nRun `/prune confirm` to create archive tags and delete these branches (`git branch -d`).");
+
+        let mut msg = format!(
+            "**`/prune` Preview against `{base}`** — {} merged (`-d` safe), {} patch-equivalent (`git cherry` landed), {} unmerged stale (spared), {} active in worktrees\n",
+            merged_branches.len(),
+            patch_equivalent.len(),
+            unmerged_quark.len(),
+            active_quark.len()
+        );
+
+        if !merged_branches.is_empty() {
+            msg.push_str(&format!("\n**Merged into `{base}` (`git branch -d` safe):**\n"));
+            for b in merged_branches.iter().take(15) {
+                msg.push_str(&format!("- `{}`\n", b.name));
+            }
+            if merged_branches.len() > 15 {
+                msg.push_str(&format!("- … and {} more\n", merged_branches.len() - 15));
+            }
+        }
+
+        if !patch_equivalent.is_empty() {
+            msg.push_str(&format!(
+                "\n**Patch-equivalent (already landed on `{base}` via rebase/cherry-pick, 0 unique commits; shown red in `Git > Branches`):**\n"
+            ));
+            for b in patch_equivalent.iter().take(15) {
+                msg.push_str(&format!("- `{}`\n", b.name));
+            }
+            if patch_equivalent.len() > 15 {
+                msg.push_str(&format!("- … and {} more\n", patch_equivalent.len() - 15));
+            }
+        }
+
+        if !unmerged_quark.is_empty() {
+            msg.push_str(&format!(
+                "\n**Unmerged stale `quark/*` branches (spared by `-d` safety guard — contain unique commits not on `{base}`):**\n"
+            ));
+            for (b, unpicked) in unmerged_quark.iter().take(10) {
+                let detail = match unpicked {
+                    Some(n) => format!("+{n} unique commit(s)"),
+                    None => "unverified commits".to_string(),
+                };
+                msg.push_str(&format!("- `{}` ({detail})\n", b.name));
+            }
+            if unmerged_quark.len() > 10 {
+                msg.push_str(&format!("- … and {} more\n", unmerged_quark.len() - 10));
+            }
+        }
+
+        if !active_quark.is_empty() || !unmerged_non_quark.is_empty() {
+            let mut notes = Vec::new();
+            if !active_quark.is_empty() {
+                notes.push(format!("{} active worktree branch(es) skipped", active_quark.len()));
+            }
+            if !unmerged_non_quark.is_empty() {
+                notes.push(format!(
+                    "{} non-quark unmerged branch(es) untouched",
+                    unmerged_non_quark.len()
+                ));
+            }
+            msg.push_str(&format!("\n_{}._\n", notes.join(" · ")));
+        }
+
+        let mut next_steps = Vec::new();
+        if !merged_branches.is_empty() {
+            next_steps.push(
+                "- Run `/prune confirm` to prune stale worktree metadata, archive-tag, and delete merged branches (`git branch -d`).",
+            );
+        }
+        if !patch_equivalent.is_empty() {
+            next_steps.push(
+                "- Run `/prune confirm --patch-equivalent` to also archive-tag (`archive/<slug>`) and remove `git cherry`-verified patch-equivalent branches (`-D`).",
+            );
+        }
+        if !unmerged_quark.is_empty() {
+            next_steps.push(
+                "- Inspect unmerged branches in `Git > Branches` or archive-discard via `/abandon @Quark` (or `git tag archive/<slug> <branch> && git branch -D <branch>`).",
+            );
+        }
+        if !next_steps.is_empty() {
+            msg.push_str("\n");
+            msg.push_str(&next_steps.join("\n"));
+        }
         return msg;
     }
 
-    let mut pruned_count = 0;
+    let worktree_pruned = hadron_lattice::wsl::git_command(repo_root)
+        .args(["worktree", "prune"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let mut pruned_count = 0usize;
     let mut details = Vec::new();
+    let total_targets = merged_branches.len()
+        + if mode == PruneMode::ConfirmPatchEquivalent {
+            patch_equivalent.len()
+        } else {
+            0
+        };
+
     for b in &merged_branches {
-        let tag = archive_tag_name(&b.name);
-        let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &b.name]).trim().to_string();
-        if !sha.is_empty() {
-            let _ = hadron_lattice::wsl::git_command(repo_root).args(["tag", &tag, &sha]).output();
+        if !hadron_gatekeeper::is_safe_git_ref(&b.name) {
+            details.push(format!("- `{}` -> skipped (unsafe git ref)", b.name));
+            continue;
         }
-        let del = hadron_lattice::wsl::git_command(repo_root).args(["branch", "-d", &b.name]).output();
+        let tag = archive_tag_name(&b.name);
+        let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &b.name])
+            .trim()
+            .to_string();
+        if !sha.is_empty() {
+            let _ = hadron_lattice::wsl::git_command(repo_root)
+                .args(["tag", &tag, &sha])
+                .output();
+        }
+        let del = hadron_lattice::wsl::git_command(repo_root)
+            .args(["branch", "-d", &b.name])
+            .output();
         if del.is_ok_and(|o| o.status.success()) {
             pruned_count += 1;
-            details.push(format!("- `{}` -> archived as `{tag}` & deleted", b.name));
+            details.push(format!("- `{}` -> archived as `{tag}` & deleted (`-d`)", b.name));
         } else {
-            details.push(format!("- `{}` -> skipped/could not delete", b.name));
+            details.push(format!("- `{}` -> skipped/could not delete (`-d`)", b.name));
         }
     }
 
-    format!(
-        "**Prune Complete ({}/{} branches cleaned)**\n\n{}",
-        pruned_count,
-        merged_branches.len(),
-        details.join("\n")
-    )
+    if mode == PruneMode::ConfirmPatchEquivalent {
+        for b in &patch_equivalent {
+            if !hadron_gatekeeper::is_safe_git_ref(&b.name) {
+                details.push(format!("- `{}` -> skipped (unsafe git ref)", b.name));
+                continue;
+            }
+            // Defence in depth: re-verify patch equivalence right before archive-tag + `-D`.
+            if count_unpicked_cherry_commits(repo_root, &base, &b.name) != Some(0) {
+                details.push(format!(
+                    "- `{}` -> skipped (`git cherry` no longer proves 0 unique commits)",
+                    b.name
+                ));
+                continue;
+            }
+            let tag = archive_tag_name(&b.name);
+            let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &b.name])
+                .trim()
+                .to_string();
+            if sha.is_empty() {
+                details.push(format!("- `{}` -> skipped (could not resolve commit SHA)", b.name));
+                continue;
+            }
+            let _ = hadron_lattice::wsl::git_command(repo_root)
+                .args(["tag", &tag, &sha])
+                .output();
+            let verified_tag = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag])
+                .trim()
+                .to_string();
+            if verified_tag.is_empty() {
+                details.push(format!(
+                    "- `{}` -> skipped (failed to verify archive tag `{tag}` before `-D`)",
+                    b.name
+                ));
+                continue;
+            }
+            let del = hadron_lattice::wsl::git_command(repo_root)
+                .args(["branch", "-D", &b.name])
+                .output();
+            if del.is_ok_and(|o| o.status.success()) {
+                pruned_count += 1;
+                details.push(format!(
+                    "- `{}` -> archived as `{tag}` & deleted (`-D`, `git cherry` patch-equivalent)",
+                    b.name
+                ));
+            } else {
+                details.push(format!("- `{}` -> skipped/could not delete (`-D`)", b.name));
+            }
+        }
+    }
+
+    let mut summary = format!(
+        "**Prune Complete ({pruned_count}/{total_targets} branches cleaned; `git worktree prune`: {})**",
+        if worktree_pruned { "ok" } else { "skipped" }
+    );
+    if !details.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&details.join("\n"));
+    } else {
+        summary.push_str("\n\nNo eligible branches deleted.");
+    }
+    if mode == PruneMode::ConfirmMergedOnly && !patch_equivalent.is_empty() {
+        summary.push_str(&format!(
+            "\n\n_{} patch-equivalent branch(es) remain — run `/prune confirm --patch-equivalent` to archive and remove them._",
+            patch_equivalent.len()
+        ));
+    }
+    if !unmerged_quark.is_empty() {
+        summary.push_str(&format!(
+            "\n_{} unmerged `quark/*` branch(es) with unique commits were spared by the `-d` guard._",
+            unmerged_quark.len()
+        ));
+    }
+    summary
 }
 
 /// Reverts the latest landed commit on HEAD via git revert.
@@ -1087,18 +1349,73 @@ pub fn revert_last_landed_commit(repo_root: &Path) -> String {
     }
 }
 
-/// Restores an archived branch from its archive/<slug> tag.
+/// Reconstruct a canonical `quark/...` branch name from a user `/unabandon` argument and
+/// its matched `archive/<slug>` tag without double-prefixing `quark/quark-...`.
+fn resolve_unabandon_branch_name(raw_input: &str, matched_tag: &str) -> String {
+    let raw = raw_input.trim();
+    if !raw.starts_with("archive/") && raw.contains('/') {
+        return raw.to_string();
+    }
+    let tag_slug = matched_tag.strip_prefix("archive/").unwrap_or(matched_tag);
+    let body = tag_slug.strip_prefix("quark-").unwrap_or(tag_slug);
+    if let Some((seat, tail)) = body.rsplit_once('-') {
+        let looks_like_ulid =
+            tail.len() == 26 && tail.chars().all(|c| c.is_ascii_alphanumeric());
+        if !seat.is_empty() && looks_like_ulid {
+            return format!("quark/{seat}/{tail}");
+        }
+    }
+    format!("quark/{body}")
+}
+
+/// Restores an archived branch from its `archive/<slug>` tag.
 pub fn unabandon_branch(repo_root: &Path, slug: &str) -> String {
-    let slug = slug.trim().trim_start_matches("archive/");
-    if slug.is_empty() {
-        return "`/unabandon` needs a branch or tag name (e.g. `/unabandon quark-slug`).".to_string();
+    let raw = slug.trim();
+    if raw.is_empty() {
+        return "`/unabandon` needs a branch or archive tag name (e.g. `/unabandon quark/<seat>/<id>` or `/unabandon archive/<slug>`).".to_string();
     }
-    let tag = format!("archive/{slug}");
-    let tag_sha = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag]).trim().to_string();
-    if tag_sha.is_empty() {
-        return format!("No archive tag found matching `{tag}`.");
+    if !hadron_gatekeeper::is_safe_git_ref(raw) {
+        return format!("Refused unsafe git ref `{raw}`.");
     }
-    let branch_name = if slug.starts_with("quark/") { slug.to_string() } else { format!("quark/{slug}") };
+
+    let stripped = raw.trim_start_matches("archive/");
+    if stripped.is_empty() {
+        return "`/unabandon` needs a branch or archive tag name (e.g. `/unabandon quark/<seat>/<id>` or `/unabandon archive/<slug>`).".to_string();
+    }
+
+    let mut tag_candidates = Vec::new();
+    tag_candidates.push(format!("archive/{stripped}"));
+    let normalized_vcs = archive_tag_name(stripped);
+    if !tag_candidates.contains(&normalized_vcs) {
+        tag_candidates.push(normalized_vcs);
+    }
+    let normalized_flat = format!("archive/{}", stripped.replace('/', "-"));
+    if !tag_candidates.contains(&normalized_flat) {
+        tag_candidates.push(normalized_flat);
+    }
+
+    let mut found: Option<(String, String)> = None;
+    for candidate in &tag_candidates {
+        if !hadron_gatekeeper::is_safe_git_ref(candidate) {
+            continue;
+        }
+        let sha = run_git(repo_root, &["rev-parse", "--verify", "-q", candidate])
+            .trim()
+            .to_string();
+        if !sha.is_empty() {
+            found = Some((candidate.clone(), sha));
+            break;
+        }
+    }
+
+    let Some((tag, tag_sha)) = found else {
+        return format!("No archive tag found matching `{}`.", tag_candidates[0]);
+    };
+
+    let branch_name = resolve_unabandon_branch_name(raw, &tag);
+    if !hadron_gatekeeper::is_safe_git_ref(&branch_name) {
+        return format!("Refused unsafe restored branch name `{branch_name}`.");
+    }
     let res = hadron_lattice::wsl::git_command(repo_root)
         .args(["branch", &branch_name, &tag])
         .output();
@@ -3475,6 +3792,156 @@ index a1b2c3d..e4f5g6h 100644
         assert!(show_file_at_ref(dir.path(), &unsafe_ref, "Cargo.toml").is_none());
         assert!(!is_commit_merged(dir.path(), "abcdef0", &unsafe_ref));
         assert!(!marker.exists(), "unsafe git ref must never invoke git");
+    }
+
+    #[test]
+    fn parse_prune_args_handles_valid_and_invalid_modes() {
+        assert_eq!(parse_prune_args(""), Ok(PruneMode::Preview));
+        assert_eq!(parse_prune_args("  confirm "), Ok(PruneMode::ConfirmMergedOnly));
+        assert_eq!(
+            parse_prune_args("confirm --patch-equivalent"),
+            Ok(PruneMode::ConfirmPatchEquivalent)
+        );
+        assert_eq!(
+            parse_prune_args("--patch-equivalent CONFIRM"),
+            Ok(PruneMode::ConfirmPatchEquivalent)
+        );
+        assert!(parse_prune_args("--force").is_err());
+    }
+
+    #[test]
+    fn prune_classifies_merged_patch_equivalent_active_and_unmerged_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            hadron_lattice::wsl::git_command(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+
+        // 1. Merged quark branch (same commit as main)
+        assert!(git(&["branch", "quark/a/01MERGED000000000000000000"]).status.success());
+
+        // 2. Patch-equivalent quark branch (same patch cherry-picked onto main with different SHA)
+        assert!(git(&["checkout", "-q", "-b", "quark/b/01PATCHEQ00000000000000000"]).status.success());
+        std::fs::write(root.join("patch.txt"), "same patch\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "add patch"]).status.success());
+        let patch_sha = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        // 3. Unmerged stale quark branch (unique commit not on main)
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        assert!(git(&["checkout", "-q", "-b", "quark/c/01UNMERGED0000000000000000"]).status.success());
+        std::fs::write(root.join("unique.txt"), "unique work\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "unique"]).status.success());
+
+        // Advance main with a different commit + cherry-pick of patch_sha
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        std::fs::write(root.join("main_only.txt"), "main\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "main advance"]).status.success());
+        assert!(git(&["cherry-pick", "-x", &patch_sha]).status.success());
+
+        // 4. Active branch checked out in a live worktree
+        let wt_dir = root.join(".hadron").join("trees").join("live-q");
+        std::fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        assert!(git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "quark/live-q/01ACTIVE000000000000000000",
+            &wt_dir.to_string_lossy(),
+            "main"
+        ])
+        .status
+        .success());
+
+        let preview = prune_worktrees_and_branches(root, PruneMode::Preview);
+        assert!(preview.contains("1 merged"), "preview:\n{preview}");
+        assert!(preview.contains("1 patch-equivalent"), "preview:\n{preview}");
+        assert!(preview.contains("1 unmerged stale"), "preview:\n{preview}");
+        assert!(preview.contains("1 active in worktrees"), "preview:\n{preview}");
+        assert!(preview.contains("quark/a/01MERGED000000000000000000"), "preview:\n{preview}");
+        assert!(preview.contains("quark/b/01PATCHEQ00000000000000000"), "preview:\n{preview}");
+        assert!(preview.contains("quark/c/01UNMERGED0000000000000000"), "preview:\n{preview}");
+
+        // Plain confirm deletes ONLY merged (`-d`), sparing patch-equivalent, unmerged, and active
+        let confirm_merged = prune_worktrees_and_branches(root, PruneMode::ConfirmMergedOnly);
+        assert!(confirm_merged.contains("1/1 branches cleaned"), "confirm:\n{confirm_merged}");
+        assert!(confirm_merged.contains("1 patch-equivalent branch(es) remain"), "confirm:\n{confirm_merged}");
+        let remaining = list_branches(root, "main");
+        let names: Vec<&str> = remaining.iter().map(|b| b.name.as_str()).collect();
+        assert!(!names.contains(&"quark/a/01MERGED000000000000000000"));
+        assert!(names.contains(&"quark/b/01PATCHEQ00000000000000000"));
+        assert!(names.contains(&"quark/c/01UNMERGED0000000000000000"));
+        assert!(names.contains(&"quark/live-q/01ACTIVE000000000000000000"));
+
+        // Explicit --patch-equivalent archives & deletes patch-equivalent, still sparing unmerged & active
+        let confirm_pe = prune_worktrees_and_branches(root, PruneMode::ConfirmPatchEquivalent);
+        assert!(confirm_pe.contains("1/1 branches cleaned"), "pe:\n{confirm_pe}");
+        assert!(confirm_pe.contains("git cherry"), "pe:\n{confirm_pe}");
+        let remaining2 = list_branches(root, "main");
+        let names2: Vec<&str> = remaining2.iter().map(|b| b.name.as_str()).collect();
+        assert!(!names2.contains(&"quark/b/01PATCHEQ00000000000000000"));
+        assert!(names2.contains(&"quark/c/01UNMERGED0000000000000000"));
+        assert!(names2.contains(&"quark/live-q/01ACTIVE000000000000000000"));
+
+        // Archive tag was created before -D
+        let tag_check = git(&["rev-parse", "--verify", "-q", "archive/b-01PATCHEQ00000000000000000"]);
+        assert!(tag_check.status.success());
+    }
+
+    #[test]
+    fn unabandon_branch_restores_without_double_quark_prefix_and_rejects_unsafe_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            hadron_lattice::wsl::git_command(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+
+        // Tag in worktree::archive_and_prune_branch format: archive/quark-acp-agy-<26-char-ulid>
+        assert!(git(&["tag", "archive/quark-acp-agy-01M90XC407H3E3A3ZS2NKKD0SY", "HEAD"]).status.success());
+        let restored = unabandon_branch(root, "quark-acp-agy-01M90XC407H3E3A3ZS2NKKD0SY");
+        assert!(
+            restored.contains("Restored branch `quark/acp-agy/01M90XC407H3E3A3ZS2NKKD0SY`"),
+            "must not double-prefix quark/quark-*: {restored}"
+        );
+
+        // Tag in vcs::archive_tag_name format: archive/cli-agy-<26-char-ulid>, invoked with full branch name
+        assert!(git(&["tag", "archive/cli-agy-01M90XC407H3E3A3ZS2NKKD0SZ", "HEAD"]).status.success());
+        let restored2 = unabandon_branch(root, "quark/cli-agy/01M90XC407H3E3A3ZS2NKKD0SZ");
+        assert!(
+            restored2.contains("Restored branch `quark/cli-agy/01M90XC407H3E3A3ZS2NKKD0SZ`"),
+            "must resolve full quark/... branch input: {restored2}"
+        );
+
+        // Unsafe ref rejected
+        let bad = unabandon_branch(root, "--delete");
+        assert!(bad.contains("Refused unsafe git ref"), "bad: {bad}");
     }
 }
 
