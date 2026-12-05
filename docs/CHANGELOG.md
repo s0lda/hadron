@@ -5,6 +5,15 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.77] - 2026-12-05
+
+### Added
+- **Declarative Project Gate Rules Engine (`hadron-lattice`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-forge`, `hadron-chamber`)**:
+  - Added schema-versioned `.hadron/rules.json` store (`RULES_SCHEMA_VERSION = 1`, `RuleSeverity::{Block, Warn}`, `ProjectGateRule`, `ProjectRulesFile`, strict `validate_rule_id`, dependency-free `glob_matches` supporting `*`/`**`/`?`, starter presets for `rust`/`typescript`/`python`/`general`, `format_rules_for_prompt`, and atomic persistence via SSOT `json_store::write_json_atomic`) in `crates/hadron-lattice/src/gate_rules.rs` and `Projection.project_gate_rules` in `crates/hadron-lattice/src/projection.rs`.
+  - Extended `InvariantLinter` and merge audit helpers in `crates/hadron-gatekeeper/src/{invariant_linter,merge,lib}.rs` with bounded `RegexBuilder` (`1 MiB` NFA/DFA limits), `path_globs`/`exclude_globs`, `skip_tests` (`#[cfg(test)]` + common test path matching), raw-line matching preserving leading indentation, `Block`/`Warn` split (`CustomRuleEvaluation`, `lint_diff_split`, `lint_candidate_diff_with_rules`), and fail-closed `audit_diff_text_for_repo` running alongside all built-in guards.
+  - Wired `audit_diff_text_for_repo` into `hadron-gluon` Merge Gate (`DiffAudit::CleanWithWarnings`, `Project Gate Rule Advisory` on clean land, fail-fast rejection before tests), `hadron-gluon audit-diff` (non-blocking warnings exit `0`; blocks/corrupt rules exit `1`), `hadron-forge` pre-flight (`GatePreflightReport.audit_warnings`), and `# Project Gate Rules` prompt injection (zero token tax when absent; non-fatal warning on corrupt file during prompt build) across `crates/hadron-gluon/src/{merge,cli,engine/merge,engine/routing,adapter/prompt/mod,adapter/cli}.rs` and `crates/hadron-forge/src/gate.rs`.
+  - Added `/rules` Chat Input Area command (`list`, `add` with quote-aware argument parsing and `--warn`/`--block`/`--glob`/`--exclude`/`--skip-tests`, `remove`, `enable`, `disable`, `preset`, `test`, `settings`) and display-only `Settings > Gate Rules` panel (`SettingsTarget::GateRules`, starter preset buttons, rule toggles/deletes, custom rule creator, and pure in-memory Live Rule Tester) backed by off-thread `WorkspaceScan` snapshots and epoch-guarded `RULES_SAVE_COORDINATOR` serialization in `crates/hadron-chamber/src/{text,app/actions,app/reload,app/mod,app/providers,app/settings/mod,app/settings/overlay}.rs`.
+
 ## [0.33.76] - 2026-12-05
 
 ### Added

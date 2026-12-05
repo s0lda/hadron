@@ -20,6 +20,15 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.77",
+        date: Some("2026-12-05"),
+        added: &[
+            "Declarative Project Gate Rules Engine (hadron-lattice, hadron-gatekeeper, hadron-gluon, hadron-forge, hadron-chamber): Added schema-versioned .hadron/rules.json store (RULES_SCHEMA_VERSION = 1, starter presets for rust/typescript/python/general, glob matching, atomic writes), bounded 1 MiB RegexBuilder Block/Warn evaluation with raw-line matching and skip_tests alongside built-in guards, fail-closed enforcement across Gluon Merge Gate, audit-diff, Forge pre-flight, and # Project Gate Rules prompt injection, plus Chamber /rules Chat Input Area commands and display-only Settings > Gate Rules panel with an in-memory Live Rule Tester",
+        ],
+        changed: &[],
+        fixed: &[],
+    },
+    Release {
         version: "0.33.76",
         date: Some("2026-12-05"),
         added: &[
