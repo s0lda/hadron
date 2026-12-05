@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.76",
+        date: Some("2026-12-05"),
+        added: &[
+            "Promoted Merge-Gate Guards (hadron-gatekeeper): Added Production Lock Unwrap/Expect Guard, MCP Tool Root Jail Guard, and synchronous path-stat detection (.exists/.is_file/.is_dir/.metadata/.symlink_metadata/.read_dir) inside UI Render-Thread I/O Guard in invariant_linter.rs",
+        ],
+        changed: &[
+            "Workspace-Wide run_bounded SSOT & Subprocess Bounding (hadron-lattice, hadron-forge, hadron-gatekeeper, hadron-chamber): Promoted BoundedOutput and run_bounded into SSOT hadron_lattice::sys::process (re-exported by hadron_forge::exec), bounded IsolatedSandbox::run_command (with truthful timed_out) and RepoMonitor::check_cargo_lock_drift, and bounded fetch_installer_script, list_workspace_files, and vcs.rs git queries",
+        ],
+        fixed: &[
+            "Final Production Lock Recovery, Chamber UI-Thread Polish & MCP Scratch Filenames (hadron-gluon, hadron-chamber, hadron-forge-mcp): Replaced the final 2 production .lock().expect calls in ledger.rs with poison recovery, offloaded /abandon and /preview-rebase wt_path.exists() off the UI thread, removed remaining production .unwrap() calls in actions/visualizer/nucleus_graph, fixed fetch_github_security_alerts any_ok JSON parse gating, and allowed benign double-dot scratch filenames like v1..v2.md under strict Component::Normal jailing",
+        ],
+    },
+    Release {
         version: "0.33.75",
         date: Some("2026-12-05"),
         added: &[],

@@ -5,6 +5,24 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.76] - 2026-12-05
+
+### Added
+- **Promoted Merge-Gate Guards (`hadron-gatekeeper`)**:
+  - Added `Production Lock Unwrap/Expect Guard` (`.lock()`/`.read()`/`.write()` + `.unwrap()`/`.expect(`), `MCP Tool Root Jail Guard` (raw `self.root.join(` / `self.root.path().join(` in `crates/hadron-forge-mcp/src/tools/` outside allowlisted `.join(".hadron")` / `inspect.rs` / `screenshot.rs`), and synchronous path-stat detection (`.exists()`, `.is_file()`, `.is_dir()`, `.metadata()`, `.symlink_metadata()`, `.read_dir()`) inside `UI Render-Thread I/O Guard` in `crates/hadron-gatekeeper/src/invariant_linter.rs`.
+
+### Changed
+- **Workspace-Wide `run_bounded` SSOT & Subprocess Bounding (`hadron-lattice`, `hadron-forge`, `hadron-gatekeeper`, `hadron-chamber`)**:
+  - Promoted `BoundedOutput`, `parse_low_priority_flag`, `low_priority_enabled`, and `run_bounded` into SSOT `hadron_lattice::sys::process` (`crates/hadron-lattice/src/sys/{process,mod}.rs`), re-exported by `hadron_forge::exec`.
+  - Bounded `IsolatedSandbox::run_command` (respecting `config.max_cpu_time_secs` with truthful `timed_out` reporting) and `RepoMonitor::check_cargo_lock_drift` (15s) via `hadron_lattice::sys::run_bounded` (`crates/hadron-gatekeeper/src/{sandbox,repo_monitor}.rs`).
+  - Bounded `fetch_installer_script` (30s in `crates/hadron-chamber/src/headless_runner.rs`), `list_workspace_files` (15s in `crates/hadron-chamber/src/sys.rs`), and raw `.output()` git queries (30s in `crates/hadron-chamber/src/vcs.rs`) via `hadron_forge::exec::run_bounded`.
+
+### Fixed
+- **Final Production Lock Recovery, Chamber UI-Thread Polish & MCP Scratch Filenames (`hadron-gluon`, `hadron-chamber`, `hadron-forge-mcp`)**:
+  - Replaced the final 2 production `.lock().expect(...)` calls in `crates/hadron-gluon/src/ledger.rs` with poison-resilient `.unwrap_or_else(|e| e.into_inner())`.
+  - Offloaded synchronous `wt_path.exists()` checks in `/abandon` and `/preview-rebase` onto `spawn_background_command_notice`, eliminated remaining production `.unwrap()` calls in `app/actions.rs`, `app/render/visualizer.rs`, and `app/render/nucleus_graph.rs`, and fixed `fetch_github_security_alerts` (`vcs.rs::fold_security_alert_responses`) to mark `any_ok = true` only after JSON parsing succeeds.
+  - Removed the overly broad `..` substring rejection in `crates/hadron-forge-mcp/src/tools/scratch.rs` so benign filenames like `v1..v2.md` succeed while strict `Component::Normal`-only and `Root` canonicalization jailing continues rejecting all traversal attempts.
+
 ## [0.33.75] - 2026-12-05
 
 ### Changed
