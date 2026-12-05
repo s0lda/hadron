@@ -128,29 +128,11 @@ pub fn arg_is_jailed(arg: &str) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// What a bounded command did.
-///
-/// Carries an exit **code** rather than an `ExitStatus` because a run cut short
-/// by the deadline has no status to report — and a type that can represent
-/// "finished with status X" for a process we killed is a type that lies.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundedOutput {
-    /// `None` when the process was killed by a signal — including our own
-    /// deadline kill — rather than exiting on its own.
-    pub code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub timed_out: bool,
-}
-
-impl BoundedOutput {
-    pub fn success(&self) -> bool {
-        self.code == Some(0)
-    }
-    pub fn stderr_lossy(&self) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(&self.stderr)
-    }
-}
+/// Bounded subprocess primitives re-exported from the workspace SSOT in
+/// [`hadron_lattice::sys::process`].
+pub use hadron_lattice::sys::process::{
+    low_priority_enabled, parse_low_priority_flag, run_bounded, BoundedOutput,
+};
 
 /// What a jailed command did, as the agent sees it: text, capped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,74 +172,6 @@ pub fn tail_within_budget(s: &str, budget: usize) -> String {
 /// (`cargo` and `git` are both launchers, so killing the leader alone orphans children).
 pub fn kill_process_group(pid: u32) {
     hadron_lattice::sys::kill_process_group(pid);
-}
-
-/// Parse a `HADRON_TEST_LOW_PRIORITY` environment flag string (defaults to `true` when absent).
-pub fn parse_low_priority_flag(val: Option<&str>) -> bool {
-    match val.map(|s| s.trim()) {
-        Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("off") => false,
-        _ => true,
-    }
-}
-
-/// Whether subprocesses spawned by `hadron-forge` should run at lowered OS scheduling priority.
-pub fn low_priority_enabled() -> bool {
-    parse_low_priority_flag(std::env::var("HADRON_TEST_LOW_PRIORITY").ok().as_deref())
-}
-
-/// Run `cmd` under a wall-clock `deadline`, killing its process group on expiry.
-///
-/// The wait happens on a worker thread via `wait_with_output`, which drains both
-/// pipes — polling `try_wait` on this thread instead would deadlock on a child
-/// that fills one.
-pub fn run_bounded(
-    mut cmd: Command,
-    deadline: Duration,
-    label: &str,
-) -> std::io::Result<BoundedOutput> {
-    let low_priority = low_priority_enabled();
-    use hadron_lattice::sys::ConfigureProcessGroup;
-    cmd.set_process_group_with_priority(low_priority);
-
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = cmd.spawn()?;
-    let pid = child.id();
-
-    if low_priority {
-        hadron_lattice::sys::lower_process_group_priority(pid);
-    }
-
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-
-    match rx.recv_timeout(deadline) {
-        Ok(out) => out.map(|o| BoundedOutput {
-            code: o.status.code(),
-            stdout: o.stdout,
-            stderr: o.stderr,
-            timed_out: false,
-        }),
-        Err(_) => {
-            kill_process_group(pid);
-            // A timeout is a RESULT, not an error: the caller wants to know the run
-            // was cut, not an exception to unwind through. An `Err` here once traded
-            // a wedged gate for a hot loop.
-            Ok(BoundedOutput {
-                code: None,
-                stdout: Vec::new(),
-                stderr: format!(
-                    "{label} timed out after {deadline:?} and its process group was killed"
-                )
-                .into_bytes(),
-                timed_out: true,
-            })
-        }
-    }
 }
 
 /// Parse a Windows WSL UNC path (`\\wsl.localhost\<distro>\<linux_path>`, `\\wsl$\...`,

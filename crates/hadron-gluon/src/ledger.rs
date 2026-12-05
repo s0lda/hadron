@@ -91,7 +91,7 @@ impl Ledger {
 
     /// Add tokens to a quark's total usage.
     pub fn record_usage(&self, quark: &QuarkId, tokens: u32) -> anyhow::Result<()> {
-        let conn = self.conn.lock().expect("ledger mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO usage (quark_id, used_tokens) VALUES (?1, ?2)
              ON CONFLICT(quark_id) DO UPDATE SET used_tokens = used_tokens + ?2",
@@ -102,7 +102,7 @@ impl Ledger {
 
     /// Check if a quark has exceeded the given limit.
     pub fn is_depleted(&self, quark: &QuarkId, limit: u32) -> anyhow::Result<bool> {
-        let conn = self.conn.lock().expect("ledger mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT used_tokens FROM usage WHERE quark_id = ?1")?;
         let mut rows = stmt.query([quark.as_str()])?;
         if let Some(row) = rows.next()? {
@@ -144,5 +144,20 @@ mod tests {
         let q = QuarkId::new("wsl-quark");
         ledger.record_usage(&q, 42).unwrap();
         assert!(ledger.is_depleted(&q, 40).unwrap());
+    }
+
+    #[test]
+    fn ledger_recovers_from_poisoned_mutex() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ledger.conn.lock().unwrap();
+            panic!("simulate panic holding ledger mutex");
+        }));
+        assert!(ledger.conn.is_poisoned());
+        let q = QuarkId::new("poison-recovery");
+        ledger.record_usage(&q, 25).unwrap();
+        assert!(!ledger.is_depleted(&q, 50).unwrap());
+        ledger.record_usage(&q, 30).unwrap();
+        assert!(ledger.is_depleted(&q, 50).unwrap());
     }
 }

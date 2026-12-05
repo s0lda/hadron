@@ -9,7 +9,9 @@ pub use inspect::{
 };
 pub use paths::{normalize_path, normalize_path_str};
 pub use process::{
-    apply_team_resource_limits, kill_process_group, lower_process_group_priority, ConfigureProcessGroup,
+    apply_team_resource_limits, kill_process_group, low_priority_enabled,
+    lower_process_group_priority, parse_low_priority_flag, run_bounded, BoundedOutput,
+    ConfigureProcessGroup,
 };
 pub use shell::{command_for_script, default_shell};
 

@@ -42,7 +42,6 @@ fn resolve_scratch_path(dir: &Path, name: &str, for_write: bool) -> Result<PathB
         || clean_name.contains('\0')
         || clean_name.contains('\\')
         || clean_name.starts_with('/')
-        || clean_name.contains("..")
     {
         return Err("Invalid scratch name".to_string());
     }
@@ -233,6 +232,8 @@ mod tests {
             abs_str.as_str(),
             "/etc/passwd",
             "../outside_secret.txt",
+            "nested/../outside_secret.txt",
+            "..",
             r"..\outside_secret.txt",
             "C:/Windows/win.ini",
             ".",
@@ -254,5 +255,21 @@ mod tests {
             assert!(!r.0.ok, "scratch_read must reject `{bad_name}`");
         }
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret-value");
+
+        // Benign filenames containing `..` inside a normal segment (e.g. `v1..v2.md`) remain allowed.
+        let ok_w = server
+            .scratch_write(Parameters(ScratchWriteArgs {
+                name: "v1..v2.md".into(),
+                content: "range diff notes".into(),
+            }))
+            .await;
+        assert!(ok_w.0.ok, "benign double-dot filename should be allowed");
+        let ok_r = server
+            .scratch_read(Parameters(ScratchReadArgs {
+                name: "v1..v2.md".into(),
+            }))
+            .await;
+        assert!(ok_r.0.ok);
+        assert_eq!(ok_r.0.blocks.unwrap(), "range diff notes");
     }
 }

@@ -1,4 +1,95 @@
 use std::process::Command;
+use std::time::Duration;
+
+/// Output of a deadline-bounded subprocess execution.
+///
+/// Separate from `std::process::Output` so timeouts and signal kills are explicit
+/// (`code: None`, `timed_out: true`) rather than misreported as normal exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedOutput {
+    /// `None` when the process was killed by a signal — including our own
+    /// deadline kill — rather than exiting on its own.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        self.code == Some(0) && !self.timed_out
+    }
+
+    pub fn stderr_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.stderr)
+    }
+}
+
+/// Parse a `HADRON_TEST_LOW_PRIORITY` environment flag string (defaults to `true` when absent).
+pub fn parse_low_priority_flag(val: Option<&str>) -> bool {
+    match val.map(|s| s.trim()) {
+        Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("off") => false,
+        _ => true,
+    }
+}
+
+/// Whether bounded subprocesses should run at lowered OS scheduling priority.
+pub fn low_priority_enabled() -> bool {
+    parse_low_priority_flag(std::env::var("HADRON_TEST_LOW_PRIORITY").ok().as_deref())
+}
+
+/// Run `cmd` under a wall-clock `deadline`, killing its entire process group on expiry.
+///
+/// Single source of truth for bounded subprocess execution across `hadron-lattice`,
+/// `hadron-forge`, `hadron-gatekeeper`, `hadron-gluon`, and `hadron-chamber`.
+/// Always pins stdin to `Stdio::null()` and drains stdout/stderr on a worker thread
+/// via `wait_with_output` to avoid pipe-fill deadlocks.
+pub fn run_bounded(
+    mut cmd: Command,
+    deadline: Duration,
+    label: &str,
+) -> std::io::Result<BoundedOutput> {
+    let low_priority = low_priority_enabled();
+    cmd.set_process_group_with_priority(low_priority);
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn()?;
+    let pid = child.id();
+
+    if low_priority {
+        lower_process_group_priority(pid);
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    match rx.recv_timeout(deadline) {
+        Ok(out) => out.map(|o| BoundedOutput {
+            code: o.status.code(),
+            stdout: o.stdout,
+            stderr: o.stderr,
+            timed_out: false,
+        }),
+        Err(_) => {
+            kill_process_group(pid);
+            // A timeout is a RESULT, not an error: the caller wants to know the run
+            // was cut, not an exception to unwind through.
+            Ok(BoundedOutput {
+                code: None,
+                stdout: Vec::new(),
+                stderr: format!(
+                    "{label} timed out after {deadline:?} and its process group was killed"
+                )
+                .into_bytes(),
+                timed_out: true,
+            })
+        }
+    }
+}
 
 /// Signal/terminate a child process and all its subprocesses (process group).
 pub fn kill_process_group(pid: u32) {
@@ -188,5 +279,26 @@ mod tests {
         let mut env = Vec::new();
         apply_team_resource_limits(&team, &mut env);
         assert_eq!(env.len(), 1, "Some(0) is explicitly uncapped: {env:?}");
+    }
+
+    #[test]
+    fn run_bounded_captures_output_and_enforces_timeout() {
+        #[cfg(unix)]
+        {
+            let mut ok_cmd = Command::new("sh");
+            ok_cmd.args(["-c", "printf hello"]);
+            let ok = run_bounded(ok_cmd, Duration::from_secs(5), "test-ok").unwrap();
+            assert!(ok.success());
+            assert!(!ok.timed_out);
+            assert_eq!(String::from_utf8_lossy(&ok.stdout), "hello");
+
+            let mut slow_cmd = Command::new("sleep");
+            slow_cmd.arg("10");
+            let slow = run_bounded(slow_cmd, Duration::from_millis(120), "test-slow").unwrap();
+            assert!(slow.timed_out);
+            assert!(!slow.success());
+            assert_eq!(slow.code, None);
+            assert!(slow.stderr_lossy().contains("test-slow timed out"));
+        }
     }
 }

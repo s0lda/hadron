@@ -623,7 +623,7 @@ impl IsolatedSandbox {
         scrubbed
     }
 
-    /// Executes a command in the isolated environment.
+    /// Executes a command in the isolated environment under the configured wall-clock limit.
     pub fn run_command(&self, program: &str, args: &[&str]) -> std::io::Result<SandboxExecutionReport> {
         let start = std::time::Instant::now();
         let mut cmd = Command::new(program);
@@ -636,16 +636,18 @@ impl IsolatedSandbox {
             cmd.env(k, v);
         }
 
-        let output = cmd.output()?;
+        let deadline =
+            std::time::Duration::from_secs(self.config.max_cpu_time_secs.unwrap_or(120));
+        let output = hadron_lattice::sys::run_bounded(cmd, deadline, program)?;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         Ok(SandboxExecutionReport {
-            exit_code: output.status.code(),
-            success: output.status.success(),
+            exit_code: output.code,
+            success: output.success(),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             duration_ms,
-            timed_out: false,
+            timed_out: output.timed_out,
         })
     }
 }
@@ -667,7 +669,25 @@ mod tests {
         // Execute a quick command (echo / sh)
         let report = sandbox.run_command("echo", &["isolated sandbox active"]).unwrap();
         assert!(report.success);
+        assert!(!report.timed_out);
         assert!(report.stdout.contains("isolated sandbox active"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sandbox_run_command_enforces_timeout() {
+        let tmp = tempdir().unwrap();
+        let config = SandboxConfig {
+            max_cpu_time_secs: Some(1),
+            ..SandboxConfig::default()
+        };
+        let sandbox = IsolatedSandbox::new(tmp.path(), config);
+
+        let report = sandbox.run_command("sleep", &["10"]).unwrap();
+        assert!(report.timed_out, "exceeding max_cpu_time_secs must report timed_out=true");
+        assert!(!report.success);
+        assert_eq!(report.exit_code, None);
+        assert!(report.stderr.contains("timed out"));
     }
 
     #[test]

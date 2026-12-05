@@ -34,13 +34,15 @@ pub struct RepoMonitor;
 impl RepoMonitor {
     /// Checks whether `Cargo.lock` in `repo_root` has uncommitted drift.
     pub fn check_cargo_lock_drift(repo_root: &Path) -> bool {
-        if let Ok(output) = hadron_lattice::wsl::git_command(repo_root)
-            .args(["status", "--porcelain", "Cargo.lock"])
-            .output()
-        {
-            !output.stdout.is_empty()
-        } else {
-            false
+        let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+        cmd.args(["status", "--porcelain", "Cargo.lock"]);
+        match hadron_lattice::sys::run_bounded(
+            cmd,
+            std::time::Duration::from_secs(15),
+            "git status Cargo.lock",
+        ) {
+            Ok(output) if !output.timed_out && output.success() => !output.stdout.is_empty(),
+            _ => false,
         }
     }
 
