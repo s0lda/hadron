@@ -1061,19 +1061,21 @@ pub fn actor_hue(actor: &str) -> Rgba {
 }
 
 #[cfg(test)]
+static THEME_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_obsidian_theme() -> std::sync::MutexGuard<'static, ()> {
+    let guard = THEME_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    set_active_preset(crate::config::ThemePreset::Obsidian);
+    set_active_accent(crate::config::AccentChoice::Amethyst);
+    set_active_custom_theme(None);
+    guard
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{rgb, rgba, Hsla};
-
-    static THEME_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_obsidian_theme() -> std::sync::MutexGuard<'static, ()> {
-        let guard = THEME_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        set_active_preset(crate::config::ThemePreset::Obsidian);
-        set_active_accent(crate::config::AccentChoice::Amethyst);
-        set_active_custom_theme(None);
-        guard
-    }
 
     #[test]
     fn test_canvas_base_token() {

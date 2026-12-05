@@ -510,6 +510,9 @@ pub fn branch_fingerprint(repo_root: &Path) -> String {
 
 /// Every local branch, with `merged` set against `target` (e.g. `"main"`).
 pub fn list_branches(repo_root: &Path, target: &str) -> Vec<BranchInfo> {
+    if !hadron_gatekeeper::is_safe_git_ref(target) {
+        return Vec::new();
+    }
     let current = run_git(
         repo_root,
         &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -561,6 +564,9 @@ pub fn parse_remote_branches(
 
 /// Every remote-tracking branch (`refs/remotes/*`), with `merged` set against `target` (e.g. `"main"`).
 pub fn list_remote_branches(repo_root: &Path, target: &str) -> Vec<BranchInfo> {
+    if !hadron_gatekeeper::is_safe_git_ref(target) {
+        return Vec::new();
+    }
     let refs = run_git(
         repo_root,
         &[
@@ -1283,13 +1289,15 @@ pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String
             let _ = hadron_lattice::wsl::git_command(repo_root)
                 .args(["tag", &tag, &sha])
                 .output();
-            let verified_tag = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag])
+            let tag_commit_ref = format!("refs/tags/{tag}^{{commit}}");
+            let verified_tag = run_git(repo_root, &["rev-parse", "--verify", "-q", &tag_commit_ref])
                 .trim()
                 .to_string();
-            if verified_tag.is_empty() {
+            if verified_tag != sha {
                 details.push(format!(
-                    "- `{}` -> skipped (failed to verify archive tag `{tag}` before `-D`)",
-                    b.name
+                    "- `{}` -> skipped (archive tag `{tag}` missing or points to a different commit than `{}`)",
+                    b.name,
+                    &sha[..sha.len().min(8)]
                 ));
                 continue;
             }
@@ -1362,6 +1370,11 @@ fn resolve_unabandon_branch_name(raw_input: &str, matched_tag: &str) -> String {
         let looks_like_ulid =
             tail.len() == 26 && tail.chars().all(|c| c.is_ascii_alphanumeric());
         if !seat.is_empty() && looks_like_ulid {
+            if let Some(real_seat) = seat.strip_suffix("-wip") {
+                if !real_seat.is_empty() {
+                    return format!("quark/{real_seat}/wip-{tail}");
+                }
+            }
             return format!("quark/{seat}/{tail}");
         }
     }
@@ -1378,7 +1391,7 @@ pub fn unabandon_branch(repo_root: &Path, slug: &str) -> String {
         return format!("Refused unsafe git ref `{raw}`.");
     }
 
-    let stripped = raw.trim_start_matches("archive/");
+    let stripped = raw.strip_prefix("archive/").unwrap_or(raw);
     if stripped.is_empty() {
         return "`/unabandon` needs a branch or archive tag name (e.g. `/unabandon quark/<seat>/<id>` or `/unabandon archive/<slug>`).".to_string();
     }
@@ -3939,9 +3952,72 @@ index a1b2c3d..e4f5g6h 100644
             "must resolve full quark/... branch input: {restored2}"
         );
 
+        // Tag in wip rescue format: archive/quark-<seat>-wip-<26-char-ulid>
+        assert!(git(&["tag", "archive/quark-cli-agy-wip-01M90XC407H3E3A3ZS2NKKD0SA", "HEAD"]).status.success());
+        let restored3 = unabandon_branch(root, "archive/quark-cli-agy-wip-01M90XC407H3E3A3ZS2NKKD0SA");
+        assert!(
+            restored3.contains("Restored branch `quark/cli-agy/wip-01M90XC407H3E3A3ZS2NKKD0SA`"),
+            "must preserve wip-<ULID> segment: {restored3}"
+        );
+
         // Unsafe ref rejected
         let bad = unabandon_branch(root, "--delete");
         assert!(bad.contains("Refused unsafe git ref"), "bad: {bad}");
+        assert!(list_branches(root, "--all").is_empty());
+        assert!(list_remote_branches(root, "--all").is_empty());
+    }
+
+    #[test]
+    fn prune_patch_equivalent_refuses_delete_when_archive_tag_points_to_different_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            hadron_lattice::wsl::git_command(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "base"]).status.success());
+        let base_sha = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        // Create patch-equivalent branch whose patch is cherry-picked onto main
+        assert!(git(&["checkout", "-q", "-b", "quark/b/01COLLIDE00000000000000000"]).status.success());
+        std::fs::write(root.join("pe.txt"), "pe\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "pe change"]).status.success());
+        let pe_sha = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert!(git(&["checkout", "-q", "main"]).status.success());
+        // Advance main so cherry-pick creates a distinct commit hash (unmerged in git branch --merged,
+        // patch-equivalent in git cherry).
+        std::fs::write(root.join("other.txt"), "other\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-q", "-m", "advance main"]).status.success());
+        assert!(git(&["cherry-pick", &pe_sha]).status.success());
+
+        // Pre-create a colliding archive tag pointing to base_sha (NOT pe_sha)
+        assert!(git(&["tag", "archive/b-01COLLIDE00000000000000000", &base_sha]).status.success());
+
+        let res = prune_worktrees_and_branches(root, PruneMode::ConfirmPatchEquivalent);
+        assert!(
+            res.contains("0/1 branches cleaned") && res.contains("different commit"),
+            "must refuse -D when archive tag points to a different commit: {res}"
+        );
+        let remaining = list_branches(root, "main");
+        assert!(
+            remaining.iter().any(|b| b.name == "quark/b/01COLLIDE00000000000000000"),
+            "branch must remain intact when archive tag SHA mismatches"
+        );
     }
 }
 

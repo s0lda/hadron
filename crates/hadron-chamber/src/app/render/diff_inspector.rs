@@ -76,19 +76,20 @@ impl Chamber {
         let repo = crate::vcs::repo_root_of(&self.path);
 
         // Determine which files to inspect:
-        // 1. If a branch is selected in Git view, inspect files changed in that branch relative to main.
-        // 2. Otherwise if working tree has changes, inspect working tree vs main/HEAD.
+        // 1. If a branch is selected in Git view, inspect files changed in that branch relative to base.
+        // 2. Otherwise if working tree has changes, inspect working tree vs base/HEAD.
+        let base_branch = self.git_base_branch.as_str();
         let (base_ref, theirs_ref, files_to_check): (&str, &str, Vec<String>) = if let Some(ref branch) = self.git_selected_branch {
             let files = match &self.git_branch_diff {
                 Some(diffs) => diffs.iter().map(|d| d.path.clone()).collect(),
                 None => Vec::new(),
             };
-            ("main", branch.as_str(), files)
+            (base_branch, branch.as_str(), files)
         } else if let Some(ref diffs) = self.working_diff {
             let files = diffs.iter().map(|d| d.path.clone()).collect();
-            ("main", "HEAD", files)
+            (base_branch, "HEAD", files)
         } else {
-            ("main", "HEAD", Vec::new())
+            (base_branch, "HEAD", Vec::new())
         };
 
         if files_to_check.is_empty() {
@@ -110,7 +111,9 @@ impl Chamber {
                         .text_xs()
                         .text_color(theme::text_muted())
                         .text_center()
-                        .child("The working tree is clean relative to base `main`.\nSelect a branch in the Branches tab to compare 3-way alignment."),
+                        .child(format!(
+                            "The working tree is clean relative to base `{base_branch}`.\nSelect a branch in the Branches tab to compare 3-way alignment."
+                        )),
                 )
                 .into_any_element();
         }

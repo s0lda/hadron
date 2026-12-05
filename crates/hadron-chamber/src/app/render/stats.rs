@@ -2060,27 +2060,20 @@ mod tests {
         use super::{eval_health_level_color, EvalHealthLevel};
         use crate::theme;
 
+        let _guard = theme::lock_obsidian_theme();
         let evaluating = eval_health_level_color(EvalHealthLevel::Evaluating);
         let healthy = eval_health_level_color(EvalHealthLevel::Healthy);
         let warning = eval_health_level_color(EvalHealthLevel::Warning);
         let alert = eval_health_level_color(EvalHealthLevel::Alert);
 
-        assert_ne!(alert, theme::danger(), "Stats alerts must use theme::error(), never window-close theme::danger()");
-        assert_ne!(alert, healthy);
-        assert_ne!(alert, warning);
-        assert_ne!(alert, evaluating);
-        // Alert resolves to a palette error token (never window-close #ef4444), even across presets.
-        assert!(
-            [
-                gpui::rgb(0xe06c75),
-                gpui::rgb(0xf7768e),
-                gpui::rgb(0xbf616a),
-                gpui::rgb(0xf38ba8),
-                gpui::rgb(0xfb4934),
-                gpui::rgb(0xe11d48),
-            ]
-            .contains(&alert),
-            "unexpected alert color: {alert:?}"
+        assert_eq!(evaluating, theme::text_muted());
+        assert_eq!(healthy, theme::success());
+        assert_eq!(warning, theme::warning());
+        assert_eq!(alert, theme::error());
+        assert_ne!(
+            alert,
+            theme::danger(),
+            "Stats alerts must use theme::error(), never window-close theme::danger()"
         );
     }
 }

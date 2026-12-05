@@ -326,6 +326,31 @@ fn strip_line_comments_and_strings(line: &str) -> String {
                     out.push(c);
                 }
             }
+            '\'' => {
+                // Skip Rust character literals (`'a'`, `'"'`, `'\''`) without consuming lifetimes (`'a`).
+                let mut lookahead = chars.clone();
+                let mut consumed = 0usize;
+                match lookahead.next() {
+                    Some('\\') => {
+                        if lookahead.next().is_some() && lookahead.next() == Some('\'') {
+                            consumed = 3;
+                        }
+                    }
+                    Some(ch) if ch != '\'' => {
+                        if lookahead.next() == Some('\'') {
+                            consumed = 2;
+                        }
+                    }
+                    _ => {}
+                }
+                if consumed > 0 {
+                    for _ in 0..consumed {
+                        let _ = chars.next();
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
             '"' => in_string = true,
             _ => out.push(c),
         }
@@ -1226,8 +1251,9 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
              +}}\n\
              diff --git a/crates/hadron-chamber/src/app/settings/secrets.rs b/crates/hadron-chamber/src/app/settings/secrets.rs\n\
              +++ b/crates/hadron-chamber/src/app/settings/secrets.rs\n\
-             @@ -130,1 +130,2 @@ fn render_secrets()\n\
+             @@ -130,1 +130,3 @@ fn render_secrets()\n\
              +    let color = {crate_danger_call};\n\
+             +    let quote = '\"'; let c2 = {danger_call};\n\
              diff --git a/crates/hadron-chamber/src/app/render/overlays.rs b/crates/hadron-chamber/src/app/render/overlays.rs\n\
              +++ b/crates/hadron-chamber/src/app/render/overlays.rs\n\
              @@ -778,1 +778,3 @@ fn changelog()\n\
@@ -1249,13 +1275,14 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
         let violations = linter.lint_diff(&diff);
         assert_eq!(
             violations.len(),
-            2,
-            "expected 2 Danger Color Token Guard violations, got: {violations:?}"
+            3,
+            "expected 3 Danger Color Token Guard violations, got: {violations:?}"
         );
         assert!(violations
             .iter()
             .all(|v| v.rule_name == "Danger Color Token Guard" && v.snippet.contains("theme::error()")));
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/render/stats.rs");
         assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
+        assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/settings/secrets.rs");
     }
 }

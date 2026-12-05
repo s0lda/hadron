@@ -3148,40 +3148,18 @@ mod tests {
 
     #[test]
     fn status_and_diff_colors_use_theme_tokens_not_danger() {
+        let _guard = crate::theme::lock_obsidian_theme();
         let merged = Chamber::branch_status_color(Some(true));
         let unmerged = Chamber::branch_status_color(Some(false));
         let detached = Chamber::branch_status_color(None);
         let (added, deleted) = Chamber::diff_stat_colors();
 
+        assert_eq!(merged, crate::theme::success());
+        assert_eq!(unmerged, crate::theme::error());
+        assert_eq!(detached, crate::theme::text_muted());
+        assert_eq!(added, crate::theme::success());
+        assert_eq!(deleted, crate::theme::error());
         assert_ne!(unmerged, crate::theme::danger());
         assert_ne!(deleted, crate::theme::danger());
-        assert_ne!(merged, unmerged);
-        assert_ne!(merged, detached);
-        assert_ne!(unmerged, detached);
-        assert_ne!(added, deleted);
-        assert!(
-            [
-                gpui::rgb(0x62c073),
-                gpui::rgb(0x73daca),
-                gpui::rgb(0xa3be8c),
-                gpui::rgb(0xa6e3a1),
-                gpui::rgb(0xb8bb26),
-                gpui::rgb(0x10b981),
-            ]
-            .contains(&added),
-            "unexpected added color: {added:?}"
-        );
-        assert!(
-            [
-                gpui::rgb(0xe06c75),
-                gpui::rgb(0xf7768e),
-                gpui::rgb(0xbf616a),
-                gpui::rgb(0xf38ba8),
-                gpui::rgb(0xfb4934),
-                gpui::rgb(0xe11d48),
-            ]
-            .contains(&deleted),
-            "unexpected deleted color: {deleted:?}"
-        );
     }
 }
