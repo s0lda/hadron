@@ -182,7 +182,7 @@ pub fn detect_affected_runner(worktree_path: &Path, base: &str) -> (&'static str
     }
     let diff_files = match git_ok(
         worktree_path,
-        &["diff", "--name-only", &format!("{base}...HEAD")],
+        &["diff", "--name-only", &format!("{base}...HEAD"), "--"],
     ) {
         Ok(Some(out)) => out
             .lines()
@@ -622,7 +622,7 @@ fn should_inject_cache_isolation(program: &str, build_env: &[(String, String)]) 
 fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
     let mut changed_files = Vec::new();
     if hadron_gatekeeper::is_safe_git_ref(base) {
-        if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", &format!("{base}...HEAD")]) {
+        if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", &format!("{base}...HEAD"), "--"]) {
             changed_files.extend(
                 out.lines()
                     .map(str::trim)
@@ -631,7 +631,7 @@ fn touch_changed_crate_entrypoints(wt_path: &Path, base: &str) {
             );
         }
     }
-    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", "HEAD"]) {
+    if let Ok(Some(out)) = git_ok(wt_path, &["diff", "--name-only", "HEAD", "--"]) {
         changed_files.extend(
             out.lines()
                 .map(str::trim)

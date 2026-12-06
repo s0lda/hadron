@@ -1305,8 +1305,11 @@ impl super::Engine {
                             )?;
                             let head_before = crate::worktree::head(&wt.path);
                             let git_diff = if head_before.is_some() {
+                                if !hadron_gatekeeper::is_safe_git_ref(&base) {
+                                    anyhow::bail!("refusing unsafe git ref for turn diff: {base:?}");
+                                }
                                 let range = format!("{base}...HEAD");
-                                crate::snapshot::git_ok(&wt.path, &["diff", &range])?
+                                crate::snapshot::git_ok(&wt.path, &["diff", &range, "--"])?
                                     .unwrap_or_default()
                             } else {
                                 String::new()

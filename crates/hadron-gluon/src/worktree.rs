@@ -893,7 +893,7 @@ fn reap_build_artifacts_wsl(
         return Ok(Some(ArtifactReap::default()));
     }
 
-    let mut cmd = {
+    let cmd = {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -929,12 +929,21 @@ fn reap_build_artifacts_wsl(
         }
     };
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("spawning WSL artifact sweep in {}", linux_root.display()))?;
+    let output = hadron_lattice::sys::process::run_bounded(
+        cmd,
+        std::time::Duration::from_secs(60),
+        "WSL artifact sweep",
+    )
+    .with_context(|| format!("spawning WSL artifact sweep in {}", linux_root.display()))?;
+    if output.timed_out {
+        bail!(
+            "WSL artifact sweep in {} timed out after 60s",
+            linux_root.display(),
+        );
+    }
     let stdout = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stdout));
     let stderr = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&output.stderr));
-    if !output.status.success() {
+    if !output.success() {
         bail!(
             "WSL artifact sweep in {} failed: {}",
             linux_root.display(),
@@ -1554,7 +1563,7 @@ pub fn branch_diff(wt: &Worktree, base: &str) -> anyhow::Result<String> {
         return Ok(String::new());
     }
     let range = format!("{base}...HEAD");
-    Ok(git_ok(&wt.path, &["diff", &range])?.unwrap_or_default())
+    Ok(git_ok(&wt.path, &["diff", &range, "--"])?.unwrap_or_default())
 }
 
 /// How many commits this branch is ahead of `base` — the merge gate's "is there
@@ -1579,7 +1588,7 @@ pub fn changed_files(path: &Path, base: &str) -> anyhow::Result<Vec<String>> {
         anyhow::bail!("refusing unsafe git ref for changed_files: {base:?}");
     }
     let range = format!("{base}...HEAD");
-    let out = git_ok(path, &["diff", "--name-only", &range])?.unwrap_or_default();
+    let out = git_ok(path, &["diff", "--name-only", &range, "--"])?.unwrap_or_default();
     Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
@@ -1713,7 +1722,7 @@ pub fn collect_sibling_touched_files(
             if let Some(branch) = current_branch(&peer_dir) {
                 if branch != base {
                     let range = format!("{base}...HEAD");
-                    if let Ok(Some(diff_out)) = git_ok(&peer_dir, &["diff", "--name-only", &range]) {
+                    if let Ok(Some(diff_out)) = git_ok(&peer_dir, &["diff", "--name-only", &range, "--"]) {
                         for line in diff_out.lines() {
                             let path = line.trim();
                             if !path.is_empty() && !path.starts_with(".hadron/") && path != ".hadron" {

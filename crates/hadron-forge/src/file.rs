@@ -118,19 +118,25 @@ pub struct EditReport {
 /// external-root branch share one answer to "where does this path really point" —
 /// two copies of this walk is exactly how a symlink escape gets reintroduced.
 fn canonicalize_allowing_missing(full_path: &Path) -> Result<(PathBuf, PathBuf), ForgeError> {
-    if full_path.exists() {
-        let canonical = hadron_lattice::sys::paths::canonicalize(full_path)
-            .map_err(|e| ForgeError::Io(e.to_string()))?;
-        return Ok((canonical.clone(), canonical));
-    }
     let mut existing_ancestor = full_path;
     let mut missing_suffix: Vec<&std::ffi::OsStr> = Vec::new();
-    while !existing_ancestor.exists() {
-        missing_suffix.push(existing_ancestor.file_name().ok_or(ForgeError::OutsideRoot)?);
-        existing_ancestor = existing_ancestor.parent().ok_or(ForgeError::OutsideRoot)?;
-    }
-    let canonical_existing = hadron_lattice::sys::paths::canonicalize(existing_ancestor)
-        .map_err(|e| ForgeError::Io(e.to_string()))?;
+    let is_symlink = loop {
+        match std::fs::symlink_metadata(existing_ancestor) {
+            Ok(meta) => break meta.file_type().is_symlink(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing_suffix.push(existing_ancestor.file_name().ok_or(ForgeError::OutsideRoot)?);
+                existing_ancestor = existing_ancestor.parent().ok_or(ForgeError::OutsideRoot)?;
+            }
+            Err(e) => return Err(ForgeError::Io(e.to_string())),
+        }
+    };
+    let canonical_existing = hadron_lattice::sys::paths::canonicalize(existing_ancestor).map_err(|e| {
+        if is_symlink {
+            ForgeError::OutsideRoot
+        } else {
+            ForgeError::Io(e.to_string())
+        }
+    })?;
     let mut resolved = canonical_existing.clone();
     for segment in missing_suffix.into_iter().rev() {
         resolved.push(segment);
@@ -424,6 +430,85 @@ mod tests {
             resolve_jailed_path_for_write(&root, missing_escape.to_str().unwrap()),
             Err(ForgeError::OutsideRoot)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_leaf_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target_outside = outside.path().join("nonexistent.rs");
+        std::os::unix::fs::symlink(&target_outside, dir.path().join("dangling.rs")).unwrap();
+
+        let root = Root::new(dir.path());
+        assert!(matches!(
+            resolve_jailed_path(&root, "dangling.rs"),
+            Err(ForgeError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_jailed_path_for_write(&root, "dangling.rs"),
+            Err(ForgeError::OutsideRoot)
+        ));
+        let abs = dir.path().join("dangling.rs");
+        assert!(matches!(
+            resolve_jailed_path(&root, abs.to_str().unwrap()),
+            Err(ForgeError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_jailed_path_for_write(&root, abs.to_str().unwrap()),
+            Err(ForgeError::OutsideRoot)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_parent_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing_dir"),
+            dir.path().join("dangling_dir"),
+        )
+        .unwrap();
+
+        let root = Root::new(dir.path());
+        assert!(matches!(
+            resolve_jailed_path(&root, "dangling_dir/nested/out.rs"),
+            Err(ForgeError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_jailed_path_for_write(&root, "dangling_dir/nested/out.rs"),
+            Err(ForgeError::OutsideRoot)
+        ));
+        let abs = dir.path().join("dangling_dir").join("nested").join("out.rs");
+        assert!(matches!(
+            resolve_jailed_path_for_write(&root, abs.to_str().unwrap()),
+            Err(ForgeError::OutsideRoot)
+        ));
+    }
+
+    #[test]
+    fn valid_missing_nested_paths_and_in_root_symlinks_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let canonical_root = hadron_lattice::sys::paths::canonicalize(dir.path()).unwrap();
+
+        assert_eq!(
+            resolve_jailed_path_for_write(&root, "a/b/c/mod.rs").unwrap(),
+            canonical_root.join("a").join("b").join("c").join("mod.rs")
+        );
+
+        #[cfg(unix)]
+        {
+            let real_sub = dir.path().join("real_sub");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            std::os::unix::fs::symlink(&real_sub, dir.path().join("alias_sub")).unwrap();
+            let resolved = resolve_jailed_path_for_write(&root, "alias_sub/deep/new.rs").unwrap();
+            assert_eq!(
+                resolved,
+                canonical_root.join("real_sub").join("deep").join("new.rs")
+            );
+        }
     }
 
     #[test]

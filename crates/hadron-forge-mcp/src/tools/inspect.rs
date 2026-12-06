@@ -53,13 +53,15 @@ fn format_grep_matches(matches: Vec<GrepMatch>) -> String {
 }
 
 impl ForgeMcpServer {
-    /// The note slug when `path` (as read under the worktree root) really is a file in
-    /// this server's nucleus `notes/` dir — not merely any `notes/*.md` in the tree.
+    /// The note slug when `path` (resolved under the worktree root or an allowed
+    /// external nucleus root) really is a file in this server's nucleus `notes/` dir
+    /// — not merely any `notes/*.md` in the tree.
     fn nucleus_note_slug(&self, path: &str) -> Option<String> {
-        let slug = hadron_lattice::nucleus_usage::extract_note_slug_from_path(path)?;
-        let read = hadron_lattice::sys::paths::canonicalize(self.root.path().join(path)).ok()?;
-        let notes = hadron_lattice::sys::paths::canonicalize(self.nucleus_root.path().join("notes")).ok()?;
-        (read.parent() == Some(notes.as_path())).then_some(slug)
+        let resolved = hadron_forge::file::resolve_jailed_path(&self.root, path).ok()?;
+        let canonical_nucleus =
+            hadron_lattice::sys::paths::canonicalize(self.nucleus_root.path()).ok()?;
+        let rel = resolved.strip_prefix(&canonical_nucleus).ok()?;
+        hadron_lattice::nucleus_usage::extract_note_slug_from_path(&rel.to_string_lossy())
     }
 }
 
@@ -153,6 +155,48 @@ mod tests {
         let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus).unwrap();
         assert_eq!(ledger.notes.get("real").map(|e| e.opens), Some(1));
         assert!(!ledger.notes.contains_key("decoy"));
+    }
+
+    #[tokio::test]
+    async fn reading_absolute_nucleus_note_path_records_usage_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join(".hadron").join("trees").join("acp-agy");
+        let nucleus = dir.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(nucleus.join("notes")).unwrap();
+        std::fs::write(nucleus.join("notes/abs-lesson.md"), "shared fact\n").unwrap();
+        std::fs::write(nucleus.join("notes/dotted-lesson.md"), "dotted fact\n").unwrap();
+
+        let ext = hadron_forge::file::ExternalRoot::new(
+            &nucleus,
+            hadron_forge::file::ExternalAccess::ReadOnly,
+        )
+        .unwrap();
+        let server = ForgeMcpServer::with_nucleus(&wt, &nucleus).allowing_external([ext]);
+
+        let abs_note = nucleus.join("notes").join("abs-lesson.md");
+        let res = server
+            .read_file(Parameters(ReadFileArgs {
+                path: abs_note.to_string_lossy().into_owned(),
+                offset: None,
+                limit: None,
+            }))
+            .await;
+        assert!(res.0.ok, "absolute nucleus read failed: {:?}", res.0.reason);
+
+        let dotted_note = nucleus.join("notes").join(".").join("dotted-lesson.md");
+        let res2 = server
+            .read_file(Parameters(ReadFileArgs {
+                path: dotted_note.to_string_lossy().into_owned(),
+                offset: None,
+                limit: None,
+            }))
+            .await;
+        assert!(res2.0.ok, "dotted nucleus read failed: {:?}", res2.0.reason);
+
+        let ledger = hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus).unwrap();
+        assert_eq!(ledger.notes.get("abs-lesson").map(|e| e.opens), Some(1));
+        assert_eq!(ledger.notes.get("dotted-lesson").map(|e| e.opens), Some(1));
     }
 
     #[tokio::test]

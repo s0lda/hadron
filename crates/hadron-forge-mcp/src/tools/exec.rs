@@ -59,7 +59,7 @@ fn detect_base_branch(root: &Root) -> Option<String> {
         .next()
     {
         if let Some(branch) = sym.strip_prefix("origin/") {
-            if !branch.is_empty() {
+            if !branch.is_empty() && hadron_gatekeeper::is_safe_git_ref(branch) {
                 return Some(branch.to_string());
             }
         }
@@ -90,10 +90,12 @@ pub(crate) fn refresh_modified_crate_entrypoints(root: &Root) -> usize {
 
     let mut changed_files = Vec::new();
     if let Some(base) = detect_base_branch(root) {
-        let range = format!("{base}...HEAD");
-        changed_files.extend(run_git_lines(root, &["diff", "--name-only", &range]));
+        if hadron_gatekeeper::is_safe_git_ref(&base) {
+            let range = format!("{base}...HEAD");
+            changed_files.extend(run_git_lines(root, &["diff", "--name-only", &range, "--"]));
+        }
     }
-    changed_files.extend(run_git_lines(root, &["diff", "--name-only", "HEAD"]));
+    changed_files.extend(run_git_lines(root, &["diff", "--name-only", "HEAD", "--"]));
     changed_files.extend(run_git_lines(
         root,
         &["ls-files", "--others", "--exclude-standard"],
