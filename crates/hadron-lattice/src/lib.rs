@@ -84,3 +84,8 @@ pub mod evidence;
 pub mod dream;
 pub mod gate_rules;
 pub use gate_rules::{ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION};
+pub mod session_title;
+pub use session_title::{
+    explicit_session_name, has_manual_session_name, infer_session_name, resolve_session_name,
+    should_emit_auto_session_name, truncate_title, MAX_SESSION_TITLE_CHARS,
+};
