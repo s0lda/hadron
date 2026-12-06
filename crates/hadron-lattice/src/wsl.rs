@@ -90,19 +90,24 @@ pub fn parse_wsl_home_output(distro: &str, bytes: &[u8]) -> PathBuf {
     format_wsl_unc_path(distro, Path::new("/home"))
 }
 
+/// Deadline for `wsl.exe` discovery/path probes (accommodates cold WSL2 VM boot).
+#[cfg(windows)]
+const WSL_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+/// Deadline for local host probes (`where.exe`, `/usr/bin/bwrap`).
+const LOCAL_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Resolve the default user's `$HOME` inside `distro` as a Windows WSL UNC path
 /// (e.g. `\\wsl.localhost\Ubuntu\home\user`), falling back to `\\wsl.localhost\<distro>\home`.
 pub fn resolve_wsl_home_unc_path(distro: &str) -> PathBuf {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
-        if let Ok(output) = Command::new("wsl.exe")
-            .args(["-d", distro, "--exec", "sh", "-c", "printf %s \"$HOME\""])
-            .creation_flags(0x08000000)
-            .output()
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["-d", distro, "--exec", "sh", "-c", "printf %s \"$HOME\""]);
+        if let Ok(output) =
+            crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-home-probe")
         {
-            if output.status.success() {
+            if output.success() {
                 return parse_wsl_home_output(distro, &output.stdout);
             }
         }
@@ -208,18 +213,19 @@ pub fn decode_wsl_output(bytes: &[u8]) -> Vec<String> {
 pub fn list_installed_wsl_distros() -> Vec<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
         use std::sync::OnceLock;
         static DISTROS: OnceLock<Vec<String>> = OnceLock::new();
         DISTROS
             .get_or_init(|| {
-                match Command::new("wsl.exe")
-                    .args(["--list", "--quiet"])
-                    .creation_flags(0x08000000)
-                    .output()
-                {
-                    Ok(output) if output.status.success() => decode_wsl_output(&output.stdout),
+                let mut cmd = Command::new("wsl.exe");
+                cmd.args(["--list", "--quiet"]);
+                match crate::sys::process::run_bounded(
+                    cmd,
+                    WSL_PROBE_DEADLINE,
+                    "wsl-list-distros",
+                ) {
+                    Ok(output) if output.success() => decode_wsl_output(&output.stdout),
                     _ => Vec::new(),
                 }
             })
@@ -295,7 +301,6 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
     #[cfg(windows)]
     {
         use std::collections::HashMap;
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
         use std::sync::{Mutex, OnceLock};
 
@@ -371,30 +376,34 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
             }
         }
 
-        let resolved = Command::new("wsl.exe")
-            .args([
-                "-d",
-                distro,
-                "--exec",
-                "sh",
-                "-c",
-                "NVM_BIN=$(ls -d \"$HOME\"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1); export PATH=\"${NVM_BIN:+$NVM_BIN:}$HOME/.hadron/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$HOME/.grok/bin:$HOME/.bun/bin:$HOME/.deno/bin:$HOME/.volta/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin\"; command -v \"$1\"",
-                "sh",
-                program,
-            ])
-            .creation_flags(0x08000000)
-            .output()
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args([
+            "-d",
+            distro,
+            "--exec",
+            "sh",
+            "-c",
+            "NVM_BIN=$(ls -d \"$HOME\"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1); export PATH=\"${NVM_BIN:+$NVM_BIN:}$HOME/.hadron/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$HOME/.grok/bin:$HOME/.bun/bin:$HOME/.deno/bin:$HOME/.volta/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin\"; command -v \"$1\"",
+            "sh",
+            program,
+        ]);
+        let probe =
+            crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-program-probe");
+        let timed_out = matches!(&probe, Ok(o) if o.timed_out);
+        let resolved = probe
             .ok()
-            .filter(|o| o.status.success())
+            .filter(|o| o.success())
             .and_then(|o| {
                 decode_wsl_output(&o.stdout)
                     .into_iter()
                     .find(|s| s.starts_with('/') && !s.starts_with("/mnt/"))
             });
 
-        map.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, resolved.clone());
+        if !timed_out {
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, resolved.clone());
+        }
         resolved
     }
     #[cfg(not(windows))]
@@ -411,7 +420,6 @@ pub fn is_wsl_bwrap_available(distro: &str) -> bool {
     #[cfg(windows)]
     {
         use std::collections::HashMap;
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
         use std::sync::{Mutex, OnceLock};
 
@@ -425,20 +433,19 @@ pub fn is_wsl_bwrap_available(distro: &str) -> bool {
             return false;
         };
 
-        let ok = Command::new("wsl.exe")
-            .args([
-                "-d",
-                distro,
-                "--exec",
-                &bwrap_path,
-                "--ro-bind",
-                "/",
-                "/",
-                "true",
-            ])
-            .creation_flags(0x08000000)
-            .status()
-            .map(|s| s.success())
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args([
+            "-d",
+            distro,
+            "--exec",
+            &bwrap_path,
+            "--ro-bind",
+            "/",
+            "/",
+            "true",
+        ]);
+        let ok = crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-bwrap-probe")
+            .map(|o| o.success())
             .unwrap_or(false);
 
         if ok {
@@ -455,12 +462,14 @@ pub fn is_wsl_bwrap_available(distro: &str) -> bool {
         use std::sync::OnceLock;
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            Path::new("/usr/bin/bwrap").exists()
-                && Command::new("/usr/bin/bwrap")
-                    .args(["--ro-bind", "/", "/", "true"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
+            if !Path::new("/usr/bin/bwrap").exists() {
+                return false;
+            }
+            let mut cmd = Command::new("/usr/bin/bwrap");
+            cmd.args(["--ro-bind", "/", "/", "true"]);
+            crate::sys::process::run_bounded(cmd, LOCAL_PROBE_DEADLINE, "bwrap-probe")
+                .map(|o| o.success())
+                .unwrap_or(false)
         })
     }
 }
@@ -514,7 +523,6 @@ pub fn should_run_in_wsl(distro: &str, program: &str) -> bool {
     #[cfg(windows)]
     {
         use std::collections::HashMap;
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
         use std::sync::{Mutex, OnceLock};
 
@@ -526,18 +534,23 @@ pub fn should_run_in_wsl(distro: &str, program: &str) -> bool {
         }
 
         let in_wsl = resolve_wsl_program_path(distro, program).is_some();
-        let on_host = Path::new(program).exists()
-            || Command::new("where.exe")
-                .arg(program)
-                .creation_flags(0x08000000)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+        let (on_host, host_timed_out) = if Path::new(program).exists() {
+            (true, false)
+        } else {
+            let mut cmd = Command::new("where.exe");
+            cmd.arg(program);
+            match crate::sys::process::run_bounded(cmd, LOCAL_PROBE_DEADLINE, "where-probe") {
+                Ok(out) => (out.success(), out.timed_out),
+                Err(_) => (false, false),
+            }
+        };
 
         let decision = decide_wsl_vs_host(in_wsl, on_host);
-        map.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decision);
+        if !host_timed_out {
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, decision);
+        }
         decision
     }
     #[cfg(not(windows))]

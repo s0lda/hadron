@@ -22,13 +22,15 @@ impl CompilerAccelerator {
         let has_sccache = crate::env::is_sccache_available();
         let has_mold = *MOLD_AVAILABLE.get_or_init(|| {
             if cfg!(target_os = "linux") {
-                std::process::Command::new("mold")
-                    .arg("-v")
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
+                let mut cmd = std::process::Command::new("mold");
+                cmd.arg("-v");
+                hadron_lattice::sys::process::run_bounded(
+                    cmd,
+                    std::time::Duration::from_secs(5),
+                    "mold-probe",
+                )
+                .map(|o| o.success())
+                .unwrap_or(false)
             } else {
                 false
             }

@@ -23,13 +23,39 @@ pub struct NoteUsageEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NucleusUsageLedger {
     pub schema_version: u32,
+    /// Epoch timestamp (seconds) when usage telemetry first recorded a note open.
+    /// Used by `DreamDaemon` to avoid falsely flagging pre-existing notes as cold
+    /// before a full `cold_note_days` observation window has elapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_started_epoch_secs: Option<u64>,
     #[serde(default)]
     pub notes: BTreeMap<String, NoteUsageEntry>,
 }
 
 impl Default for NucleusUsageLedger {
     fn default() -> Self {
-        Self { schema_version: NUCLEUS_USAGE_SCHEMA_VERSION, notes: BTreeMap::new() }
+        Self {
+            schema_version: NUCLEUS_USAGE_SCHEMA_VERSION,
+            tracking_started_epoch_secs: None,
+            notes: BTreeMap::new(),
+        }
+    }
+}
+
+impl NucleusUsageLedger {
+    /// Earliest epoch timestamp (seconds) at which this ledger began observing note opens.
+    /// Prefers explicit `tracking_started_epoch_secs` (when non-zero), falling back to the
+    /// earliest non-zero `last_opened_epoch_secs` across opened entries for v1 ledgers
+    /// written before `tracking_started_epoch_secs` existed.
+    pub fn telemetry_started_epoch_secs(&self) -> Option<u64> {
+        if let Some(ts) = self.tracking_started_epoch_secs.filter(|&ts| ts > 0) {
+            return Some(ts);
+        }
+        self.notes
+            .values()
+            .filter(|e| e.opens > 0 && e.last_opened_epoch_secs > 0)
+            .map(|e| e.last_opened_epoch_secs)
+            .min()
     }
 }
 
@@ -73,20 +99,6 @@ fn apply_note_open(
     entry.clone()
 }
 
-/// Increment `slug`'s open count and persist atomically (temp file + rename).
-pub fn record_note_open(nucleus_root: &Path, slug: &str, quark: Option<&str>) -> Result<NoteUsageEntry, String> {
-    crate::promoter::validate_nucleus_slug(slug)
-        .map_err(|e| format!("invalid note slug {slug:?}: {e}"))?;
-    let mut ledger = load_usage_ledger(nucleus_root)?;
-    ledger.schema_version = NUCLEUS_USAGE_SCHEMA_VERSION;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let snapshot = apply_note_open(&mut ledger, slug, now, quark);
-
-    let path = usage_ledger_path(nucleus_root);
-    crate::json_store::write_json_atomic(&path, &ledger)?;
-    Ok(snapshot)
-}
-
 /// Increment open counts for each unique valid slug in a single atomic ledger write.
 /// Returns the number of distinct note entries updated. If any slug fails
 /// [`crate::promoter::validate_nucleus_slug`], returns `Err` without modifying disk.
@@ -106,6 +118,20 @@ pub fn record_note_opens<'a>(
     let mut ledger = load_usage_ledger(nucleus_root)?;
     ledger.schema_version = NUCLEUS_USAGE_SCHEMA_VERSION;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if ledger.tracking_started_epoch_secs.unwrap_or(0) == 0 {
+        let earliest_existing = ledger
+            .notes
+            .values()
+            .filter(|e| e.opens > 0 && e.last_opened_epoch_secs > 0)
+            .map(|e| e.last_opened_epoch_secs)
+            .min();
+        ledger.tracking_started_epoch_secs = match (earliest_existing, (now > 0).then_some(now)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    }
     for slug in &unique {
         let _ = apply_note_open(&mut ledger, slug, now, quark);
     }
@@ -142,18 +168,33 @@ mod tests {
     #[test]
     fn record_persists_and_increments() {
         let dir = tempfile::tempdir().unwrap();
-        let first = record_note_open(dir.path(), "a-lesson", Some("cli-agy-2")).unwrap();
-        assert_eq!(first.opens, 1);
-        assert!(first.last_opened_epoch_secs > 0);
-        let second = record_note_open(dir.path(), "a-lesson", None).unwrap();
-        assert_eq!(second.opens, 2);
-        assert_eq!(second.last_quark.as_deref(), Some("cli-agy-2"), "None keeps the last known quark");
-        record_note_open(dir.path(), "other", None).unwrap();
+        assert_eq!(record_note_opens(dir.path(), ["a-lesson"], Some("cli-agy-2")).unwrap(), 1);
+        let first = load_usage_ledger(dir.path()).unwrap();
+        assert_eq!(first.notes["a-lesson"].opens, 1);
+        assert!(first.notes["a-lesson"].last_opened_epoch_secs > 0);
+        assert!(first.tracking_started_epoch_secs.is_some_and(|ts| ts > 0));
+        assert_eq!(
+            first.telemetry_started_epoch_secs(),
+            first.tracking_started_epoch_secs
+        );
+
+        assert_eq!(record_note_opens(dir.path(), ["a-lesson"], None).unwrap(), 1);
+        assert_eq!(record_note_opens(dir.path(), ["other"], None).unwrap(), 1);
 
         let ledger = load_usage_ledger(dir.path()).unwrap();
         assert_eq!(ledger.schema_version, 1);
         assert_eq!(ledger.notes["a-lesson"].opens, 2);
+        assert_eq!(
+            ledger.notes["a-lesson"].last_quark.as_deref(),
+            Some("cli-agy-2"),
+            "None keeps the last known quark"
+        );
         assert_eq!(ledger.notes["other"].opens, 1);
+        assert_eq!(
+            ledger.tracking_started_epoch_secs,
+            first.tracking_started_epoch_secs,
+            "subsequent opens preserve the original tracking_started_epoch_secs"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -163,17 +204,37 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_started_falls_back_to_earliest_open_and_backfills_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = usage_ledger_path(dir.path());
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"notes":{"old":{"opens":2,"last_opened_epoch_secs":1700000100},"newer":{"opens":1,"last_opened_epoch_secs":1700000500},"zero":{"opens":0,"last_opened_epoch_secs":1600000000}}}"#,
+        )
+        .unwrap();
+
+        let loaded = load_usage_ledger(dir.path()).unwrap();
+        assert_eq!(loaded.tracking_started_epoch_secs, None);
+        assert_eq!(loaded.telemetry_started_epoch_secs(), Some(1_700_000_100));
+
+        record_note_opens(dir.path(), ["newer"], Some("cli-agy")).unwrap();
+        let updated = load_usage_ledger(dir.path()).unwrap();
+        assert_eq!(updated.tracking_started_epoch_secs, Some(1_700_000_100));
+        assert_eq!(updated.telemetry_started_epoch_secs(), Some(1_700_000_100));
+    }
+
+    #[test]
     fn rejects_newer_schema_and_malformed_without_clobbering() {
         let dir = tempfile::tempdir().unwrap();
         let path = usage_ledger_path(dir.path());
         std::fs::write(&path, r#"{"schema_version": 2, "notes": {}}"#).unwrap();
         assert!(load_usage_ledger(dir.path()).unwrap_err().contains("schema_version 2"));
-        assert!(record_note_open(dir.path(), "x", None).is_err());
+        assert!(record_note_opens(dir.path(), ["x"], None).is_err());
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"schema_version\": 2"));
 
         std::fs::write(&path, "not json").unwrap();
         assert!(load_usage_ledger(dir.path()).is_err());
-        assert!(record_note_open(dir.path(), "x", None).is_err());
+        assert!(record_note_opens(dir.path(), ["x"], None).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     }
 
@@ -187,8 +248,8 @@ mod tests {
         for bad in ["index.md", "notes/x.txt", "notes/.md", "notes/sub/x.md", "x.md", "notes/..md", "notes/---.md", "notes/a..b.md", ""] {
             assert_eq!(extract_note_slug_from_path(bad), None, "{bad}");
         }
-        assert!(record_note_open(tempfile::tempdir().unwrap().path(), "../escape", None).is_err());
-        assert!(record_note_open(tempfile::tempdir().unwrap().path(), "a..b", None).is_err());
+        assert!(record_note_opens(tempfile::tempdir().unwrap().path(), ["../escape"], None).is_err());
+        assert!(record_note_opens(tempfile::tempdir().unwrap().path(), ["a..b"], None).is_err());
     }
 
     #[test]

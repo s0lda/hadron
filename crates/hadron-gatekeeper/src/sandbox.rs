@@ -28,12 +28,18 @@ pub fn is_bwrap_available() -> bool {
     use std::sync::OnceLock;
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        Path::new("/usr/bin/bwrap").exists()
-            && Command::new("/usr/bin/bwrap")
-                .args(["--ro-bind", "/", "/", "true"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+        if !Path::new("/usr/bin/bwrap").exists() {
+            return false;
+        }
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.args(["--ro-bind", "/", "/", "true"]);
+        hadron_lattice::sys::process::run_bounded(
+            cmd,
+            std::time::Duration::from_secs(5),
+            "bwrap-probe",
+        )
+        .map(|o| o.success())
+        .unwrap_or(false)
     })
 }
 

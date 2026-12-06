@@ -14,11 +14,15 @@ use std::process::Command;
 pub fn is_sccache_available() -> bool {
     static SCCACHE_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SCCACHE_AVAILABLE.get_or_init(|| {
-        Command::new("sccache")
-            .arg("--version")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
+        let mut cmd = Command::new("sccache");
+        cmd.arg("--version");
+        hadron_lattice::sys::process::run_bounded(
+            cmd,
+            std::time::Duration::from_secs(5),
+            "sccache-probe",
+        )
+        .map(|out| out.success())
+        .unwrap_or(false)
     })
 }
 

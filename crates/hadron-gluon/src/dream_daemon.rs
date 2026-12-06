@@ -234,8 +234,9 @@ impl DreamDaemon {
 
         // 3. Read `<nucleus_root>/usage.json` via canonical `hadron-lattice` SSOT loader.
         //    When `usage.json` is missing, malformed, has a forward schema_version > 1,
-        //    or has zero recorded opens (uninitialized telemetry), report no cold notes
-        //    rather than flagging the entire nucleus as cold.
+        //    has zero recorded opens, or has not yet observed a full `cold_note_days`
+        //    window since tracking started, report no cold notes rather than falsely
+        //    flagging pre-existing notes as cold.
         let usage_path = hadron_lattice::nucleus_usage::usage_ledger_path(&nucleus_root);
         let cold_notes = if !usage_path.exists() {
             Vec::new()
@@ -243,19 +244,28 @@ impl DreamDaemon {
             match hadron_lattice::nucleus_usage::load_usage_ledger(&nucleus_root) {
                 Ok(ledger) if ledger.notes.values().any(|e| e.opens > 0) => {
                     let threshold_secs = cold_note_days.saturating_mul(86_400);
-                    surviving_notes
-                        .iter()
-                        .filter_map(|(slug, mtime_opt)| {
-                            let mtime = (*mtime_opt)?;
-                            let age = now_epoch_secs.saturating_sub(mtime);
-                            let opens = ledger.notes.get(slug).map(|e| e.opens).unwrap_or(0);
-                            if age >= threshold_secs && opens == 0 {
-                                Some(slug.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
+                    let telemetry_mature = ledger
+                        .telemetry_started_epoch_secs()
+                        .is_some_and(|started| {
+                            now_epoch_secs.saturating_sub(started) >= threshold_secs
+                        });
+                    if !telemetry_mature {
+                        Vec::new()
+                    } else {
+                        surviving_notes
+                            .iter()
+                            .filter_map(|(slug, mtime_opt)| {
+                                let mtime = (*mtime_opt)?;
+                                let age = now_epoch_secs.saturating_sub(mtime);
+                                let opens = ledger.notes.get(slug).map(|e| e.opens).unwrap_or(0);
+                                if age >= threshold_secs && opens == 0 {
+                                    Some(slug.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    }
                 }
                 Ok(_) | Err(_) => Vec::new(),
             }
@@ -414,6 +424,49 @@ mod tests {
             .unwrap()
             .expect("dream_summary.json must be persisted");
         assert_eq!(persisted, guarded);
+    }
+
+    #[test]
+    fn test_dream_daemon_suppresses_cold_notes_until_telemetry_window_matures() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron/nucleus");
+        let notes = nucleus.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("hot-note.md"), b"opened recently").unwrap();
+        fs::write(notes.join("old-unopened.md"), b"never opened yet").unwrap();
+        fs::write(
+            nucleus.join("index.md"),
+            "- [hot-note](notes/hot-note.md) — hot\n- [old-unopened](notes/old-unopened.md) — old\n",
+        )
+        .unwrap();
+
+        let future_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + (DEFAULT_COLD_NOTE_DAYS + 10) * 86_400;
+
+        // Telemetry only started 1 day before `future_now` (< 30d window): must NOT flag cold notes.
+        let started_recent = future_now - 86_400;
+        fs::write(
+            nucleus.join("usage.json"),
+            format!(
+                r#"{{"schema_version":1,"tracking_started_epoch_secs":{started_recent},"notes":{{"hot-note":{{"opens":2,"last_opened_epoch_secs":{started_recent}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let young = DreamDaemon::run_cycle_at(root, future_now, DEFAULT_COLD_NOTE_DAYS);
+        assert!(
+            young.cold_notes.is_empty(),
+            "young telemetry ledger (<30d) must not flag cold notes, got {:?}",
+            young.cold_notes
+        );
+
+        // Once telemetry itself spans >= 30 days, genuinely unopened old notes ARE flagged.
+        let mature_now = started_recent + DEFAULT_COLD_NOTE_DAYS * 86_400;
+        let mature = DreamDaemon::run_cycle_at(root, mature_now, DEFAULT_COLD_NOTE_DAYS);
+        assert_eq!(mature.cold_notes, vec!["old-unopened".to_string()]);
     }
 
     #[test]
