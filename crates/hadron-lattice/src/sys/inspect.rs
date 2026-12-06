@@ -87,7 +87,13 @@ pub fn is_process_alive_named_in_dir(pid: u32, dir: &std::path::Path, expected_n
         {
             let mut cmd = crate::wsl::wsl_aware_command(dir, "kill");
             cmd.args(["-0", &pid.to_string()]);
-            return cmd.status().map(|s| s.success()).unwrap_or(false);
+            return crate::sys::process::run_bounded(
+                cmd,
+                crate::sys::process::WSL_KILL_DEADLINE,
+                "wsl-kill-probe",
+            )
+            .map(|o| o.success())
+            .unwrap_or(false);
         }
     }
     false

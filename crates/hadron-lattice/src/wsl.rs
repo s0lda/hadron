@@ -206,30 +206,107 @@ pub fn decode_wsl_output(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Standard user-relative bin directories searched inside a WSL distribution (relative to `$HOME`).
+pub const WSL_USER_BIN_DIRS: &[&str] = &[
+    ".hadron/bin",
+    ".local/bin",
+    ".cargo/bin",
+    ".gemini/antigravity-cli/bin",
+    ".grok/bin",
+    ".bun/bin",
+    ".deno/bin",
+    ".volta/bin",
+];
+
+/// Standard system bin directories searched inside a WSL distribution.
+pub const WSL_SYSTEM_BIN_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+    "/snap/bin",
+];
+
+/// Build the `sh -c` probe script that searches [`WSL_USER_BIN_DIRS`] and
+/// [`WSL_SYSTEM_BIN_DIRS`] (plus the newest NVM node `bin` dir, if present).
+#[cfg(any(windows, test))]
+fn wsl_program_probe_script() -> String {
+    let mut path_parts: Vec<String> = WSL_USER_BIN_DIRS
+        .iter()
+        .map(|dir| format!("$HOME/{dir}"))
+        .collect();
+    path_parts.extend(WSL_SYSTEM_BIN_DIRS.iter().map(|dir| (*dir).to_string()));
+    format!(
+        "NVM_BIN=$(ls -d \"$HOME\"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1); \
+         export PATH=\"${{NVM_BIN:+$NVM_BIN:}}{}\"; command -v \"$1\"",
+        path_parts.join(":")
+    )
+}
+
+/// Read a cached value from a poison-resilient slot or run `probe() -> (value, timed_out)`,
+/// persisting the result only when `!timed_out`.
+#[cfg(any(windows, test))]
+fn get_or_probe_slot<T: Clone>(
+    cache: &std::sync::Mutex<Option<T>>,
+    probe: impl FnOnce() -> (T, bool),
+) -> T {
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return cached.clone();
+    }
+    let (value, timed_out) = probe();
+    if !timed_out {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(value.clone());
+    }
+    value
+}
+
+/// Read a cached value for `key` from a poison-resilient map or run
+/// `probe() -> (value, timed_out)`, persisting the result only when `!timed_out`.
+#[cfg(any(windows, test))]
+fn get_or_probe_map<K, V>(
+    cache: &std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<K, V>>>,
+    key: K,
+    probe: impl FnOnce() -> (V, bool),
+) -> (V, bool)
+where
+    K: Eq + std::hash::Hash,
+    V: Clone,
+{
+    let map = cache.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return (cached.clone(), false);
+    }
+    let (value, timed_out) = probe();
+    if !timed_out {
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value.clone());
+    }
+    (value, timed_out)
+}
+
 /// Query installed WSL distributions on the local machine.
 ///
-/// Runs `wsl.exe --list --quiet` on Windows (cached once per process), safely decoding UTF-16LE / UTF-8 output.
-/// Returns an empty vector on non-Windows platforms or if `wsl.exe` is unavailable.
+/// Runs `wsl.exe --list --quiet` on Windows (cached once per process; timeouts are not cached),
+/// safely decoding UTF-16LE / UTF-8 output. Returns an empty vector on non-Windows platforms or
+/// if `wsl.exe` is unavailable.
 pub fn list_installed_wsl_distros() -> Vec<String> {
     #[cfg(windows)]
     {
         use std::process::Command;
-        use std::sync::OnceLock;
-        static DISTROS: OnceLock<Vec<String>> = OnceLock::new();
-        DISTROS
-            .get_or_init(|| {
-                let mut cmd = Command::new("wsl.exe");
-                cmd.args(["--list", "--quiet"]);
-                match crate::sys::process::run_bounded(
-                    cmd,
-                    WSL_PROBE_DEADLINE,
-                    "wsl-list-distros",
-                ) {
-                    Ok(output) if output.success() => decode_wsl_output(&output.stdout),
-                    _ => Vec::new(),
-                }
-            })
-            .clone()
+        use std::sync::Mutex;
+        static DISTROS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+        get_or_probe_slot(&DISTROS, || {
+            let mut cmd = Command::new("wsl.exe");
+            cmd.args(["--list", "--quiet"]);
+            match crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-list-distros") {
+                Ok(output) if output.timed_out => (Vec::new(), true),
+                Ok(output) if output.success() => (decode_wsl_output(&output.stdout), false),
+                _ => (Vec::new(), false),
+            }
+        })
     }
     #[cfg(not(windows))]
     {
@@ -280,23 +357,22 @@ pub fn wsl_unc_entry_exists(distro: &str, linux_path: &Path) -> bool {
 }
 
 /// Resolve the full path of `program` inside `distro` using the user's login `PATH`
-/// (including `$HOME/.nvm/versions/node/*/bin`, `$HOME/.local/bin`, `$HOME/.cargo/bin`,
-/// `$HOME/.gemini/antigravity-cli/bin`, `$HOME/.grok/bin`, `$HOME/.bun/bin`, `$HOME/.deno/bin`,
-/// `$HOME/.volta/bin`, `/snap/bin`), or return `None` if `program` is not installed inside `distro`.
+/// (including `$HOME/.nvm/versions/node/*/bin`, [`WSL_USER_BIN_DIRS`], and
+/// [`WSL_SYSTEM_BIN_DIRS`]), or return `None` if `program` is not installed inside `distro`.
 ///
-/// Resolve the full path of `program` inside `distro` using the user's login `PATH`
-/// (including `$HOME/.nvm/versions/node/*/bin`, `$HOME/.hadron/bin`, `$HOME/.local/bin`,
-/// `$HOME/.cargo/bin`, `$HOME/.gemini/antigravity-cli/bin`, `$HOME/.grok/bin`,
-/// `$HOME/.bun/bin`, `$HOME/.deno/bin`, `$HOME/.volta/bin`, `/snap/bin`), or return `None`
-/// if `program` is not installed inside `distro`.
-///
-/// Results are cached per `(distro, program)` for the lifetime of the process.
+/// Non-timeout results are cached per `(distro, program)` for the lifetime of the process.
 pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
+    resolve_wsl_program_path_probe(distro, program).0
+}
+
+/// Internal probe returning `(resolved_path, timed_out)` so callers like [`should_run_in_wsl`]
+/// can avoid caching transient decisions when a `wsl.exe` probe hits its deadline.
+fn resolve_wsl_program_path_probe(distro: &str, program: &str) -> (Option<String>, bool) {
     if program.starts_with('/') {
-        return Some(program.to_string());
+        return (Some(program.to_string()), false);
     }
     if is_windows_host_path(program) {
-        return None;
+        return (None, false);
     }
     #[cfg(windows)]
     {
@@ -305,111 +381,69 @@ pub fn resolve_wsl_program_path(distro: &str, program: &str) -> Option<String> {
         use std::sync::{Mutex, OnceLock};
 
         static CACHE: OnceLock<Mutex<HashMap<(String, String), Option<String>>>> = OnceLock::new();
-        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (distro.to_string(), program.to_string());
-        if let Some(cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return cached.clone();
-        }
-
-        // Fast-path: probe standard user and system bin directories directly via the WSL UNC
-        // filesystem before spawning `wsl.exe`.
-        let home_unc = resolve_wsl_home_unc_path(distro);
-        if let Some((_, home_linux)) = parse_wsl_unc_path(&home_unc) {
-            let home_str = home_linux.to_string_lossy().replace('\\', "/");
-            if home_str.starts_with("/home/") || home_str == "/root" {
-                let nvm_unc = format_wsl_unc_path(
-                    distro,
-                    Path::new(&format!("{home_str}/.nvm/versions/node")),
-                );
-                if let Ok(entries) = std::fs::read_dir(&nvm_unc) {
-                    let mut versions: Vec<PathBuf> =
-                        entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-                    versions.sort();
-                    for v in versions.into_iter().rev() {
-                        if let Some(ver_name) = v.file_name().and_then(|n| n.to_str()) {
-                            let linux_candidate =
-                                format!("{home_str}/.nvm/versions/node/{ver_name}/bin/{program}");
-                            if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
-                                map.lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(key, Some(linux_candidate.clone()));
-                                return Some(linux_candidate);
+        get_or_probe_map(&CACHE, key, || {
+            // Fast-path: probe standard user and system bin directories directly via the WSL UNC
+            // filesystem before spawning `wsl.exe`.
+            let home_unc = resolve_wsl_home_unc_path(distro);
+            if let Some((_, home_linux)) = parse_wsl_unc_path(&home_unc) {
+                let home_str = home_linux.to_string_lossy().replace('\\', "/");
+                if home_str.starts_with("/home/") || home_str == "/root" {
+                    let nvm_unc = format_wsl_unc_path(
+                        distro,
+                        Path::new(&format!("{home_str}/.nvm/versions/node")),
+                    );
+                    if let Ok(entries) = std::fs::read_dir(&nvm_unc) {
+                        let mut versions: Vec<PathBuf> =
+                            entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                        versions.sort();
+                        for v in versions.into_iter().rev() {
+                            if let Some(ver_name) = v.file_name().and_then(|n| n.to_str()) {
+                                let linux_candidate = format!(
+                                    "{home_str}/.nvm/versions/node/{ver_name}/bin/{program}"
+                                );
+                                if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
+                                    return (Some(linux_candidate), false);
+                                }
                             }
                         }
                     }
-                }
-                for rel_dir in [
-                    ".hadron/bin",
-                    ".local/bin",
-                    ".cargo/bin",
-                    ".gemini/antigravity-cli/bin",
-                    ".grok/bin",
-                    ".bun/bin",
-                    ".deno/bin",
-                    ".volta/bin",
-                ] {
-                    let linux_candidate = format!("{home_str}/{rel_dir}/{program}");
-                    if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
-                        map.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key, Some(linux_candidate.clone()));
-                        return Some(linux_candidate);
+                    for rel_dir in WSL_USER_BIN_DIRS {
+                        let linux_candidate = format!("{home_str}/{rel_dir}/{program}");
+                        if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
+                            return (Some(linux_candidate), false);
+                        }
                     }
                 }
             }
-        }
-        for sys_dir in [
-            "/usr/local/sbin",
-            "/usr/local/bin",
-            "/usr/sbin",
-            "/usr/bin",
-            "/sbin",
-            "/bin",
-            "/snap/bin",
-        ] {
-            let linux_candidate = format!("{sys_dir}/{program}");
-            if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
-                map.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, Some(linux_candidate.clone()));
-                return Some(linux_candidate);
+            for sys_dir in WSL_SYSTEM_BIN_DIRS {
+                let linux_candidate = format!("{sys_dir}/{program}");
+                if wsl_unc_entry_exists(distro, Path::new(&linux_candidate)) {
+                    return (Some(linux_candidate), false);
+                }
             }
-        }
 
-        let mut cmd = Command::new("wsl.exe");
-        cmd.args([
-            "-d",
-            distro,
-            "--exec",
-            "sh",
-            "-c",
-            "NVM_BIN=$(ls -d \"$HOME\"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1); export PATH=\"${NVM_BIN:+$NVM_BIN:}$HOME/.hadron/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$HOME/.grok/bin:$HOME/.bun/bin:$HOME/.deno/bin:$HOME/.volta/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin\"; command -v \"$1\"",
-            "sh",
-            program,
-        ]);
-        let probe =
-            crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-program-probe");
-        let timed_out = matches!(&probe, Ok(o) if o.timed_out);
-        let resolved = probe
-            .ok()
-            .filter(|o| o.success())
-            .and_then(|o| {
-                decode_wsl_output(&o.stdout)
-                    .into_iter()
-                    .find(|s| s.starts_with('/') && !s.starts_with("/mnt/"))
-            });
-
-        if !timed_out {
-            map.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, resolved.clone());
-        }
-        resolved
+            let probe_script = wsl_program_probe_script();
+            let mut cmd = Command::new("wsl.exe");
+            cmd.args(["-d", distro, "--exec", "sh", "-c", &probe_script, "sh", program]);
+            let probe =
+                crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-program-probe");
+            let timed_out = matches!(&probe, Ok(o) if o.timed_out);
+            let resolved = probe
+                .ok()
+                .filter(|o| o.success())
+                .and_then(|o| {
+                    decode_wsl_output(&o.stdout)
+                        .into_iter()
+                        .find(|s| s.starts_with('/') && !s.starts_with("/mnt/"))
+                });
+            (resolved, timed_out)
+        })
     }
     #[cfg(not(windows))]
     {
         let _ = distro;
-        Some(program.to_string())
+        (Some(program.to_string()), false)
     }
 }
 
@@ -526,31 +560,26 @@ pub fn should_run_in_wsl(distro: &str, program: &str) -> bool {
         use std::process::Command;
         use std::sync::{Mutex, OnceLock};
 
-        static CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
-        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        static WSL_ROUTE_CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
         let key = (distro.to_string(), program.to_string());
-        if let Some(&cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return cached;
-        }
-
-        let in_wsl = resolve_wsl_program_path(distro, program).is_some();
-        let (on_host, host_timed_out) = if Path::new(program).exists() {
-            (true, false)
-        } else {
-            let mut cmd = Command::new("where.exe");
-            cmd.arg(program);
-            match crate::sys::process::run_bounded(cmd, LOCAL_PROBE_DEADLINE, "where-probe") {
-                Ok(out) => (out.success(), out.timed_out),
-                Err(_) => (false, false),
-            }
-        };
-
-        let decision = decide_wsl_vs_host(in_wsl, on_host);
-        if !host_timed_out {
-            map.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, decision);
-        }
+        let (decision, _timed_out) = get_or_probe_map(&WSL_ROUTE_CACHE, key, || {
+            let (wsl_path, wsl_timed_out) = resolve_wsl_program_path_probe(distro, program);
+            let in_wsl = wsl_path.is_some();
+            let (on_host, host_timed_out) = if in_wsl {
+                (false, false)
+            } else if Path::new(program).exists() {
+                (true, false)
+            } else {
+                let mut cmd = Command::new("where.exe");
+                cmd.arg(program);
+                match crate::sys::process::run_bounded(cmd, LOCAL_PROBE_DEADLINE, "where-probe") {
+                    Ok(out) => (out.success(), out.timed_out),
+                    Err(_) => (false, false),
+                }
+            };
+            let decision = decide_wsl_vs_host(in_wsl, on_host);
+            (decision, wsl_timed_out || host_timed_out)
+        });
         decision
     }
     #[cfg(not(windows))]
@@ -604,23 +633,8 @@ pub fn wsl_user_path_env(linux_cwd: &Path) -> Option<String> {
             dirs.push(v.to_string_lossy().replace('\\', "/"));
         }
     }
-    dirs.extend([
-        format!("{home}/.hadron/bin"),
-        format!("{home}/.local/bin"),
-        format!("{home}/.cargo/bin"),
-        format!("{home}/.gemini/antigravity-cli/bin"),
-        format!("{home}/.grok/bin"),
-        format!("{home}/.bun/bin"),
-        format!("{home}/.deno/bin"),
-        format!("{home}/.volta/bin"),
-        "/usr/local/sbin".to_string(),
-        "/usr/local/bin".to_string(),
-        "/usr/sbin".to_string(),
-        "/usr/bin".to_string(),
-        "/sbin".to_string(),
-        "/bin".to_string(),
-        "/snap/bin".to_string(),
-    ]);
+    dirs.extend(WSL_USER_BIN_DIRS.iter().map(|rel| format!("{home}/{rel}")));
+    dirs.extend(WSL_SYSTEM_BIN_DIRS.iter().map(|sys| (*sys).to_string()));
     Some(dirs.join(":"))
 }
 
@@ -1257,6 +1271,100 @@ mod tests {
         assert_eq!(
             windows_drive_to_wsl_mnt(Path::new("/home/jake/.local/bin/hadron-forge-mcp")),
             None
+        );
+    }
+
+    #[test]
+    fn wsl_probe_caches_skip_persistence_on_timeout_and_recover_from_poison() {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        // Slot cache (`list_installed_wsl_distros`): timeout does not poison cache with empty list.
+        let slot: Mutex<Option<Vec<String>>> = Mutex::new(None);
+        let mut calls = 0usize;
+        let first = get_or_probe_slot(&slot, || {
+            calls += 1;
+            (Vec::new(), true)
+        });
+        assert!(first.is_empty());
+        assert_eq!(calls, 1);
+
+        let second = get_or_probe_slot(&slot, || {
+            calls += 1;
+            (vec!["Ubuntu".to_string()], false)
+        });
+        assert_eq!(second, vec!["Ubuntu"]);
+        assert_eq!(calls, 2);
+
+        let third = get_or_probe_slot(&slot, || {
+            calls += 1;
+            (vec!["ShouldNotRun".to_string()], false)
+        });
+        assert_eq!(third, vec!["Ubuntu"]);
+        assert_eq!(calls, 2);
+
+        // Poison resilience on the slot cache.
+        let poisoned_slot: Mutex<Option<Vec<String>>> = Mutex::new(None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(_guard) = poisoned_slot.lock() {
+                panic!("simulate mutex poison");
+            }
+        }));
+        assert!(poisoned_slot.is_poisoned());
+        let recovered = get_or_probe_slot(&poisoned_slot, || (vec!["Debian".to_string()], false));
+        assert_eq!(recovered, vec!["Debian"]);
+
+        // Map cache (`resolve_wsl_program_path_probe` / `should_run_in_wsl`): timeout does not cache.
+        let map: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
+        let key = ("Ubuntu".to_string(), "agy".to_string());
+        let mut route_calls = 0usize;
+        let (r1, t1) = get_or_probe_map(&map, key.clone(), || {
+            route_calls += 1;
+            (false, true)
+        });
+        assert_eq!((r1, t1), (false, true));
+        assert_eq!(route_calls, 1);
+
+        let (r2, t2) = get_or_probe_map(&map, key.clone(), || {
+            route_calls += 1;
+            (true, false)
+        });
+        assert_eq!((r2, t2), (true, false));
+        assert_eq!(route_calls, 2);
+
+        let (r3, t3) = get_or_probe_map(&map, key, || {
+            route_calls += 1;
+            (false, false)
+        });
+        assert_eq!((r3, t3), (true, false));
+        assert_eq!(route_calls, 2);
+    }
+
+    #[test]
+    fn wsl_bin_dirs_are_ssot_across_probe_script_and_path_env() {
+        let script = wsl_program_probe_script();
+        let expected_path = WSL_USER_BIN_DIRS
+            .iter()
+            .map(|dir| format!("$HOME/{dir}"))
+            .chain(WSL_SYSTEM_BIN_DIRS.iter().map(|dir| (*dir).to_string()))
+            .collect::<Vec<_>>()
+            .join(":");
+        assert!(
+            script.contains(&format!("export PATH=\"${{NVM_BIN:+$NVM_BIN:}}{expected_path}\"")),
+            "probe script drifted from WSL_USER_BIN_DIRS/WSL_SYSTEM_BIN_DIRS: {script}"
+        );
+        assert!(script.ends_with("command -v \"$1\""));
+
+        let path_env = wsl_user_path_env(Path::new("/home/user/project")).unwrap();
+        let expected_env_suffix = WSL_USER_BIN_DIRS
+            .iter()
+            .map(|dir| format!("/home/user/{dir}"))
+            .chain(WSL_SYSTEM_BIN_DIRS.iter().map(|dir| (*dir).to_string()))
+            .collect::<Vec<_>>()
+            .join(":");
+        assert!(
+            path_env.ends_with(&expected_env_suffix),
+            "wsl_user_path_env drifted from WSL_USER_BIN_DIRS/WSL_SYSTEM_BIN_DIRS: {path_env}"
         );
     }
 }

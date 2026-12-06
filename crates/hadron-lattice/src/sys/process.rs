@@ -128,6 +128,10 @@ pub fn kill_process_group(pid: u32) {
     }
 }
 
+/// Wall-clock deadline for `wsl.exe --exec kill` probes and signals on Windows.
+#[cfg(windows)]
+pub(crate) const WSL_KILL_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Gracefully terminate a `hadron-gluon` process identified by `pid` in `field_dir`,
 /// escalating to process-group force kill if it does not exit within 1.5s.
 ///
@@ -151,18 +155,18 @@ pub fn terminate_gluon_in_dir(pid: u32, field_dir: &std::path::Path) {
         if !crate::sys::inspect::is_process_alive(pid, "hadron-gluon")
             && crate::wsl::is_wsl_unc_path(field_dir)
         {
-            let _ = crate::wsl::wsl_aware_command(field_dir, "kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
+            let mut term_cmd = crate::wsl::wsl_aware_command(field_dir, "kill");
+            term_cmd.args(["-TERM", &pid.to_string()]);
+            let _ = run_bounded(term_cmd, WSL_KILL_DEADLINE, "wsl-kill-term");
             for _ in 0..30 {
                 if !crate::sys::inspect::is_process_alive_in_dir(pid, field_dir) {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            let _ = crate::wsl::wsl_aware_command(field_dir, "kill")
-                .args(["-KILL", "--", &format!("-{pid}"), &pid.to_string()])
-                .status();
+            let mut kill_cmd = crate::wsl::wsl_aware_command(field_dir, "kill");
+            kill_cmd.args(["-KILL", "--", &format!("-{pid}"), &pid.to_string()]);
+            let _ = run_bounded(kill_cmd, WSL_KILL_DEADLINE, "wsl-kill-force");
             for _ in 0..20 {
                 if !crate::sys::inspect::is_process_alive_in_dir(pid, field_dir) {
                     return;
