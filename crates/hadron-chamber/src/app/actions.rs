@@ -254,6 +254,7 @@ impl Chamber {
                 chamber.archived_messages = archived_messages;
                 chamber.sessions = sessions;
                 chamber.cached_stats.borrow_mut().clear();
+                *chamber.cached_eval_report.borrow_mut() = None;
                 cx.notify();
             });
         })
@@ -878,12 +879,60 @@ pub(super) fn roster_cards_from_team(team: &Team) -> Vec<hadron_lattice::QuarkCa
         .collect()
 }
 
+pub(super) const EVAL_RECENT_MAX: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EvalCommandArgs {
+    Current,
+    Recent(usize),
+}
+
+fn eval_usage_error(reason: &str) -> String {
+    format!(
+        "Invalid `/eval` argument: {reason}. Usage: `/eval` or `/eval --recent <1..={EVAL_RECENT_MAX}>` (or `/eval <1..={EVAL_RECENT_MAX}>`)."
+    )
+}
+
+fn parse_recent_count(raw: &str) -> Result<usize, String> {
+    let n = raw
+        .parse::<usize>()
+        .map_err(|_| eval_usage_error(&format!("expected a positive integer, got `{raw}`")))?;
+    if !(1..=EVAL_RECENT_MAX).contains(&n) {
+        return Err(eval_usage_error(&format!(
+            "`{n}` is out of bounds (expected `1..={EVAL_RECENT_MAX}`)"
+        )));
+    }
+    Ok(n)
+}
+
+pub(super) fn parse_eval_args(args: &str) -> Result<EvalCommandArgs, String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => Ok(EvalCommandArgs::Current),
+        [raw] => {
+            if *raw == "--recent" || *raw == "-r" {
+                return Err(eval_usage_error("missing value for `--recent`"));
+            }
+            if let Some(val) = raw.strip_prefix("--recent=") {
+                return parse_recent_count(val).map(EvalCommandArgs::Recent);
+            }
+            if raw.starts_with('-') {
+                return Err(eval_usage_error(&format!("unknown flag `{raw}`")));
+            }
+            parse_recent_count(raw).map(EvalCommandArgs::Recent)
+        }
+        ["--recent", raw] | ["-r", raw] => parse_recent_count(raw).map(EvalCommandArgs::Recent),
+        _ => Err(eval_usage_error("too many or unrecognized arguments")),
+    }
+}
+
 /// Format a concise, non-waking `Actor::Gluon` trajectory summary for `/eval`.
 /// Never begins with `@` and keeps mention-like tokens inside backticks so posting it
 /// to the field wakes no quarks.
-pub(super) fn format_eval_command_summary(
+pub(super) fn format_eval_command_summary_with_scope(
     report: &hadron_gluon::eval::TrajectoryEvalReport,
     dream: Option<&hadron_lattice::dream::DreamSummary>,
+    recent_archives: Option<usize>,
 ) -> String {
     let gate_rate = report
         .gate
@@ -894,10 +943,14 @@ pub(super) fn format_eval_command_summary(
         .cache_hit_ratio
         .map(|r| format!("{:.1}%", r * 100.0))
         .unwrap_or_else(|| "n/a".to_string());
+    let scope_label = match recent_archives {
+        Some(n) => format!(" (active + up to {n} recent archive(s))"),
+        None => String::new(),
+    };
 
     let mut lines = vec![
         format!(
-            "Trajectory Evaluation: {} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s)",
+            "Trajectory Evaluation{scope_label}: {} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s)",
             report.total_turns, report.total_events, report.human_messages, report.broadcast_count
         ),
         format!(
@@ -2527,22 +2580,56 @@ impl Chamber {
                 true
             }
             "eval" => {
+                let parsed = match parse_eval_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(usage) => {
+                        self.post_chat_message(Actor::Gluon, usage, cx);
+                        return true;
+                    }
+                };
                 let events = self.events.clone();
                 let field_path = self.path.clone();
                 let resolved_team = resolve_team(&self.team, &self.global);
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.spawn_background_command_notice(
                     move || {
-                        let skills = resolve_skill_corpus_for_field(&field_path);
-                        let roster = roster_cards_from_team(&resolved_team);
-                        let report =
-                            hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
-                        let dream = hadron_lattice::dream::load_dream_summary(
-                            &repo_root.join(".hadron").join("nucleus"),
-                        )
-                        .ok()
-                        .flatten();
-                        format_eval_command_summary(&report, dream.as_ref())
+                        let report_res = match parsed {
+                            EvalCommandArgs::Current => {
+                                let skills = resolve_skill_corpus_for_field(&field_path);
+                                let roster = roster_cards_from_team(&resolved_team);
+                                Ok(hadron_gluon::eval::evaluate_field_events(
+                                    &events, &roster, &skills,
+                                ))
+                            }
+                            EvalCommandArgs::Recent(recent_n) => {
+                                hadron_gluon::eval::evaluate_field_with_recent(
+                                    &field_path,
+                                    None,
+                                    recent_n,
+                                )
+                            }
+                        };
+                        match report_res {
+                            Ok(report) => {
+                                let dream = hadron_lattice::dream::load_dream_summary(
+                                    &repo_root.join(".hadron").join("nucleus"),
+                                )
+                                .ok()
+                                .flatten();
+                                let scope_note = match parsed {
+                                    EvalCommandArgs::Current => None,
+                                    EvalCommandArgs::Recent(n) => Some(n),
+                                };
+                                format_eval_command_summary_with_scope(
+                                    &report,
+                                    dream.as_ref(),
+                                    scope_note,
+                                )
+                            }
+                            Err(err) => {
+                                format!("Failed to evaluate field trajectory: {err}")
+                            }
+                        }
                     },
                     cx,
                 );
@@ -6350,7 +6437,7 @@ mod tests {
             },
         };
 
-        let without_dream = format_eval_command_summary(&report, None);
+        let without_dream = format_eval_command_summary_with_scope(&report, None, None);
         assert!(!without_dream.trim_start().starts_with('@'));
         assert!(without_dream.contains("9 turn(s) · 42 event(s)"));
         assert!(without_dream.contains("1 double-wake(s) · 0 skill misfire(s) · 2 legacy misfire(s) prevented"));
@@ -6370,9 +6457,31 @@ mod tests {
             cold_notes: vec![],
             timestamp: 1_700_000_000,
         };
-        let with_dream = format_eval_command_summary(&report, Some(&dream));
+        let with_dream = format_eval_command_summary_with_scope(&report, Some(&dream), None);
         assert!(!with_dream.trim_start().starts_with('@'));
         assert!(with_dream.contains("18 notes scanned · 1 dead link(s) · 0 duplicate slug(s) · 2 stale worktree(s) · 1 orphan(s)"));
+
+        let scoped = format_eval_command_summary_with_scope(&report, None, Some(5));
+        assert!(!scoped.trim_start().starts_with('@'));
+        assert!(scoped.starts_with("Trajectory Evaluation (active + up to 5 recent archive(s)): 9 turn(s)"));
+    }
+
+    #[test]
+    fn parse_eval_args_handles_current_recent_and_invalid_inputs() {
+        assert_eq!(parse_eval_args(""), Ok(EvalCommandArgs::Current));
+        assert_eq!(parse_eval_args("   "), Ok(EvalCommandArgs::Current));
+        assert_eq!(parse_eval_args("1"), Ok(EvalCommandArgs::Recent(1)));
+        assert_eq!(parse_eval_args("5"), Ok(EvalCommandArgs::Recent(5)));
+        assert_eq!(parse_eval_args("50"), Ok(EvalCommandArgs::Recent(50)));
+        assert_eq!(parse_eval_args("--recent 5"), Ok(EvalCommandArgs::Recent(5)));
+        assert_eq!(parse_eval_args("--recent=10"), Ok(EvalCommandArgs::Recent(10)));
+        assert_eq!(parse_eval_args("-r 3"), Ok(EvalCommandArgs::Recent(3)));
+
+        for bad in ["0", "51", "-1", "--recent", "-r", "--recent 0", "--recent 51", "--recent=abc", "--foo 5", "abc", "5 10"] {
+            let err = parse_eval_args(bad).expect_err(&format!("expected usage error for `{bad}`"));
+            assert!(!err.trim_start().starts_with('@'), "usage notice must never wake quarks: {err}");
+            assert!(err.contains("Usage: `/eval`"), "missing usage hint for `{bad}`: {err}");
+        }
     }
 
     #[test]

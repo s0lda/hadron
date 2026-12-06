@@ -56,11 +56,48 @@ pub struct CachedStats {
     pub timeline: crate::model::SpendTimeline,
 }
 
+/// Scope of the Swarm Eval & Health card in `ChatTab::Stats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EvalScope {
+    Current,
+    Recent5,
+    Recent10,
+}
+
+impl EvalScope {
+    pub const ALL: [Self; 3] = [Self::Current, Self::Recent5, Self::Recent10];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Current => "Current",
+            Self::Recent5 => "Last 5",
+            Self::Recent10 => "Last 10",
+        }
+    }
+
+    pub const fn recent_archives(self) -> usize {
+        match self {
+            Self::Current => 0,
+            Self::Recent5 => 5,
+            Self::Recent10 => 10,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CachedEvalReport {
+    pub scope: EvalScope,
     pub events_fingerprint: u64,
     pub roster_fingerprint: u64,
     pub report: hadron_gluon::eval::TrajectoryEvalReport,
+}
+
+impl CachedEvalReport {
+    pub fn matches(&self, scope: EvalScope, events_fp: u64, roster_fp: u64) -> bool {
+        self.scope == scope
+            && self.events_fingerprint == events_fp
+            && self.roster_fingerprint == roster_fp
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,10 +487,12 @@ struct Chamber {
     cached_stats: std::cell::RefCell<std::collections::HashMap<StatsWindow, CachedStats>>,
     /// Which stats windows are currently computing in the background.
     stats_computing: std::cell::RefCell<std::collections::HashSet<StatsWindow>>,
-    /// Cached offline trajectory evaluation report, computed off-thread.
+    /// Selected scope for the Swarm Eval & Health card in `ChatTab::Stats`.
+    eval_scope: EvalScope,
+    /// Cached offline trajectory evaluation report keyed on `(scope, fingerprint)`, computed off-thread.
     cached_eval_report: std::cell::RefCell<Option<CachedEvalReport>>,
-    /// Whether an off-thread `evaluate_field_events` computation is in flight.
-    eval_computing: std::cell::Cell<bool>,
+    /// Scopes whose off-thread trajectory evaluation computation is currently in flight.
+    eval_computing: std::cell::RefCell<std::collections::HashSet<EvalScope>>,
     /// Latest `DreamDaemon` summary loaded off-thread from `.hadron/nucleus/dream_summary.json`.
     cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     /// Read-only `.wslconfig` host vCPU cap advisory polled off-thread in `WorkspaceScan::gather`.
@@ -2189,8 +2228,9 @@ impl Chamber {
             turn_summaries: std::cell::RefCell::new(std::collections::HashMap::new()),
             cached_stats: std::cell::RefCell::new(std::collections::HashMap::new()),
             stats_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
+            eval_scope: EvalScope::Current,
             cached_eval_report: std::cell::RefCell::new(None),
-            eval_computing: std::cell::Cell::new(false),
+            eval_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
             bounds_save_pending: false,
             process_manager_open: false,
             settings_open: false,

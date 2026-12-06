@@ -1047,22 +1047,73 @@ impl super::Chamber {
         col
     }
 
-    /// Ensure the live field's [`hadron_gluon::eval::TrajectoryEvalReport`] is cached,
+    /// Compact scope filter pills (`Current` / `Last 5` / `Last 10`) for Swarm Eval & Health.
+    fn eval_scope_tabs(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.eval_scope;
+        h_flex()
+            .id(id)
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_full()
+            .bg(theme::tab_bar_bg())
+            .border_1()
+            .border_color(theme::glass_highlight())
+            .children(super::EvalScope::ALL.map(|scope| {
+                let is_selected = scope == selected;
+                let label = scope.label();
+                let target_scope = scope;
+                div()
+                    .id(SharedString::from(format!("{id}-pill-{label}")))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(is_selected, |s| {
+                        s.bg(theme::bg_elevated())
+                            .text_color(theme::accent())
+                            .font_weight(gpui::FontWeight::BOLD)
+                    })
+                    .when(!is_selected, |s| {
+                        s.text_color(theme::text_muted())
+                            .hover(|h| h.text_color(theme::text()))
+                    })
+                    .text_xs()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        if this.eval_scope != target_scope {
+                            this.eval_scope = target_scope;
+                            cx.notify();
+                        }
+                    }))
+            }))
+    }
+
+    /// Ensure the active `EvalScope`'s [`hadron_gluon::eval::TrajectoryEvalReport`] is cached,
     /// computing it strictly off-thread via `cx.background_executor()` so the GPUI render
-    /// thread never loads skills from disk or runs trajectory evaluation synchronously.
+    /// thread never loads skills or archived fields from disk synchronously.
     pub(super) fn ensure_eval_computed(&self, cx: &mut Context<Self>) {
-        let events_fp = eval_events_fingerprint(&self.events);
+        let scope = self.eval_scope;
+        let events_fp = eval_scope_fingerprint(
+            &self.events,
+            &self.sessions,
+            self.archived_messages.len(),
+            scope,
+        );
         let resolved_team = resolve_team(&self.team, &self.global);
         let roster_fp = eval_roster_fingerprint(&resolved_team);
 
-        let is_cached = self.cached_eval_report.borrow().as_ref().is_some_and(|c| {
-            c.events_fingerprint == events_fp && c.roster_fingerprint == roster_fp
-        });
-        if is_cached || self.eval_computing.get() {
+        let is_cached = self
+            .cached_eval_report
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.matches(scope, events_fp, roster_fp));
+        if is_cached || self.eval_computing.borrow().contains(&scope) {
             return;
         }
 
-        self.eval_computing.set(true);
+        self.eval_computing.borrow_mut().insert(scope);
         let events = self.events.clone();
         let field_path = self.path.clone();
 
@@ -1070,19 +1121,42 @@ impl super::Chamber {
             let report = cx
                 .background_executor()
                 .spawn(async move {
-                    let skills = super::actions::resolve_skill_corpus_for_field(&field_path);
-                    let roster = super::actions::roster_cards_from_team(&resolved_team);
-                    hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills)
+                    let recent = scope.recent_archives();
+                    if recent == 0 {
+                        let skills = super::actions::resolve_skill_corpus_for_field(&field_path);
+                        let roster = super::actions::roster_cards_from_team(&resolved_team);
+                        hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills)
+                    } else {
+                        match hadron_gluon::eval::evaluate_field_with_recent(
+                            &field_path,
+                            None,
+                            recent,
+                        ) {
+                            Ok(report) => report,
+                            Err(_) => {
+                                let skills =
+                                    super::actions::resolve_skill_corpus_for_field(&field_path);
+                                let roster =
+                                    super::actions::roster_cards_from_team(&resolved_team);
+                                hadron_gluon::eval::evaluate_field_events(
+                                    &events, &roster, &skills,
+                                )
+                            }
+                        }
+                    }
                 })
                 .await;
 
             let _ = this.update(cx, |chamber, cx| {
-                chamber.eval_computing.set(false);
-                *chamber.cached_eval_report.borrow_mut() = Some(super::CachedEvalReport {
-                    events_fingerprint: events_fp,
-                    roster_fingerprint: roster_fp,
-                    report,
-                });
+                chamber.eval_computing.borrow_mut().remove(&scope);
+                if chamber.eval_scope == scope {
+                    *chamber.cached_eval_report.borrow_mut() = Some(super::CachedEvalReport {
+                        scope,
+                        events_fingerprint: events_fp,
+                        roster_fingerprint: roster_fp,
+                        report,
+                    });
+                }
                 cx.notify();
             });
         })
@@ -1091,11 +1165,13 @@ impl super::Chamber {
 
     /// Compact **Swarm Eval & Health** card in `ChatTab::Stats` reading strictly from
     /// in-memory `cached_eval_report` and `cached_dream_summary`.
-    fn swarm_eval_health_card(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn swarm_eval_health_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scope = self.eval_scope;
         let eval_report = self
             .cached_eval_report
             .borrow()
             .as_ref()
+            .filter(|c| c.scope == scope)
             .map(|c| c.report.clone());
         let dream_summary = self.cached_dream_summary.as_ref();
         let (badge_text, badge_level) = eval_health_badge(eval_report.as_ref(), dream_summary);
@@ -1105,6 +1181,8 @@ impl super::Chamber {
             h_flex()
                 .justify_between()
                 .items_center()
+                .flex_wrap()
+                .gap_2()
                 .child(
                     div()
                         .text_sm()
@@ -1113,17 +1191,23 @@ impl super::Chamber {
                         .child("Swarm Eval & Health"),
                 )
                 .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(badge_color.opacity(0.14))
-                        .border_1()
-                        .border_color(badge_color.opacity(0.45))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(badge_color)
-                        .child(badge_text),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.eval_scope_tabs("stats-eval-scope-tabs", cx))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(badge_color.opacity(0.14))
+                                .border_1()
+                                .border_color(badge_color.opacity(0.45))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(badge_color)
+                                .child(badge_text),
+                        ),
                 ),
         );
 
@@ -1248,11 +1332,20 @@ impl super::Chamber {
                 );
             }
         } else {
+            let evaluating_msg = match scope {
+                super::EvalScope::Current => "Evaluating live field trajectory off-thread…",
+                super::EvalScope::Recent5 => {
+                    "Evaluating active + last 5 archived sessions off-thread…"
+                }
+                super::EvalScope::Recent10 => {
+                    "Evaluating active + last 10 archived sessions off-thread…"
+                }
+            };
             card = card.child(
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child("Evaluating live field trajectory off-thread…"),
+                    .child(evaluating_msg),
             );
         }
 
@@ -1376,6 +1469,29 @@ fn eval_reliability_display(
         ));
     }
     ReliabilityHealthDisplay { summary, items }
+}
+
+fn eval_scope_fingerprint(
+    events: &[hadron_lattice::Event],
+    sessions: &[crate::model::SessionInfo],
+    archived_messages_len: usize,
+    scope: super::EvalScope,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    scope.hash(&mut hasher);
+    eval_events_fingerprint(events).hash(&mut hasher);
+    let recent = scope.recent_archives();
+    if recent > 0 {
+        archived_messages_len.hash(&mut hasher);
+        let taken = sessions.len().min(recent);
+        taken.hash(&mut hasher);
+        for session in sessions.iter().take(taken) {
+            session.id.hash(&mut hasher);
+            session.name.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 fn eval_events_fingerprint(events: &[hadron_lattice::Event]) -> u64 {
@@ -2081,5 +2197,92 @@ mod tests {
             theme::danger(),
             "Stats alerts must use theme::error(), never window-close theme::danger()"
         );
+    }
+
+    #[test]
+    fn eval_scope_labels_archives_and_cache_invalidation() {
+        use super::{eval_roster_fingerprint, eval_scope_fingerprint};
+        use crate::app::{CachedEvalReport, EvalScope};
+        use crate::model::SessionInfo;
+        use hadron_gluon::eval::{
+            GateSummary, RuntimeReliabilitySummary, SpendTotals, TrajectoryEvalReport,
+            EVAL_SCHEMA_VERSION,
+        };
+        use hadron_lattice::{Actor, Event, Kind, Team};
+
+        assert_eq!(
+            EvalScope::ALL.map(EvalScope::label),
+            ["Current", "Last 5", "Last 10"]
+        );
+        assert_eq!(
+            EvalScope::ALL.map(EvalScope::recent_archives),
+            [0, 5, 10]
+        );
+
+        let e1 = Event::new(Actor::Human, None, Kind::Message { body: "hi".into() });
+        let e2 = Event::new(Actor::Human, None, Kind::Message { body: "next".into() });
+        let s1 = SessionInfo {
+            id: "20261206_100000".into(),
+            name: None,
+        };
+        let s2 = SessionInfo {
+            id: "20261206_090000".into(),
+            name: Some("Sprint 1".into()),
+        };
+
+        let fp_cur = eval_scope_fingerprint(&[e1.clone()], &[s1.clone()], 10, EvalScope::Current);
+        let fp_cur_with_extra_archive = eval_scope_fingerprint(
+            &[e1.clone()],
+            &[s1.clone(), s2.clone()],
+            18,
+            EvalScope::Current,
+        );
+        assert_eq!(
+            fp_cur, fp_cur_with_extra_archive,
+            "Current scope must ignore archive list changes"
+        );
+
+        let fp_r5_one = eval_scope_fingerprint(&[e1.clone()], &[s1.clone()], 10, EvalScope::Recent5);
+        let fp_r5_two =
+            eval_scope_fingerprint(&[e1.clone()], &[s1.clone(), s2], 18, EvalScope::Recent5);
+        assert_ne!(fp_cur, fp_r5_one, "Scope must separate cache keys");
+        assert_ne!(
+            fp_r5_one, fp_r5_two,
+            "Recent5 fingerprint must invalidate when recent archived sessions change"
+        );
+        assert_ne!(
+            fp_r5_one,
+            eval_scope_fingerprint(&[e1, e2], &[s1], 10, EvalScope::Recent5),
+            "Recent5 fingerprint must invalidate when active events change"
+        );
+
+        let roster_fp = eval_roster_fingerprint(&Team::default());
+        let cached = CachedEvalReport {
+            scope: EvalScope::Recent5,
+            events_fingerprint: fp_r5_one,
+            roster_fingerprint: roster_fp,
+            report: TrajectoryEvalReport {
+                schema_version: EVAL_SCHEMA_VERSION,
+                total_events: 1,
+                total_turns: 1,
+                human_messages: 1,
+                broadcast_count: 0,
+                double_wake_incidents: vec![],
+                skill_histogram: std::collections::BTreeMap::new(),
+                turns_without_skill: 0,
+                skill_misfires: vec![],
+                selector_version_drift: vec![],
+                legacy_misfires_prevented: 0,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: None,
+                gate: GateSummary::default(),
+                reliability: RuntimeReliabilitySummary::default(),
+            },
+        };
+        assert!(cached.matches(EvalScope::Recent5, fp_r5_one, roster_fp));
+        assert!(!cached.matches(EvalScope::Current, fp_r5_one, roster_fp));
+        assert!(!cached.matches(EvalScope::Recent10, fp_r5_one, roster_fp));
+        assert!(!cached.matches(EvalScope::Recent5, fp_r5_two, roster_fp));
+        assert!(!cached.matches(EvalScope::Recent5, fp_r5_one, roster_fp.wrapping_add(1)));
     }
 }
