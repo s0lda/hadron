@@ -229,10 +229,10 @@ pub const WSL_SYSTEM_BIN_DIRS: &[&str] = &[
     "/snap/bin",
 ];
 
-/// Build the `sh -c` probe script that searches [`WSL_USER_BIN_DIRS`] and
-/// [`WSL_SYSTEM_BIN_DIRS`] (plus the newest NVM node `bin` dir, if present).
-#[cfg(any(windows, test))]
-fn wsl_program_probe_script() -> String {
+/// Build the POSIX shell preamble that resolves the newest NVM node `bin` directory
+/// (if present) and exports `PATH` containing [`WSL_USER_BIN_DIRS`] and
+/// [`WSL_SYSTEM_BIN_DIRS`] ahead of any existing `$PATH`.
+pub fn wsl_shell_path_export() -> String {
     let mut path_parts: Vec<String> = WSL_USER_BIN_DIRS
         .iter()
         .map(|dir| format!("$HOME/{dir}"))
@@ -240,9 +240,15 @@ fn wsl_program_probe_script() -> String {
     path_parts.extend(WSL_SYSTEM_BIN_DIRS.iter().map(|dir| (*dir).to_string()));
     format!(
         "NVM_BIN=$(ls -d \"$HOME\"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1); \
-         export PATH=\"${{NVM_BIN:+$NVM_BIN:}}{}\"; command -v \"$1\"",
+         export PATH=\"${{NVM_BIN:+$NVM_BIN:}}{}:$PATH\"",
         path_parts.join(":")
     )
+}
+
+/// Build the `sh -c` probe script that searches [`WSL_USER_BIN_DIRS`] and
+/// [`WSL_SYSTEM_BIN_DIRS`] (plus the newest NVM node `bin` dir, if present).
+pub fn wsl_program_probe_script() -> String {
+    format!("{}; command -v \"$1\"", wsl_shell_path_export())
 }
 
 /// Read a cached value from a poison-resilient slot or run `probe() -> (value, timed_out)`,
@@ -614,15 +620,13 @@ pub fn infer_linux_home_from_path(linux_path: &Path) -> Option<String> {
     }
 }
 
-/// Build an augmented Linux `PATH` string that prepends the user's `~/.nvm/versions/node/*/bin`
-/// (when discoverable), `~/.local/bin`, `~/.cargo/bin`, `~/.gemini/antigravity-cli/bin`,
-/// `~/.grok/bin`, `~/.bun/bin`, `~/.deno/bin`, and `~/.volta/bin` so `wsl.exe --exec` and `bwrap`
-/// can find user-installed tools (like `agy`, `cargo`, `claude`, `codex`, `copilot`, `node`, `npx`)
-/// without invoking a shell that mangles arguments.
-pub fn wsl_user_path_env(linux_cwd: &Path) -> Option<String> {
-    let home = infer_linux_home_from_path(linux_cwd)?;
+/// Build an augmented Linux `PATH` string for a known in-distro `home` directory
+/// (e.g. `/home/user`), prepending discoverable `~/.nvm/versions/node/*/bin`
+/// directories, [`WSL_USER_BIN_DIRS`], and [`WSL_SYSTEM_BIN_DIRS`].
+pub fn wsl_path_env_for_home(home: &str) -> String {
+    let home = home.trim_end_matches('/');
     let mut dirs = Vec::new();
-    let nvm_nodes = Path::new(&home).join(".nvm/versions/node");
+    let nvm_nodes = Path::new(home).join(".nvm/versions/node");
     if let Ok(entries) = std::fs::read_dir(&nvm_nodes) {
         let mut versions: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path().join("bin")))
@@ -635,7 +639,16 @@ pub fn wsl_user_path_env(linux_cwd: &Path) -> Option<String> {
     }
     dirs.extend(WSL_USER_BIN_DIRS.iter().map(|rel| format!("{home}/{rel}")));
     dirs.extend(WSL_SYSTEM_BIN_DIRS.iter().map(|sys| (*sys).to_string()));
-    Some(dirs.join(":"))
+    dirs.join(":")
+}
+
+/// Build an augmented Linux `PATH` string that prepends the user's `~/.nvm/versions/node/*/bin`
+/// (when discoverable), [`WSL_USER_BIN_DIRS`], and [`WSL_SYSTEM_BIN_DIRS`] so
+/// `wsl.exe --exec` and `bwrap` can find user-installed tools (like `agy`, `cargo`,
+/// `claude`, `codex`, `copilot`, `node`, `npx`) without invoking a shell that mangles arguments.
+pub fn wsl_user_path_env(linux_cwd: &Path) -> Option<String> {
+    let home = infer_linux_home_from_path(linux_cwd)?;
+    Some(wsl_path_env_for_home(&home))
 }
 
 /// Build a `WSLENV` value that instructs `wsl.exe` on Windows to forward the given
@@ -1342,6 +1355,7 @@ mod tests {
 
     #[test]
     fn wsl_bin_dirs_are_ssot_across_probe_script_and_path_env() {
+        let export = wsl_shell_path_export();
         let script = wsl_program_probe_script();
         let expected_path = WSL_USER_BIN_DIRS
             .iter()
@@ -1350,12 +1364,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join(":");
         assert!(
-            script.contains(&format!("export PATH=\"${{NVM_BIN:+$NVM_BIN:}}{expected_path}\"")),
-            "probe script drifted from WSL_USER_BIN_DIRS/WSL_SYSTEM_BIN_DIRS: {script}"
+            export.contains(&format!("export PATH=\"${{NVM_BIN:+$NVM_BIN:}}{expected_path}:$PATH\"")),
+            "shell path export drifted from WSL_USER_BIN_DIRS/WSL_SYSTEM_BIN_DIRS: {export}"
         );
-        assert!(script.ends_with("command -v \"$1\""));
+        assert_eq!(script, format!("{export}; command -v \"$1\""));
 
         let path_env = wsl_user_path_env(Path::new("/home/user/project")).unwrap();
+        assert_eq!(path_env, wsl_path_env_for_home("/home/user"));
+        assert_eq!(path_env, wsl_path_env_for_home("/home/user/"));
         let expected_env_suffix = WSL_USER_BIN_DIRS
             .iter()
             .map(|dir| format!("/home/user/{dir}"))

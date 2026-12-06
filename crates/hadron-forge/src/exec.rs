@@ -224,6 +224,10 @@ pub fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
 /// natively inside WSL with the user's `~/.local/bin` and `~/.cargo/bin` on `PATH`.
 pub fn build_exec_command(cwd: &Path, program: Program, args: &[String]) -> Command {
     if let Some((distro, linux_cwd)) = parse_wsl_unc_path(cwd) {
+        let script = format!(
+            "{}; if [ \"${{HADRON_TEST_LOW_PRIORITY:-1}}\" != \"0\" ] && [ \"${{HADRON_TEST_LOW_PRIORITY:-1}}\" != \"false\" ]; then if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then exec ionice -c3 nice -n 10 \"$@\"; elif command -v nice >/dev/null 2>&1; then exec nice -n 10 \"$@\"; fi; fi; exec \"$@\"",
+            hadron_lattice::wsl::wsl_shell_path_export()
+        );
         let mut cmd = Command::new("wsl.exe");
         cmd.args([
             "-d",
@@ -233,7 +237,7 @@ pub fn build_exec_command(cwd: &Path, program: Program, args: &[String]) -> Comm
             "--exec",
             "sh",
             "-c",
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$PATH\"; if [ \"${HADRON_TEST_LOW_PRIORITY:-1}\" != \"0\" ] && [ \"${HADRON_TEST_LOW_PRIORITY:-1}\" != \"false\" ]; then if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then exec ionice -c3 nice -n 10 \"$@\"; elif command -v nice >/dev/null 2>&1; then exec nice -n 10 \"$@\"; fi; fi; exec \"$@\"",
+            &script,
             "sh",
             program.as_str(),
         ]);
@@ -387,6 +391,7 @@ mod tests {
         assert_eq!(args[3], "/home/user/project");
         assert_eq!(args[4], "--exec");
         assert_eq!(args[5], "sh");
+        assert!(args[7].contains(&hadron_lattice::wsl::wsl_shell_path_export()));
         assert!(args[7].contains("nice -n 10"));
         assert!(args[7].contains("HADRON_TEST_LOW_PRIORITY"));
         assert!(args.contains(&"cargo".to_string()));

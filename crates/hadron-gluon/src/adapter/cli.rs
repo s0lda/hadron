@@ -52,9 +52,9 @@ fn probe_cli_models_with_timeout(
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                let script = "NVM_BIN=$(ls -d \"$HOME\"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1); export PATH=\"${NVM_BIN:+$NVM_BIN:}$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.gemini/antigravity-cli/bin:$HOME/.grok/bin:$HOME/.bun/bin:$HOME/.deno/bin:$HOME/.volta/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:$PATH\"; exec \"$@\"";
+                let script = format!("{}; exec \"$@\"", hadron_lattice::wsl::wsl_shell_path_export());
                 let mut cmd = std::process::Command::new("wsl.exe");
-                cmd.args(["--exec", "sh", "-lc", script, "sh", &spec.program]);
+                cmd.args(["--exec", "sh", "-lc", &script, "sh", &spec.program]);
                 cmd.args(&probe_spec.args);
                 cmd.stdin(std::process::Stdio::null());
                 cmd.creation_flags(0x08000000);

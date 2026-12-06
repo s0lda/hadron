@@ -1537,49 +1537,45 @@ pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
 }
 
 /// Plays a synthesized audio tone asynchronously using platform audio backends (WSL PowerShell Beep, Linux terminal bell/beep, macOS osascript, Windows Console Beep).
+fn audio_tone_deadline(duration_ms: u32) -> std::time::Duration {
+    let clamped_ms = duration_ms.clamp(10, 5000) as u64;
+    std::time::Duration::from_millis(clamped_ms + 5000)
+}
+
 pub fn play_audio_tone(freq_hz: u32, duration_ms: u32, volume: f32) {
     if volume <= 0.0 || freq_hz == 0 || duration_ms == 0 {
         return;
     }
+    let deadline = audio_tone_deadline(duration_ms);
     std::thread::spawn(move || {
         #[cfg(target_os = "linux")]
         {
             if is_wsl() {
                 let script = powershell_beep_script(freq_hz, duration_ms);
-                if let Ok(mut child) = hidden_powershell_command(&script)
-                    .stdin(std::process::Stdio::null())
-                    .spawn()
-                {
-                    let _ = child.wait();
-                }
+                let mut cmd = hidden_powershell_command(&script);
+                cmd.stdin(std::process::Stdio::null());
+                let _ = hadron_forge::exec::run_bounded(cmd, deadline, "powershell-beep");
             } else {
                 let script = format!("beep -f {} -l {} 2>/dev/null || printf '\\a'", freq_hz, duration_ms);
-                let _ = Command::new("sh")
-                    .args(["-c", &script])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &script]).stdin(std::process::Stdio::null());
+                let _ = hadron_forge::exec::run_bounded(cmd, deadline, "audio-beep");
             }
         }
 
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("osascript")
-                .args(["-e", "beep"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let mut cmd = Command::new("osascript");
+            cmd.args(["-e", "beep"]).stdin(std::process::Stdio::null());
+            let _ = hadron_forge::exec::run_bounded(cmd, deadline, "osascript-beep");
         }
 
         #[cfg(target_os = "windows")]
         {
             let script = powershell_beep_script(freq_hz, duration_ms);
-            if let Ok(mut child) = hidden_powershell_command(&script)
-                .stdin(std::process::Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-            }
+            let mut cmd = hidden_powershell_command(&script);
+            cmd.stdin(std::process::Stdio::null());
+            let _ = hadron_forge::exec::run_bounded(cmd, deadline, "powershell-beep");
         }
     });
 }
@@ -2281,6 +2277,9 @@ mod tests {
             powershell_beep_script(99999, 99999),
             "[Console]::Beep(32767, 5000)"
         );
+        assert_eq!(audio_tone_deadline(1), std::time::Duration::from_millis(5010));
+        assert_eq!(audio_tone_deadline(50), std::time::Duration::from_millis(5050));
+        assert_eq!(audio_tone_deadline(99999), std::time::Duration::from_millis(10000));
     }
 
     #[test]
