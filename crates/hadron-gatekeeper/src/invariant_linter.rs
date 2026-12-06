@@ -191,9 +191,25 @@ fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
     trimmed.contains(RAW_GIT) || trimmed.contains(RAW_GH)
 }
 
-fn has_raw_command_new(trimmed: &str) -> bool {
+fn has_ui_subprocess_call(trimmed: &str) -> bool {
     const CMD_NEW: &str = concat!("Command::", "new(");
-    trimmed.contains(CMD_NEW)
+    const GIT_CMD: &str = concat!("git_", "command(");
+    const WSL_CMD: &str = concat!("wsl_aware_", "command(");
+    const HIDDEN_PS: &str = concat!("hidden_", "powershell_");
+    let code = strip_line_comments_and_strings(trimmed);
+    let scrubbed = code
+        .replace("audio_intercom.status()", "__NON_SUBPROCESS_STATUS__")
+        .replace("intercom.status()", "__NON_SUBPROCESS_STATUS__")
+        .replace("bridge.status()", "__NON_SUBPROCESS_STATUS__")
+        .replace("resp.status()", "__NON_SUBPROCESS_STATUS__")
+        .replace("response.status()", "__NON_SUBPROCESS_STATUS__")
+        .replace("acc.status()", "__NON_SUBPROCESS_STATUS__");
+    scrubbed.contains(CMD_NEW)
+        || contains_ident_token(&scrubbed, GIT_CMD)
+        || contains_ident_token(&scrubbed, WSL_CMD)
+        || contains_ident_token(&scrubbed, HIDDEN_PS)
+        || scrubbed.contains(".output()")
+        || scrubbed.contains(".status()")
 }
 
 fn has_raw_powershell_command(trimmed: &str) -> bool {
@@ -202,7 +218,8 @@ fn has_raw_powershell_command(trimmed: &str) -> bool {
 }
 
 fn has_available_parallelism(trimmed: &str) -> bool {
-    contains_ident_token(trimmed, "available_parallelism(")
+    let code = strip_line_comments_and_strings(trimmed);
+    contains_ident_token(&code, "available_parallelism(")
 }
 
 fn has_silent_persistence_error_drop(trimmed: &str) -> bool {
@@ -548,6 +565,275 @@ fn has_prod_danger_token_call(trimmed: &str) -> bool {
     code.contains(DANGER_CALL)
 }
 
+fn scan_rust_literal_end(s: &str, idx: usize) -> Option<usize> {
+    let rest = &s[idx..];
+    if rest.starts_with('"') {
+        let mut chars = rest[1..].char_indices();
+        while let Some((off, ch)) = chars.next() {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                return Some(idx + 1 + off + 1);
+            }
+        }
+        return Some(s.len());
+    }
+    let preceded_by_ident = idx > 0
+        && s[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !preceded_by_ident && rest.starts_with('r') {
+        let after_r = &rest[1..];
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        if after_r.as_bytes().get(hashes) == Some(&b'"') {
+            let body_start = idx + 1 + hashes + 1;
+            let body = &s[body_start..];
+            let mut pos = 0;
+            while let Some(q) = body[pos..].find('"') {
+                let abs_q = body_start + pos + q;
+                let after_q = &s[abs_q + 1..];
+                if after_q.bytes().take(hashes).filter(|&b| b == b'#').count() == hashes {
+                    return Some(abs_q + 1 + hashes);
+                }
+                pos += q + 1;
+            }
+            return Some(s.len());
+        }
+    }
+    if rest.starts_with('\'') {
+        let mut chars = rest[1..].chars();
+        match chars.next() {
+            Some('\\') => {
+                if let Some(esc) = chars.next() {
+                    if chars.next() == Some('\'') {
+                        return Some(idx + 2 + esc.len_utf8() + 1);
+                    }
+                }
+            }
+            Some(ch) if ch != '\'' => {
+                if chars.next() == Some('\'') {
+                    return Some(idx + 1 + ch.len_utf8() + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_matching_delim(s: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if let Some(end) = scan_rust_literal_end(s, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == open {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn split_top_level_comma_items(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_rust_literal_end(inner, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && brace == 0 && bracket == 0 => {
+                let item = inner[start..i].trim();
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += inner[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn strip_string_expr_wrappers(expr: &str) -> &str {
+    let mut s = expr.trim();
+    loop {
+        let next = s.strip_prefix('&').map(str::trim).unwrap_or(s);
+        if next.len() != s.len() {
+            s = next;
+            continue;
+        }
+        if s.starts_with('(')
+            && s.ends_with(')')
+            && find_matching_delim(s, 0, b'(', b')') == Some(s.len() - 1)
+        {
+            s = s[1..s.len() - 1].trim();
+            continue;
+        }
+        break;
+    }
+    for suffix in [".to_string()", ".to_owned()", ".into()", ".as_str()"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            return stripped.trim();
+        }
+    }
+    s
+}
+
+fn is_exact_string_literal(expr: &str, expected: &str) -> bool {
+    let core = strip_string_expr_wrappers(expr);
+    core.len() == expected.len() + 2
+        && core.starts_with('"')
+        && core.ends_with('"')
+        && &core[1..core.len() - 1] == expected
+}
+
+fn is_static_string_expr(expr: &str) -> bool {
+    let core = strip_string_expr_wrappers(expr);
+    !core.is_empty()
+        && (core.starts_with('"') || core.starts_with('r'))
+        && scan_rust_literal_end(core, 0) == Some(core.len())
+}
+
+fn is_git_diff_prefix(prefix: &[&str]) -> bool {
+    let mut i = 0;
+    while i < prefix.len() {
+        let item = strip_string_expr_wrappers(prefix[i]);
+        if is_exact_string_literal(item, "git") {
+            i += 1;
+            continue;
+        }
+        if is_exact_string_literal(item, "-C")
+            || is_exact_string_literal(item, "-c")
+            || is_exact_string_literal(item, "--git-dir")
+            || is_exact_string_literal(item, "--work-tree")
+        {
+            i += 2;
+            continue;
+        }
+        if item.starts_with("\"-") {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn collect_chained_arg_calls<'a>(tail: &'a str) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_rust_literal_end(tail, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b';' {
+            break;
+        }
+        if tail[i..].starts_with(".arg(") {
+            let open_paren = i + ".arg".len();
+            if let Some(close_paren) = find_matching_delim(tail, open_paren, b'(', b')') {
+                args.push(tail[open_paren + 1..close_paren].trim());
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        i += tail[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    args
+}
+
+/// Detect added production Rust lines invoking `git diff` with dynamic ref/range
+/// arguments without a `"--"` separator.
+fn has_unguarded_git_diff(trimmed: &str) -> bool {
+    if !trimmed.contains("\"diff\"") {
+        return false;
+    }
+    let code = strip_line_comments_only(trimmed);
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_rust_literal_end(&code, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            if let Some(close) = find_matching_delim(&code, i, b'[', b']') {
+                let items = split_top_level_comma_items(&code[i + 1..close]);
+                if let Some(diff_idx) = items
+                    .iter()
+                    .position(|item| is_exact_string_literal(item, "diff"))
+                {
+                    if is_git_diff_prefix(&items[..diff_idx]) {
+                        let after = &items[diff_idx + 1..];
+                        let chained = collect_chained_arg_calls(&code[close + 1..]);
+                        let has_separator = after
+                            .iter()
+                            .chain(chained.iter())
+                            .any(|arg| is_exact_string_literal(arg, "--"));
+                        let has_dynamic = after
+                            .iter()
+                            .any(|arg| !is_static_string_expr(arg));
+                        if !after.is_empty() && !has_separator && has_dynamic {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if code[i..].starts_with(".arg(") {
+            let open_paren = i + ".arg".len();
+            if let Some(close_paren) = find_matching_delim(&code, open_paren, b'(', b')') {
+                let first_arg = code[open_paren + 1..close_paren].trim();
+                if is_exact_string_literal(first_arg, "diff") {
+                    let chained = collect_chained_arg_calls(&code[close_paren + 1..]);
+                    let has_separator = chained
+                        .iter()
+                        .any(|arg| is_exact_string_literal(arg, "--"));
+                    let has_dynamic = chained.iter().any(|arg| !is_static_string_expr(arg));
+                    if !chained.is_empty() && !has_separator && has_dynamic {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += code[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 impl Default for InvariantLinter {
     fn default() -> Self {
         Self::new()
@@ -771,12 +1057,13 @@ impl InvariantLinter {
                     && is_chamber_ui_method_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
                     && ((is_chamber_ui_path(&current_file)
-                        && (has_raw_command_new(trimmed) || has_available_parallelism(trimmed)))
+                        && (has_ui_subprocess_call(trimmed)
+                            || has_available_parallelism(trimmed)))
                         || (in_ui_render_fn
                             && !in_background_exec
                             && (has_sync_fs_io(trimmed)
                                 || has_sync_path_stat(trimmed)
-                                || has_raw_command_new(trimmed)
+                                || has_ui_subprocess_call(trimmed)
                                 || has_available_parallelism(trimmed))))
                 {
                     violations.push(InvariantViolation {
@@ -910,7 +1197,21 @@ impl InvariantLinter {
                     });
                 }
 
-                // 11. Any additional custom regex rules registered in self.rules
+                // 11. Unguarded Git Diff Separator Guard: dynamic `git diff` invocations must
+                // pass `"--"` to prevent option/pathspec ambiguity alongside `is_safe_git_ref`.
+                if is_prod_rs
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unguarded_git_diff(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Unguarded Git Diff Separator Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 12. Any additional custom regex rules registered in self.rules
                 for (name, re) in &self.rules {
                     if name == "Ban Allow Dead Code" || name == "One Font Family" {
                         continue;
@@ -1942,5 +2243,101 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(eval.blocks[0].rule_name, "No leading tabs");
         assert_eq!(eval.blocks[1].rule_name, "No conflict markers");
         assert!(eval.blocks[1].snippet.contains("<<<<<<< HEAD"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_ui_subprocess_wrappers_and_ignores_non_subprocess_status_and_bg() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/git.rs b/crates/hadron-chamber/src/app/render/git.rs
++++ b/crates/hadron-chamber/src/app/render/git.rs
+@@ -10,1 +10,13 @@ fn helper()
++    let _ = hadron_lattice::wsl::git_command(root);
++    let _ = wsl_aware_command(root, \"gh\");
++    let _ = crate::sys::hidden_powershell_base_command();
++    let _ = hidden_powershell_command(\"Get-Process\");
++    let _ = cmd.output();
++    let _ = cmd.status();
++    // Never call git_command(root) or cmd.output() in UI
++    let doc = \"do not call wsl_aware_command(root) or hidden_powershell_command() or .status()\";
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = git_command(root); let _ = cmd.output(); let _ = cmd.status(); }
++}
+diff --git a/crates/hadron-chamber/src/app/actions.rs b/crates/hadron-chamber/src/app/actions.rs
++++ b/crates/hadron-chamber/src/app/actions.rs
+@@ -1540,1 +1540,11 @@ fn execute_slash_command(&mut self, cx: &mut Context<Self>)
++    let next_status = self.audio_intercom.status();
++    let http_status = resp.status();
++    let exit_ok = out.status.success();
++    let _ = git_command(root).output();
++    let _ = wsl_aware_command(root, \"gh\").status();
++    self.spawn_background_command_notice(move || {
++        let _ = git_command(root);
++        let _ = cmd.output();
++        String::new()
++    }, cx);
+diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src/app/reload.rs
++++ b/crates/hadron-chamber/src/app/reload.rs
+@@ -40,1 +40,2 @@ fn reload_if_changed(&mut self, cx: &mut Context<Self>)
++    let _ = hidden_powershell_command(\"echo 1\").status();
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            9,
+            "expected 9 UI Render-Thread I/O Guard subprocess violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_unguarded_git_diff_and_allows_separated_static_comments_and_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-gluon/src/merge.rs b/crates/hadron-gluon/src/merge.rs
++++ b/crates/hadron-gluon/src/merge.rs
+@@ -100,1 +100,26 @@ fn inspect_diff(repo: &Path, wt_path: &str, base: &str, range: &str, merge_base: &str)
++    let _ = git(repo, &[\"diff\", &range]);
++    let _ = git_ok(repo, &[\"diff\", \"--name-only\", &format!(\"{base}...HEAD\")]);
++    let _ = git_ok(repo, &[\"-C\", wt_path, \"diff\", &merge_base]);
++    let bad_owned = [\"diff\".to_string(), range.clone()];
++    let _ = cmd.arg(\"diff\").arg(&range);
++    let ok_sep = git(repo, &[\"diff\", &range, \"--\"]);
++    let ok_c = git_ok(repo, &[\"-C\", wt_path, \"diff\", &merge_base, \"--\"]);
++    let ok_owned = [\"diff\".to_string(), range.clone(), \"--\".to_string()];
++    let ok_chained_sep = cmd.args([\"diff\", &range]).arg(\"--\");
++    let ok_arg_sep = cmd.arg(\"diff\").arg(&range).arg(\"--\");
++    let ok_static_head = git(repo, &[\"diff\", \"HEAD\"]);
++    let ok_static_flags = git_ok(repo, &[\"diff\", \"--name-only\", \"--diff-filter=U\"]);
++    let mut ok_builder = vec![\"diff\".to_string()];
++    let ok_non_git_enum = ArtifactPayload::UnifiedDiff => \"diff\";
++    let ok_non_git_slice = [\"status\", \"diff\", range];
++    // Never run &[\"diff\", &range] without --
++    let ok_str = \"never run [\\\"diff\\\", &range]\";
++    let ok_raw = r#\"{\"args\": [\"diff\", range]}\"#;
++#[cfg(test)]
++mod tests {
++    fn ok_test(repo: &Path, range: &str) {
++        let _ = git(repo, &[\"diff\", &range]);
++        let _ = cmd.arg(\"diff\").arg(&range);
++    }
++}
+diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smoke.rs
++++ b/crates/hadron-gluon/tests/smoke.rs
+@@ -1,1 +1,2 @@
++    let _ = git(repo, &[\"diff\", &range]);
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            5,
+            "expected 5 Unguarded Git Diff Separator Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Unguarded Git Diff Separator Guard"));
     }
 }
