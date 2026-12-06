@@ -1020,6 +1020,24 @@ pub(super) fn perform_clear_field_with_events(
 ) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(session_dir)?;
 
+    // Stamp an inferred session name before archiving if no explicit `Kind::SessionName`
+    // exists yet, so archived `field.jsonl` files carry a durable title on disk.
+    if let Ok(existing_events) = io::read_events(field_path) {
+        if hadron_lattice::explicit_session_name(&existing_events).is_none() {
+            if let Some(inferred) = hadron_lattice::infer_session_name(&existing_events) {
+                let name_ev = Event::new(
+                    Actor::Gluon,
+                    None,
+                    Kind::SessionName { name: inferred },
+                );
+                if let Err(e) = io::append_event(field_path, &name_ev) {
+                    eprintln!("chamber: failed to append inferred session name before clear: {e}");
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     // Record pre-clear command event into the field before archiving.
     let pre_clear_ev = Event::new(
         Actor::Human,
@@ -6132,9 +6150,13 @@ mod tests {
 
         let archive_path = session_dir.join("field.jsonl");
         let archived_events = io::read_events(&archive_path).expect("read archived events");
-        assert_eq!(archived_events.len(), 2);
+        assert_eq!(archived_events.len(), 3);
         assert!(matches!(archived_events[0].kind, Kind::Message { .. }));
-        match &archived_events[1].kind {
+        assert!(matches!(
+            (&archived_events[1].from, &archived_events[1].to, &archived_events[1].kind),
+            (Actor::Gluon, None, Kind::SessionName { name }) if name == "hello swarm"
+        ));
+        match &archived_events[2].kind {
             Kind::Command { cmd, exit, out_summary } => {
                 assert_eq!(cmd, "/clear");
                 assert_eq!(*exit, 0);
@@ -6970,12 +6992,18 @@ mod tests {
         assert!(fork_field.exists());
 
         let persisted = io::read_events(&fork_field).unwrap();
-        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted.len(), 3);
         assert_eq!(persisted[0].id, ev1.id);
         assert_eq!(persisted[1].id, ev2.id);
+        assert!(matches!(
+            (&persisted[2].from, &persisted[2].to, &persisted[2].kind),
+            (Actor::Gluon, None, Kind::SessionName { name }) if name == &fork.name
+        ));
 
         let listed = crate::model::list_sessions(&sessions_dir);
-        assert!(listed.iter().any(|s| s.id == fork.fork_id));
+        assert!(listed
+            .iter()
+            .any(|s| s.id == fork.fork_id && s.name.as_deref() == Some(fork.name.as_str())));
     }
 
     #[test]
@@ -7213,6 +7241,80 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn perform_clear_field_with_events_stamps_inferred_name_without_overwriting_explicit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+
+        // 1. Unnamed substantive session gets an inferred Gluon SessionName stamped before archive.
+        let field_unnamed = hadron_dir.join("field_unnamed.jsonl");
+        io::append_event(
+            &field_unnamed,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Fix session naming across chamber archives".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        let session_unnamed = hadron_dir.join("sessions").join("20261206_070000");
+        perform_clear_field_with_events(&field_unnamed, &session_unnamed, "20261206_070000", &[])
+            .unwrap();
+        let archived = io::read_events(&session_unnamed.join("field.jsonl")).unwrap();
+        let stamped: Vec<&Event> = archived
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::SessionName { .. }))
+            .collect();
+        assert_eq!(stamped.len(), 1);
+        assert_eq!(stamped[0].from, Actor::Gluon);
+        assert_eq!(stamped[0].to, None);
+        assert_eq!(
+            hadron_lattice::explicit_session_name(&archived).as_deref(),
+            Some("Fix session naming across chamber archives")
+        );
+
+        // 2. Explicitly named session keeps its existing SessionName with no extra event appended.
+        let field_named = hadron_dir.join("field_named.jsonl");
+        io::append_event(
+            &field_named,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Fix session naming across chamber archives".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        io::append_event(
+            &field_named,
+            &Event::new(
+                Actor::Human,
+                None,
+                Kind::SessionName {
+                    name: "Manual Custom Title".to_string(),
+                },
+            ),
+        )
+        .unwrap();
+        let session_named = hadron_dir.join("sessions").join("20261206_080000");
+        perform_clear_field_with_events(&field_named, &session_named, "20261206_080000", &[])
+            .unwrap();
+        let archived_named = io::read_events(&session_named.join("field.jsonl")).unwrap();
+        let named_events: Vec<&Event> = archived_named
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::SessionName { .. }))
+            .collect();
+        assert_eq!(named_events.len(), 1);
+        assert_eq!(
+            hadron_lattice::explicit_session_name(&archived_named).as_deref(),
+            Some("Manual Custom Title")
+        );
     }
 
     #[test]
@@ -8096,12 +8198,19 @@ fn fork_field_session(
     let ev = resolve_event_by_id_or_prefix(events, target_event, true)?;
     let target_ulid = ev.id;
     let fork_name = format!("fork-{}", &target_ulid.to_string()[..8]);
-    let (fork_meta, forked_events) = hadron_lattice::TimeTravelEngine::fork_session(
+    let (fork_meta, mut forked_events) = hadron_lattice::TimeTravelEngine::fork_session(
         "current",
         events,
         Some(target_ulid),
         &fork_name,
     );
+    forked_events.push(Event::new(
+        Actor::Gluon,
+        None,
+        Kind::SessionName {
+            name: fork_name.clone(),
+        },
+    ));
     let mut payload = String::new();
     for item in &forked_events {
         let line = serde_json::to_string(item)

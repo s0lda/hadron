@@ -2,7 +2,7 @@
 //! what the UI renders — a chat row per event plus the derived per-quark roster
 //! state. No GPUI here, so this is fully unit-tested.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, TimeZone};
 use hadron_gatekeeper::{global_mode, has_override, resolve_mode, Mode};
@@ -390,8 +390,8 @@ pub fn post_clear_reboots(roster: &[RosterRow]) -> Vec<Event> {
 }
 
 /// Metadata about one archived session: its directory id (the sortable
-/// `YYYYMMDD_HHMMSS` timestamp `/clear` names it with) and, if `/rename` was ever
-/// run in it, the name it was given.
+/// `YYYYMMDD_HHMMSS` timestamp `/clear` names it with) and its resolved name
+/// (either an explicit `Kind::SessionName` or a deterministic inferred title).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -399,7 +399,7 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
-    /// What a human should see for this session: the name `/rename` gave it, or the
+    /// What a human should see for this session: the resolved session name, or the
     /// `YYYYMMDD_HHMMSS` directory id rewritten as a date. An id that does not have that
     /// shape (nothing writes one today, but nothing stops a human creating one either) is
     /// returned verbatim — a half-parsed timestamp would read as a confidently wrong date.
@@ -412,9 +412,34 @@ impl SessionInfo {
             Err(_) => self.id.clone(),
         }
     }
+
+    /// Concise label for the 3-line App Menu → `Sessions` submenu:
+    /// `"<name> · <Mon DD>"` when named with a `YYYYMMDD_HHMMSS` timestamp id,
+    /// `"<name>"` when named with a non-timestamp id, or the formatted timestamp / id when unnamed.
+    pub fn menu_label(&self) -> String {
+        let parsed_ts = chrono::NaiveDateTime::parse_from_str(&self.id, "%Y%m%d_%H%M%S").ok();
+        if let Some(name) = self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ts) = parsed_ts {
+                return format!("{name} · {}", ts.format("%b %d"));
+            }
+            return name.to_string();
+        }
+        match parsed_ts {
+            Some(ts) => ts.format("%Y-%m-%d %H:%M").to_string(),
+            None => self.id.clone(),
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Frozen on-disk schema version for `.hadron/cache/sessions_index.json`.
+///
+/// Unversioned legacy v0 caches (written before deterministic session title inference)
+/// trigger one clean rebuild into v1; files written by a newer schema
+/// (`schema_version > SESSIONS_INDEX_SCHEMA_VERSION`) are rejected on load and never
+/// overwritten.
+pub const SESSIONS_INDEX_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionCacheEntry {
     pub id: String,
     pub name: Option<String>,
@@ -422,24 +447,139 @@ pub struct SessionCacheEntry {
     pub mtime_secs: u64,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionsIndexCache {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
     pub entries: HashMap<String, SessionCacheEntry>,
 }
 
+impl Default for SessionsIndexCache {
+    fn default() -> Self {
+        Self {
+            schema_version: SESSIONS_INDEX_SCHEMA_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+/// Outcome of loading `.hadron/cache/sessions_index.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsCacheLoad {
+    /// Valid cache matching [`SESSIONS_INDEX_SCHEMA_VERSION`].
+    Loaded(SessionsIndexCache),
+    /// Cache missing, unreadable, malformed, or legacy v0 — rebuild cleanly and save v1.
+    Rebuild { migrated_from_legacy: bool },
+    /// Cache written by a newer build (`found > supported`); fall back to disk reads and
+    /// NEVER overwrite the file.
+    ForwardVersion { found: u32, supported: u32 },
+}
+
 impl SessionsIndexCache {
+    pub fn load_state(cache_path: &std::path::Path) -> SessionsCacheLoad {
+        let content = match std::fs::read_to_string(cache_path) {
+            Ok(c) => c,
+            Err(_) => {
+                return SessionsCacheLoad::Rebuild {
+                    migrated_from_legacy: false,
+                }
+            }
+        };
+        let raw: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(_) => {
+                return SessionsCacheLoad::Rebuild {
+                    migrated_from_legacy: false,
+                }
+            }
+        };
+        let found_version = match raw.get("schema_version") {
+            Some(v) => match v.as_u64() {
+                Some(n) => u32::try_from(n).unwrap_or(u32::MAX),
+                None => {
+                    return SessionsCacheLoad::Rebuild {
+                        migrated_from_legacy: false,
+                    }
+                }
+            },
+            None => 0,
+        };
+        if found_version > SESSIONS_INDEX_SCHEMA_VERSION {
+            return SessionsCacheLoad::ForwardVersion {
+                found: found_version,
+                supported: SESSIONS_INDEX_SCHEMA_VERSION,
+            };
+        }
+        if found_version < SESSIONS_INDEX_SCHEMA_VERSION {
+            return SessionsCacheLoad::Rebuild {
+                migrated_from_legacy: true,
+            };
+        }
+        match serde_json::from_value::<Self>(raw) {
+            Ok(mut cache) => {
+                cache.schema_version = SESSIONS_INDEX_SCHEMA_VERSION;
+                SessionsCacheLoad::Loaded(cache)
+            }
+            Err(_) => SessionsCacheLoad::Rebuild {
+                migrated_from_legacy: false,
+            },
+        }
+    }
+
+    /// Load the cache while enforcing the forward `schema_version` guard.
+    pub fn try_load(cache_path: &std::path::Path) -> Result<Self, String> {
+        match Self::load_state(cache_path) {
+            SessionsCacheLoad::Loaded(cache) => Ok(cache),
+            SessionsCacheLoad::Rebuild { .. } => Ok(Self::default()),
+            SessionsCacheLoad::ForwardVersion { found, supported } => Err(format!(
+                "{} has schema_version {found}; this build supports up to {supported}",
+                cache_path.display()
+            )),
+        }
+    }
+
     pub fn load(cache_path: &std::path::Path) -> Self {
-        if let Ok(content) = std::fs::read_to_string(cache_path) {
-            if let Ok(cache) = serde_json::from_str::<Self>(&content) {
-                return cache;
+        match Self::try_load(cache_path) {
+            Ok(cache) => cache,
+            Err(err) => {
+                eprintln!("chamber: {err}");
+                Self::default()
             }
         }
-        Self::default()
     }
 
     pub fn save(&self, cache_path: &std::path::Path) -> Result<(), String> {
-        hadron_lattice::json_store::write_json_atomic(cache_path, self)
+        #[derive(serde::Serialize)]
+        struct VersionedCache<'a> {
+            schema_version: u32,
+            entries: &'a HashMap<String, SessionCacheEntry>,
+        }
+        let versioned = VersionedCache {
+            schema_version: SESSIONS_INDEX_SCHEMA_VERSION,
+            entries: &self.entries,
+        };
+        hadron_lattice::json_store::write_json_atomic(cache_path, &versioned)
     }
+}
+
+fn default_sessions_cache_path(sessions_dir: &std::path::Path) -> std::path::PathBuf {
+    sessions_dir
+        .parent()
+        .map(|p| p.join("cache").join("sessions_index.json"))
+        .unwrap_or_else(|| sessions_dir.join(".sessions_index_cache.json"))
+}
+
+fn session_file_stat(field_file: &std::path::Path) -> (u64, u64) {
+    let meta = std::fs::metadata(field_file).ok();
+    let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime_secs = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (file_len, mtime_secs)
 }
 
 /// List archived sessions under `sessions_dir`, oldest first (directory names are
@@ -447,10 +587,7 @@ impl SessionsIndexCache {
 /// `.hadron/cache/sessions_index.json` session metadata caching to avoid re-parsing
 /// unchanged `.jsonl` files on disk.
 pub fn list_sessions(sessions_dir: &std::path::Path) -> Vec<SessionInfo> {
-    let cache_path = sessions_dir
-        .parent()
-        .map(|p| p.join("cache").join("sessions_index.json"))
-        .unwrap_or_else(|| sessions_dir.join(".sessions_index_cache.json"));
+    let cache_path = default_sessions_cache_path(sessions_dir);
     list_sessions_with_cache(sessions_dir, &cache_path)
 }
 
@@ -468,8 +605,22 @@ pub fn list_sessions_with_cache(
     };
     dirs.sort();
 
-    let mut cache = SessionsIndexCache::load(cache_path);
-    let mut cache_updated = false;
+    let (mut cache, mut cache_updated, allow_save) = match SessionsIndexCache::load_state(cache_path)
+    {
+        SessionsCacheLoad::Loaded(c) => (c, false, true),
+        SessionsCacheLoad::Rebuild {
+            migrated_from_legacy,
+        } => (SessionsIndexCache::default(), migrated_from_legacy, true),
+        SessionsCacheLoad::ForwardVersion { found, supported } => {
+            eprintln!(
+                "chamber: {} has schema_version {found}; this build supports up to {supported} (skipping cache write)",
+                cache_path.display()
+            );
+            (SessionsIndexCache::default(), false, false)
+        }
+    };
+
+    let mut live_ids = HashSet::with_capacity(dirs.len());
     let mut sessions = Vec::with_capacity(dirs.len());
 
     for dir in dirs {
@@ -477,48 +628,53 @@ pub fn list_sessions_with_cache(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        live_ids.insert(id.clone());
         let field_file = dir.join("field.jsonl");
-        let meta = std::fs::metadata(&field_file).ok();
-        let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime_secs = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let (file_len, mtime_secs) = session_file_stat(&field_file);
 
-        if let Some(entry) = cache.entries.get(&id) {
-            if entry.file_len == file_len && entry.mtime_secs == mtime_secs {
-                sessions.push(SessionInfo {
-                    id,
-                    name: entry.name.clone(),
-                });
-                continue;
+        if allow_save {
+            if let Some(entry) = cache.entries.get(&id) {
+                if entry.file_len == file_len && entry.mtime_secs == mtime_secs {
+                    sessions.push(SessionInfo {
+                        id,
+                        name: entry.name.clone(),
+                    });
+                    continue;
+                }
             }
         }
 
         let events = hadron_lattice::io::read_events(&field_file).unwrap_or_default();
-        let name = events.iter().rev().find_map(|e| match &e.kind {
-            Kind::SessionName { name } => Some(name.clone()),
-            _ => None,
-        });
+        let name = hadron_lattice::resolve_session_name(&events);
 
-        cache.entries.insert(
-            id.clone(),
-            SessionCacheEntry {
-                id: id.clone(),
-                name: name.clone(),
-                file_len,
-                mtime_secs,
-            },
-        );
-        cache_updated = true;
+        if allow_save {
+            cache.entries.insert(
+                id.clone(),
+                SessionCacheEntry {
+                    id: id.clone(),
+                    name: name.clone(),
+                    file_len,
+                    mtime_secs,
+                },
+            );
+            cache_updated = true;
+        }
         sessions.push(SessionInfo { id, name });
     }
 
-    if cache_updated {
-        if let Err(err) = cache.save(cache_path) {
-            eprintln!("chamber: failed to persist sessions cache `{}`: {err}", cache_path.display());
+    if allow_save {
+        let prev_len = cache.entries.len();
+        cache.entries.retain(|id, _| live_ids.contains(id));
+        if cache.entries.len() != prev_len {
+            cache_updated = true;
+        }
+        if cache_updated {
+            if let Err(err) = cache.save(cache_path) {
+                eprintln!(
+                    "chamber: failed to persist sessions cache `{}`: {err}",
+                    cache_path.display()
+                );
+            }
         }
     }
 
@@ -1097,9 +1253,18 @@ pub fn project(events: &[Event]) -> ChamberView {
 
 /// Read every archived session under `sessions_dir` in a single pass, returning both
 /// the concatenated projected [`MessageRow`] history for wider [`StatsWindow`]s and
-/// the [`SessionInfo`] list (oldest first).
+/// the [`SessionInfo`] list (oldest first), while keeping `.hadron/cache/sessions_index.json`
+/// warm and pruned for deleted sessions.
 pub fn load_archives_and_sessions(
     sessions_dir: &std::path::Path,
+) -> (Vec<MessageRow>, Vec<SessionInfo>) {
+    let cache_path = default_sessions_cache_path(sessions_dir);
+    load_archives_and_sessions_with_cache(sessions_dir, &cache_path)
+}
+
+pub fn load_archives_and_sessions_with_cache(
+    sessions_dir: &std::path::Path,
+    cache_path: &std::path::Path,
 ) -> (Vec<MessageRow>, Vec<SessionInfo>) {
     let mut dirs: Vec<std::path::PathBuf> = match std::fs::read_dir(sessions_dir) {
         Ok(rd) => rd
@@ -1111,6 +1276,22 @@ pub fn load_archives_and_sessions(
     };
     dirs.sort();
 
+    let (mut cache, mut cache_updated, allow_save) = match SessionsIndexCache::load_state(cache_path)
+    {
+        SessionsCacheLoad::Loaded(c) => (c, false, true),
+        SessionsCacheLoad::Rebuild {
+            migrated_from_legacy,
+        } => (SessionsIndexCache::default(), migrated_from_legacy, true),
+        SessionsCacheLoad::ForwardVersion { found, supported } => {
+            eprintln!(
+                "chamber: {} has schema_version {found}; this build supports up to {supported} (skipping cache write)",
+                cache_path.display()
+            );
+            (SessionsIndexCache::default(), false, false)
+        }
+    };
+
+    let mut live_ids = HashSet::with_capacity(dirs.len());
     let mut archived_messages = Vec::new();
     let mut sessions = Vec::with_capacity(dirs.len());
     for dir in dirs {
@@ -1118,14 +1299,50 @@ pub fn load_archives_and_sessions(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let events = hadron_lattice::io::read_events(&dir.join("field.jsonl")).unwrap_or_default();
-        let name = events.iter().rev().find_map(|e| match &e.kind {
-            Kind::SessionName { name } => Some(name.clone()),
-            _ => None,
-        });
+        live_ids.insert(id.clone());
+        let field_file = dir.join("field.jsonl");
+        let (file_len, mtime_secs) = session_file_stat(&field_file);
+        let events = hadron_lattice::io::read_events(&field_file).unwrap_or_default();
+        let name = hadron_lattice::resolve_session_name(&events);
+
+        if allow_save {
+            let unchanged = cache.entries.get(&id).is_some_and(|e| {
+                e.file_len == file_len && e.mtime_secs == mtime_secs && e.name == name
+            });
+            if !unchanged {
+                cache.entries.insert(
+                    id.clone(),
+                    SessionCacheEntry {
+                        id: id.clone(),
+                        name: name.clone(),
+                        file_len,
+                        mtime_secs,
+                    },
+                );
+                cache_updated = true;
+            }
+        }
+
         sessions.push(SessionInfo { id, name });
         archived_messages.extend(project(&events).messages);
     }
+
+    if allow_save {
+        let prev_len = cache.entries.len();
+        cache.entries.retain(|id, _| live_ids.contains(id));
+        if cache.entries.len() != prev_len {
+            cache_updated = true;
+        }
+        if cache_updated {
+            if let Err(err) = cache.save(cache_path) {
+                eprintln!(
+                    "chamber: failed to persist sessions cache `{}`: {err}",
+                    cache_path.display()
+                );
+            }
+        }
+    }
+
     (archived_messages, sessions)
 }
 
@@ -1321,6 +1538,7 @@ mod cache_tests {
         );
         cache.save(&cache_path).unwrap();
         let reloaded = SessionsIndexCache::load(&cache_path);
+        assert_eq!(reloaded.schema_version, SESSIONS_INDEX_SCHEMA_VERSION);
         assert_eq!(reloaded.entries.len(), 1);
         assert_eq!(
             reloaded.entries.get("20261201_120000").and_then(|e| e.name.as_deref()),

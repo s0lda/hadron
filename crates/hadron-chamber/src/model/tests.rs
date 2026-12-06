@@ -335,6 +335,214 @@
         assert_eq!(SessionInfo { id: "scratch".into(), name: None }.label(), "scratch");
     }
 
+    #[test]
+    fn session_menu_label_appends_short_date_when_named_and_timestamped() {
+        assert_eq!(
+            SessionInfo { id: "20260725_101022".into(), name: Some("Router Fix".into()) }.menu_label(),
+            "Router Fix · Jul 25"
+        );
+        assert_eq!(
+            SessionInfo { id: "20261206_074500".into(), name: Some("Evolve: Session Naming".into()) }.menu_label(),
+            "Evolve: Session Naming · Dec 06"
+        );
+        assert_eq!(
+            SessionInfo { id: "fork-01ABC".into(), name: Some("fork-01ABC".into()) }.menu_label(),
+            "fork-01ABC"
+        );
+        assert_eq!(
+            SessionInfo { id: "20260725_101022".into(), name: None }.menu_label(),
+            "2026-07-25 10:10"
+        );
+        assert_eq!(
+            SessionInfo { id: "20260725_101022".into(), name: Some("   ".into()) }.menu_label(),
+            "2026-07-25 10:10"
+        );
+        assert_eq!(SessionInfo { id: "scratch".into(), name: None }.menu_label(), "scratch");
+    }
+
+    #[test]
+    fn load_archives_and_sessions_infers_retroactive_titles_and_populates_v1_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let cache_path = dir.path().join("cache").join("sessions_index.json");
+
+        // 1. Unnamed archive with substantive prompt (retroactive inference)
+        let s1 = sessions.join("20261201_100000");
+        std::fs::create_dir_all(&s1).unwrap();
+        hadron_lattice::io::append_event(
+            &s1.join("field.jsonl"),
+            &ev(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Fix Windows titlebar maximize button".into(),
+                },
+            ),
+        )
+        .unwrap();
+
+        // 2. Generic /evolve archive that authored a dated plan slug
+        let s2 = sessions.join("20261205_110000");
+        std::fs::create_dir_all(&s2).unwrap();
+        hadron_lattice::io::append_event(
+            &s2.join("field.jsonl"),
+            &ev(Actor::Human, None, Kind::Message { body: "@orchestrator Let's /evolve".into() }),
+        )
+        .unwrap();
+        hadron_lattice::io::append_event(
+            &s2.join("field.jsonl"),
+            &ev(
+                Actor::Quark(QuarkId::new("agy")),
+                None,
+                Kind::Message {
+                    body: "Plan written to `.hadron/docs/plans/2026-12-05-evolve-declarative-gate-rules.md`.".into(),
+                },
+            ),
+        )
+        .unwrap();
+
+        // 3. Trivial greeting stays unnamed (falls back to date)
+        let s3 = sessions.join("20261206_090000");
+        std::fs::create_dir_all(&s3).unwrap();
+        hadron_lattice::io::append_event(
+            &s3.join("field.jsonl"),
+            &ev(Actor::Human, None, Kind::Message { body: "hi".into() }),
+        )
+        .unwrap();
+
+        let (msgs, rows) = load_archives_and_sessions(&sessions);
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(
+            rows,
+            vec![
+                SessionInfo {
+                    id: "20261201_100000".into(),
+                    name: Some("Fix Windows titlebar maximize button".into()),
+                },
+                SessionInfo {
+                    id: "20261205_110000".into(),
+                    name: Some("Evolve: Declarative Gate Rules".into()),
+                },
+                SessionInfo {
+                    id: "20261206_090000".into(),
+                    name: None,
+                },
+            ]
+        );
+
+        assert!(cache_path.exists(), "load_archives_and_sessions must populate sessions_index.json");
+        let cached = SessionsIndexCache::try_load(&cache_path).unwrap();
+        assert_eq!(cached.schema_version, SESSIONS_INDEX_SCHEMA_VERSION);
+        assert_eq!(cached.entries.len(), 3);
+        assert_eq!(
+            cached.entries.get("20261205_110000").and_then(|e| e.name.as_deref()),
+            Some("Evolve: Declarative Gate Rules")
+        );
+    }
+
+    #[test]
+    fn sessions_index_cache_rebuilds_legacy_v0_and_prunes_deleted_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let cache_path = dir.path().join("cache").join("sessions_index.json");
+
+        let s1 = sessions.join("20261202_120000");
+        std::fs::create_dir_all(&s1).unwrap();
+        let field1 = s1.join("field.jsonl");
+        hadron_lattice::io::append_event(
+            &field1,
+            &ev(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Harden subprocess deadlines in peers".into(),
+                },
+            ),
+        )
+        .unwrap();
+        let (file_len, mtime_secs) = {
+            let meta = std::fs::metadata(&field1).unwrap();
+            let mtime = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            (meta.len(), mtime)
+        };
+
+        // Write an unversioned legacy v0 cache containing stale `name: None` + a deleted session id.
+        let legacy_v0 = serde_json::json!({
+            "entries": {
+                "20261202_120000": {
+                    "id": "20261202_120000",
+                    "name": null,
+                    "file_len": file_len,
+                    "mtime_secs": mtime_secs
+                },
+                "20260101_000000": {
+                    "id": "20260101_000000",
+                    "name": "Deleted Session",
+                    "file_len": 128,
+                    "mtime_secs": 100
+                }
+            }
+        });
+        hadron_lattice::json_store::write_json_atomic(&cache_path, &legacy_v0).unwrap();
+
+        let rows = list_sessions_with_cache(&sessions, &cache_path);
+        assert_eq!(
+            rows,
+            vec![SessionInfo {
+                id: "20261202_120000".into(),
+                name: Some("Harden subprocess deadlines in peers".into()),
+            }]
+        );
+
+        let rebuilt = SessionsIndexCache::try_load(&cache_path).unwrap();
+        assert_eq!(rebuilt.schema_version, SESSIONS_INDEX_SCHEMA_VERSION);
+        assert_eq!(rebuilt.entries.len(), 1, "deleted session id must be pruned");
+        assert!(rebuilt.entries.contains_key("20261202_120000"));
+        assert!(!rebuilt.entries.contains_key("20260101_000000"));
+    }
+
+    #[test]
+    fn sessions_index_cache_rejects_forward_schema_version_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let cache_path = dir.path().join("cache").join("sessions_index.json");
+
+        let s1 = sessions.join("20261203_150000");
+        std::fs::create_dir_all(&s1).unwrap();
+        hadron_lattice::io::append_event(
+            &s1.join("field.jsonl"),
+            &ev(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "Investigate merge gate rlib mtime cache".into(),
+                },
+            ),
+        )
+        .unwrap();
+
+        let future_payload = "{\n  \"schema_version\": 99,\n  \"future_field\": true,\n  \"entries\": {}\n}";
+        hadron_lattice::json_store::write_text_atomic(&cache_path, future_payload).unwrap();
+
+        let err = SessionsIndexCache::try_load(&cache_path).unwrap_err();
+        assert!(err.contains("schema_version 99"), "unexpected error: {err}");
+
+        let rows = list_sessions_with_cache(&sessions, &cache_path);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("Investigate merge gate rlib mtime cache"));
+
+        let (_msgs, rows_from_archives) = load_archives_and_sessions_with_cache(&sessions, &cache_path);
+        assert_eq!(rows_from_archives, rows);
+
+        let on_disk = std::fs::read_to_string(&cache_path).unwrap();
+        assert_eq!(on_disk, future_payload, "forward-version cache file must never be overwritten");
+    }
+
     /// `/resume` swaps out the live field a running daemon appends to — refuse while
     /// any quark is Excited/Thinking, not just Ground/Blocked/Error.
     #[test]

@@ -103,6 +103,18 @@ impl RenderOnce for AppMenuButton {
     }
 }
 
+/// Pure in-memory label for the App Menu's `Rename` item, surfacing the live session's
+/// current name (explicit `/rename` or inferred) with zero disk I/O.
+pub(super) fn rename_menu_label(events: &[hadron_lattice::Event]) -> String {
+    match hadron_lattice::resolve_session_name(events) {
+        Some(name) => {
+            let display = hadron_lattice::truncate_title(&name, 32);
+            format!("Rename \"{display}\"…")
+        }
+        None => "Rename Session…".to_string(),
+    }
+}
+
 fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
     Button::new("app-menu")
         .ghost()
@@ -116,14 +128,27 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
             let about = view.clone();
             let changelog = view.clone();
             let check_update = view.clone();
-            let changelog_unread = view.read(cx).has_unread_changelog();
-            let update_label = match &view.read(cx).update_state {
-                crate::app::UpdateState::Available { version, .. } => format!("Update to v{}…", version),
-                crate::app::UpdateState::PendingBuild { version } => format!("Building v{}…", version),
-                crate::app::UpdateState::Installing { version } => format!("Installing v{}…", version),
-                crate::app::UpdateState::Installed { version } => format!("v{} installed — restarting…", version),
-                crate::app::UpdateState::Checking => "Checking for Updates…".to_string(),
-                _ => "Check for Updates…".to_string(),
+            let (changelog_unread, rename_label, update_label) = {
+                let chamber = view.read(cx);
+                let unread = chamber.has_unread_changelog();
+                let rename_label = rename_menu_label(&chamber.events);
+                let update_label = match &chamber.update_state {
+                    crate::app::UpdateState::Available { version, .. } => {
+                        format!("Update to v{}…", version)
+                    }
+                    crate::app::UpdateState::PendingBuild { version } => {
+                        format!("Building v{}…", version)
+                    }
+                    crate::app::UpdateState::Installing { version } => {
+                        format!("Installing v{}…", version)
+                    }
+                    crate::app::UpdateState::Installed { version } => {
+                        format!("v{} installed — restarting…", version)
+                    }
+                    crate::app::UpdateState::Checking => "Checking for Updates…".to_string(),
+                    _ => "Check for Updates…".to_string(),
+                };
+                (unread, rename_label, update_label)
             };
             menu.item(
                 PopupMenuItem::new("Open Workspace…").on_click(move |_, _, cx| {
@@ -154,7 +179,7 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
                 // `/rename` needs a name, and the chamber has no single-line modal to
                 // ask for one. Prefilling the chat input is strictly less code than a
                 // new modal and leaves the human in the surface they already type in.
-                PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                PopupMenuItem::new(rename_label).on_click(move |_, window, cx| {
                     rename.update(cx, |this, cx| {
                         this.prefill_chat_input("/rename ", window, cx);
                     });
@@ -183,7 +208,7 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
                         .sessions
                         .iter()
                         .rev()
-                        .map(|s| (s.id.clone(), s.label()))
+                        .map(|s| (s.id.clone(), s.menu_label()))
                         .collect();
                     let clear_history = view.clone();
                     let menu = menu
@@ -2192,5 +2217,36 @@ mod draft_tests {
         assert_eq!(window_control_area_for_id("min"), WindowControlArea::Min);
         assert_eq!(window_control_area_for_id("max"), WindowControlArea::Max);
         assert_eq!(window_control_area_for_id("close"), WindowControlArea::Close);
+    }
+
+    #[test]
+    fn rename_menu_label_surfaces_live_session_name_or_default() {
+        use hadron_lattice::{Actor, Event, Kind};
+
+        assert_eq!(rename_menu_label(&[]), "Rename Session…");
+
+        let inferred_events = vec![Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@orchestrator Fix session archive naming in app menu".to_string(),
+            },
+        )];
+        assert_eq!(
+            rename_menu_label(&inferred_events),
+            "Rename \"Fix session archive naming in…\"…"
+        );
+
+        let explicit_events = vec![Event::new(
+            Actor::Human,
+            None,
+            Kind::SessionName {
+                name: "Router Fix".to_string(),
+            },
+        )];
+        assert_eq!(
+            rename_menu_label(&explicit_events),
+            "Rename \"Router Fix\"…"
+        );
     }
 }
