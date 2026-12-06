@@ -1594,6 +1594,209 @@ pub fn play_audio_tone(freq_hz: u32, duration_ms: u32, volume: f32) {
     });
 }
 
+/// Escape a value for interpolation inside a PowerShell single-quoted literal (`'...'`).
+///
+/// In PowerShell, single-quoted strings treat `$()`, backticks, double quotes, and
+/// semicolons literally; only `'` can terminate the literal (escaped by doubling `''`),
+/// and stripping CR/LF prevents breaking single-line `-Command` invocations.
+fn escape_powershell_single_quoted(value: &str) -> String {
+    value.replace(['\r', '\n'], "").replace('\'', "''")
+}
+
+/// Build the PowerShell `OpenFileDialog` script with single-quote-escaped `InitialDirectory`.
+fn powershell_open_file_dialog_script(initial_path: Option<&str>) -> String {
+    if let Some(init) = initial_path {
+        let escaped = escape_powershell_single_quoted(init);
+        format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.InitialDirectory = '{escaped}'; \
+             $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp|All files|*.*'; \
+             if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
+        )
+    } else {
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp|All files|*.*'; \
+         if ($d.ShowDialog() -eq 'OK') { $d.FileName }"
+            .to_string()
+    }
+}
+
+/// Build the PowerShell `FolderBrowserDialog` script with single-quote-escaped `SelectedPath`.
+fn powershell_folder_browser_dialog_script(initial_path: Option<&str>) -> String {
+    if let Some(init) = initial_path {
+        let escaped = escape_powershell_single_quoted(init);
+        format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = 'Select Hadron Workspace Folder'; \
+             $d.SelectedPath = '{escaped}'; \
+             if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
+        )
+    } else {
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $d.Description = 'Select Hadron Workspace Folder'; \
+         if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }"
+            .to_string()
+    }
+}
+
+const WSLPATH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn run_wslpath(flag: &str, path: &str) -> Option<String> {
+    let mut cmd = Command::new("wslpath");
+    cmd.arg(flag).arg(path).stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, WSLPATH_DEADLINE, "wslpath").ok()?;
+    if out.timed_out || !out.success() {
+        return None;
+    }
+    let translated = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!translated.is_empty()).then_some(translated)
+}
+
+/// `C:\…` → `/mnt/c/…`. If the translation fails, hand back the raw path rather than
+/// lose it — a path we cannot translate is still better than silently nothing.
+fn wsl_to_linux(win: String) -> Option<String> {
+    run_wslpath("-u", &win).or(Some(win))
+}
+
+/// A best-effort file picker for environments where gpui's native (XDG desktop portal)
+/// dialog is unavailable — most notably WSL, which usually has no `xdg-desktop-portal`
+/// running, so `prompt_for_paths` resolves to nothing. Tries a GTK dialog (`zenity`,
+/// which works under WSLg), then, under WSL, a native Windows dialog driven through
+/// PowerShell and translated back to a Linux path with `wslpath`.
+///
+/// Returns the chosen path, or `None` if the user cancelled or no picker exists.
+/// **Blocking** (waits on the dialog) — must be called on a background thread.
+pub(crate) fn fallback_pick_image() -> Option<String> {
+    // 1) zenity — a GTK file chooser. If it launches at all, its answer is authoritative
+    //    (a path, or `None` on cancel); only a *missing* binary (`Err`) falls through, so
+    //    a cancel never pops a second dialog.
+    match Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Choose avatar image",
+            "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg",
+            "--file-filter=All files | *",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (out.status.success() && !path.is_empty()).then_some(path);
+        }
+        Err(_) => { /* zenity not installed — try the Windows dialog below */ }
+    }
+
+    // 2) WSL: drive a native Windows OpenFileDialog through PowerShell, then translate the
+    //    returned `C:\…` path to `/mnt/c/…` with `wslpath`.
+    let initial_path = if is_wsl() {
+        let home = std::env::var("HOME").ok().unwrap_or_else(|| ".".to_string());
+        run_wslpath("-w", &home)
+    } else {
+        None
+    };
+
+    let script = powershell_open_file_dialog_script(initial_path.as_deref());
+    let mut cmd = hidden_powershell_base_command();
+    cmd.args(["-Sta", "-Command", &script])
+        .stdin(std::process::Stdio::null());
+    let win = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    if cfg!(windows) {
+        Some(win)
+    } else {
+        wsl_to_linux(win)
+    }
+}
+
+/// A directory picker with the same two fallbacks as [`fallback_pick_image`], for the
+/// titlebar's "Open Workspace". Kept separate rather than parameterised because the two
+/// dialogs differ in more than a flag — a Windows folder browser is a different class
+/// (`FolderBrowserDialog`) than a file dialog, not the same one with another filter.
+///
+/// **Blocking** — must be called on a background thread.
+pub(crate) fn fallback_pick_directory() -> Option<String> {
+    pick_directory_at(None)
+}
+
+/// Directory picker rooted at an optional starting directory (e.g. a WSL distribution's
+/// `$HOME` UNC path `\\wsl.localhost\<distro>\home\<user>`).
+///
+/// **Blocking** — must be called on a background thread.
+pub(crate) fn pick_directory_at(initial_dir: Option<&Path>) -> Option<String> {
+    let start_dir = initial_dir
+        .map(|p| p.to_string_lossy().to_string())
+        .or_else(|| std::env::var("HOME").ok())
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .unwrap_or_else(|| ".".to_string());
+
+    if !cfg!(windows) && !start_dir.starts_with(r"\\") {
+        // 1) On Linux / WSLg, try zenity with default home path if available
+        let zenity_arg = format!("--filename={}/", start_dir.trim_end_matches('/'));
+        match Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Open workspace", &zenity_arg])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+            _ => { /* zenity not installed or failed — try next */ }
+        }
+
+        // 2) If kdialog is available on Linux
+        match Command::new("kdialog")
+            .args(["--getexistingdirectory", &start_dir, "--title", "Open workspace"])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3) Windows or WSL: drive a native Windows FolderBrowserDialog through PowerShell.
+    let initial_path = if start_dir.starts_with(r"\\") || cfg!(windows) {
+        Some(start_dir)
+    } else if is_wsl() {
+        run_wslpath("-w", &start_dir)
+    } else {
+        None
+    };
+
+    let script = powershell_folder_browser_dialog_script(initial_path.as_deref());
+    let mut cmd = hidden_powershell_base_command();
+    cmd.args(["-Sta", "-Command", &script])
+        .stdin(std::process::Stdio::null());
+    let win = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    if cfg!(windows) {
+        Some(win)
+    } else {
+        wsl_to_linux(win)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2198,6 +2401,33 @@ mod tests {
         assert!(!files.iter().any(|(p, _)| p == "target/debug/bin"));
         assert!(!files.iter().any(|(p, _)| p == ".hadron/trees/worker/file.rs"));
         assert!(!files.iter().any(|(p, _)| p == "crates/gpui-component/src/lib.rs"));
+    }
+
+    #[test]
+    fn powershell_picker_scripts_escape_single_quotes_and_newlines() {
+        let hostile = "C:\\Users\\O'Brien\\'; Start-Process calc; $(whoami)\r\n`id`";
+        let open_script = powershell_open_file_dialog_script(Some(hostile));
+        assert!(
+            open_script.contains(
+                "$d.InitialDirectory = 'C:\\Users\\O''Brien\\''; Start-Process calc; $(whoami)`id`';"
+            ),
+            "unexpected OpenFileDialog script: {open_script}"
+        );
+        assert!(!open_script.contains('\n') && !open_script.contains('\r'));
+
+        let folder_script = powershell_folder_browser_dialog_script(Some(hostile));
+        assert!(
+            folder_script.contains(
+                "$d.SelectedPath = 'C:\\Users\\O''Brien\\''; Start-Process calc; $(whoami)`id`';"
+            ),
+            "unexpected FolderBrowserDialog script: {folder_script}"
+        );
+        assert!(!folder_script.contains('\n') && !folder_script.contains('\r'));
+
+        let no_init_open = powershell_open_file_dialog_script(None);
+        assert!(!no_init_open.contains("InitialDirectory"));
+        let no_init_folder = powershell_folder_browser_dialog_script(None);
+        assert!(!no_init_folder.contains("SelectedPath ="));
     }
 }
 

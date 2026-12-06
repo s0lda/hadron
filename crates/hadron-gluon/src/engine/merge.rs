@@ -1023,11 +1023,9 @@ impl super::Engine {
                 .signed_duration_since(heartbeat.started)
                 .num_milliseconds()
                 .max(0) as u64;
-            let safe_refs = hadron_gatekeeper::is_safe_git_ref(&t.base)
-                && hadron_gatekeeper::is_safe_git_ref(&t.wt.branch);
-            let diff_range = format!("{}...{}", t.base, t.wt.branch);
-            let (lines_added, lines_removed) = if safe_refs {
-                crate::snapshot::git_ok(&t.wt.path, &["diff", "--numstat", &diff_range])
+            let diff_range = safe_branch_diff_range(&t.base, &t.wt.branch);
+            let (lines_added, lines_removed) = if let Some(ref range) = diff_range {
+                crate::snapshot::git_ok(&t.wt.path, &["diff", "--numstat", range, "--"])
                     .ok()
                     .flatten()
                     .map(|numstat| {
@@ -1046,8 +1044,8 @@ impl super::Engine {
             } else {
                 (0, 0)
             };
-            let tests_added = if safe_refs {
-                crate::snapshot::git_ok(&t.wt.path, &["diff", "-U0", &diff_range])
+            let tests_added = if let Some(ref range) = diff_range {
+                crate::snapshot::git_ok(&t.wt.path, &["diff", "-U0", range, "--"])
                     .ok()
                     .flatten()
                     .map(|patch| {
@@ -1130,13 +1128,11 @@ impl super::Engine {
             }
         }
 
-        let advisory_safe_refs = hadron_gatekeeper::is_safe_git_ref(&t.base)
-            && hadron_gatekeeper::is_safe_git_ref(&t.wt.branch);
-        let advisory_diff_range = format!("{}...{}", t.base, t.wt.branch);
+        let advisory_diff_range = safe_branch_diff_range(&t.base, &t.wt.branch);
         let wt_path = t.wt.path.clone();
-        let liveness_report = if advisory_safe_refs {
+        let liveness_report = if let Some(advisory_diff_range) = advisory_diff_range {
             match tokio::task::spawn_blocking(move || {
-                crate::snapshot::git(&wt_path, &["diff", &advisory_diff_range])
+                crate::snapshot::git(&wt_path, &["diff", &advisory_diff_range, "--"])
                     .ok()
                     .filter(|d| !d.is_empty())
                     .map(|diff_str| {
@@ -1425,28 +1421,49 @@ impl super::Engine {
                                 matches!(&e.kind, Kind::Message { body } if looks_like_a_debugging_turn(body))
                             }));
                 if saw_debugging_pass {
-                    if let Ok(diff_str) = crate::snapshot::git(&t.wt.path, &["diff", &format!("{}...{}", t.base, t.wt.branch)]) {
-                        if !diff_str.is_empty() {
-                            if let Some((lesson, path)) = hadron_gatekeeper::distill_failure_recovery_lesson(root, &tail, &diff_str) {
-                                term::info(Source::Gluon, &format!("Distilled failure recovery lesson `{}` to `{}`", lesson.slug, path.display()));
-                                let existing = crate::engine::nucleus::read_nucleus_lesson(root, &lesson.slug).await;
-                                if existing.is_err() {
-                                    if let Err(e) = crate::engine::nucleus::write_nucleus_lesson(
-                                        root,
-                                        &lesson.slug,
-                                        &lesson.fact_markdown,
-                                        &lesson.description,
-                                        "Apply fix pattern when compiler error pattern matches",
+                    if let Some(diff_range) = safe_branch_diff_range(&t.base, &t.wt.branch) {
+                        if let Ok(diff_str) =
+                            crate::snapshot::git(&t.wt.path, &["diff", &diff_range, "--"])
+                        {
+                            if !diff_str.is_empty() {
+                                if let Some((lesson, path)) =
+                                    hadron_gatekeeper::distill_failure_recovery_lesson(
+                                        root, &tail, &diff_str,
                                     )
-                                    .await
-                                    {
-                                        term::warn(
-                                            Source::Gluon,
-                                            &format!(
-                                                "writing distilled nucleus lesson `{}` failed (non-fatal): {e:#}",
-                                                lesson.slug
-                                            ),
-                                        );
+                                {
+                                    term::info(
+                                        Source::Gluon,
+                                        &format!(
+                                            "Distilled failure recovery lesson `{}` to `{}`",
+                                            lesson.slug,
+                                            path.display()
+                                        ),
+                                    );
+                                    let existing =
+                                        crate::engine::nucleus::read_nucleus_lesson(
+                                            root,
+                                            &lesson.slug,
+                                        )
+                                        .await;
+                                    if existing.is_err() {
+                                        if let Err(e) =
+                                            crate::engine::nucleus::write_nucleus_lesson(
+                                                root,
+                                                &lesson.slug,
+                                                &lesson.fact_markdown,
+                                                &lesson.description,
+                                                "Apply fix pattern when compiler error pattern matches",
+                                            )
+                                            .await
+                                        {
+                                            term::warn(
+                                                Source::Gluon,
+                                                &format!(
+                                                    "writing distilled nucleus lesson `{}` failed (non-fatal): {e:#}",
+                                                    lesson.slug
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1803,6 +1820,16 @@ pub fn forge_block_conflicts(
     }
 
     conflicts
+}
+
+/// Build a `<base>...<branch>` diff range only when both refs pass
+/// [`hadron_gatekeeper::is_safe_git_ref`], preventing leading-dash option injection.
+fn safe_branch_diff_range(base: &str, branch: &str) -> Option<String> {
+    if hadron_gatekeeper::is_safe_git_ref(base) && hadron_gatekeeper::is_safe_git_ref(branch) {
+        Some(format!("{base}...{branch}"))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2500,6 +2527,17 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             ),
             Some("explicitly answered reply")
         );
+    }
+
+    #[test]
+    fn safe_branch_diff_range_rejects_option_injection_and_accepts_valid_refs() {
+        assert_eq!(
+            safe_branch_diff_range("main", "quark/cli-agy/01ABC"),
+            Some("main...quark/cli-agy/01ABC".to_string())
+        );
+        assert_eq!(safe_branch_diff_range("--output=/tmp/pwn", "HEAD"), None);
+        assert_eq!(safe_branch_diff_range("main", "--output=/tmp/pwn"), None);
+        assert_eq!(safe_branch_diff_range("main", ""), None);
     }
 }
 

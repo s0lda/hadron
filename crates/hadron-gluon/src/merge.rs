@@ -1137,6 +1137,17 @@ impl GateTestTally {
     }
 }
 
+fn validate_git_refs(op: &str, refs: &[&str]) -> anyhow::Result<()> {
+    if let Some(bad) = refs
+        .iter()
+        .copied()
+        .find(|r| !hadron_gatekeeper::is_safe_git_ref(r))
+    {
+        anyhow::bail!("refusing unsafe git ref for {op}: {bad:?}");
+    }
+    Ok(())
+}
+
 /// Land `wt.branch` on `base` in the parent repo.
 ///
 /// **`--ff-only`, never a merge commit.** The gate's whole value is that the
@@ -1148,6 +1159,8 @@ impl GateTestTally {
 /// A conflicting rebase is aborted and reported. Nothing is deleted: the branch
 /// still points at exactly the commits the quark made.
 pub fn land(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
+    validate_git_refs("land", &[&wt.branch, base])?;
+
     // Every commit already on `base`. `--ff-only` succeeds here ("Already up to
     // date") and would report a merge that never happened — the case a branch is in
     // after `sync` replayed it onto a `base` that had already absorbed its work.
@@ -1192,6 +1205,7 @@ pub fn land_with_strategy(
 }
 
 fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
+    validate_git_refs("land_squash", &[&wt.branch, base])?;
     if git(repo_root, &["merge-base", "--is-ancestor", &wt.branch, base]).is_ok() {
         return Ok(Landed::AlreadyLanded);
     }
@@ -1211,6 +1225,7 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
 }
 
 fn land_github_pr(_repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
+    validate_git_refs("land_github_pr", &[&wt.branch, base])?;
     if let Some(reason) = audit_pre_land_diff(wt, base) {
         return Ok(Landed::Conflicted(reason));
     }
@@ -1309,6 +1324,9 @@ pub fn preview_rebase(wt_path: &Path, base: &str) -> RebasePreview {
 /// A conflict is aborted and reported — a machine must not guess at a resolution —
 /// and nothing is ever deleted: the branch still points at the quark's own commits.
 pub fn sync(wt: &Worktree, base: &str) -> Synced {
+    if let Err(e) = validate_git_refs("sync", &[base]) {
+        return Synced::Conflicted(e.to_string());
+    }
     // `base` is already an ancestor of the branch ⇒ it has not moved under us.
     if git(&wt.path, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok() {
         return Synced::AlreadyCurrent;
@@ -1348,6 +1366,7 @@ pub fn discard_local_lockfile_drift(repo_root: &Path) {
 }
 
 fn ff_only(repo_root: &Path, branch: &str) -> anyhow::Result<()> {
+    validate_git_refs("ff_only", &[branch])?;
     discard_local_lockfile_drift(repo_root);
     git(repo_root, &["merge", "--ff-only", branch])?;
     Ok(())
@@ -1391,6 +1410,8 @@ pub async fn land_coupled_branches(
             strategy,
         });
     }
+    validate_git_refs("land_coupled_branches", &[base])?;
+    validate_git_refs("land_coupled_branches", branches)?;
 
     let staging_tag = ulid::Ulid::new().to_string();
     let staging_branch = format!("quark/staging-coupled-{staging_tag}");
@@ -2710,6 +2731,42 @@ mod tests {
             }
             other => panic!("corrupt rules.json must fail closed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn merge_entrypoints_reject_unsafe_git_refs_before_running_git() {
+        let repo = git_repo();
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01UNSAFEREF").unwrap();
+        let hostile_ref = "--output=/tmp/hadron-never-create";
+
+        let err = land(repo.path(), &wt, hostile_ref).unwrap_err();
+        assert!(err.to_string().contains("refusing unsafe git ref"), "got: {err:#}");
+
+        let err = land_with_strategy(repo.path(), &wt, hostile_ref, MergeStrategy::Squash)
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing unsafe git ref"), "got: {err:#}");
+
+        let err = land_with_strategy(repo.path(), &wt, hostile_ref, MergeStrategy::GitHubPr)
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing unsafe git ref"), "got: {err:#}");
+
+        let bad_wt = Worktree {
+            quark: q("opus"),
+            path: wt.path.clone(),
+            branch: "-c".to_string(),
+        };
+        let err = land(repo.path(), &bad_wt, "main").unwrap_err();
+        assert!(err.to_string().contains("refusing unsafe git ref"), "got: {err:#}");
+
+        match sync(&wt, hostile_ref) {
+            Synced::Conflicted(msg) => {
+                assert!(msg.contains("refusing unsafe git ref"), "got: {msg}");
+            }
+            other => panic!("expected Synced::Conflicted, got {other:?}"),
+        }
+
+        let err = ff_only(repo.path(), hostile_ref).unwrap_err();
+        assert!(err.to_string().contains("refusing unsafe git ref"), "got: {err:#}");
     }
 }
 
