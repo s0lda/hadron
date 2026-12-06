@@ -5,6 +5,23 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.78] - 2026-12-06
+
+### Added
+- **Automatic Session Naming, Retroactive Archive Titles & Live Session Menu (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added pure, zero-I/O, UTF-8 char-boundary-safe SSOT session title inference (`explicit_session_name`, `has_manual_session_name`, `infer_session_name`, `resolve_session_name`, `should_emit_auto_session_name`, `truncate_title`) in `crates/hadron-lattice/src/session_title.rs`, prioritizing manual human `/rename`, authored dated plan slugs for `/evolve`/`/plan`/`/brainstorm` sessions, cleaned substantive prompts (stripping `@mentions`, `@path` attachments, workflow boilerplate, and code fences), `**Done**:` headlines, human workflow fallback before `Kind::Assign` echoes, and scheduled tasks while leaving trivial greetings on timestamp fallback.
+  - Wired `Engine::maybe_emit_auto_session_name` into `Engine::finish_turn_with_gate` (`crates/hadron-gluon/src/engine/turn.rs`) to automatically append non-waking `Actor::Gluon` `Kind::SessionName` events on completed turns (idempotent once stabilized, refining when dated plan slugs land, and never overwriting manual `Actor::Human` renames).
+  - Updated `hadron-chamber` (`crates/hadron-chamber/src/{model/mod,app/widgets,app/actions}.rs`) to resolve historical and live session titles retroactively, display `<name> · <Mon DD>` (`SessionInfo::menu_label`) in the 3-line App Menu → `Sessions` submenu, surface the live session title in App Menu → `Rename` purely from in-memory `chamber.events` (zero disk I/O), refine/stamp auto-names before archiving on `/clear`, and stamp `Kind::SessionName` on `/fork-field`.
+
+### Changed
+- **Schema-Versioned `SessionsIndexCache` Unification (`hadron-chamber`, `hadron-lattice`)**:
+  - Exported `hadron_lattice::json_store::check_schema_version` as SSOT and froze `SESSIONS_INDEX_SCHEMA_VERSION = 1` on `SessionsIndexCache` (`crates/hadron-chamber/src/model/mod.rs`) with automatic legacy v0 rebuild, forward-version non-overwrite protection, atomic persistence via `write_json_atomic`, deleted-session pruning, and shared `open_sessions_cache`/`prune_and_save_sessions_cache` wiring across both `list_sessions_with_cache` and `load_archives_and_sessions_with_cache`.
+
+### Fixed
+- **Remaining Subprocess Bounding & Dynamic Default Branch Detection (`hadron-forge`, `hadron-gluon`)**:
+  - Bounded all 5 git `.output()` calls in `crates/hadron-forge/src/peers.rs` via `crate::exec::run_bounded` (`Stdio::null()`, `GIT_TERMINAL_PROMPT=0`, `WSLENV` on Windows WSL UNC) and replaced hardcoded `"main..HEAD"` literals with `detect_default_branch` (`origin/HEAD` → `main` → `master` → `"main"`, validated with `hadron_gatekeeper::is_safe_git_ref`).
+  - Bounded `probe_cli_models` host and Windows `wsl.exe` probes (`crates/hadron-gluon/src/adapter/cli.rs`, 15s), `fetch_and_cache_registry` `curl` (`crates/hadron-gluon/src/adapter/registry/loader.rs`, 10s), and `heal_rebase_conflicts` `git rebase --continue` (`crates/hadron-gluon/src/merge/ast_healer.rs`, `GIT_DEADLINE`) through SSOT `hadron_lattice::sys::process::run_bounded`.
+
 ## [0.33.77] - 2026-12-05
 
 ### Added

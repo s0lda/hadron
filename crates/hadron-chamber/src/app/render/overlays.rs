@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.78",
+        date: Some("2026-12-06"),
+        added: &[
+            "Automatic Session Naming, Retroactive Archive Titles & Live Session Menu (hadron-lattice, hadron-gluon, hadron-chamber): Added pure zero-I/O UTF-8-safe session_title inference SSOT (preferring manual /rename, authored plan slugs, cleaned prompts stripping @mentions/@paths/boilerplate, Done summaries, and workflow fallbacks), wired non-waking Gluon auto SessionName emission on completed turns, retroactively named all historical archives in the 3-line Sessions menu (<name> · <Mon DD>), surfaced the live session title in Rename purely from memory, and stamped titles on /clear and /fork-field",
+        ],
+        changed: &[
+            "Schema-Versioned SessionsIndexCache Unification (hadron-chamber, hadron-lattice): Exported check_schema_version as SSOT and froze SESSIONS_INDEX_SCHEMA_VERSION = 1 on SessionsIndexCache with legacy v0 rebuild, forward-version non-overwrite guard, atomic write_json_atomic persistence, stale-entry pruning, and unified cache population across startup/reload and /sessions",
+        ],
+        fixed: &[
+            "Remaining Subprocess Bounding & Dynamic Default Branch Detection (hadron-forge, hadron-gluon): Bounded all 5 peers.rs git calls via run_bounded and replaced hardcoded main..HEAD with safe detect_default_branch (origin/HEAD -> main -> master), and bounded probe_cli_models (host + WSL), fetch_and_cache_registry curl, and ast_healer git rebase --continue via SSOT run_bounded",
+        ],
+    },
+    Release {
         version: "0.33.77",
         date: Some("2026-12-05"),
         added: &[

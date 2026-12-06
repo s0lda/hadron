@@ -136,14 +136,14 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/stats` | `/stats` | Switch to telemetry and token spend statistics tab. | `/stats` |
 | `/eval` | `/eval` | Run offline trajectory evaluation over the current field and post a non-waking health & reliability summary. | `/eval` |
 | `/spend` | `/spend [@Quark] [window]` | Show spend per seat over window (`today`, `week`, `all`). | `/spend @Quark week` |
-| `/sessions` | `/sessions` | List archived sessions with timestamps and message counts. | `/sessions` |
-| `/rename` | `/rename <name>` | Name or rename the active session. | `/rename router-refactor` |
+| `/sessions` | `/sessions` | List archived sessions with explicit or deterministically inferred titles and timestamps. | `/sessions` |
+| `/rename` | `/rename <name>` | Explicitly name or rename the active session (takes precedence over automatic session naming). | `/rename router-refactor` |
 | `/resume` | `/resume [id]` | Reopen an archived session as the live active session. | `/resume router-refactor` |
-| `/fork-field` | `/fork-field <event_id>` | Fork a resumable archived session from a historical event ULID (or unique prefix) under `.hadron/sessions/<fork_id>/`. | `/fork-field 01J8...` |
+| `/fork-field` | `/fork-field <event_id>` | Fork a resumable archived session from a historical event ULID (or unique prefix) under `.hadron/sessions/<fork_id>/` with an explicit session name. | `/fork-field 01J8...` |
 | `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Time Travel` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
 | `/export` | `/export [id]` | Export the current session transcript as Markdown. | `/export` |
 | `/find` (alias `/search`) | `/find <query>` | Filter chat messages live in place from the composer (or press `Ctrl+F` / `Cmd+F`; `Esc` or **Clear** resets without writing a field event). | `/find merge gate` |
-| `/clear` | `/clear [--soft \| --keep-context]` | Archive and clear the current chat history (supports `--soft` and `--keep-context`). | `/clear` |
+| `/clear` | `/clear [--soft \| --keep-context]` | Stamp/refine an inferred session title if not manually named, archive, and clear the current chat history (supports `--soft` and `--keep-context`). | `/clear` |
 | `/clear-history` | `/clear-history` | Delete all archived sessions while preserving token usage ledger. | `/clear-history` |
 | `/theme` | `/theme <preset \| custom>` | Switch color theme preset (`obsidian`, `oled`, `midnight`, `tokyo`, `nord`, `catppuccin`, `gruvbox`) or custom theme ID. | `/theme nord` |
 | `/toggle-roster` | `/toggle-roster` | Toggle visibility of the left Roster sidebar. | `/toggle-roster` |
