@@ -4,7 +4,7 @@
 //! safety pattern detection, and invariant verification before queuing changes
 //! for the Merge Gate.
 
-use crate::cfg_test::{hunk_context_after_at, CfgTestTracker};
+use crate::cfg_test::{hunk_context_after_at, load_repo_rs_cfg_test_mask, CfgTestTracker};
 use serde::{Deserialize, Serialize};
 
 /// Severity level of an audit finding.
@@ -143,25 +143,33 @@ impl RedTeamAuditor {
 
     /// Audit a unified git diff before merge gating.
     pub fn audit_diff(&self, diff: &str) -> RedTeamReport {
+        self.audit_diff_in_repo(diff, None)
+    }
+
+    /// Audit a unified git diff before merge gating, resolving `#[cfg(test)]` scopes
+    /// from on-disk `.rs` files under `repo_root` when available.
+    pub fn audit_diff_in_repo(
+        &self,
+        diff: &str,
+        repo_root: Option<&std::path::Path>,
+    ) -> RedTeamReport {
         let mut findings = Vec::new();
         let mut files_audited = 0;
         let mut lines_audited = 0;
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
         let mut cfg_test = CfgTestTracker::new();
+        let mut file_cfg_mask: Vec<bool> = Vec::new();
 
         for line in diff.lines() {
             lines_audited += 1;
 
-            if line.starts_with("+++ b/") || line.starts_with("+++ ") {
-                current_file = line
-                    .trim_start_matches("+++ b/")
-                    .trim_start_matches("+++ ")
-                    .trim()
-                    .to_string();
+            if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
+                current_file = raw_path.trim().to_string();
                 files_audited += 1;
                 current_line = 0;
                 cfg_test.reset();
+                file_cfg_mask = load_repo_rs_cfg_test_mask(repo_root, &current_file);
                 continue;
             }
 
@@ -184,7 +192,15 @@ impl RedTeamAuditor {
             if line.starts_with('+') && !line.starts_with("+++") {
                 current_line += 1;
                 let added_text = &line[1..];
-                let in_cfg_test = current_file.ends_with(".rs") && cfg_test.step_line(added_text);
+                let hunk_in_cfg_test =
+                    current_file.ends_with(".rs") && cfg_test.step_line(added_text);
+                let file_mask_in_cfg_test = current_file.ends_with(".rs")
+                    && current_line > 0
+                    && file_cfg_mask
+                        .get(current_line - 1)
+                        .copied()
+                        .unwrap_or(false);
+                let in_cfg_test = file_mask_in_cfg_test || hunk_in_cfg_test;
                 self.scan_line(&current_file, current_line, added_text, in_cfg_test, &mut findings);
             } else if !line.starts_with('-') {
                 current_line += 1;
@@ -519,5 +535,65 @@ mod tests {
         assert_eq!(secret_report.findings.len(), 1);
         assert_eq!(secret_report.findings[0].category, FindingCategory::SecretLeak);
         assert_eq!(secret_report.findings[0].snippet, REDACTED_SECRET_SNIPPET);
+    }
+
+    #[test]
+    fn test_red_team_repo_resolves_deep_cfg_test_but_keeps_secrets_and_prod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.rs");
+        std::fs::create_dir_all(repo.join("crates/hadron-gluon/src")).unwrap();
+        std::fs::write(&outside, "#[cfg(test)]\nmod tests {\n    fn deep_helper() {}\n}\n").unwrap();
+
+        let fake_secret = concat!("sk-", "ant-deepcfgtest1234567890abcdef");
+        let secret_assign = format!("        let _k = \"{fake_secret}\";");
+        let file_content = [
+            "pub fn prod_ok() {}",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn deep_helper_without_test_prefix() {",
+            "        let _ = mutex.lock().unwrap();",
+            &secret_assign,
+            "    }",
+            "}",
+            "fn prod_after_tests() {",
+            "    let _ = mutex.lock().unwrap();",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(repo.join("crates/hadron-gluon/src/engine.rs"), file_content).unwrap();
+
+        let secret_diff_line = format!("+        let _k = \"{fake_secret}\";");
+        let diff = [
+            "+++ b/crates/hadron-gluon/src/engine.rs",
+            "@@ -4,3 +4,4 @@ fn deep_helper_without_test_prefix() {",
+            "+        let _ = mutex.lock().unwrap();",
+            &secret_diff_line,
+            "@@ -9,2 +9,3 @@ fn prod_after_tests() {",
+            "+    let _ = mutex.lock().unwrap();",
+            "",
+        ]
+        .join("\n");
+        let report = RedTeamAuditor::new().audit_diff_in_repo(&diff, Some(&repo));
+        assert!(!report.passed);
+        assert_eq!(report.findings.len(), 2, "got: {:?}", report.findings);
+        assert_eq!(report.findings[0].category, FindingCategory::SecretLeak);
+        assert_eq!(report.findings[0].line_number, Some(5));
+        assert_eq!(report.findings[1].category, FindingCategory::ErrorSuppression);
+        assert_eq!(report.findings[1].line_number, Some(9));
+
+        // Traversal path must not resolve `outside.rs` outside `repo`.
+        let traversal_diff = [
+            "+++ b/../outside.rs",
+            "@@ -2,2 +2,3 @@ fn deep_helper() {",
+            "+    let _ = mutex.lock().unwrap();",
+            "",
+        ]
+        .join("\n");
+        let traversal_report = RedTeamAuditor::new().audit_diff_in_repo(&traversal_diff, Some(&repo));
+        assert!(!traversal_report.passed);
+        assert_eq!(traversal_report.findings.len(), 1);
+        assert_eq!(traversal_report.findings[0].category, FindingCategory::ErrorSuppression);
     }
 }

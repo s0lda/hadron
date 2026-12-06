@@ -98,11 +98,19 @@ pub fn lint_candidate_diff_with_rules(
     diff: &str,
     rules: &[hadron_lattice::gate_rules::ProjectGateRule],
 ) -> Result<crate::invariant_linter::CustomRuleEvaluation, String> {
+    lint_candidate_diff_with_rules_in_repo(diff, rules, None)
+}
+
+fn lint_candidate_diff_with_rules_in_repo(
+    diff: &str,
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+    repo_root: Option<&std::path::Path>,
+) -> Result<crate::invariant_linter::CustomRuleEvaluation, String> {
     let mut linter = crate::invariant_linter::InvariantLinter::new();
     linter.add_forbidden_pattern("One Font Family", r#"font_family\s*=\s*.*,"#);
     linter.add_forbidden_pattern("No Raw HTML Font Tags", r#"<\x66ont[^>]*>"#);
     linter.add_project_rules(rules)?;
-    Ok(linter.lint_diff_split(diff))
+    Ok(linter.lint_diff_split_in_repo(diff, repo_root))
 }
 
 /// True when `r` may be handed to `git` as a revision without being read as an option or
@@ -133,12 +141,21 @@ pub fn audit_diff_text_with_rules(
     gate_label: &str,
     rules: &[hadron_lattice::gate_rules::ProjectGateRule],
 ) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
-    let eval = lint_candidate_diff_with_rules(diff, rules)
+    audit_diff_text_with_rules_in_repo(diff, gate_label, rules, None)
+}
+
+fn audit_diff_text_with_rules_in_repo(
+    diff: &str,
+    gate_label: &str,
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+    repo_root: Option<&std::path::Path>,
+) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
+    let eval = lint_candidate_diff_with_rules_in_repo(diff, rules, repo_root)
         .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
     if diff.is_empty() {
         return Ok(Vec::new());
     }
-    let report = crate::RedTeamAuditor::new().audit_diff(diff);
+    let report = crate::RedTeamAuditor::new().audit_diff_in_repo(diff, repo_root);
     if let crate::AuditVerdict::Rejected { critical_count, high_count } = report.verdict {
         return Err(format!(
             "{gate_label} rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
@@ -163,7 +180,7 @@ pub fn audit_diff_text_with_rules(
 }
 
 /// Load `<repo>/.hadron/rules.json` fail-closed (resolving across isolated worktrees)
-/// and run [`audit_diff_text_with_rules`].
+/// and run [`audit_diff_text_with_rules`], resolving `#[cfg(test)]` scopes from disk.
 pub fn audit_diff_text_for_repo(
     repo_or_worktree: &std::path::Path,
     diff: &str,
@@ -171,7 +188,7 @@ pub fn audit_diff_text_for_repo(
 ) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
     let rules_file = hadron_lattice::gate_rules::load_project_rules(repo_or_worktree)
         .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
-    audit_diff_text_with_rules(diff, gate_label, &rules_file.rules)
+    audit_diff_text_with_rules_in_repo(diff, gate_label, &rules_file.rules, Some(repo_or_worktree))
 }
 
 /// Distill and persist a failure recovery lesson into the nucleus if candidate matches failure pattern.
@@ -421,5 +438,62 @@ mod tests {
         );
         let violations = lint_candidate_diff(&diff);
         assert_eq!(violations.len(), 0);
+    }
+
+    #[test]
+    fn audit_diff_text_for_repo_resolves_deep_cfg_test_from_disk_and_keeps_secrets_and_prod() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity,
+            RULES_SCHEMA_VERSION,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let wt = repo.join(".hadron").join("trees").join("acp-agy");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+
+        save_project_rules(
+            repo,
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![ProjectGateRule {
+                    id: "block-unwrap".to_string(),
+                    name: "No unwrap()".to_string(),
+                    enabled: true,
+                    pattern: r"\.unwrap\(\)".to_string(),
+                    path_globs: vec!["**/*.rs".to_string()],
+                    exclude_globs: Vec::new(),
+                    skip_tests: true,
+                    severity: RuleSeverity::Block,
+                    message: "Handle errors".to_string(),
+                }],
+            },
+        )
+        .unwrap();
+
+        std::fs::write(
+            wt.join("src/lib.rs"),
+            "pub fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn deep_helper(m: &std::sync::Mutex<()>) {\n        let _ = m.lock().unwrap();\n    }\n}\n",
+        )
+        .unwrap();
+
+        // Deep #[cfg(test)] edit without `mod tests`/`fn test_` in @@ header passes under repo context.
+        let clean_test_diff = [
+            "diff --git a/src/lib.rs b/src/lib.rs",
+            "+++ b/src/lib.rs",
+            "@@ -4,2 +4,3 @@ fn deep_helper(m: &std::sync::Mutex<()>) {",
+            "+        let _ = m.lock().unwrap();",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(audit_diff_text_for_repo(&wt, &clean_test_diff, "Merge gate"), Ok(Vec::new()));
+
+        // Secret inside that same deep #[cfg(test)] hunk is still rejected.
+        let fake_secret = concat!("sk-", "ant-mergerepotest1234567890abcdef");
+        let secret_test_diff = format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,2 +4,3 @@ fn deep_helper(m: &std::sync::Mutex<()>) {{\n+        let _k = \"{fake_secret}\";\n"
+        );
+        let err = audit_diff_text_for_repo(&wt, &secret_test_diff, "Merge gate").unwrap_err();
+        assert!(err.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {err}");
     }
 }

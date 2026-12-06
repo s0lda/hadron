@@ -1,4 +1,7 @@
-use crate::cfg_test::{count_code_braces, hunk_context_after_at, is_comment_or_string_line, CfgTestTracker};
+use crate::cfg_test::{
+    count_code_braces, hunk_context_after_at, is_comment_or_string_line,
+    load_repo_rs_cfg_test_mask, CfgTestTracker,
+};
 use hadron_lattice::gate_rules::{glob_matches, ProjectGateRule, RuleSeverity};
 use regex::{Regex, RegexBuilder};
 
@@ -890,12 +893,29 @@ impl InvariantLinter {
         self.lint_diff_split(diff).blocks
     }
 
+    pub fn lint_diff_in_repo(
+        &self,
+        diff: &str,
+        repo_root: Option<&std::path::Path>,
+    ) -> Vec<InvariantViolation> {
+        self.lint_diff_split_in_repo(diff, repo_root).blocks
+    }
+
     pub fn lint_diff_split(&self, diff: &str) -> CustomRuleEvaluation {
+        self.lint_diff_split_in_repo(diff, None)
+    }
+
+    pub fn lint_diff_split_in_repo(
+        &self,
+        diff: &str,
+        repo_root: Option<&std::path::Path>,
+    ) -> CustomRuleEvaluation {
         let mut violations = Vec::new();
         let mut warnings = Vec::new();
         let mut current_file = String::from("unknown");
         let mut current_line = 0;
         let mut cfg_test = CfgTestTracker::new();
+        let mut file_cfg_mask: Vec<bool> = Vec::new();
         let mut in_ui_render_fn = false;
         let mut in_background_exec = false;
         let mut event_handler_pending = false;
@@ -908,6 +928,7 @@ impl InvariantLinter {
                 current_file = raw_path.trim().to_string();
                 current_line = 0;
                 cfg_test.reset();
+                file_cfg_mask = load_repo_rs_cfg_test_mask(repo_root, &current_file);
                 in_ui_render_fn = false;
                 in_background_exec = false;
                 event_handler_pending = false;
@@ -929,7 +950,7 @@ impl InvariantLinter {
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
                     let num_str = num_part.split([',', ' ']).next().unwrap_or("0");
-                    current_line = num_str.parse::<usize>().unwrap_or(0);
+                    current_line = num_str.parse::<usize>().unwrap_or(0).saturating_sub(1);
                 }
                 let ctx = hunk_context_after_at(line);
                 cfg_test.enter_hunk_context(ctx);
@@ -991,9 +1012,15 @@ impl InvariantLinter {
                 seen_tmp_path_in_fn = true;
             }
             let in_event_handler = event_handler_depth > 0 || opened_event_handler_on_line;
+            let file_mask_in_cfg_test = current_line > 0
+                && file_cfg_mask
+                    .get(current_line - 1)
+                    .copied()
+                    .unwrap_or(false);
+            let effective_in_cfg_test = file_mask_in_cfg_test || in_cfg_test;
             let is_prod_rs = current_file.ends_with(".rs")
                 && !is_test_or_build_path(&current_file)
-                && !in_cfg_test;
+                && !effective_in_cfg_test;
             let absolute_overridden_by_relative = is_prod_rs
                 && is_chamber_render_path(&current_file)
                 && !is_comment_or_string_line(trimmed)
@@ -1230,7 +1257,7 @@ impl InvariantLinter {
                 if !self.project_rules.is_empty() {
                     let raw_line = code_line.strip_suffix('\r').unwrap_or(code_line);
                     let in_test_context = is_common_test_path(&current_file)
-                        || (current_file.ends_with(".rs") && in_cfg_test);
+                        || (current_file.ends_with(".rs") && effective_in_cfg_test);
                     for rule in &self.project_rules {
                         if !rule_applies_to_file(rule, &current_file, in_test_context) {
                             continue;
@@ -2339,5 +2366,97 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
         assert!(violations
             .iter()
             .all(|v| v.rule_name == "Unguarded Git Diff Separator Guard"));
+    }
+
+    #[test]
+    fn test_invariant_linter_exact_line_numbers_and_repo_cfg_test_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.rs");
+        std::fs::create_dir_all(repo.join("crates/hadron-lattice/src")).unwrap();
+        std::fs::write(&outside, "#[cfg(test)]\nmod tests {\n    fn deep_helper() {}\n}\n").unwrap();
+
+        let src_file = [
+            "pub fn prod_ok() {}",
+            "pub fn prod_bad(m: &std::sync::Mutex<()>) {",
+            "    let _g = m.lock().unwrap();",
+            "}",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn deep_helper_without_test_prefix(m: &std::sync::Mutex<()>) {",
+            "        let _g = m.lock().unwrap();",
+            "    }",
+            "}",
+            "pub fn prod_after_tests(m: &std::sync::Mutex<()>) {",
+            "    let _g = m.lock().unwrap();",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(repo.join("crates/hadron-lattice/src/wsl.rs"), src_file).unwrap();
+
+        let mut linter = InvariantLinter::new();
+        linter
+            .add_project_rules(&[ProjectGateRule {
+                id: "no-unwrap".to_string(),
+                name: "No unwrap()".to_string(),
+                enabled: true,
+                pattern: r"\.unwrap\(\)".to_string(),
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: Vec::new(),
+                skip_tests: true,
+                severity: RuleSeverity::Block,
+                message: "Handle errors".to_string(),
+            }])
+            .unwrap();
+
+        // Hunk context names `fn deep_helper_without_test_prefix` (not `mod tests` or `fn test_`).
+        let diff = [
+            "diff --git a/crates/hadron-lattice/src/wsl.rs b/crates/hadron-lattice/src/wsl.rs",
+            "+++ b/crates/hadron-lattice/src/wsl.rs",
+            "@@ -2,2 +2,3 @@ pub fn prod_bad(m: &std::sync::Mutex<()>) {",
+            "+    let _g = m.lock().unwrap();",
+            "@@ -7,2 +7,3 @@ fn deep_helper_without_test_prefix(m: &std::sync::Mutex<()>) {",
+            "+        let _g = m.lock().unwrap();",
+            "@@ -11,2 +11,3 @@ pub fn prod_after_tests(m: &std::sync::Mutex<()>) {",
+            "+    let _g = m.lock().unwrap();",
+            "",
+        ]
+        .join("\n");
+        // Without repo context, hunk 2 cannot tell it sits inside `mod tests`.
+        let diff_only = linter.lint_diff_split(&diff);
+        assert_eq!(diff_only.blocks.len(), 6, "got: {:?}", diff_only.blocks);
+
+        // With repo context, exact 1-based line numbers are reported and hunk 2 (line 7) is suppressed
+        // for both built-in guards and `skip_tests` project rules, while lines 2 and 11 still block.
+        let repo_eval = linter.lint_diff_split_in_repo(&diff, Some(&repo));
+        let lines: Vec<(&str, usize)> = repo_eval
+            .blocks
+            .iter()
+            .map(|v| (v.rule_name.as_str(), v.line_number))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("Production Lock Unwrap/Expect Guard", 2),
+                ("No unwrap()", 2),
+                ("Production Lock Unwrap/Expect Guard", 11),
+                ("No unwrap()", 11),
+            ],
+            "got: {lines:?}"
+        );
+
+        // Traversal path (`../outside.rs`) must NOT read outside `repo` and falls back to diff-only.
+        let traversal_diff = [
+            "diff --git a/../outside.rs b/../outside.rs",
+            "+++ b/../outside.rs",
+            "@@ -2,2 +2,3 @@ fn deep_helper() {",
+            "+    let _g = m.lock().unwrap();",
+            "",
+        ]
+        .join("\n");
+        let traversal_eval = linter.lint_diff_split_in_repo(&traversal_diff, Some(&repo));
+        assert_eq!(traversal_eval.blocks.len(), 2, "traversal must not exempt via outside file");
+        assert_eq!(traversal_eval.blocks[0].line_number, 2);
     }
 }

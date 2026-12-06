@@ -4,19 +4,66 @@
 //! and comments so inline `#[cfg(test)]` items/modules never suppress rules or
 //! symbol scanning for production code appearing below them.
 
+/// Multi-line lexical state carried across lines by [`CfgTestTracker`] so multi-line
+/// string literals, raw strings (`r#"..."#`), and block comments (`/* ... */`) never
+/// corrupt `#[cfg(test)]` brace depth.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BraceScanState {
+    in_string: bool,
+    raw_hashes: Option<usize>,
+    block_comment_depth: usize,
+}
+
+impl BraceScanState {
+    fn in_literal_or_comment(self) -> bool {
+        self.in_string || self.raw_hashes.is_some() || self.block_comment_depth > 0
+    }
+}
+
 /// Count opening `{` and closing `}` braces in `line` outside string/char literals and comments.
 pub(crate) fn count_code_braces(line: &str) -> (usize, usize) {
+    let mut state = BraceScanState::default();
+    count_code_braces_with_state(line, &mut state)
+}
+
+fn count_code_braces_with_state(line: &str, state: &mut BraceScanState) -> (usize, usize) {
     let mut opens = 0usize;
     let mut closes = 0usize;
     let mut chars = line.chars().peekable();
-    let mut in_string = false;
 
     while let Some(c) = chars.next() {
-        if in_string {
+        if state.block_comment_depth > 0 {
+            if c == '/' && chars.peek() == Some(&'*') {
+                let _ = chars.next();
+                state.block_comment_depth += 1;
+            } else if c == '*' && chars.peek() == Some(&'/') {
+                let _ = chars.next();
+                state.block_comment_depth -= 1;
+            }
+            continue;
+        }
+        if let Some(hashes) = state.raw_hashes {
+            if c == '"' {
+                let mut end_lookahead = chars.clone();
+                let mut matched = 0usize;
+                while matched < hashes && end_lookahead.peek() == Some(&'#') {
+                    let _ = end_lookahead.next();
+                    matched += 1;
+                }
+                if matched == hashes {
+                    for _ in 0..hashes {
+                        let _ = chars.next();
+                    }
+                    state.raw_hashes = None;
+                }
+            }
+            continue;
+        }
+        if state.in_string {
             if c == '\\' {
                 let _ = chars.next();
             } else if c == '"' {
-                in_string = false;
+                state.in_string = false;
             }
             continue;
         }
@@ -24,12 +71,7 @@ pub(crate) fn count_code_braces(line: &str) -> (usize, usize) {
             '/' if chars.peek() == Some(&'/') => break,
             '/' if chars.peek() == Some(&'*') => {
                 let _ = chars.next();
-                while let Some(bc) = chars.next() {
-                    if bc == '*' && chars.peek() == Some(&'/') {
-                        let _ = chars.next();
-                        break;
-                    }
-                }
+                state.block_comment_depth += 1;
             }
             'r' if chars.peek().is_some_and(|&n| n == '#' || n == '"') => {
                 let mut lookahead = chars.clone();
@@ -43,25 +85,10 @@ pub(crate) fn count_code_braces(line: &str) -> (usize, usize) {
                     for _ in 0..=hashes {
                         let _ = chars.next();
                     }
-                    while let Some(rc) = chars.next() {
-                        if rc == '"' {
-                            let mut end_lookahead = chars.clone();
-                            let mut matched = 0usize;
-                            while matched < hashes && end_lookahead.peek() == Some(&'#') {
-                                let _ = end_lookahead.next();
-                                matched += 1;
-                            }
-                            if matched == hashes {
-                                for _ in 0..hashes {
-                                    let _ = chars.next();
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    state.raw_hashes = Some(hashes);
                 }
             }
-            '"' => in_string = true,
+            '"' => state.in_string = true,
             '\'' => {
                 // Skip single-character and escaped char literals (`'"'`, `'{'`, `'\''`, `'\u{7b}'`)
                 // without misclassifying Rust lifetimes (`'a`, `'static`).
@@ -161,6 +188,7 @@ pub(crate) struct CfgTestTracker {
     pending: bool,
     brace_depth: usize,
     saw_open_brace: bool,
+    scan_state: BraceScanState,
 }
 
 impl CfgTestTracker {
@@ -173,6 +201,7 @@ impl CfgTestTracker {
         self.pending = false;
         self.brace_depth = 0;
         self.saw_open_brace = false;
+        self.scan_state = BraceScanState::default();
     }
 
     pub(crate) fn enter_hunk_context(&mut self, ctx: &str) {
@@ -181,6 +210,7 @@ impl CfgTestTracker {
             self.brace_depth = 1;
             self.saw_open_brace = true;
             self.pending = false;
+            self.scan_state = BraceScanState::default();
         } else {
             self.reset();
         }
@@ -193,7 +223,7 @@ impl CfgTestTracker {
     pub(crate) fn begin_line<'a>(&mut self, code_line: &'a str) -> (&'a str, bool) {
         let trimmed = code_line.trim();
         let mut brace_scan_text = code_line;
-        if !self.in_cfg_test {
+        if !self.in_cfg_test && !self.scan_state.in_literal_or_comment() {
             if let Some(after_cfg) = trimmed.strip_prefix("#[cfg(test)]") {
                 self.in_cfg_test = true;
                 self.pending = true;
@@ -207,14 +237,15 @@ impl CfgTestTracker {
 
     /// Update brace depth and exit `#[cfg(test)]` if the annotated item/module ended on this line.
     pub(crate) fn finish_line(&mut self, brace_scan_text: &str) {
+        let scan_trimmed = brace_scan_text.trim();
+        if scan_trimmed.is_empty() && !self.scan_state.in_literal_or_comment() {
+            return;
+        }
+        let was_in_literal_or_comment = self.scan_state.in_literal_or_comment();
+        let (opens, closes) = count_code_braces_with_state(brace_scan_text, &mut self.scan_state);
         if !self.in_cfg_test {
             return;
         }
-        let scan_trimmed = brace_scan_text.trim();
-        if scan_trimmed.is_empty() {
-            return;
-        }
-        let (opens, closes) = count_code_braces(brace_scan_text);
         if opens > 0 {
             self.saw_open_brace = true;
             self.pending = false;
@@ -229,6 +260,7 @@ impl CfgTestTracker {
             self.pending = false;
             self.saw_open_brace = false;
         } else if self.pending
+            && !was_in_literal_or_comment
             && !scan_trimmed.starts_with("#[")
             && !is_comment_or_string_line(scan_trimmed)
             && scan_trimmed.ends_with(';')
@@ -250,6 +282,58 @@ impl CfgTestTracker {
         let mut tracker = Self::new();
         lines.iter().map(|line| tracker.step_line(line)).collect()
     }
+}
+
+/// Return `true` when `rel_path` is a safe relative `.rs` repo path with no traversal,
+/// leading separator, Windows drive prefix, or null bytes.
+pub(crate) fn is_safe_relative_rs_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path == "/dev/null"
+        || !rel_path.ends_with(".rs")
+        || rel_path.starts_with(['/', '\\'])
+        || rel_path.contains('\0')
+    {
+        return false;
+    }
+    let bytes = rel_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    rel_path
+        .split(['/', '\\'])
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && std::path::Path::new(rel_path)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Load `<repo_root>/<rel_path>` (strictly rejecting traversal or symlinks escaping
+/// `repo_root`) and compute its 0-based `#[cfg(test)]` line mask. Returns an empty
+/// vector when `repo_root` is `None`, the path is unsafe, or the file is missing/unreadable.
+pub(crate) fn load_repo_rs_cfg_test_mask(
+    repo_root: Option<&std::path::Path>,
+    rel_path: &str,
+) -> Vec<bool> {
+    let Some(root) = repo_root else {
+        return Vec::new();
+    };
+    if !is_safe_relative_rs_path(rel_path) {
+        return Vec::new();
+    }
+    let Ok(canon_root) = hadron_lattice::sys::paths::canonicalize(root) else {
+        return Vec::new();
+    };
+    let Ok(canon_file) = hadron_lattice::sys::paths::canonicalize(&root.join(rel_path)) else {
+        return Vec::new();
+    };
+    if !canon_file.starts_with(&canon_root) {
+        return Vec::new();
+    }
+    let Ok(content) = std::fs::read_to_string(&canon_file) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    CfgTestTracker::cfg_test_line_mask(&lines)
 }
 
 #[cfg(test)]
@@ -326,6 +410,87 @@ mod tests {
         assert_eq!(
             CfgTestTracker::cfg_test_line_mask(&lines),
             vec![true, true, true, true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn repo_mask_rejects_traversal_absolute_and_drive_paths_and_reads_safe_rs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.rs");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(&outside, "#[cfg(test)]\nmod tests {}\n").unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n",
+        )
+        .unwrap();
+
+        for unsafe_path in [
+            "",
+            "/dev/null",
+            "/etc/passwd",
+            "/abs/src/lib.rs",
+            "\\unc\\share\\lib.rs",
+            "C:\\repo\\src\\lib.rs",
+            "C:/repo/src/lib.rs",
+            "../outside.rs",
+            "src/../../outside.rs",
+            "src/./lib.rs",
+            "src//lib.rs",
+            "src/lib.txt",
+            "src/lib.rs\0.rs",
+        ] {
+            assert!(!is_safe_relative_rs_path(unsafe_path), "{unsafe_path:?} must be rejected");
+            assert!(
+                load_repo_rs_cfg_test_mask(Some(&repo), unsafe_path).is_empty(),
+                "must not read unsafe path {unsafe_path:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("src/escape_link.rs")).unwrap();
+            assert!(
+                load_repo_rs_cfg_test_mask(Some(&repo), "src/escape_link.rs").is_empty(),
+                "symlink escaping repo root must be rejected"
+            );
+        }
+
+        let mask = load_repo_rs_cfg_test_mask(Some(&repo), "src/lib.rs");
+        assert_eq!(mask, vec![false, true, true, true, true]);
+        assert!(load_repo_rs_cfg_test_mask(None, "src/lib.rs").is_empty());
+        assert!(load_repo_rs_cfg_test_mask(Some(&repo), "src/missing.rs").is_empty());
+    }
+
+    #[test]
+    fn multiline_strings_raw_strings_and_block_comments_do_not_exit_cfg_test() {
+        let lines = [
+            "#[cfg(test)]",
+            "mod tests {",
+            r#"    fn multiline_test() {"#,
+            r#"        let diff = "\"#,
+            r#"if !name.ends_with(\".tmp\") {"#,
+            r#"}"#,
+            r#"#[cfg(test)]"#,
+            "        \";",
+            r##"        let raw = r#""##,
+            r#"}}}}"#,
+            r##"        "#;"##,
+            r#"        /*"#,
+            r#"        }}}}"#,
+            r#"        */"#,
+            r#"        let still_in_test = 1;"#,
+            r#"    }"#,
+            r#"}"#,
+            "pub fn prod_after() {}",
+        ];
+        assert_eq!(
+            CfgTestTracker::cfg_test_line_mask(&lines),
+            vec![
+                true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+                true, true, true, false
+            ]
         );
     }
 }
