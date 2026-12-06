@@ -134,7 +134,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/health` | `/health` | Show daemon PID, process state, build stamp, repo root, and active worktree count. | `/health` |
 | `/status` | `/status [@Quark]` | Show status (permission mode, session tokens, quota, branch state). | `/status @Quark` |
 | `/stats` | `/stats` | Switch to telemetry and token spend statistics tab. | `/stats` |
-| `/eval` | `/eval` | Run offline trajectory evaluation over the current field and post a non-waking health & reliability summary. | `/eval` |
+| `/eval` | `/eval [--recent <N> \| <N>]` | Run offline trajectory evaluation over the current field or active + up to `N` (`1..=50`) recent archived sessions and post a non-waking health & reliability summary. | `/eval --recent 5` |
 | `/spend` | `/spend [@Quark] [window]` | Show spend per seat over window (`today`, `week`, `all`). | `/spend @Quark week` |
 | `/sessions` | `/sessions` | List archived sessions with explicit or deterministically inferred titles and timestamps. | `/sessions` |
 | `/rename` | `/rename <name>` | Explicitly name or rename the active session (takes precedence over automatic session naming). | `/rename router-refactor` |

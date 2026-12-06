@@ -20,6 +20,19 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.79",
+        date: Some("2026-12-06"),
+        added: &[
+            "Zero-Cargo hadron_forge_audit_diff MCP Tool & Worktree-Internal Path Relativisation (hadron-forge, hadron-forge-mcp, hadron-gluon): Auto-allowed canonicalized worktree-internal absolute paths in hadron_forge::file::resolve while preserving OutsideRoot for symlink escapes and outside paths, added fast zero-cargo hadron_forge_audit_diff MCP tool (is_safe_git_ref + wsl_aware_command + run_bounded + audit_diff_text_for_repo) in ToolFilter::default_profile(), and synced AVAILABLE_FORGE_TOOLS_DESCRIPTION",
+            "Multi-Session /eval --recent N & Chamber Stats Eval Scope Toggle (hadron-chamber): Extended /eval to parse optional --recent <N> / -r <N> / <N> (1..=50) off-thread via evaluate_field_with_recent and added Current / Last 5 / Last 10 EvalScope filter pills with scope-keyed off-thread caching in ChatTab::Stats",
+        ],
+        changed: &[],
+        fixed: &[
+            "DreamDaemon Cold-Note Observation Window & Bounded WSL/Host Probe Subprocesses (hadron-lattice, hadron-gatekeeper, hadron-gluon): Tracked tracking_started_epoch_secs on schema-v1 NucleusUsageLedger (pruning unwired record_note_open), gated DreamDaemon cold_notes until usage telemetry spans >= cold_note_days, and bounded remaining probe subprocesses in wsl.rs, sandbox.rs, sccache.rs, and build_cache.rs via run_bounded",
+            "UI Picker Relocation, PowerShell Dialog Escaping & Merge Git-Ref Guards (hadron-chamber, hadron-gluon): Relocated OS dialog pickers from UI-guarded app/widgets.rs into sys.rs with 5s-bounded wslpath and single-quote/CR/LF PowerShell escaping across OpenFileDialog and FolderBrowserDialog, and guarded merge/land/sync/ff_only/coupled entrypoints and engine/merge.rs diff ranges with is_safe_git_ref and '--'",
+        ],
+    },
+    Release {
         version: "0.33.78",
         date: Some("2026-12-06"),
         added: &[

@@ -5,6 +5,25 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.79] - 2026-12-06
+
+### Added
+- **Zero-Cargo `hadron_forge_audit_diff` MCP Tool & Worktree-Internal Path Relativisation (`hadron-forge`, `hadron-forge-mcp`, `hadron-gluon`)**:
+  - Updated `hadron_forge::file::resolve` (`crates/hadron-forge/src/file.rs`) to accept worktree-internal absolute paths whose canonical existing ancestor lies inside `canonicalize(root.path())` while continuing to reject outside-root and symlink-escaping absolute paths (`ForgeError::OutsideRoot`), and simplified `crates/hadron-gluon/src/adapter/local_tools.rs` to delegate directly to `hadron-forge` (keeping `relativise_for_git_diff` for `git diff`).
+  - Added read-only `hadron_forge_audit_diff` to `gate_router` (`ToolFilter::default_profile()`) in `crates/hadron-forge-mcp/src/tools/gate.rs`, validating `base` via `is_safe_git_ref` + `arg_is_jailed`, running bounded `git diff` via `wsl_aware_command` + `run_bounded`, and evaluating `RedTeamAuditor`, `InvariantLinter`, and `.hadron/rules.json` via `audit_diff_text_for_repo` without running `cargo test`.
+  - Synced `AVAILABLE_FORGE_TOOLS_DESCRIPTION` in `crates/hadron-gluon/src/adapter/prompt/mod.rs` with `hadron_forge_audit_diff` and omitted `ToolFilter::default_profile()` tools.
+- **Multi-Session `/eval --recent N` & Chamber Stats Eval Scope Toggle (`hadron-chamber`)**:
+  - Extended Chamber `/eval` (`crates/hadron-chamber/src/app/actions.rs`, `crates/hadron-chamber/src/text.rs`) to accept optional `--recent <N>` / `-r <N>` / `<N>` (`1..=50`), delegating strictly off-thread to `hadron_gluon::eval::evaluate_field_with_recent` with non-waking usage error feedback on invalid inputs.
+  - Added `EvalScope` (`Current`, `Recent5`, `Recent10`) and scope-keyed `CachedEvalReport` with `Current` / `Last 5` / `Last 10` capsule filter pills and off-thread evaluation in `ChatTab::Stats` (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/stats.rs`).
+
+### Fixed
+- **DreamDaemon Cold-Note Observation Window & Bounded WSL/Host Probe Subprocesses (`hadron-lattice`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Added optional `tracking_started_epoch_secs` and `telemetry_started_epoch_secs()` to schema-v1 `NucleusUsageLedger` (`crates/hadron-lattice/src/nucleus_usage.rs`, removing unwired `record_note_open`) and gated `DreamDaemon::run_cycle_at` (`crates/hadron-gluon/src/dream_daemon.rs`) so `cold_notes` are only reported once telemetry spans `>= cold_note_days`.
+  - Routed remaining probe subprocesses in `crates/hadron-lattice/src/wsl.rs`, `crates/hadron-gatekeeper/src/sandbox.rs`, `crates/hadron-gluon/src/env/sccache.rs`, and `crates/hadron-gluon/src/worktree/build_cache.rs` through SSOT `hadron_lattice::sys::process::run_bounded`.
+- **UI Picker Relocation, PowerShell Dialog Escaping & Merge Git-Ref Guards (`hadron-chamber`, `hadron-gluon`)**:
+  - Relocated OS dialog picker subprocesses (`fallback_pick_image`, `fallback_pick_directory`, `pick_directory_at`, `wsl_to_linux`) from UI-guarded `crates/hadron-chamber/src/app/widgets.rs` into `crates/hadron-chamber/src/sys.rs`, bounded `wslpath` via `run_bounded`, and escaped single quotes and CR/LF via `escape_powershell_single_quoted` across both `OpenFileDialog` and `FolderBrowserDialog` scripts.
+  - Guarded all merge/land/sync/ff_only/coupled entrypoints in `crates/hadron-gluon/src/merge.rs` (`validate_git_refs`) and all branch diff sites in `crates/hadron-gluon/src/engine/merge.rs` (`safe_branch_diff_range` + `--`) with `hadron_gatekeeper::is_safe_git_ref`.
+
 ## [0.33.78] - 2026-12-06
 
 ### Added
