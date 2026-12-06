@@ -141,15 +141,16 @@ pub fn infer_session_name(events: &[Event]) -> Option<String> {
 
     // 3. If human messages were absent or pure boilerplate (e.g. bare `@orchestrator
     //    Let's /evolve` with no dated plan file, or a scheduled task), mine a concise
-    //    `**Done**: <summary>` headline or scheduled task description.
+    //    `**Done**: <summary>` headline first, then preserve any human workflow fallback
+    //    before falling back to scheduled/assign tasks (so live `Kind::Assign` echoes
+    //    never shadow `"Evolve Sprint"`).
     if let Some(done_title) = extract_done_summary_title(events) {
         return Some(done_title);
     }
-    if let Some(scheduled_title) = extract_scheduled_or_assign_title(events) {
-        return Some(scheduled_title);
+    if let Some(wf) = workflow_fallback {
+        return Some(wf);
     }
-
-    workflow_fallback
+    extract_scheduled_or_assign_title(events)
 }
 
 enum PromptTitle {
@@ -175,9 +176,13 @@ fn is_workflow_trigger_message(body: &str) -> bool {
         || lower.starts_with("let's /brainstorm")
 }
 
-/// Strip leading `@mention` tokens (`@orchestrator`, `@team`, `@agy`, etc.) and any
-/// immediately following `:` or `,` punctuation.
+/// Strip leading `@mention` tokens (`@orchestrator`, `@team`, `@agy`, etc.) and leading
+/// `@path/to/file` attachment references, plus any immediately following `:` or `,`.
 fn strip_leading_mentions(mut s: &str) -> &str {
+    const ATTACHMENT_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".md", ".rs", ".toml", ".json", ".txt",
+        ".log", ".pdf",
+    ];
     loop {
         s = s.trim_start();
         if !s.starts_with('@') {
@@ -191,8 +196,42 @@ fn strip_leading_mentions(mut s: &str) -> &str {
         if token_len == 0 {
             return s;
         }
-        s = &after_at[token_len..];
-        s = s.trim_start_matches(|c: char| matches!(c, ':' | ','));
+        let rest_after_token = &after_at[token_len..];
+        if rest_after_token.starts_with('/') || rest_after_token.starts_with('\\') {
+            let line = after_at.split('\n').next().unwrap_or(after_at);
+            let lower = line.to_ascii_lowercase();
+            let earliest_end = ATTACHMENT_EXTS
+                .iter()
+                .filter_map(|ext| {
+                    let pos = lower.find(ext)?;
+                    if pos > 160 {
+                        return None;
+                    }
+                    let end = pos + ext.len();
+                    if end <= line.len()
+                        && line.is_char_boundary(end)
+                        && line[end..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ':' | ';' | ')'))
+                    {
+                        Some(end)
+                    } else {
+                        None
+                    }
+                })
+                .min();
+            s = match earliest_end {
+                Some(end) => &after_at[end..],
+                None => after_at
+                    .find(char::is_whitespace)
+                    .map(|idx| &after_at[idx..])
+                    .unwrap_or(""),
+            };
+            s = s.trim_start_matches(|c: char| matches!(c, ':' | ','));
+            continue;
+        }
+        s = rest_after_token.trim_start_matches(|c: char| matches!(c, ':' | ','));
     }
 }
 
@@ -234,8 +273,15 @@ fn clean_human_prompt(raw: &str) -> PromptTitle {
         ("/team-brainstorm", "Brainstorm"),
         ("/brainstorm", "Brainstorm"),
         ("/grill-me", "Grill Me"),
+        ("let's /debate", "Debate"),
+        ("let's debate", "Debate"),
+        ("lets debate", "Debate"),
         ("/debate", "Debate"),
         ("/team-debate", "Debate"),
+        ("let's /debug", "Debug"),
+        ("let's debug", "Debug"),
+        ("lets debug", "Debug"),
+        ("/debug", "Debug"),
     ];
 
     let mut workflow_tag: Option<&str> = None;
@@ -356,14 +402,16 @@ fn sanitize_prose_to_title(raw: &str) -> String {
     }
     let collapsed = out.trim().trim_end_matches(|c: char| matches!(c, '.' | ':' | ';'));
 
-    // Prefer the first crisp sentence if it is already informative and fits the title cap.
-    for sep in [". ", "? ", "! "] {
-        if let Some(idx) = collapsed.find(sep) {
-            let candidate = collapsed[..idx].trim();
-            let char_count = candidate.chars().count();
-            if (14..=MAX_SESSION_TITLE_CHARS).contains(&char_count) {
-                return candidate.to_string();
-            }
+    // Prefer the first crisp sentence (earliest boundary) if informative and within the cap.
+    if let Some(idx) = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| collapsed.find(sep))
+        .min()
+    {
+        let candidate = collapsed[..idx].trim();
+        let char_count = candidate.chars().count();
+        if (14..=MAX_SESSION_TITLE_CHARS).contains(&char_count) {
+            return candidate.to_string();
         }
     }
 
@@ -565,14 +613,18 @@ fn extract_done_summary_title(events: &[Event]) -> Option<String> {
 }
 
 fn extract_scheduled_or_assign_title(events: &[Event]) -> Option<String> {
+    let mut assign_workflow: Option<String> = None;
     for ev in events {
         match &ev.kind {
-            Kind::Assign { task, .. } => {
-                let cleaned = sanitize_prose_to_title(strip_leading_mentions(task));
-                if !is_trivial_text(&cleaned) {
-                    return Some(truncate_title(&cleaned, MAX_SESSION_TITLE_CHARS));
+            Kind::Assign { task, .. } => match clean_human_prompt(task) {
+                PromptTitle::Substantive(title) => return Some(title),
+                PromptTitle::GenericWorkflow(label) => {
+                    if assign_workflow.is_none() {
+                        assign_workflow = Some(label);
+                    }
                 }
-            }
+                PromptTitle::Trivial => {}
+            },
             Kind::Message { body } if ev.from == Actor::Gluon => {
                 let trimmed = body.trim();
                 if let Some(rest) = trimmed
@@ -588,7 +640,7 @@ fn extract_scheduled_or_assign_title(events: &[Event]) -> Option<String> {
             _ => {}
         }
     }
-    None
+    assign_workflow
 }
 
 /// Truncate `text` to at most `max_chars` Unicode scalar values on a clean word boundary,
@@ -789,5 +841,44 @@ mod tests {
         let out = truncate_title(emoji_heavy, 32);
         assert!(out.chars().count() <= 32, "len={} for `{out}`", out.chars().count());
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn live_assign_echo_does_not_shadow_workflow_fallback_on_turn_one() {
+        let events = vec![
+            msg(Actor::Human, "@orchestrator Let's /evolve"),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("orch")),
+                Kind::Assign {
+                    task: "@orchestrator Let's /evolve".to_string(),
+                    invariants: vec![],
+                },
+            ),
+            msg(Actor::Quark(QuarkId::new("orch")), "Starting Phase 1 research."),
+        ];
+        assert_eq!(infer_session_name(&events).as_deref(), Some("Evolve Sprint"));
+        assert_eq!(should_emit_auto_session_name(&events).as_deref(), Some("Evolve Sprint"));
+    }
+
+    #[test]
+    fn strips_leading_file_path_attachment_and_debate_prefix_and_earliest_sentence() {
+        let screenshot_events = vec![msg(
+            Actor::Human,
+            "@assets/screenshots/Screenshot 2026-11-04 203117.png Can main process be Hadron? See details. More text.",
+        )];
+        assert_eq!(
+            infer_session_name(&screenshot_events).as_deref(),
+            Some("Can main process be Hadron")
+        );
+
+        let debate_events = vec![msg(
+            Actor::Human,
+            "@orchestrator Let's debate: SQLite vs JSONL for telemetry storage",
+        )];
+        assert_eq!(
+            infer_session_name(&debate_events).as_deref(),
+            Some("Debate: SQLite vs JSONL for telemetry storage")
+        );
     }
 }

@@ -1020,20 +1020,18 @@ pub(super) fn perform_clear_field_with_events(
 ) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(session_dir)?;
 
-    // Stamp an inferred session name before archiving if no explicit `Kind::SessionName`
-    // exists yet, so archived `field.jsonl` files carry a durable title on disk.
+    // Stamp or refine an inferred session name before archiving (never overwriting a
+    // manual human `/rename`), so archived `field.jsonl` files carry a durable title.
     if let Ok(existing_events) = io::read_events(field_path) {
-        if hadron_lattice::explicit_session_name(&existing_events).is_none() {
-            if let Some(inferred) = hadron_lattice::infer_session_name(&existing_events) {
-                let name_ev = Event::new(
-                    Actor::Gluon,
-                    None,
-                    Kind::SessionName { name: inferred },
-                );
-                if let Err(e) = io::append_event(field_path, &name_ev) {
-                    eprintln!("chamber: failed to append inferred session name before clear: {e}");
-                    return Err(e);
-                }
+        if let Some(inferred) = hadron_lattice::should_emit_auto_session_name(&existing_events) {
+            let name_ev = Event::new(
+                Actor::Gluon,
+                None,
+                Kind::SessionName { name: inferred },
+            );
+            if let Err(e) = io::append_event(field_path, &name_ev) {
+                eprintln!("chamber: failed to append inferred session name before clear: {e}");
+                return Err(e);
             }
         }
     }

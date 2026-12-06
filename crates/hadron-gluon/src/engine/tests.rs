@@ -8493,8 +8493,11 @@ async fn auto_session_name_refines_when_plan_slug_or_done_summary_appears_later(
             _ => None,
         })
         .collect();
-    assert_eq!(names1.len(), 1, "turn 1 must emit one initial auto SessionName: {names1:?}");
-    assert_ne!(names1[0], "Evolve: Session Naming");
+    assert_eq!(
+        names1,
+        vec!["Evolve Sprint".to_string()],
+        "turn 1 must emit initial workflow fallback without Kind::Assign shadowing: {names1:?}"
+    );
 
     // Turn 2: plan slug lands -> auto-name refines to humanized plan title.
     seed_unaddressed_mention(&field, "orch", "proceed");

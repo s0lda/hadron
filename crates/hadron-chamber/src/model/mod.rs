@@ -505,7 +505,13 @@ impl SessionsIndexCache {
             },
             None => 0,
         };
-        if found_version > SESSIONS_INDEX_SCHEMA_VERSION {
+        if hadron_lattice::json_store::check_schema_version(
+            cache_path,
+            found_version,
+            SESSIONS_INDEX_SCHEMA_VERSION,
+        )
+        .is_err()
+        {
             return SessionsCacheLoad::ForwardVersion {
                 found: found_version,
                 supported: SESSIONS_INDEX_SCHEMA_VERSION,
@@ -532,10 +538,10 @@ impl SessionsIndexCache {
         match Self::load_state(cache_path) {
             SessionsCacheLoad::Loaded(cache) => Ok(cache),
             SessionsCacheLoad::Rebuild { .. } => Ok(Self::default()),
-            SessionsCacheLoad::ForwardVersion { found, supported } => Err(format!(
-                "{} has schema_version {found}; this build supports up to {supported}",
-                cache_path.display()
-            )),
+            SessionsCacheLoad::ForwardVersion { found, supported } => {
+                hadron_lattice::json_store::check_schema_version(cache_path, found, supported)?;
+                Ok(Self::default())
+            }
         }
     }
 
@@ -582,6 +588,48 @@ fn session_file_stat(field_file: &std::path::Path) -> (u64, u64) {
     (file_len, mtime_secs)
 }
 
+fn open_sessions_cache(cache_path: &std::path::Path) -> (SessionsIndexCache, bool, bool) {
+    match SessionsIndexCache::load_state(cache_path) {
+        SessionsCacheLoad::Loaded(c) => (c, false, true),
+        SessionsCacheLoad::Rebuild {
+            migrated_from_legacy,
+        } => (SessionsIndexCache::default(), migrated_from_legacy, true),
+        SessionsCacheLoad::ForwardVersion { found, supported } => {
+            if let Err(err) =
+                hadron_lattice::json_store::check_schema_version(cache_path, found, supported)
+            {
+                eprintln!("chamber: {err} (skipping cache write)");
+            }
+            (SessionsIndexCache::default(), false, false)
+        }
+    }
+}
+
+fn prune_and_save_sessions_cache(
+    cache: &mut SessionsIndexCache,
+    live_ids: &HashSet<String>,
+    mut cache_updated: bool,
+    allow_save: bool,
+    cache_path: &std::path::Path,
+) {
+    if !allow_save {
+        return;
+    }
+    let prev_len = cache.entries.len();
+    cache.entries.retain(|id, _| live_ids.contains(id));
+    if cache.entries.len() != prev_len {
+        cache_updated = true;
+    }
+    if cache_updated {
+        if let Err(err) = cache.save(cache_path) {
+            eprintln!(
+                "chamber: failed to persist sessions cache `{}`: {err}",
+                cache_path.display()
+            );
+        }
+    }
+}
+
 /// List archived sessions under `sessions_dir`, oldest first (directory names are
 /// timestamp-sortable, same order `load_archived_messages` folds them in). Uses
 /// `.hadron/cache/sessions_index.json` session metadata caching to avoid re-parsing
@@ -605,20 +653,7 @@ pub fn list_sessions_with_cache(
     };
     dirs.sort();
 
-    let (mut cache, mut cache_updated, allow_save) = match SessionsIndexCache::load_state(cache_path)
-    {
-        SessionsCacheLoad::Loaded(c) => (c, false, true),
-        SessionsCacheLoad::Rebuild {
-            migrated_from_legacy,
-        } => (SessionsIndexCache::default(), migrated_from_legacy, true),
-        SessionsCacheLoad::ForwardVersion { found, supported } => {
-            eprintln!(
-                "chamber: {} has schema_version {found}; this build supports up to {supported} (skipping cache write)",
-                cache_path.display()
-            );
-            (SessionsIndexCache::default(), false, false)
-        }
-    };
+    let (mut cache, mut cache_updated, allow_save) = open_sessions_cache(cache_path);
 
     let mut live_ids = HashSet::with_capacity(dirs.len());
     let mut sessions = Vec::with_capacity(dirs.len());
@@ -662,21 +697,7 @@ pub fn list_sessions_with_cache(
         sessions.push(SessionInfo { id, name });
     }
 
-    if allow_save {
-        let prev_len = cache.entries.len();
-        cache.entries.retain(|id, _| live_ids.contains(id));
-        if cache.entries.len() != prev_len {
-            cache_updated = true;
-        }
-        if cache_updated {
-            if let Err(err) = cache.save(cache_path) {
-                eprintln!(
-                    "chamber: failed to persist sessions cache `{}`: {err}",
-                    cache_path.display()
-                );
-            }
-        }
-    }
+    prune_and_save_sessions_cache(&mut cache, &live_ids, cache_updated, allow_save, cache_path);
 
     sessions
 }
@@ -1276,20 +1297,7 @@ pub fn load_archives_and_sessions_with_cache(
     };
     dirs.sort();
 
-    let (mut cache, mut cache_updated, allow_save) = match SessionsIndexCache::load_state(cache_path)
-    {
-        SessionsCacheLoad::Loaded(c) => (c, false, true),
-        SessionsCacheLoad::Rebuild {
-            migrated_from_legacy,
-        } => (SessionsIndexCache::default(), migrated_from_legacy, true),
-        SessionsCacheLoad::ForwardVersion { found, supported } => {
-            eprintln!(
-                "chamber: {} has schema_version {found}; this build supports up to {supported} (skipping cache write)",
-                cache_path.display()
-            );
-            (SessionsIndexCache::default(), false, false)
-        }
-    };
+    let (mut cache, mut cache_updated, allow_save) = open_sessions_cache(cache_path);
 
     let mut live_ids = HashSet::with_capacity(dirs.len());
     let mut archived_messages = Vec::new();
@@ -1327,21 +1335,7 @@ pub fn load_archives_and_sessions_with_cache(
         archived_messages.extend(project(&events).messages);
     }
 
-    if allow_save {
-        let prev_len = cache.entries.len();
-        cache.entries.retain(|id, _| live_ids.contains(id));
-        if cache.entries.len() != prev_len {
-            cache_updated = true;
-        }
-        if cache_updated {
-            if let Err(err) = cache.save(cache_path) {
-                eprintln!(
-                    "chamber: failed to persist sessions cache `{}`: {err}",
-                    cache_path.display()
-                );
-            }
-        }
-    }
+    prune_and_save_sessions_cache(&mut cache, &live_ids, cache_updated, allow_save, cache_path);
 
     (archived_messages, sessions)
 }

@@ -15,7 +15,7 @@ pub(crate) fn read_json_if_exists<T: DeserializeOwned>(path: &Path) -> Result<Op
 }
 
 /// Reject a file written by a newer schema, so it is never misparsed or overwritten.
-pub(crate) fn check_schema_version(path: &Path, found: u32, supported: u32) -> Result<(), String> {
+pub fn check_schema_version(path: &Path, found: u32, supported: u32) -> Result<(), String> {
     if found > supported {
         return Err(format!(
             "{} has schema_version {found}; this build supports up to {supported}",
