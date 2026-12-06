@@ -14,8 +14,17 @@ use crate::adapter::local::PUBLISH_THROTTLE;
 use crate::adapter::runner::{reply_to_outcome, CliInvocation, CliRunner, RedactedEnv};
 use crate::quark::Quark;
 
+const MODEL_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Probe available models from a CLI binary by executing its `model_probe` spec.
 pub fn probe_cli_models(spec: &CliSpec) -> anyhow::Result<ModelSelector> {
+    probe_cli_models_with_timeout(spec, MODEL_PROBE_DEADLINE)
+}
+
+fn probe_cli_models_with_timeout(
+    spec: &CliSpec,
+    timeout: std::time::Duration,
+) -> anyhow::Result<ModelSelector> {
     let probe_spec = spec
         .model_probe
         .as_ref()
@@ -26,13 +35,19 @@ pub fn probe_cli_models(spec: &CliSpec) -> anyhow::Result<ModelSelector> {
     // never inherit a WSL UNC workspace directory (`\\wsl.localhost\...`), which would cause
     // `agy.exe` to switch to WSL file-based token storage and fail authentication on Windows.
     host_cmd.current_dir(std::env::temp_dir());
+    host_cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         host_cmd.creation_flags(0x08000000);
     }
-    let output = match host_cmd.output() {
-        Ok(out) if out.status.success() => out,
+    let primary_res = hadron_lattice::sys::process::run_bounded(
+        host_cmd,
+        timeout,
+        &format!("model probe {}", spec.program),
+    );
+    let output = match primary_res {
+        Ok(out) if out.success() => out,
         primary_res => {
             #[cfg(windows)]
             {
@@ -41,9 +56,14 @@ pub fn probe_cli_models(spec: &CliSpec) -> anyhow::Result<ModelSelector> {
                 let mut cmd = std::process::Command::new("wsl.exe");
                 cmd.args(["--exec", "sh", "-lc", script, "sh", &spec.program]);
                 cmd.args(&probe_spec.args);
+                cmd.stdin(std::process::Stdio::null());
                 cmd.creation_flags(0x08000000);
-                if let Ok(wsl_out) = cmd.output() {
-                    if wsl_out.status.success() {
+                if let Ok(wsl_out) = hadron_lattice::sys::process::run_bounded(
+                    cmd,
+                    timeout,
+                    &format!("wsl model probe {}", spec.program),
+                ) {
+                    if wsl_out.success() {
                         wsl_out
                     } else {
                         primary_res?
@@ -58,8 +78,11 @@ pub fn probe_cli_models(spec: &CliSpec) -> anyhow::Result<ModelSelector> {
             }
         }
     };
-    if !output.status.success() {
-        anyhow::bail!("model probe process exited with status {}", output.status);
+    if output.timed_out {
+        anyhow::bail!("model probe timed out after {timeout:?} and its process group was killed");
+    }
+    if !output.success() {
+        anyhow::bail!("model probe process exited with status {:?}", output.code);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut available = Vec::new();
@@ -1997,6 +2020,34 @@ mod tests {
         assert_eq!(selector.available[0].label, "Gemini 3.6 Flash");
         assert_eq!(selector.available[1].value, "gemini-3.6-pro");
         assert_eq!(selector.available[1].label, "Gemini 3.6 Pro");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_models_enforces_bounded_timeout() {
+        let spec = CliSpec {
+            program: "sleep".to_string(),
+            args: vec![],
+            prompt: PromptChannel::Stdin,
+            model_flag: None,
+            effort_flag: None,
+            temperature_flag: None,
+            top_p_flag: None,
+            max_tokens_flag: None,
+            model_probe: Some(hadron_lattice::CliProbeSpec {
+                args: vec!["30".to_string()],
+            }),
+            resume: ResumeMode::None,
+            timeout: None,
+            posture: hadron_lattice::PostureMap::default(),
+            argv_guard: false,
+            stream: None,
+        };
+        let started = std::time::Instant::now();
+        let err = probe_cli_models_with_timeout(&spec, std::time::Duration::from_millis(120))
+            .expect_err("hanging model probe must time out");
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

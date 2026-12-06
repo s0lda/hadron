@@ -92,10 +92,30 @@ pub fn heal_rebase_conflicts(worktree_path: &Path) -> Result<bool, String> {
     // both `-c core.editor=true` and `GIT_EDITOR=true` to avoid interactive editor prompts.
     let mut cmd = hadron_lattice::wsl::git_command(worktree_path);
     cmd.args(["-c", "core.editor=true", "rebase", "--continue"])
-        .env("GIT_EDITOR", "true");
+        .stdin(std::process::Stdio::null())
+        .env("GIT_EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    if hadron_lattice::wsl::is_wsl_unc_path(worktree_path) {
+        cmd.env(
+            "WSLENV",
+            hadron_lattice::wsl::wslenv_for_keys(["GIT_EDITOR", "GIT_TERMINAL_PROMPT"]),
+        );
+    }
 
-    let status = cmd.status().map_err(|e| format!("Failed to spawn git rebase --continue: {e}"))?;
-    if status.success() {
+    let out = hadron_lattice::sys::process::run_bounded(
+        cmd,
+        crate::snapshot::GIT_DEADLINE,
+        "git rebase --continue",
+    )
+    .map_err(|e| format!("Failed to spawn git rebase --continue: {e}"))?;
+    if out.timed_out {
+        return Err(format!(
+            "git rebase --continue timed out after {:?} and its process group was killed",
+            crate::snapshot::GIT_DEADLINE
+        ));
+    }
+    if out.success() {
         Ok(true)
     } else {
         // If git rebase --continue still failed or hit a second conflict, report false

@@ -50,6 +50,53 @@ pub struct PeerConflictReport {
 }
 
 
+const PEER_GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn run_peer_git(dir: &Path, args: &[&str]) -> Result<crate::exec::BoundedOutput, ForgeError> {
+    let mut cmd = crate::nucleus::git_in_dir(dir);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    if hadron_lattice::wsl::is_wsl_unc_path(dir) {
+        cmd.env(
+            "WSLENV",
+            hadron_lattice::wsl::wslenv_for_keys(["GIT_TERMINAL_PROMPT"]),
+        );
+    }
+    let label = format!("git {}", args.join(" "));
+    let out = crate::exec::run_bounded(cmd, PEER_GIT_DEADLINE, &label)
+        .map_err(|e| ForgeError::Io(e.to_string()))?;
+    if out.timed_out {
+        return Err(ForgeError::Io(format!(
+            "{label} timed out after {PEER_GIT_DEADLINE:?} and its process group was killed"
+        )));
+    }
+    Ok(out)
+}
+
+fn detect_default_branch(dir: &Path) -> String {
+    if let Ok(out) = run_peer_git(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        if out.success() {
+            let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
+            if let Some(name) = cleaned.trim().strip_prefix("origin/") {
+                if !name.is_empty() && hadron_gatekeeper::is_safe_git_ref(name) {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        let refname = format!("refs/heads/{candidate}");
+        if let Ok(out) = run_peer_git(dir, &["show-ref", "--verify", "--quiet", &refname]) {
+            if out.success() && hadron_gatekeeper::is_safe_git_ref(candidate) {
+                return candidate.to_string();
+            }
+        }
+    }
+    "main".to_string()
+}
+
 /// Derive the `.hadron/trees` directory from any worktree or project path.
 pub fn derive_trees_dir(project: &Path) -> Result<PathBuf, ForgeError> {
     let repo_root = crate::nucleus::derive_repo_root(project)?;
@@ -125,19 +172,21 @@ pub fn detect_cross_worktree_conflicts(project_root: &Root) -> Result<PeerConfli
 
         // Check committed files ahead of base if commits_ahead_base > 0
         if peer.commits_ahead_base > 0 {
-            let log_out = crate::nucleus::git_in_dir(Path::new(&peer.worktree_path))
-                .args(["diff", "--name-only", "main..HEAD"])
-                .output();
-
-            if let Ok(out) = log_out {
-                if out.status.success() {
-                    let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
-                    for line in cleaned.lines() {
-                        let f = line.trim();
-                        if !f.is_empty() {
-                            let entry = file_to_peers.entry(f.to_string()).or_default();
-                            if !entry.iter().any(|(p, _)| p == &peer.peer_id) {
-                                entry.push((peer.peer_id.clone(), peer.branch.clone()));
+            let peer_path = Path::new(&peer.worktree_path);
+            let base = detect_default_branch(peer_path);
+            if hadron_gatekeeper::is_safe_git_ref(&base) {
+                let range = format!("{base}..HEAD");
+                if let Ok(out) = run_peer_git(peer_path, &["diff", "--name-only", &range, "--"]) {
+                    if out.success() {
+                        let cleaned =
+                            hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
+                        for line in cleaned.lines() {
+                            let f = line.trim();
+                            if !f.is_empty() {
+                                let entry = file_to_peers.entry(f.to_string()).or_default();
+                                if !entry.iter().any(|(p, _)| p == &peer.peer_id) {
+                                    entry.push((peer.peer_id.clone(), peer.branch.clone()));
+                                }
                             }
                         }
                     }
@@ -187,22 +236,17 @@ pub fn detect_cross_worktree_conflicts(project_root: &Root) -> Result<PeerConfli
 
 fn inspect_single_peer_dir(peer_id: &str, peer_dir: &Path) -> Result<PeerWorktreeInfo, ForgeError> {
     // 1. Branch name
-    let branch_out = crate::nucleus::git_in_dir(peer_dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .map_err(|e| ForgeError::Io(e.to_string()))?;
+    let branch_out = run_peer_git(peer_dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
 
     let branch = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&branch_out.stdout))
         .trim()
         .to_string();
 
     // 2. Latest commit
-    let log_out = crate::nucleus::git_in_dir(peer_dir)
-        .args(["log", "-1", "--format=%H%x1f%s%x1f%an"])
-        .output();
+    let log_out = run_peer_git(peer_dir, &["log", "-1", "--format=%H%x1f%s%x1f%an"]);
 
     let (latest_commit_hash, latest_commit_subject, latest_commit_author) = match log_out {
-        Ok(out) if out.status.success() => {
+        Ok(out) if out.success() => {
             let s = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
             let mut parts = s.trim().split('\x1f');
             let hash = parts.next().filter(|h| !h.is_empty()).map(ToString::to_string);
@@ -214,12 +258,10 @@ fn inspect_single_peer_dir(peer_id: &str, peer_dir: &Path) -> Result<PeerWorktre
     };
 
     // 3. Status & dirty files
-    let status_out = crate::nucleus::git_in_dir(peer_dir)
-        .args(["status", "--porcelain"])
-        .output();
+    let status_out = run_peer_git(peer_dir, &["status", "--porcelain"]);
 
     let (is_dirty, modified_files) = match status_out {
-        Ok(out) if out.status.success() => {
+        Ok(out) if out.success() => {
             let s = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
             let files: Vec<String> = s
                 .lines()
@@ -233,18 +275,20 @@ fn inspect_single_peer_dir(peer_id: &str, peer_dir: &Path) -> Result<PeerWorktre
     };
 
     // 4. Commits ahead of base
-    let count_out = crate::nucleus::git_in_dir(peer_dir)
-        .args(["rev-list", "--count", "main..HEAD"])
-        .output();
-
-    let commits_ahead_base = match count_out {
-        Ok(out) if out.status.success() => {
-            hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout))
-                .trim()
-                .parse()
-                .unwrap_or(0)
+    let base = detect_default_branch(peer_dir);
+    let commits_ahead_base = if hadron_gatekeeper::is_safe_git_ref(&base) {
+        let range = format!("{base}..HEAD");
+        match run_peer_git(peer_dir, &["rev-list", "--count", &range]) {
+            Ok(out) if out.success() => {
+                hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout))
+                    .trim()
+                    .parse()
+                    .unwrap_or(0)
+            }
+            _ => 0,
         }
-        _ => 0,
+    } else {
+        0
     };
 
     Ok(PeerWorktreeInfo {
@@ -263,7 +307,6 @@ fn inspect_single_peer_dir(peer_id: &str, peer_dir: &Path) -> Result<PeerWorktre
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn fixture_multitree_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -271,9 +314,8 @@ mod tests {
         std::fs::create_dir_all(&main).unwrap();
 
         let run = |args: &[&str], cwd: &Path| {
-            let status = Command::new("git")
+            let status = crate::nucleus::git_in_dir(cwd)
                 .args(args)
-                .current_dir(cwd)
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?} failed in {}", cwd.display());
@@ -368,6 +410,63 @@ mod tests {
         let report = detect_cross_worktree_conflicts(&root).unwrap();
         assert_eq!(report.conflicts_detected, 1);
         assert_eq!(report.conflicts[0].file_path, "shared.rs");
+    }
+
+    #[test]
+    fn master_default_branch_inspects_commits_ahead_and_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("master-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run = |args: &[&str], cwd: &Path| {
+            let status = crate::nucleus::git_in_dir(cwd)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+        };
+
+        run(&["init", "-q"], &repo);
+        run(&["config", "user.email", "test@test.com"], &repo);
+        run(&["config", "user.name", "Tester"], &repo);
+        std::fs::write(repo.join("file.txt"), "hello\n").unwrap();
+        run(&["add", "file.txt"], &repo);
+        run(&["commit", "-q", "-m", "initial commit"], &repo);
+        run(&["branch", "-M", "master"], &repo);
+
+        let trees = repo.join(".hadron").join("trees");
+        std::fs::create_dir_all(&trees).unwrap();
+
+        let peer_a = trees.join("peer-alpha");
+        run(
+            &["worktree", "add", "-q", "-b", "quark/peer-alpha/feat1", peer_a.to_str().unwrap()],
+            &repo,
+        );
+        std::fs::write(peer_a.join("shared.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run(&["add", "shared.rs"], &peer_a);
+        run(&["commit", "-q", "-m", "alpha commit"], &peer_a);
+
+        let peer_b = trees.join("peer-beta");
+        run(
+            &["worktree", "add", "-q", "-b", "quark/peer-beta/feat2", peer_b.to_str().unwrap()],
+            &repo,
+        );
+        std::fs::write(peer_b.join("shared.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        run(&["add", "shared.rs"], &peer_b);
+        run(&["commit", "-q", "-m", "beta commit"], &peer_b);
+
+        let root = Root::new(&peer_a);
+        let peer_info = inspect_peer_worktree(&root, "peer-alpha").unwrap();
+        assert_eq!(peer_info.commits_ahead_base, 1);
+        assert!(!peer_info.is_dirty);
+
+        let report = detect_cross_worktree_conflicts(&root).unwrap();
+        assert_eq!(report.conflicts_detected, 1);
+        assert_eq!(report.conflicts[0].file_path, "shared.rs");
+        assert_eq!(
+            report.conflicts[0].conflicting_peers,
+            vec!["peer-alpha".to_string(), "peer-beta".to_string()]
+        );
     }
 }
 

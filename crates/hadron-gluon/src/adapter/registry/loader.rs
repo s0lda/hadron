@@ -294,13 +294,19 @@ fn build_registry_curl_command() -> std::process::Command {
     cmd
 }
 
+const REGISTRY_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Fetch latest registry from CDN via `curl` subprocess, cache to `~/.hadron/acp_registry.json`,
 /// falling back to cached disk data if offline or fetch fails.
 pub fn fetch_and_cache_registry() -> Option<AcpRegistryData> {
-    let output = build_registry_curl_command().output();
+    let output = hadron_lattice::sys::process::run_bounded(
+        build_registry_curl_command(),
+        REGISTRY_FETCH_TIMEOUT,
+        "curl acp registry",
+    );
 
     if let Ok(out) = output {
-        if out.status.success() {
+        if out.success() {
             if let Ok(text) = std::str::from_utf8(&out.stdout) {
                 if let Ok(data) = parse_registry_json(text) {
                     if let Err(e) = save_cached_registry(&data) {
