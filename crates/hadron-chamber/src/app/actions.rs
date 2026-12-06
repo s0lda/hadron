@@ -1629,17 +1629,21 @@ impl Chamber {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 self.spawn_background_command_notice(
                     move || {
-                        let out = hadron_lattice::wsl::git_command(&repo_root)
-                            .args([
-                                "log",
-                                "-n",
-                                "5",
-                                "--numstat",
-                                "--pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s",
-                            ])
-                            .output();
+                        let mut cmd = hadron_lattice::wsl::git_command(&repo_root);
+                        cmd.args([
+                            "log",
+                            "-n",
+                            "5",
+                            "--numstat",
+                            "--pretty=format:HADRON_COMMIT%x09%h%x09%an%x09%s",
+                        ]);
+                        let out = hadron_forge::exec::run_bounded(
+                            cmd,
+                            std::time::Duration::from_secs(15),
+                            "git log timelapse",
+                        );
                         let frames = match out {
-                            Ok(res) if res.status.success() => {
+                            Ok(res) if !res.timed_out && res.success() => {
                                 let stdout = hadron_lattice::wsl::strip_wsl_noise(
                                     &String::from_utf8_lossy(&res.stdout),
                                 );

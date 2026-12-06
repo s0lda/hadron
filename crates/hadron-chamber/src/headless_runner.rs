@@ -182,7 +182,9 @@ pub fn is_curl_404(out: &std::process::Output) -> bool {
 
 const INSTALLER_FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn bounded_output_to_process_output(out: hadron_forge::exec::BoundedOutput) -> std::process::Output {
+pub(crate) fn bounded_output_to_process_output(
+    out: hadron_forge::exec::BoundedOutput,
+) -> std::process::Output {
     #[cfg(unix)]
     let status = {
         use std::os::unix::process::ExitStatusExt;
@@ -204,6 +206,128 @@ fn bounded_output_to_process_output(out: hadron_forge::exec::BoundedOutput) -> s
     }
 }
 
+/// Detected installation method of the running Hadron process (SSOT shared by CLI and GUI updaters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMethod {
+    Cargo,
+    Homebrew,
+    Binary,
+}
+
+/// Guidance message returned when Hadron is managed by Homebrew.
+pub const HOMEBREW_UPDATE_GUIDANCE: &str =
+    "Hadron was installed via Homebrew. Run `brew upgrade hadron` to update.";
+
+/// Detects how Hadron was installed based on executable path.
+pub fn detect_install_method_from_path(path: &Path) -> InstallMethod {
+    let path_str = path.to_string_lossy();
+    if path_str.contains(".cargo") {
+        InstallMethod::Cargo
+    } else if path_str.contains("/opt/homebrew/") || path_str.contains("/usr/local/Cellar/") {
+        InstallMethod::Homebrew
+    } else {
+        InstallMethod::Binary
+    }
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_BINARIES: &[&str] = &[
+    "hadron.exe",
+    "hadron-chamber.exe",
+    "hadron-gluon.exe",
+    "hadron-forge-mcp.exe",
+];
+
+/// Renames running Windows executables to `*.old` before an in-place update so NTFS
+/// file locks do not block overwriting binaries (`Windows In-Place Executable Replacement`).
+#[cfg(any(windows, test))]
+pub(crate) fn prepare_windows_bin_overwrite_in(bin_dir: &Path) {
+    for name in WINDOWS_BINARIES {
+        let bin_path = bin_dir.join(name);
+        if bin_path.exists() {
+            let mut old_path = bin_dir.join(format!("{name}.old"));
+            if old_path.exists() && std::fs::remove_file(&old_path).is_err() {
+                old_path = bin_dir.join(format!("{name}.old.{}", std::process::id()));
+                if old_path.exists() {
+                    if let Err(err) = std::fs::remove_file(&old_path) {
+                        eprintln!(
+                            "Warning: could not remove stale backup {}: {err}",
+                            old_path.display()
+                        );
+                    }
+                }
+            }
+            if let Err(err) = std::fs::rename(&bin_path, &old_path) {
+                eprintln!(
+                    "Warning: could not rename {} to {}: {err}",
+                    bin_path.display(),
+                    old_path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Rolls back renamed `*.old` Windows executables if an update failed before writing replacements.
+#[cfg(any(windows, test))]
+pub(crate) fn restore_windows_bin_if_missing_in(bin_dir: &Path) {
+    for name in WINDOWS_BINARIES {
+        let bin_path = bin_dir.join(name);
+        if !bin_path.exists() {
+            let pid_old = bin_dir.join(format!("{name}.old.{}", std::process::id()));
+            let plain_old = bin_dir.join(format!("{name}.old"));
+            let restore_src = if pid_old.exists() {
+                Some(pid_old)
+            } else if plain_old.exists() {
+                Some(plain_old)
+            } else {
+                None
+            };
+            if let Some(src) = restore_src {
+                if let Err(err) = std::fs::rename(&src, &bin_path) {
+                    eprintln!(
+                        "Warning: could not restore {} from {}: {err}",
+                        bin_path.display(),
+                        src.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_windows_cargo_bin_overwrite() -> Option<PathBuf> {
+    let cargo_bin = std::env::var("CARGO_HOME")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .map(PathBuf::from)
+                .ok()
+                .map(|p| p.join(".cargo"))
+        })
+        .map(|p| p.join("bin"));
+
+    if let Some(ref dir) = cargo_bin {
+        prepare_windows_bin_overwrite_in(dir);
+    }
+    cargo_bin
+}
+
+/// Structured failure details returned when downloading the installer script fails.
+pub(crate) struct InstallerFetchFailure {
+    pub command: String,
+    pub output: std::process::Output,
+    pub fallback_note: Option<String>,
+}
+
+/// Error returned by [`download_installer_script`].
+pub(crate) enum FetchInstallerError {
+    Io(std::io::Error),
+    CommandFailed(InstallerFetchFailure),
+}
+
 /// Downloads an installer script using the shared bounded/retrying `curl` command.
 pub fn fetch_installer_script(
     url: &str,
@@ -213,6 +337,91 @@ pub fn fetch_installer_script(
     let shown = format!("{curl_cmd:?}");
     let out = hadron_forge::exec::run_bounded(curl_cmd, INSTALLER_FETCH_DEADLINE, "curl installer")?;
     Ok((shown, bounded_output_to_process_output(out)))
+}
+
+/// Downloads `install.sh` / `install.ps1` pinned to `target_version` (with 404 fallback to
+/// `main`) or directly from `main` when `target_version` is `None`.
+/// Returns an optional fallback note when the tagged fetch returned 404 and fell back to `main`.
+pub(crate) fn download_installer_script(
+    target_version: Option<&str>,
+    script_filename: &str,
+    script_path: &Path,
+) -> Result<Option<String>, FetchInstallerError> {
+    if let Some(v) = target_version {
+        let (tagged_url, fallback_url) =
+            installer_script_urls(v.trim_start_matches('v'), script_filename);
+        match fetch_installer_script(&tagged_url, script_path) {
+            Ok((_, ref o)) if o.status.success() => Ok(None),
+            Ok((_, o)) if is_curl_404(&o) => {
+                let note = format!(
+                    "Note: tag-pinned installer {tagged_url} returned 404; falling back to {fallback_url}"
+                );
+                eprintln!("hadron-chamber: {note}");
+                match fetch_installer_script(&fallback_url, script_path) {
+                    Ok((_, ref fb_out)) if fb_out.status.success() => Ok(Some(note)),
+                    Ok((fb_shown, fb_out)) => Err(FetchInstallerError::CommandFailed(
+                        InstallerFetchFailure {
+                            command: fb_shown,
+                            output: fb_out,
+                            fallback_note: Some(note),
+                        },
+                    )),
+                    Err(e) => Err(FetchInstallerError::Io(e)),
+                }
+            }
+            Ok((curl_shown, o)) => Err(FetchInstallerError::CommandFailed(
+                InstallerFetchFailure {
+                    command: curl_shown,
+                    output: o,
+                    fallback_note: None,
+                },
+            )),
+            Err(e) => Err(FetchInstallerError::Io(e)),
+        }
+    } else {
+        let url = installer_main_url(script_filename);
+        match fetch_installer_script(&url, script_path) {
+            Ok((_, ref o)) if o.status.success() => Ok(None),
+            Ok((curl_shown, o)) => Err(FetchInstallerError::CommandFailed(
+                InstallerFetchFailure {
+                    command: curl_shown,
+                    output: o,
+                    fallback_note: None,
+                },
+            )),
+            Err(e) => Err(FetchInstallerError::Io(e)),
+        }
+    }
+}
+
+/// Builds the platform installer execution command (`powershell.exe` on Windows, `sh` on Unix)
+/// with nulled stdin and hidden Windows console (SSOT shared by CLI and GUI updaters).
+pub(crate) fn build_installer_exec_command(
+    script_path: &Path,
+    target_version: Option<&str>,
+    install_dir: &Path,
+) -> std::process::Command {
+    let mut cmd = if cfg!(windows) {
+        let mut c = crate::sys::hidden_powershell_base_command();
+        c.args(["-ExecutionPolicy", "Bypass", "-File"]);
+        c.arg(script_path);
+        if let Some(v) = target_version {
+            c.args(["-Version", v]);
+        }
+        c.args(["-InstallDir", &install_dir.to_string_lossy(), "-NoShortcut"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.arg(script_path);
+        if let Some(v) = target_version {
+            c.args(["--version", v]);
+        }
+        c.args(["-b", &install_dir.to_string_lossy()]);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null());
+    hide_console_window(&mut cmd);
+    cmd
 }
 
 /// Runs self-update from the CLI.
@@ -229,106 +438,86 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
     );
 
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate current binary: {e}"))?;
-    let path_str = exe.to_string_lossy();
-    if path_str.contains(".cargo") {
-        let tag = target_version.map(|v| format!("v{}", v.trim_start_matches('v')));
-        let argv = cargo_install_argv(tag.as_deref(), update_build_dir().as_deref());
-        let mut cmd = std::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .stdin(std::process::Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0");
-        term::info(Source::Chamber, &format!("Executing cargo: {:?}", cmd));
-        let status = cmd.status().map_err(|e| format!("Failed to run cargo: {e}"))?;
-        if status.success() {
-            term::info(Source::Chamber, "Hadron updated successfully via Cargo.");
-            Ok(())
-        } else {
-            Err(format!("Cargo install failed with status: {status}"))
-        }
-    } else {
-        let parent = exe.parent().ok_or_else(|| "Failed to resolve binary directory".to_string())?;
-        let update_dir = update_dir()
-            .unwrap_or_else(|| std::env::temp_dir().join("hadron-update"));
-        std::fs::create_dir_all(&update_dir)
-            .map_err(|e| format!("Failed to create update directory: {e}"))?;
+    match detect_install_method_from_path(&exe) {
+        InstallMethod::Homebrew => Err(HOMEBREW_UPDATE_GUIDANCE.into()),
+        InstallMethod::Cargo => {
+            #[cfg(windows)]
+            let cargo_bin = prepare_windows_cargo_bin_overwrite();
 
-        let is_windows = cfg!(windows);
-        let script_filename = if is_windows { "install.ps1" } else { "install.sh" };
-        let script_path = update_dir.join(script_filename);
+            let tag = target_version.map(|v| format!("v{}", v.trim_start_matches('v')));
+            let argv = cargo_install_argv(tag.as_deref(), update_build_dir().as_deref());
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .env("GIT_TERMINAL_PROMPT", "0");
+            term::info(Source::Chamber, &format!("Executing cargo: {:?}", cmd));
+            let res = cmd.status();
 
-        term::info(Source::Chamber, "Downloading installer script...");
-        if let Some(v) = target_version {
-            let (tagged_url, fallback_url) =
-                installer_script_urls(v.trim_start_matches('v'), script_filename);
-            match fetch_installer_script(&tagged_url, &script_path) {
-                Ok((_, ref o)) if o.status.success() => {}
-                Ok((_, o)) if is_curl_404(&o) => {
-                    term::warn(
-                        Source::Chamber,
-                        &format!(
-                            "Tag-pinned installer {tagged_url} returned 404; falling back to {fallback_url}"
-                        ),
-                    );
-                    let (_, fb_out) = fetch_installer_script(&fallback_url, &script_path)
-                        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
-                    if !fb_out.status.success() {
-                        return Err(format!(
-                            "Failed to download installer: {}",
-                            String::from_utf8_lossy(&fb_out.stderr)
-                        ));
-                    }
+            #[cfg(windows)]
+            if !matches!(&res, Ok(s) if s.success()) {
+                if let Some(ref dir) = cargo_bin {
+                    restore_windows_bin_if_missing_in(dir);
                 }
-                Ok((_, o)) => {
+            }
+
+            let status = res.map_err(|e| format!("Failed to run cargo: {e}"))?;
+            if status.success() {
+                term::info(Source::Chamber, "Hadron updated successfully via Cargo.");
+                Ok(())
+            } else {
+                Err(format!("Cargo install failed with status: {status}"))
+            }
+        }
+        InstallMethod::Binary => {
+            let parent = exe
+                .parent()
+                .ok_or_else(|| "Failed to resolve binary directory".to_string())?;
+            let update_dir =
+                update_dir().unwrap_or_else(|| std::env::temp_dir().join("hadron-update"));
+            std::fs::create_dir_all(&update_dir)
+                .map_err(|e| format!("Failed to create update directory: {e}"))?;
+
+            let script_filename = if cfg!(windows) {
+                "install.ps1"
+            } else {
+                "install.sh"
+            };
+            let script_path = update_dir.join(script_filename);
+
+            term::info(Source::Chamber, "Downloading installer script...");
+            match download_installer_script(target_version, script_filename, &script_path) {
+                Ok(Some(note)) => term::warn(Source::Chamber, &note),
+                Ok(None) => {}
+                Err(FetchInstallerError::Io(e)) => {
+                    return Err(format!("Failed to invoke curl: {e}"));
+                }
+                Err(FetchInstallerError::CommandFailed(fail)) => {
                     return Err(format!(
                         "Failed to download installer: {}",
-                        String::from_utf8_lossy(&o.stderr)
+                        String::from_utf8_lossy(&fail.output.stderr)
                     ));
                 }
-                Err(e) => return Err(format!("Failed to invoke curl: {e}")),
             }
-        } else {
-            let url = installer_main_url(script_filename);
-            let (_, curl_out) = fetch_installer_script(&url, &script_path)
-                .map_err(|e| format!("Failed to invoke curl: {e}"))?;
-            if !curl_out.status.success() {
-                return Err(format!(
-                    "Failed to download installer: {}",
-                    String::from_utf8_lossy(&curl_out.stderr)
-                ));
-            }
-        }
 
-        let mut cmd = if is_windows {
-            let mut c = crate::sys::hidden_powershell_base_command();
-            c.args([
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ]);
-            c.arg(&script_path);
-            if let Some(v) = target_version {
-                c.args(["-Version", v]);
+            #[cfg(windows)]
+            prepare_windows_bin_overwrite_in(parent);
+
+            let mut cmd = build_installer_exec_command(&script_path, target_version, parent);
+            term::info(Source::Chamber, &format!("Executing installer: {:?}", cmd));
+            let res = cmd.status();
+
+            #[cfg(windows)]
+            if !matches!(&res, Ok(s) if s.success()) {
+                restore_windows_bin_if_missing_in(parent);
             }
-            c.args(["-InstallDir", &parent.to_string_lossy(), "-NoShortcut"]);
-            c
-        } else {
-            let mut c = std::process::Command::new("sh");
-            c.arg(&script_path);
-            if let Some(v) = target_version {
-                c.args(["--version", v]);
+
+            let status = res.map_err(|e| format!("Failed to run installer: {e}"))?;
+            if status.success() {
+                term::info(Source::Chamber, "Hadron updated successfully.");
+                Ok(())
+            } else {
+                Err(format!("Installer failed with status: {status}"))
             }
-            c.args(["-b", &parent.to_string_lossy()]);
-            c
-        };
-        cmd.stdin(std::process::Stdio::null());
-        hide_console_window(&mut cmd);
-        term::info(Source::Chamber, &format!("Executing installer: {:?}", cmd));
-        let status = cmd.status().map_err(|e| format!("Failed to run installer: {e}"))?;
-        if status.success() {
-            term::info(Source::Chamber, "Hadron updated successfully.");
-            Ok(())
-        } else {
-            Err(format!("Installer failed with status: {status}"))
         }
     }
 }
@@ -838,6 +1027,35 @@ mod tests {
         assert!(!timed_out.status.success());
         assert!(!is_curl_404(&timed_out));
         assert!(String::from_utf8_lossy(&timed_out.stderr).contains("timed out"));
+    }
+
+    #[test]
+    fn test_build_installer_exec_command_sets_version_and_install_dir() {
+        let script = PathBuf::from("/tmp/install.sh");
+        let dir = PathBuf::from("/home/user/.local/bin");
+
+        let pinned = build_installer_exec_command(&script, Some("0.33.80"), &dir);
+        let pinned_args: Vec<String> = pinned
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if cfg!(windows) {
+            assert!(pinned_args.windows(2).any(|w| w[0] == "-Version" && w[1] == "0.33.80"));
+            assert!(pinned_args.windows(2).any(|w| w[0] == "-InstallDir" && w[1] == "/home/user/.local/bin"));
+            assert!(pinned_args.iter().any(|a| a == "-NoShortcut"));
+        } else {
+            assert_eq!(pinned.get_program().to_string_lossy(), "sh");
+            assert_eq!(pinned_args.first().map(String::as_str), Some("/tmp/install.sh"));
+            assert!(pinned_args.windows(2).any(|w| w[0] == "--version" && w[1] == "0.33.80"));
+            assert!(pinned_args.windows(2).any(|w| w[0] == "-b" && w[1] == "/home/user/.local/bin"));
+        }
+
+        let latest = build_installer_exec_command(&script, None, &dir);
+        let latest_args: Vec<String> = latest
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!latest_args.iter().any(|a| a == "--version" || a == "-Version"));
     }
 }
 

@@ -99,7 +99,7 @@ pub fn branch_diff(repo_root: &Path, base: &str, branch: &str) -> Option<Vec<Fil
         }
     }
     let range = format!("{base}...{branch}");
-    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", &range])?;
+    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", &range, "--"])?;
     Some(parse_diff(&raw))
 }
 
@@ -119,7 +119,7 @@ pub fn worktree_diff(repo_root: &Path, wt_path: &str, base: &str) -> Option<Vec<
         }
     };
 
-    let diff_raw = run_git_raw_stdout_bounded(repo_root, &["-C", wt_path, "diff", &merge_base])?;
+    let diff_raw = run_git_raw_stdout_bounded(repo_root, &["-C", wt_path, "diff", &merge_base, "--"])?;
     let mut diffs = parse_diff(&diff_raw);
 
     if let Some(untracked_raw) =

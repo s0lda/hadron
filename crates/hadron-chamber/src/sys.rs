@@ -1042,8 +1042,8 @@ fn open_path_or_url_blocking(trimmed: &str) {
 
             // If it's a web URL (http:// or https://), launch via Windows PowerShell or wslview
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                let escaped = trimmed.replace('\'', "''");
-                if let Ok(mut child) = hidden_powershell_command(&format!("Start-Process '{escaped}'"))
+                let script = powershell_start_process_script(trimmed);
+                if let Ok(mut child) = hidden_powershell_command(&script)
                     .stdin(std::process::Stdio::null())
                     .spawn()
                 {
@@ -1052,19 +1052,9 @@ fn open_path_or_url_blocking(trimmed: &str) {
                 }
             } else {
                 // For local files or folders, translate Linux path to Windows UNC path
-                let win_path = Command::new("wslpath")
-                    .arg("-w")
-                    .arg(file_target)
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                if let Some(wp) = win_path {
-                    let escaped_wp = wp.replace('\'', "''");
-                    if let Ok(mut child) = hidden_powershell_command(&format!("Start-Process '{escaped_wp}'"))
+                if let Some(wp) = run_wslpath("-w", file_target) {
+                    let script = powershell_start_process_script(&wp);
+                    if let Ok(mut child) = hidden_powershell_command(&script)
                         .stdin(std::process::Stdio::null())
                         .spawn()
                     {
@@ -1601,6 +1591,12 @@ pub fn play_audio_tone(freq_hz: u32, duration_ms: u32, volume: f32) {
 /// and stripping CR/LF prevents breaking single-line `-Command` invocations.
 fn escape_powershell_single_quoted(value: &str) -> String {
     value.replace(['\r', '\n'], "").replace('\'', "''")
+}
+
+/// Build the PowerShell `Start-Process` script with single-quote- and CR/LF-escaped target.
+#[cfg(any(target_os = "linux", test))]
+fn powershell_start_process_script(target: &str) -> String {
+    format!("Start-Process '{}'", escape_powershell_single_quoted(target))
 }
 
 /// Build the PowerShell `OpenFileDialog` script with single-quote-escaped `InitialDirectory`.
@@ -2428,6 +2424,13 @@ mod tests {
         assert!(!no_init_open.contains("InitialDirectory"));
         let no_init_folder = powershell_folder_browser_dialog_script(None);
         assert!(!no_init_folder.contains("SelectedPath ="));
+
+        let start_script = powershell_start_process_script(hostile);
+        assert_eq!(
+            start_script,
+            "Start-Process 'C:\\Users\\O''Brien\\''; Start-Process calc; $(whoami)`id`'"
+        );
+        assert!(!start_script.contains('\n') && !start_script.contains('\r'));
     }
 }
 

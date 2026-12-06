@@ -5,7 +5,17 @@ use std::time::Duration;
 use gpui::{Context, Window};
 use super::Chamber;
 
-pub use crate::headless_runner::{CARGO_INSTALL_ARGV, installer_script_urls};
+pub use crate::headless_runner::{
+    CARGO_INSTALL_ARGV, InstallMethod, detect_install_method_from_path, installer_script_urls,
+};
+use crate::headless_runner::{
+    FetchInstallerError, HOMEBREW_UPDATE_GUIDANCE, bounded_output_to_process_output,
+    build_installer_exec_command, download_installer_script,
+};
+#[cfg(windows)]
+use crate::headless_runner::prepare_windows_cargo_bin_overwrite;
+#[cfg(any(windows, test))]
+use crate::headless_runner::{prepare_windows_bin_overwrite_in, restore_windows_bin_if_missing_in};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateState {
@@ -243,118 +253,53 @@ fn release_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-#[cfg(any(windows, test))]
-const WINDOWS_BINARIES: &[&str] = &[
-    "hadron.exe",
-    "hadron-chamber.exe",
-    "hadron-gluon.exe",
-    "hadron-forge-mcp.exe",
-];
+/// Hard wall-clock deadline for `cargo install` self-updates.
+const CARGO_INSTALL_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
-#[cfg(any(windows, test))]
-fn prepare_windows_bin_overwrite_in(bin_dir: &Path) {
-    for name in WINDOWS_BINARIES {
-        let bin_path = bin_dir.join(name);
-        if bin_path.exists() {
-            let mut old_path = bin_dir.join(format!("{name}.old"));
-            if old_path.exists() && std::fs::remove_file(&old_path).is_err() {
-                old_path = bin_dir.join(format!("{name}.old.{}", std::process::id()));
-                if old_path.exists() {
-                    if let Err(err) = std::fs::remove_file(&old_path) {
-                        eprintln!(
-                            "Warning: could not remove stale backup {}: {err}",
-                            old_path.display()
-                        );
-                    }
-                }
-            }
-            if let Err(err) = std::fs::rename(&bin_path, &old_path) {
-                eprintln!(
-                    "Warning: could not rename {} to {}: {err}",
-                    bin_path.display(),
-                    old_path.display()
-                );
-            }
-        }
-    }
-}
+/// Hard wall-clock deadline for GitHub Release asset `curl -fsIL` readiness probes.
+const RELEASE_READY_PROBE_DEADLINE: Duration = Duration::from_secs(20);
 
-#[cfg(any(windows, test))]
-fn restore_windows_bin_if_missing_in(bin_dir: &Path) {
-    for name in WINDOWS_BINARIES {
-        let bin_path = bin_dir.join(name);
-        if !bin_path.exists() {
-            let pid_old = bin_dir.join(format!("{name}.old.{}", std::process::id()));
-            let plain_old = bin_dir.join(format!("{name}.old"));
-            let restore_src = if pid_old.exists() {
-                Some(pid_old)
-            } else if plain_old.exists() {
-                Some(plain_old)
-            } else {
-                None
-            };
-            if let Some(src) = restore_src {
-                if let Err(err) = std::fs::rename(&src, &bin_path) {
-                    eprintln!(
-                        "Warning: could not restore {} from {}: {err}",
-                        bin_path.display(),
-                        src.display()
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn prepare_windows_cargo_bin_overwrite() -> Option<PathBuf> {
-    let cargo_bin = std::env::var("CARGO_HOME")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .map(PathBuf::from)
-                .ok()
-                .map(|p| p.join(".cargo"))
-        })
-        .map(|p| p.join("bin"));
-
-    if let Some(ref dir) = cargo_bin {
-        prepare_windows_bin_overwrite_in(dir);
-    }
-    cargo_bin
-}
+/// Hard wall-clock deadline for running `install.sh` / `install.ps1` binary self-updates.
+const BINARY_INSTALL_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 pub fn perform_cargo_install(target_version: &str) -> UpdateState {
     #[cfg(windows)]
     let cargo_bin = prepare_windows_cargo_bin_overwrite();
 
     let tag = release_tag(target_version);
-    let mut cmd = install_command(&tag);
+    let cmd = install_command(&tag);
     // Debug-formatted from the `Command` itself, so the log's first line is what actually
     // ran — `--target-dir` and all — rather than a hand-kept copy of it.
     let shown = format!("{cmd:?}");
-    let out = cmd.output();
+    let out = hadron_forge::exec::run_bounded(cmd, CARGO_INSTALL_DEADLINE, "cargo install");
 
     #[cfg(windows)]
-    if !matches!(&out, Ok(o) if o.status.success()) {
+    if !matches!(&out, Ok(o) if !o.timed_out && o.success()) {
         if let Some(ref dir) = cargo_bin {
             restore_windows_bin_if_missing_in(dir);
         }
     }
 
     match out {
-        Ok(o) if o.status.success() => {
-            write_install_log(&shown, &o);
+        Ok(o) if !o.timed_out && o.success() => {
+            let proc_out = bounded_output_to_process_output(o);
+            write_install_log(&shown, &proc_out);
             UpdateState::Installed {
                 version: target_version.to_string(),
             }
         }
         Ok(o) => {
-            let log = write_install_log(&shown, &o);
+            let timed_out = o.timed_out;
+            let proc_out = bounded_output_to_process_output(o);
+            let log = write_install_log(&shown, &proc_out);
+            let status_label = if timed_out {
+                "timed out".to_string()
+            } else {
+                proc_out.status.to_string()
+            };
             let msg = failure_message(
-                &o.status.to_string(),
-                &String::from_utf8_lossy(&o.stderr),
+                &status_label,
+                &String::from_utf8_lossy(&proc_out.stderr),
                 log.as_deref(),
             );
             UpdateState::Failed(msg)
@@ -367,26 +312,6 @@ pub fn perform_cargo_install(target_version: &str) -> UpdateState {
             manual_install_hint(&tag)
         )),
         Err(e) => UpdateState::Failed(format!("Failed to run cargo: {}", e)),
-    }
-}
-
-/// Detected installation method of the running Hadron process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallMethod {
-    Cargo,
-    Homebrew,
-    Binary,
-}
-
-/// Detects how Hadron was installed based on executable path.
-pub fn detect_install_method_from_path(path: &Path) -> InstallMethod {
-    let path_str = path.to_string_lossy();
-    if path_str.contains(".cargo") {
-        InstallMethod::Cargo
-    } else if path_str.contains("/opt/homebrew/") || path_str.contains("/usr/local/Cellar/") {
-        InstallMethod::Homebrew
-    } else {
-        InstallMethod::Binary
     }
 }
 
@@ -451,12 +376,11 @@ pub fn is_release_build_ready(version: &str) -> bool {
         "15",
         &url,
     ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
+    .stdin(std::process::Stdio::null());
     hide_console_window(&mut cmd);
 
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    hadron_forge::exec::run_bounded(cmd, RELEASE_READY_PROBE_DEADLINE, "curl release probe")
+        .is_ok_and(|o| !o.timed_out && o.success())
 }
 
 /// How quickly to re-check in the background when a newer git tag exists on origin
@@ -506,28 +430,6 @@ fn should_apply_poll_state(
     show_checking || !matches!(incoming, UpdateState::Failed(_))
 }
 
-/// Verifies `archive_bytes` against a `.sha256` / `SHA256SUMS` manifest (fail-closed).
-pub fn verify_sha256_manifest(archive_bytes: &[u8], sha256_text: &str) -> Result<(), String> {
-    let expected = sha256_text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .find_map(|line| {
-            let token = line.split_whitespace().next()?;
-            (token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
-                .then(|| token.to_ascii_lowercase())
-        })
-        .ok_or_else(|| "Invalid or empty SHA-256 manifest".to_string())?;
-
-    let actual = hadron_gluon::SemanticCas::hash_bytes(archive_bytes);
-    if actual != expected {
-        return Err(format!(
-            "SHA-256 checksum mismatch: expected {expected}, got {actual}"
-        ));
-    }
-    Ok(())
-}
-
 /// Dispatches self-update based on the detected install method.
 pub fn perform_update(target_version: &str) -> UpdateState {
     let exe = match std::env::current_exe() {
@@ -536,19 +438,9 @@ pub fn perform_update(target_version: &str) -> UpdateState {
     };
     match detect_install_method_from_path(&exe) {
         InstallMethod::Cargo => perform_cargo_install(target_version),
-        InstallMethod::Homebrew => UpdateState::Failed(
-            "Hadron was installed via Homebrew. Run `brew upgrade hadron` to update.".into(),
-        ),
+        InstallMethod::Homebrew => UpdateState::Failed(HOMEBREW_UPDATE_GUIDANCE.into()),
         InstallMethod::Binary => perform_binary_install(target_version, &exe),
     }
-}
-
-fn fetch_installer_script(url: &str, script_path: &Path) -> std::io::Result<(String, Output)> {
-    crate::headless_runner::fetch_installer_script(url, script_path)
-}
-
-fn is_curl_404(out: &Output) -> bool {
-    crate::headless_runner::is_curl_404(out)
 }
 
 /// Hard wall-clock deadline for background `git ls-remote` update polling.
@@ -618,101 +510,66 @@ pub fn perform_binary_install(target_version: &str, exe_path: &Path) -> UpdateSt
     if let Err(e) = std::fs::create_dir_all(&update_dir) {
         return UpdateState::Failed(format!("Failed to create update directory: {e}"));
     }
-    let is_windows = cfg!(windows);
-    let script_filename = if is_windows { "install.ps1" } else { "install.sh" };
+    let script_filename = if cfg!(windows) {
+        "install.ps1"
+    } else {
+        "install.sh"
+    };
     let script_path = update_dir.join(script_filename);
 
-    let (tagged_url, fallback_url) = installer_script_urls(clean, script_filename);
-    let mut fallback_note: Option<String> = None;
-
-    match fetch_installer_script(&tagged_url, &script_path) {
-        Ok((_, ref o)) if o.status.success() => {}
-        Ok((curl_shown, o)) if is_curl_404(&o) => {
-            let note = format!(
-                "Note: tag-pinned installer {tagged_url} returned 404; falling back to {fallback_url}"
-            );
-            eprintln!("hadron-chamber: {note}");
-            fallback_note = Some(note);
-            match fetch_installer_script(&fallback_url, &script_path) {
-                Ok((_, ref fb_out)) if fb_out.status.success() => {}
-                Ok((fb_shown, fb_out)) => {
-                    let log = write_install_log_with_notes(
-                        fallback_note.as_deref(),
-                        &fb_shown,
-                        &fb_out,
-                    );
-                    let msg = failure_message(
-                        &fb_out.status.to_string(),
-                        &String::from_utf8_lossy(&fb_out.stderr),
-                        log.as_deref(),
-                    );
-                    return UpdateState::Failed(format!(
-                        "Failed to download installer script: {msg}"
-                    ));
-                }
-                Err(e) => return UpdateState::Failed(format!("Failed to invoke curl: {e}")),
-            }
-            let _ = curl_shown;
+    let fallback_note = match download_installer_script(Some(clean), script_filename, &script_path)
+    {
+        Ok(note) => note,
+        Err(FetchInstallerError::Io(e)) => {
+            return UpdateState::Failed(format!("Failed to invoke curl: {e}"));
         }
-        Ok((curl_shown, o)) => {
-            let log = write_install_log(&curl_shown, &o);
+        Err(FetchInstallerError::CommandFailed(fail)) => {
+            let log = write_install_log_with_notes(
+                fail.fallback_note.as_deref(),
+                &fail.command,
+                &fail.output,
+            );
             let msg = failure_message(
-                &o.status.to_string(),
-                &String::from_utf8_lossy(&o.stderr),
+                &fail.output.status.to_string(),
+                &String::from_utf8_lossy(&fail.output.stderr),
                 log.as_deref(),
             );
             return UpdateState::Failed(format!("Failed to download installer script: {msg}"));
         }
-        Err(e) => return UpdateState::Failed(format!("Failed to invoke curl: {e}")),
-    }
+    };
 
     #[cfg(windows)]
     prepare_windows_bin_overwrite_in(parent);
 
-    let mut cmd = if is_windows {
-        let mut c = crate::sys::hidden_powershell_base_command();
-        c.args([
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ]);
-        c.arg(&script_path);
-        c.args([
-            "-Version",
-            target_version,
-            "-InstallDir",
-            &parent.to_string_lossy(),
-            "-NoShortcut",
-        ]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.arg(&script_path);
-        c.args(["--version", target_version, "-b", &parent.to_string_lossy()]);
-        c
-    };
-    cmd.stdin(std::process::Stdio::null());
-    hide_console_window(&mut cmd);
+    let cmd = build_installer_exec_command(&script_path, Some(target_version), parent);
     let shown = format!("{cmd:?}");
-    let out = cmd.output();
+    let out = hadron_forge::exec::run_bounded(cmd, BINARY_INSTALL_DEADLINE, "hadron installer");
 
     #[cfg(windows)]
-    if !matches!(&out, Ok(o) if o.status.success()) {
+    if !matches!(&out, Ok(o) if !o.timed_out && o.success()) {
         restore_windows_bin_if_missing_in(parent);
     }
 
     match out {
-        Ok(o) if o.status.success() => {
-            write_install_log_with_notes(fallback_note.as_deref(), &shown, &o);
+        Ok(o) if !o.timed_out && o.success() => {
+            let proc_out = bounded_output_to_process_output(o);
+            write_install_log_with_notes(fallback_note.as_deref(), &shown, &proc_out);
             UpdateState::Installed {
                 version: target_version.to_string(),
             }
         }
         Ok(o) => {
-            let log = write_install_log_with_notes(fallback_note.as_deref(), &shown, &o);
+            let timed_out = o.timed_out;
+            let proc_out = bounded_output_to_process_output(o);
+            let log = write_install_log_with_notes(fallback_note.as_deref(), &shown, &proc_out);
+            let status_label = if timed_out {
+                "timed out".to_string()
+            } else {
+                proc_out.status.to_string()
+            };
             let msg = failure_message(
-                &o.status.to_string(),
-                &String::from_utf8_lossy(&o.stderr),
+                &status_label,
+                &String::from_utf8_lossy(&proc_out.stderr),
                 log.as_deref(),
             );
             UpdateState::Failed(msg)
@@ -1230,21 +1087,6 @@ mod tests {
             fallback,
             "https://raw.githubusercontent.com/s0lda/hadron/main/install.sh"
         );
-    }
-
-    #[test]
-    fn verify_sha256_manifest_accepts_valid_and_rejects_mismatch_or_malformed() {
-        let payload = b"hadron-release-archive-bytes";
-        let digest = hadron_gluon::SemanticCas::hash_bytes(payload);
-        let manifest = format!("{digest}  hadron-v0.33.57-x86_64-unknown-linux-gnu.tar.gz\n");
-        assert!(verify_sha256_manifest(payload, &manifest).is_ok());
-
-        let upper_manifest = format!("{}\n", digest.to_ascii_uppercase());
-        assert!(verify_sha256_manifest(payload, &upper_manifest).is_ok());
-
-        assert!(verify_sha256_manifest(b"tampered", &manifest).is_err());
-        assert!(verify_sha256_manifest(payload, "").is_err());
-        assert!(verify_sha256_manifest(payload, "404: Not Found\n").is_err());
     }
 
     #[test]
