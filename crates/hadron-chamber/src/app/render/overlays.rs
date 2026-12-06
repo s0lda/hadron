@@ -20,6 +20,17 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.81",
+        date: Some("2026-12-06"),
+        added: &[],
+        changed: &[
+            "Cross-Crate WSL PATH SSOT Unification & Bounded Audio Tone Subprocesses (hadron-lattice, hadron-gatekeeper, hadron-forge, hadron-gluon, hadron-chamber): Exposed wsl_path_env_for_home, wsl_shell_path_export, and wsl_program_probe_script from hadron_lattice::wsl, unified all three drifted WSL PATH copies in sandbox.rs, exec.rs, and adapter/cli.rs, and bounded play_audio_tone subprocesses via run_bounded",
+        ],
+        fixed: &[
+            "Repo-Backed #[cfg(test)] Resolution & InvariantLinter Line-Number Accuracy (hadron-gatekeeper): Fixed the +1 line-number off-by-one in InvariantLinter::lint_diff_split_in_repo and wired audit_diff_text_for_repo to load traversal/symlink-safe per-file #[cfg(test)] masks with multi-line BraceScanState tracking, eliminating deep test-hunk false positives while keeping Critical secret scanning active",
+        ],
+    },
+    Release {
         version: "0.33.80",
         date: Some("2026-12-06"),
         added: &[

@@ -5,6 +5,18 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.81] - 2026-12-06
+
+### Changed
+- **Cross-Crate WSL `PATH` SSOT Unification & Bounded Audio Tone Subprocesses (`hadron-lattice`, `hadron-gatekeeper`, `hadron-forge`, `hadron-gluon`, `hadron-chamber`)**:
+  - Exposed SSOT `wsl_path_env_for_home`, `wsl_shell_path_export`, and `wsl_program_probe_script` from `crates/hadron-lattice/src/wsl.rs` backed by `WSL_USER_BIN_DIRS` / `WSL_SYSTEM_BIN_DIRS` (plus newest NVM `bin` and trailing `:$PATH`), and replaced all three drifted hardcoded WSL `PATH` copies in `crates/hadron-gatekeeper/src/sandbox.rs`, `crates/hadron-forge/src/exec.rs`, and `crates/hadron-gluon/src/adapter/cli.rs`.
+  - Bounded `play_audio_tone` subprocesses (`sh`, `osascript`, `powershell.exe`) in `crates/hadron-chamber/src/sys.rs` via `hadron_forge::exec::run_bounded` with a clamped duration-aware deadline (`audio_tone_deadline`).
+
+### Fixed
+- **Repo-Backed `#[cfg(test)]` Resolution & `InvariantLinter` Line-Number Accuracy (`hadron-gatekeeper`)**:
+  - Fixed the `+1` line-number off-by-one bug in `InvariantLinter::lint_diff_split_in_repo` (`crates/hadron-gatekeeper/src/invariant_linter.rs`) via `.saturating_sub(1)` on `@@ ... +N` hunk headers (matching `RedTeamAuditor`).
+  - Added additive repo-aware `InvariantLinter::lint_diff_split_in_repo` / `lint_diff_in_repo` and `RedTeamAuditor::audit_diff_in_repo` wired through `audit_diff_text_for_repo` (`crates/hadron-gatekeeper/src/merge.rs`), loading per-file `#[cfg(test)]` line masks via `is_safe_relative_rs_path` / `load_repo_rs_cfg_test_mask` with traversal/symlink-escape rejection and multi-line `BraceScanState` tracking (`crates/hadron-gatekeeper/src/cfg_test.rs`). Eliminates deep test-hunk false positives across `InvariantLinter` (including `skip_tests` project rules) and non-secret `RedTeamAuditor` heuristics while preserving Critical secret scanning in tests and offline diff-only fallback.
+
 ## [0.33.80] - 2026-12-06
 
 ### Added
