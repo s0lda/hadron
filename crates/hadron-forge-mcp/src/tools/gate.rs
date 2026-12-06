@@ -35,6 +35,118 @@ pub struct GateBaselineArgs {
     pub commit_sha: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct AuditDiffArgs {
+    /// Base branch or ref to diff against via `<base>...HEAD` (defaults to "main").
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Include uncommitted working-tree changes (`git diff HEAD --`) in addition to `<base>...HEAD` (defaults to true).
+    #[serde(default)]
+    pub include_working_tree: Option<bool>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AuditDiffWarning {
+    rule_name: String,
+    file_path: String,
+    line_number: usize,
+    snippet: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AuditDiffReport {
+    ok: bool,
+    base: String,
+    include_working_tree: bool,
+    diff_bytes: usize,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    findings: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<AuditDiffWarning>,
+}
+
+const AUDIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_git_diff(cwd: &std::path::Path, args: &[&str], label: &str) -> Result<String, String> {
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, "git");
+    cmd.args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let out = hadron_forge::exec::run_bounded(cmd, AUDIT_DIFF_TIMEOUT, label)
+        .map_err(|e| format!("failed to execute `{label}`: {e}"))?;
+    if out.code != Some(0) || out.timed_out {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{label} failed: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_audit_diff(
+    root: &hadron_forge::file::Root,
+    base: Option<&str>,
+    include_working_tree: bool,
+) -> Result<AuditDiffReport, String> {
+    let base_branch = base.map(str::trim).unwrap_or("main");
+    let range = format!("{base_branch}...HEAD");
+    if !hadron_gatekeeper::is_safe_git_ref(base_branch) || !hadron_forge::exec::arg_is_jailed(&range) {
+        return Err(format!("base {base_branch:?} is not a safe git ref"));
+    }
+
+    let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
+        .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
+
+    let mut diff = run_git_diff(&cwd, &["diff", &range, "--"], &format!("git diff {range}"))?;
+    if include_working_tree {
+        let wt_diff = run_git_diff(&cwd, &["diff", "HEAD", "--"], "git diff HEAD")?;
+        if !wt_diff.trim().is_empty() {
+            if !diff.is_empty() && !diff.ends_with('\n') {
+                diff.push('\n');
+            }
+            diff.push_str(&wt_diff);
+        }
+    }
+
+    let diff_bytes = diff.len();
+    match hadron_gatekeeper::audit_diff_text_for_repo(&cwd, &diff, "Audit diff") {
+        Ok(warnings) => {
+            let warnings: Vec<AuditDiffWarning> = warnings
+                .into_iter()
+                .map(|w| AuditDiffWarning {
+                    rule_name: w.rule_name,
+                    file_path: w.file_path,
+                    line_number: w.line_number,
+                    snippet: w.snippet,
+                })
+                .collect();
+            let summary = if diff.trim().is_empty() {
+                "Diff audit passed: no changes to audit".to_string()
+            } else if warnings.is_empty() {
+                "Diff audit passed: 0 blocking findings, 0 warnings".to_string()
+            } else {
+                format!("Diff audit passed with {} warning(s)", warnings.len())
+            };
+            Ok(AuditDiffReport {
+                ok: true,
+                base: base_branch.to_string(),
+                include_working_tree,
+                diff_bytes,
+                summary,
+                findings: None,
+                warnings,
+            })
+        }
+        Err(findings) => Ok(AuditDiffReport {
+            ok: false,
+            base: base_branch.to_string(),
+            include_working_tree,
+            diff_bytes,
+            summary: "Diff audit FAILED: blocking findings detected".to_string(),
+            findings: Some(findings),
+            warnings: Vec::new(),
+        }),
+    }
+}
+
 #[tool_router(router = gate_router, vis = "pub(super)")]
 impl ForgeMcpServer {
     #[tool(
@@ -148,6 +260,37 @@ impl ForgeMcpServer {
             Err(e) => Json(ToolResponse::error(e)),
         }
     }
+
+    #[tool(
+        name = "hadron_forge_audit_diff",
+        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` (and optional working-tree changes)"
+    )]
+    pub async fn audit_diff(&self, Parameters(args): Parameters<AuditDiffArgs>) -> Json<ToolResponse> {
+        let root = self.root.clone();
+        let base = args.base;
+        let include_working_tree = args.include_working_tree.unwrap_or(true);
+
+        let res = tokio::task::spawn_blocking(move || {
+            run_audit_diff(&root, base.as_deref(), include_working_tree)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(report)) => {
+                let json =
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.summary.clone());
+                if report.ok {
+                    Json(ToolResponse::success(Some(json)))
+                } else {
+                    let mut resp = ToolResponse::error(report.summary);
+                    resp.blocks = Some(json);
+                    Json(resp)
+                }
+            }
+            Ok(Err(e)) => Json(ToolResponse::error(e)),
+            Err(e) => Json(ToolResponse::error(format!("Diff audit task failed: {e}"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +393,66 @@ mod tests {
             list.0.blocks.as_deref().unwrap_or("").contains("Cached gate baselines (1)"),
             "{:?}",
             list.0.blocks
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_is_registered_in_default_profile_and_rejects_unsafe_refs() {
+        let dir = fixture_repo();
+        let server = ForgeMcpServer::new(dir.path());
+        assert!(server.tool_router.has_route("hadron_forge_audit_diff"));
+
+        for bad_ref in ["--output=/tmp/evil", "main..HEAD", "HEAD:src/lib.rs", ""] {
+            let res = server
+                .audit_diff(Parameters(AuditDiffArgs {
+                    base: Some(bad_ref.to_string()),
+                    include_working_tree: Some(true),
+                }))
+                .await;
+            assert!(!res.0.ok, "unsafe ref {bad_ref:?} must be rejected");
+            assert!(
+                res.0.reason.as_deref().unwrap_or("").contains("not a safe git ref"),
+                "unexpected reason for {bad_ref:?}: {:?}",
+                res.0.reason
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_audits_clean_and_violating_diffs_without_cargo() {
+        let dir = fixture_repo();
+        let server = ForgeMcpServer::new(dir.path());
+
+        let clean = server
+            .audit_diff(Parameters(AuditDiffArgs::default()))
+            .await;
+        assert!(clean.0.ok, "clean repo should pass: {:?}", clean.0.reason);
+
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn bad(m: &std::sync::Mutex<i32>) -> i32 { *m.lock().unwrap() }\n",
+        )
+        .unwrap();
+        let dirty_fail = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(true),
+            }))
+            .await;
+        assert!(!dirty_fail.0.ok, "lock().unwrap() in working tree must be rejected");
+        let blocks = dirty_fail.0.blocks.as_deref().unwrap_or("");
+        assert!(blocks.contains("InvariantLinter"), "expected InvariantLinter finding: {blocks}");
+
+        let committed_only = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(false),
+            }))
+            .await;
+        assert!(
+            committed_only.0.ok,
+            "committed-only audit should pass when violation is only in working tree: {:?}",
+            committed_only.0.blocks
         );
     }
 }

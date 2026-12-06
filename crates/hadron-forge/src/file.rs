@@ -138,8 +138,8 @@ fn canonicalize_allowing_missing(full_path: &Path) -> Result<(PathBuf, PathBuf),
     Ok((canonical_existing, resolved))
 }
 
-/// Resolve a path for **reading**. An absolute path is refused unless it lands inside
-/// an external root this `Root` was granted.
+/// Resolve a path for **reading**. An absolute path is accepted when its canonical
+/// existing ancestor lies inside `root` or an external root this `Root` was granted.
 pub fn resolve_jailed_path(root: &Root, rel_path: &str) -> Result<PathBuf, ForgeError> {
     resolve(root, rel_path, false)
 }
@@ -153,8 +153,9 @@ pub fn resolve_jailed_path_for_write(root: &Root, rel_path: &str) -> Result<Path
 fn resolve(root: &Root, rel_path: &str, need_write: bool) -> Result<PathBuf, ForgeError> {
     let path = Path::new(rel_path);
     if path.is_absolute() {
-        // The ONLY way out of the worktree, and only into a root the seat named.
-        // With no external roots granted this is the pre-existing hard refusal.
+        // An absolute path is accepted when its canonical existing prefix lies inside
+        // the worktree itself (models frequently echo the worktree path from their
+        // prompt) or inside an explicitly granted external root.
         //
         // This branch deliberately returns BEFORE the lexical `..` loop below:
         // canonicalisation is what guards it, and it is strictly stronger (it also
@@ -162,6 +163,11 @@ fn resolve(root: &Root, rel_path: &str, need_write: bool) -> Result<PathBuf, For
         // loop here — `external_roots::a_traversal_out_of_an_allowed_external_root`
         // and `..._symlink_...` are the guards that this holds.
         let (canonical_existing, resolved) = canonicalize_allowing_missing(path)?;
+        if let Ok(canonical_root) = hadron_lattice::sys::paths::canonicalize(root.path()) {
+            if canonical_existing.starts_with(&canonical_root) {
+                return Ok(resolved);
+            }
+        }
         return match root.external_for(&canonical_existing, need_write) {
             Some(_) => Ok(resolved),
             None => Err(ForgeError::OutsideRoot),
@@ -359,6 +365,63 @@ mod tests {
         let target = outside.path().join("secret");
         assert!(matches!(
             resolve_jailed_path(&root, target.to_str().unwrap()),
+            Err(ForgeError::OutsideRoot)
+        ));
+    }
+
+    #[test]
+    fn an_absolute_path_to_an_existing_worktree_file_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("lib.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").unwrap();
+
+        let root = Root::new(dir.path());
+        let canonical = hadron_lattice::sys::paths::canonicalize(&file).unwrap();
+        assert_eq!(resolve_jailed_path(&root, file.to_str().unwrap()).unwrap(), canonical);
+        assert_eq!(
+            resolve_jailed_path_for_write(&root, file.to_str().unwrap()).unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
+    fn an_absolute_path_to_a_new_nested_worktree_file_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let target = dir.path().join("new_dir").join("sub").join("mod.rs");
+        let canonical_root = hadron_lattice::sys::paths::canonicalize(dir.path()).unwrap();
+        let expected = canonical_root.join("new_dir").join("sub").join("mod.rs");
+
+        assert_eq!(
+            resolve_jailed_path(&root, target.to_str().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_jailed_path_for_write(&root, target.to_str().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_path_escaping_worktree_via_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.rs"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("vendor")).unwrap();
+
+        let root = Root::new(dir.path());
+        let existing_escape = dir.path().join("vendor").join("secret.rs");
+        assert!(matches!(
+            resolve_jailed_path(&root, existing_escape.to_str().unwrap()),
+            Err(ForgeError::OutsideRoot)
+        ));
+
+        let missing_escape = dir.path().join("vendor").join("generated").join("out.rs");
+        assert!(matches!(
+            resolve_jailed_path_for_write(&root, missing_escape.to_str().unwrap()),
             Err(ForgeError::OutsideRoot)
         ));
     }
