@@ -8367,6 +8367,318 @@ fn unaddressed_gluon_alert_coalesces_with_addressed_worker_reply_in_driver_for()
     );
 }
 
+#[tokio::test]
+async fn auto_session_name_emitted_after_first_substantive_turn_and_skipped_on_cancel() {
+    let dir = tempdir().unwrap();
+    let field = dir.path().join("field.jsonl");
+    let quark = QuarkId::new("agy");
+    seed_human_message(&field, "agy", "Fix router edge case");
+
+    let engine = Engine::new(
+        field.clone(),
+        vec![Box::new(MockQuark::repeating(quark.clone(), Flavor::Worker, "ok"))],
+        8,
+    );
+
+    // Cancelled turn must NOT emit Kind::SessionName.
+    engine
+        .finish_turn(
+            &quark,
+            TurnOutcome {
+                cancelled: true,
+                message: Some("partial".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let after_cancel = read_events(&field).unwrap();
+    assert!(
+        !after_cancel.iter().any(|e| matches!(e.kind, Kind::SessionName { .. })),
+        "cancelled turn must not emit Kind::SessionName"
+    );
+
+    // Completed (non-cancelled) turn emits Kind::SessionName from Actor::Gluon with to: None.
+    engine
+        .finish_turn(
+            &quark,
+            TurnOutcome {
+                cancelled: false,
+                message: Some("Fixed the edge case".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let events = read_events(&field).unwrap();
+    let names: Vec<(&Actor, &Option<QuarkId>, &str)> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::SessionName { name } => Some((&e.from, &e.to, name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![(&Actor::Gluon, &None, "Fix router edge case")],
+        "completed substantive turn must emit one non-waking SessionName"
+    );
+}
+
+#[tokio::test]
+async fn auto_session_name_is_idempotent_on_subsequent_turns() {
+    let dir = tempdir().unwrap();
+    let field = dir.path().join("field.jsonl");
+    let quark = QuarkId::new("agy");
+    seed_human_message(&field, "agy", "Fix router edge case");
+
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![Box::new(MockQuark::repeating(quark.clone(), Flavor::Worker, "done"))],
+        8,
+    );
+    engine.run_until_quiesce().await.unwrap();
+
+    // Second turn with an unrelated follow-up message keeps the first substantive title.
+    seed_human_message(&field, "agy", "also check unit tests");
+    engine.run_until_quiesce().await.unwrap();
+
+    let events = read_events(&field).unwrap();
+    let session_names: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::SessionName { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        session_names,
+        vec!["Fix router edge case"],
+        "subsequent turns must not re-emit identical Kind::SessionName"
+    );
+}
+
+#[tokio::test]
+async fn auto_session_name_refines_when_plan_slug_or_done_summary_appears_later() {
+    let dir = tempdir().unwrap();
+    let field = dir.path().join("field.jsonl");
+    let orch = QuarkId::new("orch");
+    seed_unaddressed_mention(&field, "orch", "Let's /evolve");
+
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![Box::new(MockQuark::scripted(
+            orch.clone(),
+            Flavor::Orchestrator,
+            vec![
+                Some("Starting Phase 1 research.".into()),
+                Some("Phase 1 done. Plan written to `.hadron/docs/plans/2026-12-06-evolve-session-naming.md`.".into()),
+                Some("All waves finished.".into()),
+            ],
+        ))],
+        8,
+    );
+
+    // Turn 1: generic /evolve emits an initial non-empty title before any plan exists.
+    engine.run_until_quiesce().await.unwrap();
+    let events1 = read_events(&field).unwrap();
+    let names1: Vec<String> = events1
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::SessionName { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names1.len(), 1, "turn 1 must emit one initial auto SessionName: {names1:?}");
+    assert_ne!(names1[0], "Evolve: Session Naming");
+
+    // Turn 2: plan slug lands -> auto-name refines to humanized plan title.
+    seed_unaddressed_mention(&field, "orch", "proceed");
+    engine.run_until_quiesce().await.unwrap();
+    let events2 = read_events(&field).unwrap();
+    let names2: Vec<String> = events2
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::SessionName { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names2,
+        vec![names1[0].clone(), "Evolve: Session Naming".to_string()],
+        "turn 2 must refine auto SessionName once dated plan slug lands"
+    );
+
+    // Turn 3: stabilized -> no duplicate emission.
+    seed_unaddressed_mention(&field, "orch", "wrap up");
+    engine.run_until_quiesce().await.unwrap();
+    let events3 = read_events(&field).unwrap();
+    let names3: Vec<String> = events3
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::SessionName { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names3, names2, "stabilized title must not re-emit on later turns");
+}
+
+#[tokio::test]
+async fn auto_session_name_never_overwrites_manual_human_session_name() {
+    let dir = tempdir().unwrap();
+    let field = dir.path().join("field.jsonl");
+    let orch = QuarkId::new("orch");
+    seed_unaddressed_mention(&field, "orch", "@orch Let's /evolve");
+    append_event(
+        &field,
+        &Event::new(
+            Actor::Human,
+            None,
+            Kind::SessionName { name: "Manual Custom Title".into() },
+        ),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![Box::new(MockQuark::scripted(
+            orch,
+            Flavor::Orchestrator,
+            vec![Some(
+                "Plan written to `.hadron/docs/plans/2026-12-06-evolve-session-naming.md`.".into(),
+            )],
+        ))],
+        8,
+    );
+    engine.run_until_quiesce().await.unwrap();
+
+    let events = read_events(&field).unwrap();
+    let gluon_names: Vec<&str> = events
+        .iter()
+        .filter(|e| e.from == Actor::Gluon)
+        .filter_map(|e| match &e.kind {
+            Kind::SessionName { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        gluon_names.is_empty(),
+        "manual human SessionName must prevent Gluon from emitting auto SessionName: {gluon_names:?}"
+    );
+    assert_eq!(
+        hadron_lattice::resolve_session_name(&events).as_deref(),
+        Some("Manual Custom Title")
+    );
+}
+
+#[tokio::test]
+async fn auto_session_name_does_not_wake_any_quark() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingOrch {
+        id: QuarkId,
+        excites: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for CountingOrch {
+        fn id(&self) -> QuarkId {
+            self.id.clone()
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Orchestrator
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            self.excites.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnOutcome {
+                message: Some("**Done**: Shipped session naming.".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let field = dir.path().join("field.jsonl");
+    let orch = QuarkId::new("orch");
+    let worker = QuarkId::new("worker");
+    let excites = Arc::new(AtomicUsize::new(0));
+
+    seed_unaddressed_mention(&field, "orch", "@orch Implement auto session naming");
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![
+            Box::new(CountingOrch { id: orch.clone(), excites: excites.clone() }),
+            Box::new(MockQuark::repeating(worker.clone(), Flavor::Worker, "ok")),
+        ],
+        8,
+    );
+    engine.run_until_quiesce().await.unwrap();
+
+    assert_eq!(
+        excites.load(Ordering::SeqCst),
+        1,
+        "emitting Kind::SessionName must not re-excite the orchestrator"
+    );
+
+    // Even if a SessionName contains `@orch` or `@worker`, routing and driver ignore Kind::SessionName.
+    append_event(
+        &field,
+        &Event::new(
+            Actor::Gluon,
+            None,
+            Kind::SessionName { name: "@orch @worker @team session".into() },
+        ),
+    )
+    .unwrap();
+    let events = read_events(&field).unwrap();
+    assert!(
+        crate::router::next_pending(&events).is_none(),
+        "Kind::SessionName must not trigger next_pending"
+    );
+    assert!(
+        engine.pending_targets(&events).is_empty(),
+        "Kind::SessionName must not trigger pending_targets"
+    );
+    assert!(
+        engine.driver_for(
+            &[Event::new(
+                Actor::Gluon,
+                None,
+                Kind::SessionName { name: "@orch @worker @team session".into() },
+            )],
+            &orch,
+            None,
+        ).is_none(),
+        "isolated Kind::SessionName must not produce a driver for orchestrator"
+    );
+    assert!(
+        engine.driver_for(
+            &[Event::new(
+                Actor::Gluon,
+                None,
+                Kind::SessionName { name: "@orch @worker @team session".into() },
+            )],
+            &worker,
+            None,
+        ).is_none(),
+        "isolated Kind::SessionName must not produce a driver for worker"
+    );
+    engine.run_until_quiesce().await.unwrap();
+    assert_eq!(
+        excites.load(Ordering::SeqCst),
+        1,
+        "subsequent quiesce pass must not wake any quark for Kind::SessionName"
+    );
+}
+
+
 
 
 

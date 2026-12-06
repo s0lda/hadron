@@ -614,6 +614,7 @@ impl super::Engine {
                         let mut sched = self.dag_scheduler.lock().await;
                         let _ = sched.fail_gate_barrier(&asgn.to_string(), "gate parked");
                     }
+                    self.maybe_emit_auto_session_name().await;
                     return Ok(()); // the gate parked the quark (Waiting / Blocked)
                 }
                 if let Some(asgn) = assignment {
@@ -633,7 +634,36 @@ impl super::Engine {
             .answering(assignment),
         )
         .await?;
+        if !cancelled {
+            self.maybe_emit_auto_session_name().await;
+        }
         Ok(())
+    }
+
+    /// Inspect the field under `field_lock` and, if `should_emit_auto_session_name`
+    /// produces a new or refined title, append a non-waking `Kind::SessionName` event.
+    /// Persistence failures are logged via `term::warn` and never fail the turn.
+    async fn maybe_emit_auto_session_name(&self) {
+        let _guard = self.field_lock.lock().await;
+        let events = match read_events(&self.field_path) {
+            Ok(evs) => evs,
+            Err(e) => {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Gluon,
+                    &format!("auto session naming: failed to read field events: {e:#}"),
+                );
+                return;
+            }
+        };
+        if let Some(name) = hadron_lattice::should_emit_auto_session_name(&events) {
+            let ev = Event::new(Actor::Gluon, None, Kind::SessionName { name });
+            if let Err(e) = append_event(&self.field_path, &ev) {
+                hadron_lattice::term::warn(
+                    hadron_lattice::term::Source::Gluon,
+                    &format!("auto session naming: failed to append SessionName: {e:#}"),
+                );
+            }
+        }
     }
 
     /// The marker prefix on the auto-scheduler's injected orchestrator turn.
