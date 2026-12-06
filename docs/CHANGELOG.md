@@ -5,6 +5,28 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.80] - 2026-12-06
+
+### Added
+- **Extended Merge-Gate `InvariantLinter` Guards (`hadron-gatekeeper`)**:
+  - Extended `UI Render-Thread I/O Guard` (`has_ui_subprocess_call`) in `crates/hadron-gatekeeper/src/invariant_linter.rs` to block `git_command(`, `wsl_aware_command(`, `hidden_powershell_`, `.output()`, and subprocess `.status()` calls across Chamber UI paths and UI-thread methods while ignoring comments/strings/`#[cfg(test)]` and non-subprocess `.status()` getters.
+  - Promoted `Unguarded Git Diff Separator Guard` (`has_unguarded_git_diff`) blocking added production Rust lines invoking `git diff` with dynamic ref/range arguments without `"--"` across slice literals and `.arg()` chains.
+
+### Changed
+- **Unified GUI/CLI Self-Update Pipeline & Bounded Chamber Subprocesses (`hadron-chamber`)**:
+  - Consolidated `InstallMethod`, `detect_install_method_from_path`, `HOMEBREW_UPDATE_GUIDANCE`, Windows `.exe.old` overwrite/rollback helpers, installer download-with-404-fallback, and installer exec command construction into SSOT `crates/hadron-chamber/src/headless_runner.rs` (re-exported by `crates/hadron-chamber/src/app/update.rs`), fixing Homebrew guidance and Windows `.exe.old` rollback in `hadron update`.
+  - Bounded `is_release_build_ready` (`20s`), `perform_binary_install` (`300s`), `perform_cargo_install` (`1800s`), `/timelapse` `git log` (`15s`), `/radar` `git diff` (`15s`), and `open_path_or_url_blocking` `wslpath -w` (`5s`) via `hadron_forge::exec::run_bounded`, and pruned dead zero-caller `verify_sha256_manifest` from `update.rs`.
+
+### Fixed
+- **Dangling-Symlink Jail Fix, Absolute Nucleus Read Telemetry & `git diff --` Closure (`hadron-forge`, `hadron-forge-mcp`, `hadron-gluon`, `hadron-chamber`)**:
+  - Replaced `Path::exists()` walks in `hadron_forge::file::canonicalize_allowing_missing` (`crates/hadron-forge/src/file.rs`) with `std::fs::symlink_metadata` so dangling leaf or parent symlinks inside the worktree are rejected with `ForgeError::OutsideRoot`.
+  - Updated `ForgeMcpServer::nucleus_note_slug` (`crates/hadron-forge-mcp/src/tools/inspect.rs`) to resolve via `resolve_jailed_path` and strip canonical `nucleus_root`, ensuring absolute worktree nucleus reads record usage telemetry.
+  - Closed all remaining unguarded `git diff` sites with `is_safe_git_ref` and `"--"` across `crates/hadron-forge-mcp/src/tools/exec.rs`, `crates/hadron-gluon/src/{engine/run,merge,worktree}.rs`, and `crates/hadron-chamber/src/{vcs,app/actions}.rs`, and bounded `reap_build_artifacts_wsl` (`60s` via `run_bounded`).
+  - Hardened `open_path_or_url_blocking` PowerShell `Start-Process` quoting in `crates/hadron-chamber/src/sys.rs` via SSOT `escape_powershell_single_quoted`.
+- **WSL Probe Timeout Non-Caching, PATH SSOT & Bounded `wsl.exe kill` (`hadron-lattice`)**:
+  - Propagated `timed_out` through `resolve_wsl_program_path_probe` into `should_run_in_wsl` (`WSL_ROUTE_CACHE`) and replaced `OnceLock` in `list_installed_wsl_distros` with a poison-resilient `Mutex<Option<Vec<String>>>` cache (`get_or_probe_slot` / `get_or_probe_map`) so WSL2 cold-boot timeouts never permanently poison route or distro caches (`crates/hadron-lattice/src/wsl.rs`).
+  - Deduplicated WSL bin directory lists and duplicated doc comments into SSOT `WSL_USER_BIN_DIRS` / `WSL_SYSTEM_BIN_DIRS` + `wsl_program_probe_script`, and bounded Windows `wsl.exe --exec kill` (`-0`, `-TERM`, `-KILL`) calls in `crates/hadron-lattice/src/sys/{inspect,process}.rs` (`5s` deadline).
+
 ## [0.33.79] - 2026-12-06
 
 ### Added

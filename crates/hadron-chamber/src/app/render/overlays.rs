@@ -20,6 +20,20 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.80",
+        date: Some("2026-12-06"),
+        added: &[
+            "Extended Merge-Gate InvariantLinter Guards (hadron-gatekeeper): Extended UI Render-Thread I/O Guard to block git_command(, wsl_aware_command(, hidden_powershell_, .output(), and subprocess .status() calls (exempting non-subprocess status getters and #[cfg(test)]), and promoted Unguarded Git Diff Separator Guard blocking dynamic git diff invocations without '--'",
+        ],
+        changed: &[
+            "Unified GUI/CLI Self-Update Pipeline & Bounded Chamber Subprocesses (hadron-chamber): Consolidated InstallMethod detection, Homebrew guidance, Windows .exe.old prepare/rollback, and installer fetch/exec helpers into SSOT headless_runner.rs (re-exported by update.rs), bounded update/timelapse/radar/wslpath subprocesses via run_bounded, and pruned dead verify_sha256_manifest",
+        ],
+        fixed: &[
+            "Dangling-Symlink Jail Fix, Absolute Nucleus Read Telemetry & git diff -- Closure (hadron-forge, hadron-forge-mcp, hadron-gluon, hadron-chamber): Inspected symlink_metadata in canonicalize_allowing_missing to reject dangling leaf/parent symlinks with OutsideRoot, resolved absolute nucleus note paths in ForgeMcpServer::nucleus_note_slug for usage telemetry, closed all remaining git diff calls with is_safe_git_ref and '--', bounded reap_build_artifacts_wsl (60s), and hardened Start-Process quoting via escape_powershell_single_quoted",
+            "WSL Probe Timeout Non-Caching, PATH SSOT & Bounded wsl.exe kill (hadron-lattice): Propagated timed_out from resolve_wsl_program_path_probe into should_run_in_wsl and replaced list_installed_wsl_distros OnceLock with a poison-resilient Mutex cache that skips persistence on timeout, deduplicated WSL_USER_BIN_DIRS / WSL_SYSTEM_BIN_DIRS SSOT, and bounded Windows wsl.exe kill calls in sys/{inspect,process}.rs (5s)",
+        ],
+    },
+    Release {
         version: "0.33.79",
         date: Some("2026-12-06"),
         added: &[

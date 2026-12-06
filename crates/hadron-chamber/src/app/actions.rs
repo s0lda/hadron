@@ -9117,7 +9117,7 @@ fn resolve_radar_check_path(
 }
 
 /// Validates `base` via `hadron_gatekeeper::is_safe_git_ref` before running
-/// `git diff <base>...HEAD` for `/radar`.
+/// `git diff <base>...HEAD --` for `/radar`.
 fn collect_drift_diff_for_radar(
     check_path: &std::path::Path,
     base: &str,
@@ -9125,15 +9125,21 @@ fn collect_drift_diff_for_radar(
     if !hadron_gatekeeper::is_safe_git_ref(base) {
         return Err(format!("refusing to run git diff against unsafe base git ref `{base}`"));
     }
-    let out = hadron_lattice::wsl::git_command(check_path)
-        .args(["diff", &format!("{base}...HEAD")])
-        .output()
-        .map_err(|e| format!("failed to run git diff against `{base}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut cmd = hadron_lattice::wsl::git_command(check_path);
+    cmd.args(["diff", &format!("{base}...HEAD"), "--"]);
+    let out = hadron_forge::exec::run_bounded(
+        cmd,
+        std::time::Duration::from_secs(15),
+        "radar-git-diff",
+    )
+    .map_err(|e| format!("failed to run git diff against `{base}`: {e}"))?;
+    if !out.success() {
+        let stderr = out.stderr_lossy().trim().to_string();
         return Err(format!(
             "git diff `{base}...HEAD` failed ({}): {}",
-            out.status,
+            out.code
+                .map(|c| format!("exit {c}"))
+                .unwrap_or_else(|| if out.timed_out { "timed out".to_string() } else { "terminated".to_string() }),
             if stderr.is_empty() { "no stderr" } else { &stderr }
         ));
     }
