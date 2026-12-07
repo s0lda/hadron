@@ -4,10 +4,11 @@ use crate::cfg_test::{
 };
 use hadron_lattice::gate_rules::{glob_matches, ProjectGateRule, RuleSeverity};
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
 const PROJECT_RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantViolation {
     pub rule_name: String,
     pub file_path: String,
@@ -891,14 +892,6 @@ impl InvariantLinter {
 
     pub fn lint_diff(&self, diff: &str) -> Vec<InvariantViolation> {
         self.lint_diff_split(diff).blocks
-    }
-
-    pub fn lint_diff_in_repo(
-        &self,
-        diff: &str,
-        repo_root: Option<&std::path::Path>,
-    ) -> Vec<InvariantViolation> {
-        self.lint_diff_split_in_repo(diff, repo_root).blocks
     }
 
     pub fn lint_diff_split(&self, diff: &str) -> CustomRuleEvaluation {

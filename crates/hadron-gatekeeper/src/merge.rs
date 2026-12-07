@@ -126,11 +126,200 @@ pub fn is_safe_git_ref(r: &str) -> bool {
         && !r.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Complete static diff audit outcome combining [`crate::RedTeamAuditor`],
+/// built-in [`crate::InvariantLinter`] guards, and declarative `.hadron/rules.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiffAuditReport {
+    pub passed: bool,
+    pub red_team: crate::RedTeamReport,
+    pub invariant_blocks: Vec<crate::invariant_linter::InvariantViolation>,
+    pub warnings: Vec<crate::invariant_linter::InvariantViolation>,
+}
+
+fn format_invariant_block_lines(blocks: &[crate::invariant_linter::InvariantViolation]) -> String {
+    blocks
+        .iter()
+        .map(|v| {
+            format!(
+                "- Invariant `{}` violated in `{}:{}`: {}",
+                v.rule_name, v.file_path, v.line_number, v.snippet
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_warning_lines(warnings: &[crate::invariant_linter::InvariantViolation]) -> String {
+    warnings
+        .iter()
+        .map(|v| {
+            format!(
+                "- Rule `{}` in `{}:{}`: {}",
+                v.rule_name, v.file_path, v.line_number, v.snippet
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn escape_github_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn escape_github_property(s: &str) -> String {
+    escape_github_data(s)
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+}
+
+fn format_github_location(file: &str, line: Option<usize>) -> String {
+    let escaped_file = escape_github_property(file);
+    match line.filter(|&l| l > 0) {
+        Some(l) => format!("file={escaped_file},line={l}"),
+        None => format!("file={escaped_file}"),
+    }
+}
+
+impl DiffAuditReport {
+    /// Human-readable rejection reason preserving `{gate_label} rejected by ...`
+    /// prefixes and appending non-blocking warnings when both exist.
+    pub fn rejection(&self, gate_label: &str) -> Option<String> {
+        if self.passed {
+            return None;
+        }
+
+        let mut out = if let crate::AuditVerdict::Rejected {
+            critical_count,
+            high_count,
+        } = self.red_team.verdict
+        {
+            let mut msg = format!(
+                "{gate_label} rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
+                self.red_team.to_markdown().trim()
+            );
+            if !self.invariant_blocks.is_empty() {
+                msg.push_str("\n\nInvariantLinter violations:\n");
+                msg.push_str(&format_invariant_block_lines(&self.invariant_blocks));
+            }
+            msg
+        } else if !self.invariant_blocks.is_empty() {
+            format!(
+                "{gate_label} rejected by InvariantLinter:\n{}",
+                format_invariant_block_lines(&self.invariant_blocks)
+            )
+        } else {
+            format!("{gate_label} rejected.")
+        };
+
+        if !self.warnings.is_empty() {
+            out.push_str("\n\nWarnings (non-blocking):\n");
+            out.push_str(&format_warning_lines(&self.warnings));
+        }
+        Some(out)
+    }
+
+    /// Format findings and warnings as GitHub Actions workflow command annotations
+    /// (`::error` / `::warning`), escaping `%`, `\r`, `\n` (and `:` / `,` in properties).
+    pub fn to_github_annotations(&self) -> String {
+        let mut lines = Vec::new();
+        for f in &self.red_team.findings {
+            let level = match f.severity {
+                crate::FindingSeverity::Critical | crate::FindingSeverity::High => "error",
+                crate::FindingSeverity::Medium | crate::FindingSeverity::Low => "warning",
+            };
+            let loc = format_github_location(&f.file, f.line_number);
+            let msg = escape_github_data(&format!(
+                "RedTeamAuditor ({:?}/{:?}): {} — {}",
+                f.severity, f.category, f.description, f.remediation
+            ));
+            lines.push(format!("::{level} {loc}::{msg}"));
+        }
+        for v in &self.invariant_blocks {
+            let loc = format_github_location(
+                &v.file_path,
+                (v.line_number > 0).then_some(v.line_number),
+            );
+            let msg = escape_github_data(&format!(
+                "InvariantLinter ({}): {}",
+                v.rule_name, v.snippet
+            ));
+            lines.push(format!("::error {loc}::{msg}"));
+        }
+        for w in &self.warnings {
+            let loc = format_github_location(
+                &w.file_path,
+                (w.line_number > 0).then_some(w.line_number),
+            );
+            let msg = escape_github_data(&format!(
+                "ProjectRule ({}): {}",
+                w.rule_name, w.snippet
+            ));
+            lines.push(format!("::warning {loc}::{msg}"));
+        }
+        lines.join("\n")
+    }
+}
+
 /// The single static diff audit: [`crate::RedTeamAuditor`] (Rule 7), then
 /// [`lint_candidate_diff`], over an already computed unified diff. `Err` carries the
 /// rejection reason, opening with `"{gate_label} rejected by ..."`; an empty diff is clean.
 pub fn audit_diff_text(diff: &str, gate_label: &str) -> Result<(), String> {
     audit_diff_text_with_rules(diff, gate_label, &[]).map(|_| ())
+}
+
+/// Static diff audit returning the full structured [`DiffAuditReport`] for built-in guards
+/// plus explicit `rules`. Fails closed on invalid rule regexes.
+pub fn audit_diff_report_with_rules(
+    diff: &str,
+    gate_label: &str,
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+) -> Result<DiffAuditReport, String> {
+    audit_diff_report_with_rules_in_repo(diff, gate_label, rules, None)
+}
+
+fn audit_diff_report_with_rules_in_repo(
+    diff: &str,
+    gate_label: &str,
+    rules: &[hadron_lattice::gate_rules::ProjectGateRule],
+    repo_root: Option<&std::path::Path>,
+) -> Result<DiffAuditReport, String> {
+    let eval = lint_candidate_diff_with_rules_in_repo(diff, rules, repo_root)
+        .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
+    if diff.is_empty() {
+        return Ok(DiffAuditReport {
+            passed: true,
+            red_team: crate::RedTeamAuditor::new().audit_diff_in_repo("", repo_root),
+            invariant_blocks: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    let red_team = crate::RedTeamAuditor::new().audit_diff_in_repo(diff, repo_root);
+    let passed = red_team.passed && eval.blocks.is_empty();
+    Ok(DiffAuditReport {
+        passed,
+        red_team,
+        invariant_blocks: eval.blocks,
+        warnings: eval.warnings,
+    })
+}
+
+/// Load `<repo>/.hadron/rules.json` fail-closed (resolving across isolated worktrees)
+/// and return the structured [`DiffAuditReport`], resolving `#[cfg(test)]` scopes from disk.
+pub fn audit_diff_report_for_repo(
+    repo_or_worktree: &std::path::Path,
+    diff: &str,
+    gate_label: &str,
+) -> Result<DiffAuditReport, String> {
+    let rules_file = hadron_lattice::gate_rules::load_project_rules(repo_or_worktree)
+        .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
+    audit_diff_report_with_rules_in_repo(
+        diff,
+        gate_label,
+        &rules_file.rules,
+        Some(repo_or_worktree),
+    )
 }
 
 /// Static diff audit evaluating [`crate::RedTeamAuditor`] plus built-in and declarative
@@ -150,33 +339,11 @@ fn audit_diff_text_with_rules_in_repo(
     rules: &[hadron_lattice::gate_rules::ProjectGateRule],
     repo_root: Option<&std::path::Path>,
 ) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
-    let eval = lint_candidate_diff_with_rules_in_repo(diff, rules, repo_root)
-        .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
-    if diff.is_empty() {
-        return Ok(Vec::new());
+    let report = audit_diff_report_with_rules_in_repo(diff, gate_label, rules, repo_root)?;
+    if let Some(reason) = report.rejection(gate_label) {
+        return Err(reason);
     }
-    let report = crate::RedTeamAuditor::new().audit_diff_in_repo(diff, repo_root);
-    if let crate::AuditVerdict::Rejected { critical_count, high_count } = report.verdict {
-        return Err(format!(
-            "{gate_label} rejected by RedTeamAuditor: {critical_count} critical, {high_count} high security vulnerability(ies) found.\n\n{}",
-            report.to_markdown().trim()
-        ));
-    }
-    if !eval.blocks.is_empty() {
-        let details = eval
-            .blocks
-            .iter()
-            .map(|v| {
-                format!(
-                    "- Invariant `{}` violated in `{}:{}`: {}",
-                    v.rule_name, v.file_path, v.line_number, v.snippet
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(format!("{gate_label} rejected by InvariantLinter:\n{details}"));
-    }
-    Ok(eval.warnings)
+    Ok(report.warnings)
 }
 
 /// Load `<repo>/.hadron/rules.json` fail-closed (resolving across isolated worktrees)
@@ -186,9 +353,11 @@ pub fn audit_diff_text_for_repo(
     diff: &str,
     gate_label: &str,
 ) -> Result<Vec<crate::invariant_linter::InvariantViolation>, String> {
-    let rules_file = hadron_lattice::gate_rules::load_project_rules(repo_or_worktree)
-        .map_err(|e| format!("{gate_label} rejected by ProjectRules: {e}"))?;
-    audit_diff_text_with_rules_in_repo(diff, gate_label, &rules_file.rules, Some(repo_or_worktree))
+    let report = audit_diff_report_for_repo(repo_or_worktree, diff, gate_label)?;
+    if let Some(reason) = report.rejection(gate_label) {
+        return Err(reason);
+    }
+    Ok(report.warnings)
 }
 
 /// Distill and persist a failure recovery lesson into the nucleus if candidate matches failure pattern.
@@ -495,5 +664,143 @@ mod tests {
         );
         let err = audit_diff_text_for_repo(&wt, &secret_test_diff, "Merge gate").unwrap_err();
         assert!(err.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {err}");
+    }
+
+    #[test]
+    fn diff_audit_report_preserves_warnings_on_reject_and_formats_github_annotations() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity,
+            RULES_SCHEMA_VERSION,
+        };
+
+        let rules = vec![
+            ProjectGateRule {
+                id: "block-unwrap".to_string(),
+                name: "No unwrap()".to_string(),
+                enabled: true,
+                pattern: r"\.unwrap\(\)".to_string(),
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: Vec::new(),
+                skip_tests: true,
+                severity: RuleSeverity::Block,
+                message: "Handle errors explicitly".to_string(),
+            },
+            ProjectGateRule {
+                id: "warn-fixme".to_string(),
+                name: "Flag FIXME".to_string(),
+                enabled: true,
+                pattern: r"\bFIXME\b".to_string(),
+                path_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                skip_tests: false,
+                severity: RuleSeverity::Warn,
+                message: "Track FIXME".to_string(),
+            },
+        ];
+
+        // Empty diff passes with empty blocks and warnings.
+        let empty_report = audit_diff_report_with_rules("", "Merge gate", &rules).unwrap();
+        assert!(empty_report.passed);
+        assert!(empty_report.invariant_blocks.is_empty());
+        assert!(empty_report.warnings.is_empty());
+        assert_eq!(empty_report.rejection("Merge gate"), None);
+        assert_eq!(empty_report.to_github_annotations(), "");
+
+        // Invalid regex fails closed even on empty diff.
+        let bad_rules = vec![ProjectGateRule {
+            id: "bad-regex".to_string(),
+            name: "Bad".to_string(),
+            enabled: true,
+            pattern: "[unclosed".to_string(),
+            path_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            skip_tests: false,
+            severity: RuleSeverity::Warn,
+            message: String::new(),
+        }];
+        let err = audit_diff_report_with_rules("", "Merge gate", &bad_rules).unwrap_err();
+        assert!(err.starts_with("Merge gate rejected by ProjectRules:"), "got: {err}");
+
+        // Blocking invariant + non-blocking warning preserves both and formats rejection + annotations.
+        let block_and_warn_diff = [
+            "diff --git a/src/lib.rs b/src/lib.rs",
+            "+++ b/src/lib.rs",
+            "@@ -10,1 +10,3 @@",
+            "+// FIXME: clean up",
+            "+let x = res.unwrap();",
+            "",
+        ]
+        .join("\n");
+        let report = audit_diff_report_with_rules(&block_and_warn_diff, "Merge gate", &rules).unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.invariant_blocks.len(), 1);
+        assert_eq!(report.warnings.len(), 1);
+
+        let rej = report.rejection("Pre-flight gate").unwrap();
+        assert!(rej.starts_with("Pre-flight gate rejected by InvariantLinter:\n"), "got: {rej}");
+        assert!(rej.contains("No unwrap()"), "got: {rej}");
+        assert!(rej.contains("Warnings (non-blocking):"), "got: {rej}");
+        assert!(rej.contains("Flag FIXME"), "got: {rej}");
+
+        let ann = report.to_github_annotations();
+        assert!(ann.contains("::error file=src/lib.rs,line=11::InvariantLinter (No unwrap()):"), "got: {ann}");
+        assert!(ann.contains("::warning file=src/lib.rs,line=10::ProjectRule (Flag FIXME):"), "got: {ann}");
+
+        // RedTeam rejection + InvariantLinter block + warning keeps RedTeam prefix and surfaces all three.
+        let fake_secret = concat!("sk-", "ant-mergerepotest1234567890abcdef");
+        let all_three_diff = format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,4 @@\n+let k = \"{fake_secret}\";\n+// FIXME: 100%\n+let x = res.unwrap();\n"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        save_project_rules(
+            tmp.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules,
+            },
+        )
+        .unwrap();
+        let repo_report = audit_diff_report_for_repo(tmp.path(), &all_three_diff, "Merge gate").unwrap();
+        assert!(!repo_report.passed);
+        assert!(!repo_report.red_team.passed);
+        assert_eq!(repo_report.invariant_blocks.len(), 1);
+        assert_eq!(repo_report.warnings.len(), 1);
+        let repo_rej = repo_report.rejection("Merge gate").unwrap();
+        assert!(repo_rej.starts_with("Merge gate rejected by RedTeamAuditor:"), "got: {repo_rej}");
+        assert!(repo_rej.contains("InvariantLinter violations:"), "got: {repo_rej}");
+        assert!(repo_rej.contains("Warnings (non-blocking):"), "got: {repo_rej}");
+
+        // GitHub workflow command escaping for %, \r, \n (and : / , in properties).
+        let synthetic = DiffAuditReport {
+            passed: false,
+            red_team: crate::RedTeamReport {
+                passed: false,
+                verdict: crate::AuditVerdict::Rejected { critical_count: 1, high_count: 0 },
+                findings: vec![crate::RedTeamFinding {
+                    severity: crate::FindingSeverity::Critical,
+                    category: crate::FindingCategory::SecretLeak,
+                    file: "src/a:b,c%1.rs".to_string(),
+                    line_number: None,
+                    snippet: "[REDACTED]".to_string(),
+                    description: "100% leaked\r\nline2".to_string(),
+                    remediation: "rotate\nnow".to_string(),
+                }],
+                files_audited: 1,
+                lines_audited: 1,
+            },
+            invariant_blocks: Vec::new(),
+            warnings: vec![crate::invariant_linter::InvariantViolation {
+                rule_name: "Warn%Rule".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                line_number: 0,
+                snippet: "50%\r\nnext".to_string(),
+            }],
+        };
+        let escaped = synthetic.to_github_annotations();
+        assert_eq!(
+            escaped,
+            "::error file=src/a%3Ab%2Cc%251.rs::RedTeamAuditor (Critical/SecretLeak): 100%25 leaked%0D%0Aline2 — rotate%0Anow\n\
+             ::warning file=src/lib.rs::ProjectRule (Warn%25Rule): 50%25%0D%0Anext"
+        );
     }
 }
