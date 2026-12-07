@@ -216,6 +216,59 @@ pub fn is_non_worktree_turn(task: &str, target: &QuarkId, roster: &[QuarkCard]) 
     !requests_worktree
 }
 
+/// Whether the caller explicitly requested `/debate` or `/team-debate` (either via
+/// `explicit_skill` or an unquoted slash command in the task text).
+fn has_explicit_debate_skill(task: &str, explicit_skill: Option<&str>) -> bool {
+    if explicit_skill.is_some_and(|s| s.eq_ignore_ascii_case("debate")) {
+        return true;
+    }
+    let lower = crate::router::strip_markdown_code(task).to_ascii_lowercase();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let has_slash_cmd = |cmd: &str| {
+        let bytes = lower.as_bytes();
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(cmd) {
+            let pos = start + rel;
+            let end = pos + cmd.len();
+            let left_ok = pos == 0 || !is_word(bytes[pos - 1]);
+            let right_ok = end == bytes.len() || !is_word(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = pos + 1;
+            while start < lower.len() && !lower.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+        false
+    };
+    has_slash_cmd("/debate") || has_slash_cmd("/team-debate")
+}
+
+/// Returns `true` when `target`'s slice is a settled-debate handoff (e.g. Chamber's
+/// `/settle` output `⚖️ **Debate Settled**: ...` or `"debate is settled"`), where
+/// mentioning `"debate"` refers to the already-concluded discussion and must not
+/// hijack the execution/planning turn with the read-only `debate` skill.
+fn is_settled_debate_turn(task: &str, target: &QuarkId, roster: &[QuarkCard]) -> bool {
+    let segment = crate::router::extract_target_segment(task, target, roster);
+    let scope = if segment.trim().is_empty() {
+        task
+    } else {
+        segment.as_str()
+    };
+    let lower = crate::router::strip_markdown_code(scope).to_ascii_lowercase();
+    [
+        "debate settled",
+        "debate is settled",
+        "debate has been settled",
+        "debate was settled",
+        "settled the debate",
+        "settled debate",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 /// [`select_for_turn`] with the engine-resolved [`TurnPosture`].
 ///
 /// Order of precedence:
@@ -223,7 +276,9 @@ pub fn is_non_worktree_turn(task: &str, target: &QuarkId, roster: &[QuarkCard]) 
 /// 2. Worker replies to the orchestrator (`from_worker_reply`) receive no prose-matched skill.
 /// 3. Casual human greetings receive no skill.
 /// 4. Prose triggers ([`select_for_target`]), suppressing `using-git-worktrees` when
-///    [`is_non_worktree_turn`] is true without an explicit `/using-git-worktrees`.
+///    [`is_non_worktree_turn`] is true without an explicit `/using-git-worktrees`, and
+///    suppressing read-only `debate` on settled-debate handoffs (e.g. `/settle`) without
+///    an explicit `/debate`.
 ///
 /// On a broadcast or broadcast fan-in, implementation-gated skills are suppressed
 /// whichever way they were reached — except that `brainstorming` becomes the read-only
@@ -257,10 +312,15 @@ pub fn select_for_turn_with_explicit(
             }
             let suppress_worktree = !has_explicit_worktree_skill(task, None, posture.explicit_skill)
                 && is_non_worktree_turn(task, target, roster);
-            if suppress_worktree {
+            let suppress_debate = !has_explicit_debate_skill(task, posture.explicit_skill)
+                && is_settled_debate_turn(task, target, roster);
+            if suppress_worktree || suppress_debate {
                 let filtered: Vec<ResolvedSkill> = skills
                     .iter()
-                    .filter(|s| !s.id.eq_ignore_ascii_case("using-git-worktrees"))
+                    .filter(|s| {
+                        !(suppress_worktree && s.id.eq_ignore_ascii_case("using-git-worktrees"))
+                            && !(suppress_debate && s.id.eq_ignore_ascii_case("debate"))
+                    })
                     .cloned()
                     .collect();
                 select_for_target(task, target, roster, &filtered)?
@@ -525,4 +585,135 @@ pub fn render(m: &Match, self_id: &QuarkId, handoff: &Handoff, include_body: boo
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::builtins;
+
+    #[test]
+    fn settled_debate_suppresses_readonly_debate_skill_hijack() {
+        let skills = builtins();
+        let orch = QuarkId::new("cli-agy");
+        let posture = TurnPosture {
+            from_human_directly: true,
+            ..TurnPosture::default()
+        };
+
+        // Exact Chamber `/settle` output must NOT inject read-only `debate`.
+        let settle_msg = "@orchestrator ⚖️ **Debate Settled**: Proceed with Recommendation A (standalone CLI wedge).\n\n\
+            Architectural Decision Record saved to `.hadron/docs/adr/2026-12-07-cli-wedge.md`.\n\
+            Proceed with `/brainstorm` or `/writing-plans` when ready to plan implementation.";
+        assert_eq!(
+            select_for_turn_with_explicit(settle_msg, &orch, &[], &skills, true, posture)
+                .map(|m| m.id),
+            None,
+            "Chamber /settle output must not trigger read-only debate skill"
+        );
+
+        // Plain prose "debate is settled" execution handoff must NOT trigger `debate`.
+        assert_eq!(
+            select_for_turn_with_explicit(
+                "@orchestrator The debate is settled — implement the CLI flags now.",
+                &orch,
+                &[],
+                &skills,
+                true,
+                posture,
+            )
+            .map(|m| m.id),
+            None
+        );
+
+        // Settled-debate handoff that asks to write a plan should fall through to `writing-plans`.
+        assert_eq!(
+            select_for_turn_with_explicit(
+                "⚖️ **Debate Settled**: Adopt SQLite. Please write a plan for the migration.",
+                &orch,
+                &[],
+                &skills,
+                true,
+                posture,
+            )
+            .map(|m| m.id)
+            .as_deref(),
+            Some("writing-plans")
+        );
+    }
+
+    #[test]
+    fn genuine_and_explicit_debate_prompts_still_select_debate() {
+        let skills = builtins();
+        let orch = QuarkId::new("cli-agy");
+        let posture = TurnPosture {
+            from_human_directly: true,
+            ..TurnPosture::default()
+        };
+
+        // Genuine debate prompt still selects `debate`.
+        assert_eq!(
+            select_for_turn_with_explicit(
+                "@orchestrator Let's debate SQLite vs sled for metadata storage.",
+                &orch,
+                &[],
+                &skills,
+                true,
+                posture,
+            )
+            .map(|m| m.id)
+            .as_deref(),
+            Some("debate")
+        );
+
+        // Backticked "debate settled" inside a genuine debate prompt does not suppress `debate`.
+        assert_eq!(
+            select_for_turn_with_explicit(
+                "@orchestrator Let's debate whether the `debate settled` banner needs a timestamp.",
+                &orch,
+                &[],
+                &skills,
+                true,
+                posture,
+            )
+            .map(|m| m.id)
+            .as_deref(),
+            Some("debate")
+        );
+
+        // Explicit `Event.skill = Some("debate")` always selects `debate`.
+        let explicit_posture = TurnPosture {
+            from_human_directly: true,
+            explicit_skill: Some("debate"),
+            ..TurnPosture::default()
+        };
+        assert_eq!(
+            select_for_turn_with_explicit(
+                "Revisit the debate settled yesterday",
+                &orch,
+                &[],
+                &skills,
+                true,
+                explicit_posture,
+            )
+            .map(|m| m.id)
+            .as_deref(),
+            Some("debate")
+        );
+
+        // Explicit inline `/debate` command overrides settled-debate suppression.
+        assert_eq!(
+            select_for_turn_with_explicit(
+                "/debate revisit the debate settled yesterday",
+                &orch,
+                &[],
+                &skills,
+                true,
+                posture,
+            )
+            .map(|m| m.id)
+            .as_deref(),
+            Some("debate")
+        );
+    }
 }

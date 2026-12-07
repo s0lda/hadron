@@ -1654,6 +1654,56 @@ fn wsl_to_linux(win: String) -> Option<String> {
     run_wslpath("-u", &win).or(Some(win))
 }
 
+/// Result of attempting one native OS file/folder picker in a fallback chain.
+///
+/// Only `Unavailable` (missing binary / spawn failure) advances to the next picker;
+/// once a dialog actually launches (`Ok(out)`), its answer (`Selected` or `Cancelled`)
+/// is authoritative so cancelling never pops a second dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialogAttempt {
+    Selected(String),
+    Cancelled,
+    Unavailable,
+}
+
+fn classify_dialog_result(result: std::io::Result<(bool, String)>) -> DialogAttempt {
+    match result {
+        Ok((true, stdout)) => {
+            let trimmed = stdout.trim();
+            if trimmed.is_empty() {
+                DialogAttempt::Cancelled
+            } else {
+                DialogAttempt::Selected(trimmed.to_string())
+            }
+        }
+        Ok((false, _)) => DialogAttempt::Cancelled,
+        Err(_) => DialogAttempt::Unavailable,
+    }
+}
+
+fn classify_dialog_output(output: std::io::Result<std::process::Output>) -> DialogAttempt {
+    classify_dialog_result(output.map(|o| {
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+        )
+    }))
+}
+
+/// Evaluate a fallback chain of OS picker dialog attempts lazily.
+///
+/// Stops immediately on the first launched dialog (`Selected` or `Cancelled`) and only
+/// advances to the next picker when the current binary is `Unavailable`.
+fn resolve_picker_chain(pickers: &mut [&mut dyn FnMut() -> DialogAttempt]) -> DialogAttempt {
+    for picker in pickers {
+        match picker() {
+            DialogAttempt::Unavailable => continue,
+            outcome @ (DialogAttempt::Selected(_) | DialogAttempt::Cancelled) => return outcome,
+        }
+    }
+    DialogAttempt::Unavailable
+}
+
 /// A best-effort file picker for environments where gpui's native (XDG desktop portal)
 /// dialog is unavailable — most notably WSL, which usually has no `xdg-desktop-portal`
 /// running, so `prompt_for_paths` resolves to nothing. Tries a GTK dialog (`zenity`,
@@ -1666,21 +1716,20 @@ pub(crate) fn fallback_pick_image() -> Option<String> {
     // 1) zenity — a GTK file chooser. If it launches at all, its answer is authoritative
     //    (a path, or `None` on cancel); only a *missing* binary (`Err`) falls through, so
     //    a cancel never pops a second dialog.
-    match Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Choose avatar image",
-            "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg",
-            "--file-filter=All files | *",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (out.status.success() && !path.is_empty()).then_some(path);
-        }
-        Err(_) => { /* zenity not installed — try the Windows dialog below */ }
+    match classify_dialog_output(
+        Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Choose avatar image",
+                "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg",
+                "--file-filter=All files | *",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output(),
+    ) {
+        DialogAttempt::Selected(path) => return Some(path),
+        DialogAttempt::Cancelled => return None,
+        DialogAttempt::Unavailable => { /* zenity not installed — try the Windows dialog below */ }
     }
 
     // 2) WSL: drive a native Windows OpenFileDialog through PowerShell, then translate the
@@ -1731,35 +1780,35 @@ pub(crate) fn pick_directory_at(initial_dir: Option<&Path>) -> Option<String> {
         .unwrap_or_else(|| ".".to_string());
 
     if !cfg!(windows) && !start_dir.starts_with(r"\\") {
-        // 1) On Linux / WSLg, try zenity with default home path if available
+        // 1) On Linux / WSLg, try zenity, then kdialog only if zenity is not installed.
+        //    Once a picker launches (`Ok(out)`), its answer (`Selected` or `Cancelled`) is
+        //    authoritative — cancelling must return `None` instead of popping a second dialog.
         let zenity_arg = format!("--filename={}/", start_dir.trim_end_matches('/'));
-        match Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=Open workspace", &zenity_arg])
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(path);
-                }
-            }
-            _ => { /* zenity not installed or failed — try next */ }
-        }
-
-        // 2) If kdialog is available on Linux
-        match Command::new("kdialog")
-            .args(["--getexistingdirectory", &start_dir, "--title", "Open workspace"])
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(path);
-                }
-            }
-            _ => {}
+        let mut try_zenity = || {
+            classify_dialog_output(
+                Command::new("zenity")
+                    .args([
+                        "--file-selection",
+                        "--directory",
+                        "--title=Open workspace",
+                        &zenity_arg,
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+        };
+        let mut try_kdialog = || {
+            classify_dialog_output(
+                Command::new("kdialog")
+                    .args(["--getexistingdirectory", &start_dir, "--title", "Open workspace"])
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+        };
+        match resolve_picker_chain(&mut [&mut try_zenity, &mut try_kdialog]) {
+            DialogAttempt::Selected(path) => return Some(path),
+            DialogAttempt::Cancelled => return None,
+            DialogAttempt::Unavailable => {}
         }
     }
 
@@ -2430,6 +2479,98 @@ mod tests {
             "Start-Process 'C:\\Users\\O''Brien\\''; Start-Process calc; $(whoami)`id`'"
         );
         assert!(!start_script.contains('\n') && !start_script.contains('\r'));
+    }
+
+    #[test]
+    fn dialog_picker_chain_stops_on_cancel_and_falls_through_only_when_unavailable() {
+        assert_eq!(
+            classify_dialog_result(Ok((true, "  /home/user/proj\n".to_string()))),
+            DialogAttempt::Selected("/home/user/proj".to_string())
+        );
+        assert_eq!(
+            classify_dialog_result(Ok((true, "   \n".to_string()))),
+            DialogAttempt::Cancelled
+        );
+        assert_eq!(
+            classify_dialog_result(Ok((false, String::new()))),
+            DialogAttempt::Cancelled
+        );
+        assert_eq!(
+            classify_dialog_result(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            ))),
+            DialogAttempt::Unavailable
+        );
+
+        // Cancelling zenity stops immediately without invoking kdialog or PowerShell.
+        {
+            let mut kdialog_calls = 0usize;
+            let mut ps_calls = 0usize;
+            let mut zenity_cancel = || DialogAttempt::Cancelled;
+            let mut kdialog = || {
+                kdialog_calls += 1;
+                DialogAttempt::Selected("/should/not/run".to_string())
+            };
+            let mut ps = || {
+                ps_calls += 1;
+                DialogAttempt::Selected("/should/not/run".to_string())
+            };
+            let outcome = resolve_picker_chain(&mut [&mut zenity_cancel, &mut kdialog, &mut ps]);
+            assert_eq!(outcome, DialogAttempt::Cancelled);
+            assert_eq!(kdialog_calls, 0);
+            assert_eq!(ps_calls, 0);
+        }
+
+        // Missing zenity advances to kdialog; cancelling kdialog stops before PowerShell.
+        {
+            let mut kdialog_calls = 0usize;
+            let mut ps_calls = 0usize;
+            let mut zenity_missing = || DialogAttempt::Unavailable;
+            let mut kdialog_cancel = || {
+                kdialog_calls += 1;
+                DialogAttempt::Cancelled
+            };
+            let mut ps = || {
+                ps_calls += 1;
+                DialogAttempt::Selected("/should/not/run".to_string())
+            };
+            let outcome =
+                resolve_picker_chain(&mut [&mut zenity_missing, &mut kdialog_cancel, &mut ps]);
+            assert_eq!(outcome, DialogAttempt::Cancelled);
+            assert_eq!(kdialog_calls, 1);
+            assert_eq!(ps_calls, 0);
+        }
+
+        // Missing zenity + missing kdialog falls through to the third picker.
+        {
+            let mut ps_calls = 0usize;
+            let mut zenity_missing = || DialogAttempt::Unavailable;
+            let mut kdialog_missing = || DialogAttempt::Unavailable;
+            let mut ps_ok = || {
+                ps_calls += 1;
+                DialogAttempt::Selected("/mnt/c/proj".to_string())
+            };
+            let outcome =
+                resolve_picker_chain(&mut [&mut zenity_missing, &mut kdialog_missing, &mut ps_ok]);
+            assert_eq!(outcome, DialogAttempt::Selected("/mnt/c/proj".to_string()));
+            assert_eq!(ps_calls, 1);
+        }
+
+        // All unavailable reports Unavailable.
+        {
+            let mut zenity_missing = || DialogAttempt::Unavailable;
+            let mut kdialog_missing = || DialogAttempt::Unavailable;
+            let mut ps_missing = || DialogAttempt::Unavailable;
+            assert_eq!(
+                resolve_picker_chain(&mut [
+                    &mut zenity_missing,
+                    &mut kdialog_missing,
+                    &mut ps_missing
+                ]),
+                DialogAttempt::Unavailable
+            );
+        }
     }
 }
 
