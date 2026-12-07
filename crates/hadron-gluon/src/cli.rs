@@ -422,19 +422,41 @@ pub(crate) fn is_audit_diff_invocation<I: IntoIterator<Item = String>>(args: I) 
     args.into_iter().next().as_deref() == Some("audit-diff")
 }
 
-const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref>] [--repo <path>]";
+pub(crate) fn is_rules_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().next().as_deref() == Some("rules")
+}
 
-const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter) over\n\
-`git diff <base>...HEAD` in <path>, exactly as the gate does before testing and landing.\n\
-  --base <ref>   base ref to diff against (default: repository default branch)\n\
-  --repo <path>  repository or worktree to audit (default: current directory)\n\
-Exit status: 0 clean, 1 rejected, 2 usage error, 3 the diff could not be computed\n\
-(fail-closed: an un-auditable branch is never reported clean).";
+const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree] [--repo <path>] [--format <markdown|json|github> | --json] [--strict]";
+
+const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter + .hadron/rules.json)\n\
+over a branch diff (`<base>...HEAD`), staged changes (`--staged`), or working tree (`--working-tree`).\n\
+  --base <ref>                 base ref to diff against (default: repository default branch)\n\
+  --staged, --cached           audit index-staged changes (`git diff --cached --`)\n\
+  --working-tree               audit uncommitted working-tree changes (`git diff HEAD --`)\n\
+  --repo <path>                repository or worktree to audit (default: current directory)\n\
+  --format <markdown|json|github>\n\
+                               output format (default: markdown)\n\
+  --json                       shorthand for `--format json`\n\
+  --strict                     treat non-blocking warnings as exit status 1\n\
+Exit status: 0 clean, 1 rejected (or warnings with --strict), 2 usage error,\n\
+3 the diff could not be computed (fail-closed: an un-auditable diff is never reported clean).";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AuditDiffFormat {
+    #[default]
+    Markdown,
+    Json,
+    Github,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditDiffArgs {
     base: Option<String>,
     repo: Option<PathBuf>,
+    staged: bool,
+    working_tree: bool,
+    format: AuditDiffFormat,
+    strict: bool,
     help: bool,
 }
 
@@ -443,7 +465,17 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
 ) -> Result<AuditDiffArgs, String> {
     let mut it = args.into_iter();
     let _subcmd = it.next();
-    let mut parsed = AuditDiffArgs { base: None, repo: None, help: false };
+    let mut parsed = AuditDiffArgs {
+        base: None,
+        repo: None,
+        staged: false,
+        working_tree: false,
+        format: AuditDiffFormat::Markdown,
+        strict: false,
+        help: false,
+    };
+    let mut explicit_format: Option<AuditDiffFormat> = None;
+
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
@@ -451,6 +483,59 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
         };
         match flag.as_str() {
             "-h" | "--help" => parsed.help = true,
+            "--staged" | "--cached" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                parsed.staged = true;
+            }
+            "--working-tree" => {
+                if inline.is_some() {
+                    return Err("--working-tree does not take a value".to_string());
+                }
+                parsed.working_tree = true;
+            }
+            "--strict" => {
+                if inline.is_some() {
+                    return Err("--strict does not take a value".to_string());
+                }
+                parsed.strict = true;
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err("--json does not take a value".to_string());
+                }
+                if let Some(prev) = explicit_format {
+                    if prev != AuditDiffFormat::Json {
+                        return Err("--json conflicts with --format".to_string());
+                    }
+                }
+                explicit_format = Some(AuditDiffFormat::Json);
+                parsed.format = AuditDiffFormat::Json;
+            }
+            "--format" => {
+                let value = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--format requires one of: markdown, json, github".to_string())?;
+                let fmt = match value.to_ascii_lowercase().as_str() {
+                    "markdown" => AuditDiffFormat::Markdown,
+                    "json" => AuditDiffFormat::Json,
+                    "github" => AuditDiffFormat::Github,
+                    _ => {
+                        return Err(format!(
+                            "unsupported --format {value:?} (expected markdown, json, or github)"
+                        ));
+                    }
+                };
+                if let Some(prev) = explicit_format {
+                    if prev != fmt {
+                        return Err("--format specified multiple times with conflicting values".to_string());
+                    }
+                }
+                explicit_format = Some(fmt);
+                parsed.format = fmt;
+            }
             "--base" | "--repo" => {
                 let value = inline
                     .or_else(|| it.next())
@@ -469,6 +554,17 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
             other => return Err(format!("unexpected argument for audit-diff: {other}")),
         }
     }
+
+    if parsed.base.is_some() && parsed.staged {
+        return Err("--base cannot be combined with --staged/--cached".to_string());
+    }
+    if parsed.base.is_some() && parsed.working_tree {
+        return Err("--base cannot be combined with --working-tree".to_string());
+    }
+    if parsed.staged && parsed.working_tree {
+        return Err("--staged/--cached cannot be combined with --working-tree".to_string());
+    }
+
     Ok(parsed)
 }
 
@@ -477,27 +573,160 @@ pub(crate) fn resolve_audit_diff_base(base: Option<&str>, repo: &Path) -> String
         .unwrap_or_else(|| crate::worktree::default_branch(repo))
 }
 
-/// Map an audit verdict to `(exit code, report)` for `hadron-gluon audit-diff`.
-pub(crate) fn audit_diff_outcome(audit: crate::merge::DiffAudit, base: &str) -> (i32, String) {
-    use crate::merge::DiffAudit;
-    match audit {
-        DiffAudit::Clean => (
-            0,
-            format!("audit-diff: clean — RedTeamAuditor and InvariantLinter found nothing blocking in `{base}...HEAD`."),
-        ),
-        DiffAudit::CleanWithWarnings(warnings) => {
-            let bullets = crate::merge::format_project_rule_warning_bullets(&warnings, usize::MAX);
-            (
-                0,
-                format!(
-                    "audit-diff: clean (with {} non-blocking warning(s)) in `{base}...HEAD`:\n{}",
-                    warnings.len(),
-                    bullets.join("\n")
-                ),
-            )
+fn resolve_audit_diff_scope(parsed: &AuditDiffArgs, repo: &Path) -> crate::merge::DiffScope {
+    if parsed.staged {
+        crate::merge::DiffScope::Staged
+    } else if parsed.working_tree {
+        crate::merge::DiffScope::WorkingTree
+    } else {
+        crate::merge::DiffScope::Branch {
+            base: resolve_audit_diff_base(parsed.base.as_deref(), repo),
         }
-        DiffAudit::Rejected(reason) => (1, reason),
-        unavailable @ DiffAudit::Unavailable(_) => (3, unavailable.rejection().unwrap_or_default()),
+    }
+}
+
+fn scope_description(scope: &crate::merge::DiffScope) -> String {
+    match scope {
+        crate::merge::DiffScope::Branch { base } => format!("`{base}...HEAD`"),
+        crate::merge::DiffScope::Staged => "staged changes (`--cached`)".to_string(),
+        crate::merge::DiffScope::WorkingTree => "working tree changes".to_string(),
+    }
+}
+
+fn github_escape_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+#[derive(serde::Serialize)]
+struct AuditDiffJsonOutput {
+    passed: bool,
+    strict: bool,
+    exit_code: i32,
+    scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<hadron_gatekeeper::DiffAuditReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn format_audit_diff_json(
+    passed: bool,
+    strict: bool,
+    exit_code: i32,
+    scope: &str,
+    report: Option<hadron_gatekeeper::DiffAuditReport>,
+    error: Option<String>,
+) -> String {
+    let payload = AuditDiffJsonOutput {
+        passed,
+        strict,
+        exit_code,
+        scope: scope.to_string(),
+        report,
+        error,
+    };
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|e| {
+        format!("{{\"passed\":false,\"exit_code\":{exit_code},\"error\":\"json serialization failed: {e}\"}}")
+    })
+}
+
+/// Map a structured audit verdict to `(exit code, formatted output)` for `hadron-gluon audit-diff`.
+pub(crate) fn audit_diff_cli_outcome(
+    audit: crate::merge::StructuredDiffAudit,
+    scope_label: &str,
+    format: AuditDiffFormat,
+    strict: bool,
+) -> (i32, String) {
+    use crate::merge::StructuredDiffAudit;
+    match audit {
+        StructuredDiffAudit::Report(report) => {
+            let has_warnings = !report.warnings.is_empty() || !report.red_team.findings.is_empty();
+            let strict_failed = report.passed && strict && has_warnings;
+            let overall_passed = report.passed && !strict_failed;
+            let exit_code = if overall_passed { 0 } else { 1 };
+
+            match format {
+                AuditDiffFormat::Markdown => {
+                    if let Some(reason) = report.rejection("Merge gate") {
+                        return (1, reason);
+                    }
+                    if !has_warnings {
+                        return (
+                            0,
+                            format!(
+                                "audit-diff: clean — RedTeamAuditor and InvariantLinter found nothing blocking in {scope_label}."
+                            ),
+                        );
+                    }
+                    let mut sections = Vec::new();
+                    if !report.warnings.is_empty() {
+                        sections.push(
+                            crate::merge::format_project_rule_warning_bullets(
+                                &report.warnings,
+                                usize::MAX,
+                            )
+                            .join("\n"),
+                        );
+                    }
+                    if !report.red_team.findings.is_empty() {
+                        sections.push(report.red_team.to_markdown().trim().to_string());
+                    }
+                    let total_warnings = report.warnings.len() + report.red_team.findings.len();
+                    let header = if strict_failed {
+                        format!(
+                            "audit-diff: rejected under --strict ({total_warnings} warning(s)) in {scope_label}:"
+                        )
+                    } else {
+                        format!(
+                            "audit-diff: clean (with {total_warnings} non-blocking warning(s)) in {scope_label}:"
+                        )
+                    };
+                    (exit_code, format!("{header}\n{}", sections.join("\n")))
+                }
+                AuditDiffFormat::Json => {
+                    let error = if strict_failed {
+                        Some("warnings present under --strict".to_string())
+                    } else {
+                        None
+                    };
+                    (
+                        exit_code,
+                        format_audit_diff_json(
+                            overall_passed,
+                            strict,
+                            exit_code,
+                            scope_label,
+                            Some(report),
+                            error,
+                        ),
+                    )
+                }
+                AuditDiffFormat::Github => (exit_code, report.to_github_annotations()),
+            }
+        }
+        StructuredDiffAudit::RuleError(reason) => match format {
+            AuditDiffFormat::Markdown => (1, reason),
+            AuditDiffFormat::Json => (
+                1,
+                format_audit_diff_json(false, strict, 1, scope_label, None, Some(reason)),
+            ),
+            AuditDiffFormat::Github => (1, format!("::error ::{}", github_escape_data(&reason))),
+        },
+        StructuredDiffAudit::Unavailable(err) => {
+            let msg = format!(
+                "Merge gate rejected: the branch diff could not be computed, so it was not audited (fail-closed).\n\n{err}"
+            );
+            match format {
+                AuditDiffFormat::Markdown => (3, msg),
+                AuditDiffFormat::Json => (
+                    3,
+                    format_audit_diff_json(false, strict, 3, scope_label, None, Some(msg)),
+                ),
+                AuditDiffFormat::Github => (3, format!("::error ::{}", github_escape_data(&msg))),
+            }
+        }
     }
 }
 
@@ -516,11 +745,403 @@ fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     }
     let repo = parsed
         .repo
+        .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let base = resolve_audit_diff_base(parsed.base.as_deref(), &repo);
-    let (code, report) =
-        audit_diff_outcome(crate::merge::audit_branch_diff(&repo, &base, "HEAD"), &base);
-    println!("{report}");
+    let scope = resolve_audit_diff_scope(&parsed, &repo);
+    let scope_label = scope_description(&scope);
+    let (code, report) = audit_diff_cli_outcome(
+        crate::merge::audit_diff_with_scope(&repo, &scope),
+        &scope_label,
+        parsed.format,
+        parsed.strict,
+    );
+    if !report.is_empty() {
+        println!("{report}");
+    }
+    code
+}
+
+const RULES_USAGE: &str = "usage: hadron-gluon rules [list | init <rust|typescript|python|general> [--force] | validate] [--repo <path>] [--json]";
+
+const RULES_HELP: &str = "Inspect, initialize, or validate declarative .hadron/rules.json project gate rules.\n\
+  list                 list configured rules (default action)\n\
+  init <preset>        seed starter rules (rust, typescript, python, general)\n\
+    --force            overwrite an existing .hadron/rules.json\n\
+  validate             fail-closed validation of schema, rule IDs, and regexes\n\
+  --repo <path>        repository or worktree path (default: current directory)\n\
+  --json               emit machine-readable JSON output\n\
+Exit status: 0 success, 1 invalid rules/regex or existing rules without --force, 2 usage error.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RulesAction {
+    List,
+    Init { preset: String, force: bool },
+    Validate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RulesArgs {
+    action: RulesAction,
+    repo: Option<PathBuf>,
+    json: bool,
+    help: bool,
+}
+
+pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Result<RulesArgs, String> {
+    let mut it = args.into_iter();
+    let _subcmd = it.next();
+    let mut repo: Option<PathBuf> = None;
+    let mut json = false;
+    let mut force = false;
+    let mut help = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" => help = true,
+            "--json" => {
+                if inline.is_some() {
+                    return Err("--json does not take a value".to_string());
+                }
+                json = true;
+            }
+            "--force" => {
+                if inline.is_some() {
+                    return Err("--force does not take a value".to_string());
+                }
+                force = true;
+            }
+            "--repo" => {
+                let value = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--repo requires a path".to_string())?;
+                repo = Some(PathBuf::from(value));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unexpected flag for rules: {other}"));
+            }
+            positional => positionals.push(positional.to_string()),
+        }
+    }
+
+    if help {
+        return Ok(RulesArgs {
+            action: RulesAction::List,
+            repo,
+            json,
+            help: true,
+        });
+    }
+
+    let action = match positionals.first().map(String::as_str) {
+        None | Some("list") => {
+            if positionals.len() > 1 {
+                return Err(format!("unexpected extra argument for rules list: {}", positionals[1]));
+            }
+            if force {
+                return Err("--force is only valid with `rules init`".to_string());
+            }
+            RulesAction::List
+        }
+        Some("validate") => {
+            if positionals.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument for rules validate: {}",
+                    positionals[1]
+                ));
+            }
+            if force {
+                return Err("--force is only valid with `rules init`".to_string());
+            }
+            RulesAction::Validate
+        }
+        Some("init") => {
+            let Some(preset) = positionals.get(1) else {
+                return Err(
+                    "rules init requires a preset: rust, typescript, python, or general".to_string(),
+                );
+            };
+            if positionals.len() > 2 {
+                return Err(format!("unexpected extra argument for rules init: {}", positionals[2]));
+            }
+            let normalized = preset.trim().to_ascii_lowercase();
+            hadron_lattice::gate_rules::starter_preset_rules(&normalized)?;
+            RulesAction::Init {
+                preset: normalized,
+                force,
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "unknown rules subcommand {other:?} (expected list, init, or validate)"
+            ));
+        }
+    };
+
+    Ok(RulesArgs {
+        action,
+        repo,
+        json,
+        help: false,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct RulesCliJsonOutput {
+    ok: bool,
+    action: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<hadron_lattice::gate_rules::ProjectGateRule>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn render_rules_json(payload: &RulesCliJsonOutput) -> String {
+    serde_json::to_string_pretty(payload)
+        .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"json serialization failed: {e}\"}}"))
+}
+
+pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String) {
+    use hadron_lattice::gate_rules::{
+        load_project_rules, rules_file_path, save_project_rules, starter_preset_rules,
+        ProjectRulesFile, RULES_SCHEMA_VERSION,
+    };
+
+    let repo = parsed.repo.as_deref().unwrap_or(cwd);
+    let path = rules_file_path(repo);
+    let path_str = path.display().to_string();
+
+    match &parsed.action {
+        RulesAction::List => match load_project_rules(repo) {
+            Ok(file) => {
+                let enabled_count = file.rules.iter().filter(|r| r.enabled).count();
+                if parsed.json {
+                    let out = render_rules_json(&RulesCliJsonOutput {
+                        ok: true,
+                        action: "list",
+                        path: path_str,
+                        schema_version: Some(file.schema_version),
+                        preset: None,
+                        rule_count: Some(file.rules.len()),
+                        enabled_count: Some(enabled_count),
+                        rules: Some(file.rules),
+                        error: None,
+                    });
+                    (0, out)
+                } else if file.rules.is_empty() {
+                    (0, format!("rules: 0 rules configured at {path_str}."))
+                } else {
+                    let lines: Vec<String> = file
+                        .rules
+                        .iter()
+                        .map(|r| {
+                            let state = if r.enabled { "enabled" } else { "disabled" };
+                            format!(
+                                "- [{}] ({:?}, {}) {} — `{}`",
+                                r.id, r.severity, state, r.name, r.pattern
+                            )
+                        })
+                        .collect();
+                    (
+                        0,
+                        format!(
+                            "rules: {} rule(s) ({enabled_count} enabled) in {path_str}:\n{}",
+                            file.rules.len(),
+                            lines.join("\n")
+                        ),
+                    )
+                }
+            }
+            Err(err) => {
+                if parsed.json {
+                    (
+                        1,
+                        render_rules_json(&RulesCliJsonOutput {
+                            ok: false,
+                            action: "list",
+                            path: path_str,
+                            schema_version: None,
+                            preset: None,
+                            rule_count: None,
+                            enabled_count: None,
+                            rules: None,
+                            error: Some(err),
+                        }),
+                    )
+                } else {
+                    (1, format!("rules: failed to load {path_str}: {err}"))
+                }
+            }
+        },
+        RulesAction::Init { preset, force } => {
+            if path.exists() && !force {
+                let err = format!("{path_str} already exists; pass --force to overwrite");
+                if parsed.json {
+                    return (
+                        1,
+                        render_rules_json(&RulesCliJsonOutput {
+                            ok: false,
+                            action: "init",
+                            path: path_str,
+                            schema_version: None,
+                            preset: Some(preset.clone()),
+                            rule_count: None,
+                            enabled_count: None,
+                            rules: None,
+                            error: Some(err),
+                        }),
+                    );
+                }
+                return (1, format!("rules: {err}"));
+            }
+            let rules = match starter_preset_rules(preset) {
+                Ok(r) => r,
+                Err(err) => return (2, format!("rules: {err}")),
+            };
+            let file = ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules,
+            };
+            let mut linter = hadron_gatekeeper::InvariantLinter::new();
+            if let Err(err) = linter
+                .add_project_rules(&file.rules)
+                .and_then(|()| save_project_rules(repo, &file))
+            {
+                if parsed.json {
+                    return (
+                        1,
+                        render_rules_json(&RulesCliJsonOutput {
+                            ok: false,
+                            action: "init",
+                            path: path_str,
+                            schema_version: None,
+                            preset: Some(preset.clone()),
+                            rule_count: None,
+                            enabled_count: None,
+                            rules: None,
+                            error: Some(err),
+                        }),
+                    );
+                }
+                return (1, format!("rules: failed to initialize {path_str}: {err}"));
+            }
+            let enabled_count = file.rules.iter().filter(|r| r.enabled).count();
+            if parsed.json {
+                (
+                    0,
+                    render_rules_json(&RulesCliJsonOutput {
+                        ok: true,
+                        action: "init",
+                        path: path_str,
+                        schema_version: Some(file.schema_version),
+                        preset: Some(preset.clone()),
+                        rule_count: Some(file.rules.len()),
+                        enabled_count: Some(enabled_count),
+                        rules: Some(file.rules),
+                        error: None,
+                    }),
+                )
+            } else {
+                (
+                    0,
+                    format!(
+                        "rules: initialized {} `{preset}` starter rule(s) at {path_str}.",
+                        file.rules.len()
+                    ),
+                )
+            }
+        }
+        RulesAction::Validate => {
+            let res = load_project_rules(repo).and_then(|file| {
+                let mut linter = hadron_gatekeeper::InvariantLinter::new();
+                linter.add_project_rules(&file.rules)?;
+                Ok(file)
+            });
+            match res {
+                Ok(file) => {
+                    let enabled_count = file.rules.iter().filter(|r| r.enabled).count();
+                    if parsed.json {
+                        (
+                            0,
+                            render_rules_json(&RulesCliJsonOutput {
+                                ok: true,
+                                action: "validate",
+                                path: path_str,
+                                schema_version: Some(file.schema_version),
+                                preset: None,
+                                rule_count: Some(file.rules.len()),
+                                enabled_count: Some(enabled_count),
+                                rules: None,
+                                error: None,
+                            }),
+                        )
+                    } else {
+                        (
+                            0,
+                            format!(
+                                "rules: valid ({} rule(s), {enabled_count} enabled) at {path_str}.",
+                                file.rules.len()
+                            ),
+                        )
+                    }
+                }
+                Err(err) => {
+                    if parsed.json {
+                        (
+                            1,
+                            render_rules_json(&RulesCliJsonOutput {
+                                ok: false,
+                                action: "validate",
+                                path: path_str,
+                                schema_version: None,
+                                preset: None,
+                                rule_count: None,
+                                enabled_count: None,
+                                rules: None,
+                                error: Some(err),
+                            }),
+                        )
+                    } else {
+                        (1, format!("rules: invalid {path_str}: {err}"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_rules_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
+    let parsed = match parse_rules_args(args) {
+        Ok(p) => p,
+        Err(err) => {
+            term::error(Source::Gluon, &format!("rules: {err}"));
+            term::error(Source::Gluon, RULES_USAGE);
+            return 2;
+        }
+    };
+    if parsed.help {
+        println!("{RULES_USAGE}\n{RULES_HELP}");
+        return 0;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (code, output) = execute_rules_cli(&parsed, &cwd);
+    if !output.is_empty() {
+        println!("{output}");
+    }
     code
 }
 
@@ -590,6 +1211,14 @@ pub async fn run() {
         return;
     }
 
+    if is_rules_invocation(std::env::args().skip(1)) {
+        let code = run_rules_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     let _shutdown_guard = crate::proc::ShutdownGuard::new();
 
     let Some(args) = parse_args() else {
@@ -607,6 +1236,13 @@ pub async fn run() {
             &format!(
                 "       {}",
                 AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE)
+            ),
+        );
+        term::error(
+            Source::Gluon,
+            &format!(
+                "       {}",
+                RULES_USAGE.strip_prefix("usage: ").unwrap_or(RULES_USAGE)
             ),
         );
         term::error(Source::Gluon, "Team resolution: --team, else a team.json next to the field");
@@ -1251,13 +1887,52 @@ mod tests {
         assert!(!is_audit_diff_invocation(argv(&["eval", "audit-diff"])));
 
         let d = parse_audit_diff_args(argv(&["audit-diff"])).unwrap();
-        assert_eq!(d, AuditDiffArgs { base: None, repo: None, help: false });
+        assert_eq!(
+            d,
+            AuditDiffArgs {
+                base: None,
+                repo: None,
+                staged: false,
+                working_tree: false,
+                format: AuditDiffFormat::Markdown,
+                strict: false,
+                help: false,
+            }
+        );
 
-        let p = parse_audit_diff_args(argv(&["audit-diff", "--base", "dev", "--repo=/tmp/r"])).unwrap();
+        let p = parse_audit_diff_args(argv(&[
+            "audit-diff",
+            "--base",
+            "dev",
+            "--repo=/tmp/r",
+            "--format",
+            "github",
+            "--strict",
+        ]))
+        .unwrap();
         assert_eq!(
             p,
-            AuditDiffArgs { base: Some("dev".into()), repo: Some(PathBuf::from("/tmp/r")), help: false }
+            AuditDiffArgs {
+                base: Some("dev".into()),
+                repo: Some(PathBuf::from("/tmp/r")),
+                staged: false,
+                working_tree: false,
+                format: AuditDiffFormat::Github,
+                strict: true,
+                help: false,
+            }
         );
+
+        let staged_json =
+            parse_audit_diff_args(argv(&["audit-diff", "--cached", "--json"])).unwrap();
+        assert!(staged_json.staged);
+        assert_eq!(staged_json.format, AuditDiffFormat::Json);
+
+        let wt_fmt =
+            parse_audit_diff_args(argv(&["audit-diff", "--working-tree", "--format=json"]))
+                .unwrap();
+        assert!(wt_fmt.working_tree);
+        assert_eq!(wt_fmt.format, AuditDiffFormat::Json);
 
         let master_repo = tempdir().unwrap();
         std::fs::create_dir_all(master_repo.path().join(".git/refs/heads")).unwrap();
@@ -1273,6 +1948,12 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "--output=/tmp/x"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base=-p"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "a..b"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "main", "--staged"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "main", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--staged", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "xml"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "github", "--json"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--strict=1"])).is_err());
         assert!(AUDIT_DIFF_HELP.contains("Exit status"));
     }
 
@@ -1282,19 +1963,42 @@ mod tests {
         let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLIAUD").unwrap();
         std::fs::write(wt.path.join("ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
         crate::worktree::commit_turn(&wt, "opus: clean").unwrap();
-        let (code, report) = audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        let (code, report) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
         assert_eq!(code, 0, "{report}");
         assert!(report.contains("clean"));
 
         let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
         std::fs::write(wt.path.join("key.rs"), format!("pub const K: &str = \"{fake_secret}\";\n")).unwrap();
         crate::worktree::commit_turn(&wt, "opus: secret").unwrap();
-        let (code, report) = audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        let (code, report) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
         assert_eq!(code, 1, "{report}");
         assert!(report.starts_with("Merge gate rejected by RedTeamAuditor"), "{report}");
 
-        let (code, report) =
-            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "no-such-ref", "HEAD"), "no-such-ref");
+        let (code, report) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "no-such-ref".into() },
+            ),
+            "`no-such-ref...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
         assert_eq!(code, 3, "fail closed: {report}");
         assert!(report.contains("fail-closed"), "{report}");
     }
@@ -1341,18 +2045,181 @@ mod tests {
         let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLIRULE").unwrap();
         std::fs::write(wt.path.join("warn.rs"), "// FIXME: revisit\npub fn x() -> u8 { 1 }\n").unwrap();
         crate::worktree::commit_turn(&wt, "opus: warn").unwrap();
-        let (code, report) =
-            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        let (code, report) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
         assert_eq!(code, 0, "warn rule must exit 0: {report}");
         assert!(report.contains("non-blocking warning(s)"), "{report}");
         assert!(report.contains("Flag FIXME"), "{report}");
 
+        // `--strict` turns non-blocking warnings into exit 1 across all formats.
+        let (strict_code, strict_md) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            true,
+        );
+        assert_eq!(strict_code, 1, "{strict_md}");
+        assert!(strict_md.contains("--strict"), "{strict_md}");
+
+        let (gh_code, gh_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Github,
+            true,
+        );
+        assert_eq!(gh_code, 1, "{gh_out}");
+        assert!(gh_out.contains("::warning file=warn.rs,line=1::ProjectRule (Flag FIXME):"), "{gh_out}");
+
         std::fs::write(wt.path.join("block.rs"), "pub fn y() { todo!(); }\n").unwrap();
         crate::worktree::commit_turn(&wt, "opus: block").unwrap();
-        let (code, report) =
-            audit_diff_outcome(crate::merge::audit_branch_diff(&wt.path, "main", "HEAD"), "main");
+        let (code, report) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
         assert_eq!(code, 1, "block rule must exit 1: {report}");
         assert!(report.contains("No todo!"), "{report}");
+        assert!(report.contains("Warnings (non-blocking):"), "warnings must survive rejection: {report}");
+
+        // JSON format preserves structured report, invariant_blocks, and warnings.
+        let (json_code, json_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Json,
+            false,
+        );
+        assert_eq!(json_code, 1, "{json_out}");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed_json["passed"], false);
+        assert_eq!(parsed_json["exit_code"], 1);
+        assert_eq!(parsed_json["report"]["invariant_blocks"][0]["rule_name"], "No todo!");
+        assert_eq!(parsed_json["report"]["warnings"][0]["rule_name"], "Flag FIXME");
+    }
+
+    #[test]
+    fn rules_cli_parses_and_executes_list_init_force_and_validate() {
+        assert!(is_rules_invocation(argv(&["rules"])));
+        assert!(!is_rules_invocation(argv(&["eval", "rules"])));
+
+        assert_eq!(
+            parse_rules_args(argv(&["rules"])).unwrap(),
+            RulesArgs {
+                action: RulesAction::List,
+                repo: None,
+                json: false,
+                help: false,
+            }
+        );
+        assert_eq!(
+            parse_rules_args(argv(&["rules", "init", "rust", "--force", "--json"])).unwrap(),
+            RulesArgs {
+                action: RulesAction::Init {
+                    preset: "rust".to_string(),
+                    force: true,
+                },
+                repo: None,
+                json: true,
+                help: false,
+            }
+        );
+        assert_eq!(
+            parse_rules_args(argv(&["rules", "validate", "--repo=/tmp/r"])).unwrap(),
+            RulesArgs {
+                action: RulesAction::Validate,
+                repo: Some(PathBuf::from("/tmp/r")),
+                json: false,
+                help: false,
+            }
+        );
+
+        // Usage error cases.
+        assert!(parse_rules_args(argv(&["rules", "init"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "init", "unknown-lang"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "list", "--force"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "validate", "--force"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "bogus"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "--unknown"])).is_err());
+
+        let repo = tempdir().unwrap();
+
+        // Empty repo list & validate succeed cleanly.
+        let (code, out) =
+            execute_rules_cli(&parse_rules_args(argv(&["rules", "list"])).unwrap(), repo.path());
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("0 rules configured"), "{out}");
+
+        let (code, out) =
+            execute_rules_cli(&parse_rules_args(argv(&["rules", "validate"])).unwrap(), repo.path());
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("valid (0 rule(s)"), "{out}");
+
+        // Init seeds starter preset and refuses overwrite without --force.
+        let (code, out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "init", "rust"])).unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("`rust` starter rule(s)"), "{out}");
+
+        let (code, out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "init", "typescript"])).unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 1, "must refuse overwrite without --force: {out}");
+        assert!(out.contains("--force"), "{out}");
+
+        let (code, out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "init", "typescript", "--force", "--json"])).unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 0, "{out}");
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["preset"], "typescript");
+        assert!(json["rule_count"].as_u64().unwrap_or(0) >= 1);
+
+        // List --json outputs seeded rules.
+        let (code, out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "list", "--json"])).unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 0, "{out}");
+        let list_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(list_json["ok"], true);
+        assert_eq!(list_json["rules"][0]["id"], "ts-no-ts-ignore");
+
+        // Validate catches invalid regexes fail-closed with exit 1.
+        let mut invalid = hadron_lattice::gate_rules::load_project_rules(repo.path()).unwrap();
+        invalid.rules[0].pattern = "[unclosed".to_string();
+        hadron_lattice::gate_rules::save_project_rules(repo.path(), &invalid).unwrap();
+        let (code, out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "validate", "--json"])).unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 1, "invalid regex must exit 1: {out}");
+        let val_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val_json["ok"], false);
+        assert!(val_json["error"].as_str().unwrap_or("").contains("invalid regex"));
     }
 
     #[test]
