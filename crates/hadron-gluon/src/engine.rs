@@ -23,7 +23,6 @@ pub mod review;
 pub mod cross_exam;
 pub mod dag;
 pub mod dag_auto;
-pub mod heartbeat;
 pub mod speculative_gate;
 pub use speculative_gate::*;
 pub mod dag_scheduler;

@@ -216,14 +216,12 @@ impl Drop for ChildProcessGuard {
     }
 }
 
-/// Reap all Linux processes inside `distro` that inherited `HADRON_WSL_TAG=<tag>`.
-/// Terminating `wsl.exe` on Windows via `taskkill` kills the host relay without
-/// signaling the Linux child tree inside WSL2, which otherwise leaves orphaned
-/// `agy` / `language_server_linux_x64` processes running for 10+ minutes.
-fn reap_wsl_tagged_processes(distro: &str, tag: &str) {
-    if tag.is_empty() {
-        return;
-    }
+/// Timeout for reaping `HADRON_WSL_TAG` Linux descendants inside WSL.
+const WSL_REAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Build the `wsl.exe` command that terminates Linux processes inside `distro`
+/// carrying `HADRON_WSL_TAG=<tag>`.
+fn build_wsl_reap_command(distro: &str, tag: &str) -> std::process::Command {
     let script = concat!(
         "for e in /proc/[0-9]*/environ; do ",
         "p=${e#/proc/}; p=${p%/environ}; ",
@@ -235,12 +233,31 @@ fn reap_wsl_tagged_processes(distro: &str, tag: &str) {
         "done"
     );
     let mut cmd = std::process::Command::new("wsl.exe");
-    cmd.args(["-d", distro, "--exec", "sh", "-c", script, "sh", tag])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    cmd.set_process_group();
-    let _ = cmd.spawn();
+    cmd.args(["-d", distro, "--exec", "sh", "-c", script, "sh", tag]);
+    cmd
+}
+
+/// Reap all Linux processes inside `distro` that inherited `HADRON_WSL_TAG=<tag>`.
+/// Terminating `wsl.exe` on Windows via `taskkill` kills the host relay without
+/// signaling the Linux child tree inside WSL2, which otherwise leaves orphaned
+/// `agy` / `language_server_linux_x64` processes running for 10+ minutes.
+///
+/// Runs `run_bounded` on a detached background thread so `Drop` never blocks and
+/// the child `wsl.exe` relay is hidden (`CREATE_NO_WINDOW`), 5s-bounded, and reaped.
+fn reap_wsl_tagged_processes(distro: &str, tag: &str) {
+    if tag.is_empty() {
+        return;
+    }
+    let cmd = build_wsl_reap_command(distro, tag);
+    let _ = std::thread::Builder::new()
+        .name("hadron-wsl-reap".to_string())
+        .spawn(move || {
+            let _ = hadron_lattice::sys::process::run_bounded(
+                cmd,
+                WSL_REAP_DEADLINE,
+                "reap-wsl-tagged-processes",
+            );
+        });
 }
 
 #[async_trait]
@@ -1240,6 +1257,23 @@ mod tests {
             dead,
             "aborting the ProcessRunner task must kill the entire child process group (grandchild pid {grandchild_pid} still alive)"
         );
+    }
+
+    #[test]
+    fn build_wsl_reap_command_targets_distro_and_tag() {
+        let cmd = super::build_wsl_reap_command("Ubuntu-24.04", "01TESTTAG");
+        assert_eq!(cmd.get_program(), "wsl.exe");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0..4], ["-d", "Ubuntu-24.04", "--exec", "sh"]);
+        assert_eq!(args[4], "-c");
+        assert!(args[5].contains("HADRON_WSL_TAG=$1"));
+        assert_eq!(args[6..], ["sh", "01TESTTAG"]);
+        assert_eq!(super::WSL_REAP_DEADLINE, std::time::Duration::from_secs(5));
+        // Empty tag is a fast no-op.
+        super::reap_wsl_tagged_processes("Ubuntu-24.04", "");
     }
 }
 

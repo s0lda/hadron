@@ -25,6 +25,44 @@ use super::model::{
 };
 use super::spend::turn_spend_with_context;
 
+/// Maximum wall-clock time to wait for an ACP agent subprocess to complete
+/// `initialize` and `session/new` before aborting the boot and reaping the child.
+pub(super) const ACP_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootSignal {
+    Pending,
+    Ready,
+    Abort,
+}
+
+/// Signals the ACP pump thread to abort `connect_with` and kill the spawned child
+/// if `boot_with_timeout` returns early, times out, or is cancelled before
+/// disarming on a ready session.
+struct BootAbortGuard {
+    tx: Option<tokio::sync::watch::Sender<BootSignal>>,
+}
+
+impl BootAbortGuard {
+    fn new(tx: tokio::sync::watch::Sender<BootSignal>) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(BootSignal::Ready);
+        }
+    }
+}
+
+impl Drop for BootAbortGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(BootSignal::Abort);
+        }
+    }
+}
+
 /// Build the ACP JSON stdio descriptor `AcpAgent::from_str` parses (see the crate
 /// doc example on `AcpAgent`), with a resolved secret env baked into its `env`
 /// array. `agent_client_protocol::AcpAgent::spawn_process` applies each entry via
@@ -859,7 +897,7 @@ impl super::AcpQuark {
     /// `cwd` is the quark's own worktree, straight off the `Projection` — ACP's
     /// `session/new` takes a required `cwd`, so hadron's existing cwd chain lands on
     /// the protocol with no adaptation.
-    pub(super) fn boot(
+    pub(super) async fn boot(
         quark: QuarkId,
         target: &AcpTarget,
         cwd: PathBuf,
@@ -872,9 +910,42 @@ impl super::AcpQuark {
         external_roots: Vec<hadron_lattice::ExternalRootSpec>,
         sandbox: hadron_gatekeeper::SandboxMode,
     ) -> anyhow::Result<AcpSession> {
+        Self::boot_with_timeout(
+            quark,
+            target,
+            cwd,
+            want_model,
+            want_effort,
+            want_mode,
+            live,
+            quota_dir,
+            env,
+            external_roots,
+            sandbox,
+            ACP_BOOT_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(super) async fn boot_with_timeout(
+        quark: QuarkId,
+        target: &AcpTarget,
+        cwd: PathBuf,
+        want_model: String,
+        want_effort: Option<String>,
+        want_mode: Option<String>,
+        live: Option<LiveFeed>,
+        quota_dir: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        external_roots: Vec<hadron_lattice::ExternalRootSpec>,
+        sandbox: hadron_gatekeeper::SandboxMode,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<AcpSession> {
         let (turns_tx, mut turns_rx) = tokio::sync::mpsc::unbounded_channel::<TurnRequest>();
         let (cancels_tx, mut cancels_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<(bool, bool)>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<anyhow::Result<(bool, bool)>>();
+        let (boot_signal_tx, mut boot_signal_rx) = tokio::sync::watch::channel(BootSignal::Pending);
+        let mut boot_abort_guard = BootAbortGuard::new(boot_signal_tx);
 
         let mode = Arc::new(Mutex::new(Mode::default()));
         let handler_mode = Arc::clone(&mode);
@@ -927,8 +998,10 @@ impl super::AcpQuark {
         // One handle for the happy path (moved into the pump, fired once the session
         // opens) and one for the failure path (kept out here, fired if the pump dies
         // before it ever gets that far).
-        let boot_tx = ready_tx.clone();
+        let ready_slot = Arc::new(Mutex::new(Some(ready_tx)));
+        let connect_ready = Arc::clone(&ready_slot);
         let pump_live = live.clone();
+        let pump_display_command = display_command.clone();
 
         std::thread::Builder::new()
             .name("hadron-acp".to_string())
@@ -936,9 +1009,9 @@ impl super::AcpQuark {
                 let live = pump_live;
                 let outcome: anyhow::Result<()> = async_io::block_on(async move {
                     // NEVER format `agent_source` into an error: it carries the
-                    // resolved secret values. `display_command` is the safe stand-in.
+                    // resolved secret values. `pump_display_command` is the safe stand-in.
                     let agent = AcpAgent::from_str(&agent_source)
-                        .map_err(|e| anyhow::anyhow!("bad ACP command {display_command:?}: {e}"))?;
+                        .map_err(|e| anyhow::anyhow!("bad ACP command {pump_display_command:?}: {e}"))?;
 
                     // `pump_in_turn` is the SAME `Arc` `AcpSession::request_cancel` reads —
                     // moved in from outside the thread now, not built fresh in here.
@@ -1325,8 +1398,14 @@ impl super::AcpQuark {
                             .await;
 
                             // The agent is up and has a session. Unblock `boot`.
-                            if ready_tx.send(Ok((running_via_wsl, forge_attached))).is_err() {
-                                term::warn(Source::Acp, "ACP boot receiver dropped before session became ready");
+                            if let Some(tx) = connect_ready
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
+                                if tx.send(Ok((running_via_wsl, forge_attached))).is_err() {
+                                    term::warn(Source::Acp, "ACP boot receiver dropped before session became ready");
+                                }
                             }
 
                             // THE PUMP. This is what makes the session resident: the
@@ -1421,36 +1500,65 @@ impl super::AcpQuark {
                             Ok(())
                         });
 
-                    connect
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ACP connection failed: {e}"))
+                    let mut connect_fut = std::pin::pin!(connect);
+                    let mut abort_fut = std::pin::pin!(async {
+                        loop {
+                            let signal = *boot_signal_rx.borrow_and_update();
+                            match signal {
+                                BootSignal::Abort => break,
+                                BootSignal::Ready => std::future::pending::<()>().await,
+                                BootSignal::Pending => {
+                                    if boot_signal_rx.changed().await.is_err() {
+                                        if *boot_signal_rx.borrow() != BootSignal::Ready {
+                                            break;
+                                        }
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    match futures::future::select(connect_fut.as_mut(), abort_fut.as_mut()).await {
+                        futures::future::Either::Left((res, _)) => {
+                            res.map_err(|e| anyhow::anyhow!("ACP connection failed: {e}"))
+                        }
+                        futures::future::Either::Right(((), _)) => {
+                            Err(anyhow::anyhow!("ACP boot aborted before session opened"))
+                        }
+                    }
                 });
 
                 // If we died before `session/new` landed, `boot` is still parked on
                 // `ready_rx`. Hand it the reason instead of letting it block forever.
                 if let Err(e) = outcome {
-                    let _ = boot_tx.send(Err(e));
+                    if let Some(tx) = ready_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(Err(e));
+                    }
                 }
             })
             .map_err(|e| anyhow::anyhow!("failed to spawn the ACP pump thread: {e}"))?;
 
-        // `recv` errors only if the thread died without reporting — surface that as a
-        // boot failure rather than hanging.
-        match ready_rx.recv() {
-            Ok(Ok((running_via_wsl, forge_attached))) => Ok(AcpSession {
-                turns: turns_tx,
-                mode,
-                model,
-                cancels: cancels_tx,
-                in_turn,
-                live,
-                running_via_wsl,
-                forge_attached,
-            }),
-            Ok(Err(e)) => Err(e),
+        match tokio::time::timeout(timeout, ready_rx).await {
+            Ok(Ok(Ok((running_via_wsl, forge_attached)))) => {
+                boot_abort_guard.disarm();
+                Ok(AcpSession {
+                    turns: turns_tx,
+                    mode,
+                    model,
+                    cancels: cancels_tx,
+                    in_turn,
+                    live,
+                    running_via_wsl,
+                    forge_attached,
+                })
+            }
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err(anyhow::anyhow!(
+                "the ACP agent ({display_command}) exited before opening a session"
+            )),
             Err(_) => Err(anyhow::anyhow!(
-                "the ACP agent ({}) exited before opening a session",
-                target.command_line()
+                "the ACP agent ({display_command}) timed out initializing after {timeout:?}"
             )),
         }
     }
@@ -1476,19 +1584,22 @@ impl super::AcpQuark {
             } else {
                 self.target.clone()
             };
-            self.session = Some(Self::boot(
-                self.id.clone(),
-                &boot_target,
-                turn.cwd.clone(),
-                self.model.clone(),
-                self.effort.clone(),
-                self.mode_config.clone(),
-                self.live.clone(),
-                self.quota_dir.clone(),
-                self.env.0.clone(),
-                self.external_roots.clone(),
-                self.sandbox,
-            )?);
+            self.session = Some(
+                Self::boot(
+                    self.id.clone(),
+                    &boot_target,
+                    turn.cwd.clone(),
+                    self.model.clone(),
+                    self.effort.clone(),
+                    self.mode_config.clone(),
+                    self.live.clone(),
+                    self.quota_dir.clone(),
+                    self.env.0.clone(),
+                    self.external_roots.clone(),
+                    self.sandbox,
+                )
+                .await?,
+            );
         }
         // The session is guaranteed `Some` from here on (freshly booted, or already
         // open) — sync once, rather than at both the reset-on-empty-window branch
@@ -1659,5 +1770,164 @@ where
     F: std::future::Future,
 {
     futures::future::join_all(calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    async fn assert_pid_dies(pid: u32) {
+        for _ in 0..100 {
+            if !unix_pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("ACP child process {pid} was not killed after boot abort/timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_with_timeout_aborts_hung_handshake_and_kills_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_path = dir.path().join("acp.pid");
+        let target = AcpTarget {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo $$ > \"$1\"; exec sleep 60".to_string(),
+                "sh".to_string(),
+                pid_path.to_string_lossy().into_owned(),
+            ],
+            env: Vec::new(),
+        };
+
+        let start = Instant::now();
+        let err = super::super::AcpQuark::boot_with_timeout(
+            QuarkId::new("acp-timeout-test"),
+            &target,
+            dir.path().to_path_buf(),
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            hadron_gatekeeper::SandboxMode::Off,
+            Duration::from_millis(350),
+        )
+        .await
+        .err()
+        .expect("hung ACP handshake must time out");
+        let elapsed = start.elapsed();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("timed out initializing"),
+            "timeout error should report initialization timeout, got: {msg}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "boot_with_timeout must return promptly near deadline, took {elapsed:?}"
+        );
+
+        if let Ok(raw) = std::fs::read_to_string(&pid_path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                assert_pid_dies(pid).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_with_timeout_drop_cancellation_kills_hung_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_path = dir.path().join("acp-cancel.pid");
+        let target = AcpTarget {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo $$ > \"$1\"; exec sleep 60".to_string(),
+                "sh".to_string(),
+                pid_path.to_string_lossy().into_owned(),
+            ],
+            env: Vec::new(),
+        };
+
+        let pid = {
+            let boot_fut = super::super::AcpQuark::boot_with_timeout(
+                QuarkId::new("acp-cancel-test"),
+                &target,
+                dir.path().to_path_buf(),
+                String::new(),
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                hadron_gatekeeper::SandboxMode::Off,
+                Duration::from_secs(30),
+            );
+            tokio::pin!(boot_fut);
+            let wait_for_pid = async {
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(&pid_path) {
+                        if let Ok(pid) = raw.trim().parse::<u32>() {
+                            return pid;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                res = &mut boot_fut => panic!("hung ACP boot unexpectedly resolved (err={:?})", res.err()),
+                pid = wait_for_pid => pid,
+            }
+        };
+
+        assert_pid_dies(pid).await;
+    }
+
+    #[tokio::test]
+    async fn boot_with_timeout_surfaces_spawn_error_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nonexistent-acp-binary");
+        let target = AcpTarget {
+            program: missing.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+
+        let start = Instant::now();
+        let err = super::super::AcpQuark::boot_with_timeout(
+            QuarkId::new("acp-missing-test"),
+            &target,
+            dir.path().to_path_buf(),
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            hadron_gatekeeper::SandboxMode::Off,
+            ACP_BOOT_TIMEOUT,
+        )
+        .await
+        .err()
+        .expect("missing ACP binary must fail");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "missing binary error must not wait for ACP_BOOT_TIMEOUT, got {err:#}"
+        );
+    }
 }
 
