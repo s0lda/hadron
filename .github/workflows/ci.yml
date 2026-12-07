@@ -15,10 +15,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GIT_AUTHOR_NAME: hadron-ci
-  GIT_AUTHOR_EMAIL: hadron-ci@example.invalid
-  GIT_COMMITTER_NAME: hadron-ci
-  GIT_COMMITTER_EMAIL: hadron-ci@example.invalid
 
 jobs:
   headless-and-backend:

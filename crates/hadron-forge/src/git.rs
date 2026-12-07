@@ -81,6 +81,10 @@ mod tests {
         let run = |args: &[&str]| {
             let status = Command::new("git")
                 .args(args)
+                .env_remove("GIT_AUTHOR_NAME")
+                .env_remove("GIT_AUTHOR_EMAIL")
+                .env_remove("GIT_COMMITTER_NAME")
+                .env_remove("GIT_COMMITTER_EMAIL")
                 .current_dir(dir.path())
                 .status()
                 .unwrap();
