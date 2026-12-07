@@ -84,13 +84,19 @@ You do not need to adopt the desktop app to use Hadron's core guards.
 
 ### Diff & Invariant Auditing in CI or Git Hooks
 
-Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.hadron/rules.json` rules against any branch without starting a daemon or compiling your project:
+Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.hadron/rules.json` rules against any branch, staged diff, or working tree without starting a daemon or compiling your project:
 
 ```bash
-hadron-gluon audit-diff --base main
+hadron-gluon rules init rust              # seed .hadron/rules.json (rust|typescript|python|general)
+hadron-gluon rules list                   # inspect active repo gate rules (--json supported)
+hadron-gluon rules validate               # verify schema and regexes fail-closed
+hadron-gluon audit-diff --staged          # pre-commit hook: audit staged changes
+hadron-gluon audit-diff --working-tree    # audit uncommitted edits locally
+hadron-gluon audit-diff --base main --format github --strict  # GitHub Actions annotations
+hadron-gluon audit-diff --base main --format json             # structured JSON report
 ```
 
-Exit codes: `0` clean (or non-blocking warnings only), `1` blocking finding, `2` CLI usage error, `3` git diff or audit unavailable.
+Exit codes: `0` clean (or non-blocking warnings only, unless `--strict`), `1` blocking finding (or warnings under `--strict`), `2` CLI usage error, `3` git diff or audit unavailable.
 
 ### Content-Addressed AST Editing via MCP
 

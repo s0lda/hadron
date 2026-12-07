@@ -146,41 +146,88 @@ fn validate_base_ref(base_branch: &str) -> Result<(), ForgeError> {
     Ok(())
 }
 
-/// Run the shared fail-closed [`hadron_gatekeeper::audit_diff_text_for_repo`] over
+struct PreflightAuditOutcome {
+    passed: bool,
+    findings: Option<String>,
+    warnings: Vec<String>,
+}
+
+fn format_warning(w: &hadron_gatekeeper::InvariantViolation) -> String {
+    format!("[{}] {}:{} — {}", w.rule_name, w.file_path, w.line_number, w.snippet)
+}
+
+/// Run the shared fail-closed [`hadron_gatekeeper::audit_diff_report_for_repo`] over
 /// `git diff <base_branch>...HEAD --` using the full, untruncated diff bytes.
-/// Returns formatted non-blocking `Warn` rule findings on pass.
-fn audit_preflight_diff(root: &Root, base_branch: &str) -> Result<Vec<String>, String> {
-    let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
-        .map_err(|e| format!("Pre-flight audit failed to resolve worktree root: {e}"))?;
+/// Preserves non-blocking `Warn` findings even when blocking violations reject the diff.
+fn audit_preflight_diff(root: &Root, base_branch: &str) -> PreflightAuditOutcome {
+    let cwd = match hadron_lattice::sys::paths::canonicalize(root.path()) {
+        Ok(p) => p,
+        Err(e) => {
+            return PreflightAuditOutcome {
+                passed: false,
+                findings: Some(format!("Pre-flight audit failed to resolve worktree root: {e}")),
+                warnings: Vec::new(),
+            };
+        }
+    };
     let range = format!("{base_branch}...HEAD");
     let args = ["diff".to_string(), range.clone(), "--".to_string()];
     let cmd = build_exec_command(&cwd, Program::Git, &args);
-    let out = run_bounded(cmd, AUDIT_DIFF_DEADLINE, &format!("git diff {range}"))
-        .map_err(|e| format!("Pre-flight audit failed to execute `git diff {range}`: {e}"))?;
+    let out = match run_bounded(cmd, AUDIT_DIFF_DEADLINE, &format!("git diff {range}")) {
+        Ok(out) => out,
+        Err(e) => {
+            return PreflightAuditOutcome {
+                passed: false,
+                findings: Some(format!(
+                    "Pre-flight audit failed to execute `git diff {range}`: {e}"
+                )),
+                warnings: Vec::new(),
+            };
+        }
+    };
     if out.code != Some(0) {
-        return Err(format!(
-            "Pre-flight audit failed to compute `git diff {range}`: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return PreflightAuditOutcome {
+            passed: false,
+            findings: Some(format!(
+                "Pre-flight audit failed to compute `git diff {range}`: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            warnings: Vec::new(),
+        };
     }
-    let warnings = hadron_gatekeeper::audit_diff_text_for_repo(
+    match hadron_gatekeeper::audit_diff_report_for_repo(
         &cwd,
         &String::from_utf8_lossy(&out.stdout),
         "Pre-flight gate",
-    )?;
-    Ok(warnings
-        .into_iter()
-        .map(|w| format!("[{}] {}:{} — {}", w.rule_name, w.file_path, w.line_number, w.snippet))
-        .collect())
+    ) {
+        Ok(report) => {
+            let warnings = report.warnings.iter().map(format_warning).collect();
+            let findings = report.rejection("Pre-flight gate");
+            PreflightAuditOutcome {
+                passed: report.passed,
+                findings,
+                warnings,
+            }
+        }
+        Err(err) => PreflightAuditOutcome {
+            passed: false,
+            findings: Some(err),
+            warnings: Vec::new(),
+        },
+    }
 }
 
-/// Run the pre-flight gate check against `base` branch (defaults to "main").
+/// Run the pre-flight gate check against `base` branch (defaults to repository default branch).
 pub fn run_preflight_gate(
     root: &Root,
     base: Option<&str>,
     check_only: bool,
 ) -> Result<GatePreflightReport, ForgeError> {
-    let base_branch = base.unwrap_or("main").trim();
+    let base_branch = match base {
+        Some(b) => b.trim().to_string(),
+        None => crate::peers::detect_default_branch(root.path()),
+    };
+    let base_branch = base_branch.as_str();
     validate_base_ref(base_branch)?;
 
     // 1. Get current branch name
@@ -222,26 +269,28 @@ pub fn run_preflight_gate(
     };
 
     // 5. Fail-fast, fail-closed RedTeam + InvariantLinter + ProjectRules audit before compiling or testing
-    let audit_warnings = match audit_preflight_diff(root, base_branch) {
-        Ok(warnings) => warnings,
-        Err(findings) => {
-            return Ok(GatePreflightReport {
-                ok: false,
-                branch,
-                base: base_branch.to_string(),
-                commits_ahead,
-                is_dirty,
-                rebase_clean,
-                audit_passed: false,
-                audit_findings: Some(findings.clone()),
-                audit_warnings: Vec::new(),
-                touched_entrypoints: Vec::new(),
-                test_passed: false,
-                summary: "Pre-flight gate FAILED: diff audit rejected changes before running tests".to_string(),
-                output_tail: findings,
-            });
-        }
-    };
+    let audit = audit_preflight_diff(root, base_branch);
+    if !audit.passed {
+        let findings = audit
+            .findings
+            .unwrap_or_else(|| "Pre-flight gate rejected.".to_string());
+        return Ok(GatePreflightReport {
+            ok: false,
+            branch,
+            base: base_branch.to_string(),
+            commits_ahead,
+            is_dirty,
+            rebase_clean,
+            audit_passed: false,
+            audit_findings: Some(findings.clone()),
+            audit_warnings: audit.warnings,
+            touched_entrypoints: Vec::new(),
+            test_passed: false,
+            summary: "Pre-flight gate FAILED: diff audit rejected changes before running tests".to_string(),
+            output_tail: findings,
+        });
+    }
+    let audit_warnings = audit.warnings;
 
     // 6. Invalidate stale .rlib by touching crate entrypoints
     let touched_entrypoints = touch_crate_entrypoints(root)?;
@@ -575,10 +624,10 @@ mod tests {
         assert!(warn_report.audit_warnings[0].contains("Flag FIXME"));
         assert!(warn_report.summary.contains("1 audit warning(s)"));
 
-        // Now add a Block rule violation -> fails fast before touching entrypoints or running cargo.
+        // Now add a Block rule violation alongside the Warn rule -> fails fast while preserving warnings.
         std::fs::write(
             dir.path().join("src/lib.rs"),
-            "pub fn add(a: i32, b: i32) -> i32 { todo!() }\n",
+            "// FIXME: still tracked\npub fn add(a: i32, b: i32) -> i32 { todo!() }\n",
         )
         .unwrap();
         run_git(dir.path(), &["add", "src/lib.rs"]);
@@ -591,6 +640,29 @@ mod tests {
         assert!(!block_report.test_passed);
         let findings = block_report.audit_findings.as_deref().unwrap_or("");
         assert!(findings.contains("No todo!"), "got: {findings}");
+        assert_eq!(block_report.audit_warnings.len(), 1);
+        assert!(block_report.audit_warnings[0].contains("Flag FIXME"));
+    }
+
+    #[test]
+    fn preflight_gate_detects_non_main_default_branch_when_base_is_none() {
+        let dir = fixture_repo();
+        run_git(dir.path(), &["branch", "-M", "main", "master"]);
+        run_git(dir.path(), &["checkout", "-q", "-b", "feat/master-check"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "src/lib.rs"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "feature commit on master repo"]);
+
+        let root = Root::new(dir.path());
+        let report = run_preflight_gate(&root, None, true).unwrap();
+        assert_eq!(report.base, "master");
+        assert_eq!(report.commits_ahead, 1);
+        assert!(report.audit_passed);
+        assert!(report.ok, "expected clean preflight on master-based repo: {report:?}");
     }
 
     #[test]

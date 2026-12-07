@@ -118,21 +118,43 @@ Or register via Claude Code CLI:
 claude mcp add hadron-forge -- hadron-forge-mcp "$(pwd)"
 ```
 
-### Wedge B: `hadron-gluon audit-diff` in Git Hooks and CI
+### Wedge B: `hadron-gluon audit-diff` and `hadron-gluon rules` in Git Hooks and CI
 
-`hadron-gluon audit-diff` (`crates/hadron-gluon/src/cli.rs`) runs the same `RedTeamAuditor`, `InvariantLinter`, and `.hadron/rules.json` checks over `git diff <base>...HEAD` as the merge gate:
+`hadron-gluon audit-diff` (`crates/hadron-gluon/src/cli.rs`) runs the same `RedTeamAuditor`, `InvariantLinter`, and `.hadron/rules.json` checks (`hadron_gatekeeper::audit_diff_report_for_repo`) over a branch diff, staged index, or working tree as the merge gate:
 
 ```text
-usage: hadron-gluon audit-diff [--base <ref>] [--repo <path>]
+usage: hadron-gluon audit-diff [--base <ref> | --staged | --cached | --working-tree]
+                               [--format <markdown|json|github>] [--json] [--strict]
+                               [--repo <path>]
 ```
 
-* `--base <ref>`: base ref to diff against (defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters).
+* `--base <ref>`: base ref to diff against via `<base>...HEAD` (defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters). Mutually exclusive with `--staged`/`--cached` and `--working-tree`.
+* `--staged` / `--cached`: audit only staged changes (`git diff --cached --`) for `pre-commit` hooks.
+* `--working-tree`: audit uncommitted working-tree changes (`git diff HEAD --`, or `git diff --` on an unborn `HEAD`).
+* `--format <markdown|json|github>` (and `--json` shorthand): emit human-readable Markdown (default), structured JSON (`DiffAuditReport`), or GitHub Actions `::error`/`::warning` workflow annotations.
+* `--strict`: fail with exit code `1` when non-blocking `warn` rules trigger.
 * `--repo <path>`: repository or worktree path (defaults to current directory).
 * **Exit codes**:
-  * `0` — clean, or clean with non-blocking `warn` advisories.
-  * `1` — rejected by `RedTeamAuditor`, `InvariantLinter`, or a blocking `.hadron/rules.json` rule.
-  * `2` — CLI usage error or unsafe `--base` ref.
+  * `0` — clean, or clean with non-blocking `warn` advisories when `--strict` is not set.
+  * `1` — rejected by `RedTeamAuditor`, `InvariantLinter`, a blocking `.hadron/rules.json` rule, or warnings under `--strict`.
+  * `2` — CLI usage error, conflicting scope flags, or unsafe `--base` ref.
   * `3` — diff could not be computed (fail-closed).
+
+**Manage `.hadron/rules.json` from the CLI (`crates/hadron-lattice/src/gate_rules.rs`):**
+
+```bash
+hadron-gluon rules init rust              # seed starter preset: rust | typescript | python | general (--force to overwrite)
+hadron-gluon rules list                   # inspect active rules (--json for machine output)
+hadron-gluon rules validate               # validate schema_version, rule IDs, and compiled regexes fail-closed
+```
+
+**Local `.git/hooks/pre-commit` (block secrets and invariants before they enter git history):**
+
+```bash
+#!/usr/bin/env sh
+set -eu
+hadron-gluon audit-diff --staged
+```
 
 **Local `.git/hooks/pre-push`:**
 
@@ -142,14 +164,14 @@ set -eu
 hadron-gluon audit-diff --base main
 ```
 
-**GitHub Actions step (requires full history or `fetch-depth: 0` so `<base>...HEAD` resolves):**
+**GitHub Actions step with inline PR annotations (requires full history or `fetch-depth: 0` so `<base>...HEAD` resolves):**
 
 ```yaml
 - name: Audit branch diff
-  run: hadron-gluon audit-diff --base origin/main
+  run: hadron-gluon audit-diff --base origin/main --format github --strict
 ```
 
-**Optional `.hadron/rules.json` (`crates/hadron-lattice/src/gate_rules.rs`):**
+**Custom `.hadron/rules.json` schema (`crates/hadron-lattice/src/gate_rules.rs`):**
 
 ```json
 {

@@ -75,7 +75,8 @@ fn run_peer_git(dir: &Path, args: &[&str]) -> Result<crate::exec::BoundedOutput,
     Ok(out)
 }
 
-fn detect_default_branch(dir: &Path) -> String {
+/// Detect the repository default branch (`origin/HEAD` -> `main` -> `master`, fallback `"main"`).
+pub fn detect_default_branch(dir: &Path) -> String {
     if let Ok(out) = run_peer_git(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
         if out.success() {
             let cleaned = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));

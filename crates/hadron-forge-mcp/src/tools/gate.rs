@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PreflightGateArgs {
-    /// Base branch to check against (defaults to "main")
+    /// Base branch to check against (defaults to the repository default branch)
     pub base: Option<String>,
     /// When true, runs `cargo check` instead of full `cargo test`
     pub check_only: Option<bool>,
@@ -16,7 +16,7 @@ pub struct PreflightGateArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AcceptanceGateArgs {
-    /// Base branch to check against (defaults to "main")
+    /// Base branch to check against (defaults to the repository default branch)
     pub base: Option<String>,
     /// When true, executes cargo workspace tests
     pub run_unit_tests: Option<bool>,
@@ -37,7 +37,7 @@ pub struct GateBaselineArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct AuditDiffArgs {
-    /// Base branch or ref to diff against via `<base>...HEAD` (defaults to "main").
+    /// Base branch or ref to diff against via `<base>...HEAD` (defaults to the repository default branch).
     #[serde(default)]
     pub base: Option<String>,
     /// Include uncommitted working-tree changes (`git diff HEAD --`) in addition to `<base>...HEAD` (defaults to true).
@@ -86,14 +86,16 @@ fn run_audit_diff(
     base: Option<&str>,
     include_working_tree: bool,
 ) -> Result<AuditDiffReport, String> {
-    let base_branch = base.map(str::trim).unwrap_or("main");
-    let range = format!("{base_branch}...HEAD");
-    if !hadron_gatekeeper::is_safe_git_ref(base_branch) || !hadron_forge::exec::arg_is_jailed(&range) {
-        return Err(format!("base {base_branch:?} is not a safe git ref"));
-    }
-
     let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
+    let base_branch = match base {
+        Some(b) => b.trim().to_string(),
+        None => hadron_forge::peers::detect_default_branch(&cwd),
+    };
+    let range = format!("{base_branch}...HEAD");
+    if !hadron_gatekeeper::is_safe_git_ref(&base_branch) || !hadron_forge::exec::arg_is_jailed(&range) {
+        return Err(format!("base {base_branch:?} is not a safe git ref"));
+    }
 
     let mut diff = run_git_diff(&cwd, &["diff", &range, "--"], &format!("git diff {range}"))?;
     if include_working_tree {
@@ -107,37 +109,58 @@ fn run_audit_diff(
     }
 
     let diff_bytes = diff.len();
-    match hadron_gatekeeper::audit_diff_text_for_repo(&cwd, &diff, "Audit diff") {
-        Ok(warnings) => {
-            let warnings: Vec<AuditDiffWarning> = warnings
-                .into_iter()
+    match hadron_gatekeeper::audit_diff_report_for_repo(&cwd, &diff, "Audit diff") {
+        Ok(report) => {
+            let warnings: Vec<AuditDiffWarning> = report
+                .warnings
+                .iter()
                 .map(|w| AuditDiffWarning {
-                    rule_name: w.rule_name,
-                    file_path: w.file_path,
+                    rule_name: w.rule_name.clone(),
+                    file_path: w.file_path.clone(),
                     line_number: w.line_number,
-                    snippet: w.snippet,
+                    snippet: w.snippet.clone(),
                 })
                 .collect();
-            let summary = if diff.trim().is_empty() {
-                "Diff audit passed: no changes to audit".to_string()
-            } else if warnings.is_empty() {
-                "Diff audit passed: 0 blocking findings, 0 warnings".to_string()
+            if let Some(findings) = report.rejection("Audit diff") {
+                let summary = if warnings.is_empty() {
+                    "Diff audit FAILED: blocking findings detected".to_string()
+                } else {
+                    format!(
+                        "Diff audit FAILED: blocking findings detected ({} warning(s))",
+                        warnings.len()
+                    )
+                };
+                Ok(AuditDiffReport {
+                    ok: false,
+                    base: base_branch,
+                    include_working_tree,
+                    diff_bytes,
+                    summary,
+                    findings: Some(findings),
+                    warnings,
+                })
             } else {
-                format!("Diff audit passed with {} warning(s)", warnings.len())
-            };
-            Ok(AuditDiffReport {
-                ok: true,
-                base: base_branch.to_string(),
-                include_working_tree,
-                diff_bytes,
-                summary,
-                findings: None,
-                warnings,
-            })
+                let summary = if diff.trim().is_empty() {
+                    "Diff audit passed: no changes to audit".to_string()
+                } else if warnings.is_empty() {
+                    "Diff audit passed: 0 blocking findings, 0 warnings".to_string()
+                } else {
+                    format!("Diff audit passed with {} warning(s)", warnings.len())
+                };
+                Ok(AuditDiffReport {
+                    ok: true,
+                    base: base_branch,
+                    include_working_tree,
+                    diff_bytes,
+                    summary,
+                    findings: None,
+                    warnings,
+                })
+            }
         }
         Err(findings) => Ok(AuditDiffReport {
             ok: false,
-            base: base_branch.to_string(),
+            base: base_branch,
             include_working_tree,
             diff_bytes,
             summary: "Diff audit FAILED: blocking findings detected".to_string(),
@@ -453,6 +476,111 @@ mod tests {
             committed_only.0.ok,
             "committed-only audit should pass when violation is only in working tree: {:?}",
             committed_only.0.blocks
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_preserves_warnings_alongside_blocking_rejection() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let dir = fixture_repo();
+        save_project_rules(
+            dir.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![
+                    ProjectGateRule {
+                        id: "warn-fixme".into(),
+                        name: "Flag FIXME".into(),
+                        enabled: true,
+                        pattern: r"\bFIXME\b".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Warn,
+                        message: "Track FIXME".into(),
+                    },
+                    ProjectGateRule {
+                        id: "block-todo".into(),
+                        name: "No todo!".into(),
+                        enabled: true,
+                        pattern: r"\btodo!\(".into(),
+                        path_globs: vec!["**/*.rs".into()],
+                        exclude_globs: vec![],
+                        skip_tests: true,
+                        severity: RuleSeverity::Block,
+                        message: "Finish implementation".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "// FIXME: track follow-up\npub fn add(a: i32, b: i32) -> i32 { todo!() }\n",
+        )
+        .unwrap();
+
+        let server = ForgeMcpServer::new(dir.path());
+        let res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(true),
+            }))
+            .await;
+
+        assert!(!res.0.ok, "blocking rule must fail audit_diff");
+        let body = res.0.blocks.as_deref().unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid AuditDiffReport JSON");
+        assert_eq!(parsed["ok"], serde_json::json!(false));
+        assert!(
+            parsed["findings"].as_str().unwrap_or("").contains("No todo!"),
+            "expected blocking finding in findings: {parsed}"
+        );
+        let warnings = parsed["warnings"].as_array().expect("warnings array must survive rejection");
+        assert_eq!(warnings.len(), 1, "expected 1 warning alongside rejection: {parsed}");
+        assert_eq!(warnings[0]["rule_name"], serde_json::json!("Flag FIXME"));
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_detects_non_main_default_branch_when_base_omitted() {
+        let dir = fixture_repo();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["branch", "-M", "main", "master"]);
+        run(&["checkout", "-q", "-b", "feat/check-master"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn bad(m: &std::sync::Mutex<i32>) -> i32 { *m.lock().unwrap() }\n",
+        )
+        .unwrap();
+        run(&["add", "src/lib.rs"]);
+        run(&["commit", "-q", "-m", "commit violating lock unwrap"]);
+
+        let server = ForgeMcpServer::new(dir.path());
+        let res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: None,
+                include_working_tree: Some(false),
+            }))
+            .await;
+
+        assert!(!res.0.ok, "committed violation against master must be rejected");
+        let body = res.0.blocks.as_deref().unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid AuditDiffReport JSON");
+        assert_eq!(parsed["base"], serde_json::json!("master"));
+        assert!(
+            parsed["findings"].as_str().unwrap_or("").contains("InvariantLinter"),
+            "expected InvariantLinter finding: {parsed}"
         );
     }
 }
