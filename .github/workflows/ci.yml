@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  GIT_AUTHOR_NAME: hadron-ci
+  GIT_AUTHOR_EMAIL: hadron-ci@example.invalid
+  GIT_COMMITTER_NAME: hadron-ci
+  GIT_COMMITTER_EMAIL: hadron-ci@example.invalid
+
+jobs:
+  headless-and-backend:
+    name: Headless build, backend tests & installer scripts
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Headless check, build & lib tests (no GPUI/Vulkan)
+        run: |
+          cargo check -p hadron --no-default-features --bins
+          cargo build -p hadron --no-default-features --bins
+          cargo test -p hadron --no-default-features --lib
+
+      - name: Backend crate tests
+        run: |
+          cargo test -p hadron-lattice -p hadron-gatekeeper -p hadron-forge -p hadron-forge-mcp -p hadron-gluon
+
+      - name: Installer script tests
+        shell: bash
+        run: |
+          bash tests/test_install_script.sh
+          bash tests/test_install_ps1.sh
+
+      - name: Dogfood PR static diff audit
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          ./target/debug/hadron-gluon audit-diff --base "origin/${BASE_REF}" --format github

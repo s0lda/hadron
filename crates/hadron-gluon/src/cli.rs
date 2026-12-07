@@ -93,9 +93,13 @@ pub(crate) fn parse_top_level_args<I: IntoIterator<Item = String>>(
                     .or_else(|| it.next())
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| "--interval-ms requires a positive integer".to_string())?;
-                interval_ms = raw
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --interval-ms value `{raw}`"))?;
+                if parsed == 0 {
+                    return Err("--interval-ms requires a positive integer".to_string());
+                }
+                interval_ms = parsed;
             }
             "--team" => {
                 let raw = inline
@@ -513,7 +517,7 @@ const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAu
 over a branch diff (`<base>...HEAD`), staged changes (`--staged`), or working tree (`--working-tree`).\n\
   --base <ref>                 base ref to diff against (default: repository default branch)\n\
   --staged, --cached           audit index-staged changes (`git diff --cached --`)\n\
-  --working-tree               audit uncommitted working-tree changes (`git diff HEAD --`)\n\
+  --working-tree               audit uncommitted tracked changes (`git diff HEAD --`) and untracked non-ignored files\n\
   --repo <path>                repository or worktree to audit (default: current directory)\n\
   --format <markdown|json|github>\n\
                                output format (default: markdown)\n\
@@ -2029,6 +2033,7 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "github", "--json"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--strict=1"])).is_err());
         assert!(AUDIT_DIFF_HELP.contains("Exit status"));
+        assert!(AUDIT_DIFF_HELP.contains("untracked non-ignored files"));
     }
 
     #[test]
@@ -2661,6 +2666,14 @@ mod tests {
         assert!(parse_top_level_args(argv(&["--help=1"])).is_err());
         assert!(parse_top_level_args(argv(&["--interval-ms"])).is_err());
         assert!(parse_top_level_args(argv(&["--interval-ms", "abc", "f.jsonl"])).is_err());
+        assert_eq!(
+            parse_top_level_args(argv(&["--interval-ms", "0", "f.jsonl"])).unwrap_err(),
+            "--interval-ms requires a positive integer"
+        );
+        assert_eq!(
+            parse_top_level_args(argv(&["--interval-ms=0", "f.jsonl"])).unwrap_err(),
+            "--interval-ms requires a positive integer"
+        );
         assert!(parse_top_level_args(argv(&["--team"])).is_err());
         assert!(parse_top_level_args(argv(&["a.jsonl", "b.jsonl"])).is_err());
 
