@@ -9,6 +9,55 @@ pub mod render;
 #[cfg(feature = "gui")]
 pub mod plugin;
 
+/// Preprocesses markdown text by unwrapping presentation HTML container tags like
+/// `<div align="center">`, `<div>`, `</div>`, `<center>`, `</center>`, `<br />` outside of
+/// fenced code blocks, ensuring CommonMark parses nested markdown elements (headings, bold,
+/// badges, images) into standard AST nodes instead of treating the entire block as raw HTML.
+pub fn format_html_wrappers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut in_code_block = false;
+
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_block = !in_code_block;
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+            continue;
+        }
+        if in_code_block {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+            continue;
+        }
+
+        let trimmed_line = line.trim();
+        if (trimmed_line.starts_with("<div") && trimmed_line.ends_with('>'))
+            || trimmed_line == "</div>"
+            || trimmed_line == "<center>"
+            || trimmed_line == "</center>"
+            || trimmed_line == "<br />"
+            || trimmed_line == "<br/>"
+            || trimmed_line == "<br>"
+        {
+            continue;
+        }
+
+        if i > 0 && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if text.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::ast::*;
@@ -275,6 +324,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
     fn test_parse_shield_badges() {
         use super::plugin::parse_shield_badge;
 
@@ -310,6 +360,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
     fn test_parse_html_img() {
         use super::plugin::parse_html_img;
 
@@ -321,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
     fn test_resolve_image_path() {
         use super::plugin::resolve_image_path;
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
@@ -345,7 +397,7 @@ mod tests {
 
 </div>
 "#;
-        let unwrapped = super::plugin::format_html_wrappers(md);
+        let unwrapped = super::format_html_wrappers(md);
         assert!(!unwrapped.contains("<div"));
         assert!(!unwrapped.contains("</div>"));
         assert!(!unwrapped.contains("<br"));
@@ -355,6 +407,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
     fn test_format_bytes() {
         use super::plugin::format_bytes;
         assert_eq!(format_bytes(500), "500 B");
@@ -364,6 +417,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
     fn test_probe_image_meta_and_dimensions() {
         use super::plugin::{probe_image_meta, probe_image_dimensions_from_bytes};
 

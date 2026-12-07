@@ -1696,12 +1696,19 @@ pub fn format_live_rule_test_markdown(
 /// The markdown `/theme` prints.
 #[cfg(test)]
 pub fn theme_body(arg: &str, current: crate::config::ThemePreset) -> String {
-    let active_custom = crate::theme::active_custom_theme();
-    let active_pair = active_custom
-        .as_ref()
-        .map(|c| (c.id.as_str(), c.name.as_str()));
-    let custom_themes = crate::theme::load_custom_themes();
-    theme_body_with_custom_themes(arg, current, active_pair, &custom_themes)
+    #[cfg(feature = "gui")]
+    {
+        let active_custom = crate::theme::active_custom_theme();
+        let active_pair = active_custom
+            .as_ref()
+            .map(|c| (c.id.as_str(), c.name.as_str()));
+        let custom_themes = crate::theme::load_custom_themes();
+        theme_body_with_custom_themes(arg, current, active_pair, &custom_themes)
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        theme_body_with_custom_themes(arg, current, None, &[])
+    }
 }
 
 /// What `/add-skill`'s captured `Arity::Body` argument turned out to name.

@@ -115,7 +115,7 @@ pub struct ChamberPrefs {
     pub custom_theme: Option<ThemeDefinition>,
     /// Audio & haptics telemetry configuration.
     #[serde(default)]
-    pub audio: crate::app::audio::AudioConfig,
+    pub audio: AudioConfig,
     /// Turn watchdog silence limit in seconds (default 900s / 15m).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_deadline_secs: Option<u64>,
@@ -199,7 +199,7 @@ pub struct ChamberPrefs {
 /// Delegates to the update checker's parser so both agree on what a version is.
 fn version_key(version: &str) -> Option<Vec<u64>> {
     let bare = version.trim().trim_start_matches('v');
-    crate::app::update::release_version(&format!("v{bare}"))
+    crate::headless_runner::release_version(&format!("v{bare}"))
 }
 
 /// True when `current` is strictly newer than the last Changelog version the human
@@ -369,6 +369,55 @@ impl SoundTheme {
             Some(SoundTheme::Retro8Bit)
         } else {
             None
+        }
+    }
+}
+
+fn default_audio_volume() -> f32 {
+    0.5
+}
+
+/// Configuration for audio and haptic telemetry feedback.
+///
+/// Lives in `config` (rather than GUI-only `app::audio`) so `ChamberPrefs` keeps an
+/// identical on-disk JSON schema in both GUI and `--no-default-features` headless builds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_audio_volume")]
+    pub volume: f32, // 0.0 to 1.0
+    #[serde(default = "default_true")]
+    pub haptic_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cue_gate_approval: bool,
+    #[serde(default = "default_true")]
+    pub cue_merge_collision: bool,
+    #[serde(default = "default_true")]
+    pub cue_turn_finish: bool,
+    #[serde(default = "default_true")]
+    pub cue_blocked_on_human: bool,
+    #[serde(default = "default_true")]
+    pub cue_message_received: bool,
+    #[serde(default = "default_true")]
+    pub cue_message_sent: bool,
+    #[serde(default)]
+    pub sound_theme: SoundTheme,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: default_audio_volume(),
+            haptic_enabled: true,
+            cue_gate_approval: true,
+            cue_merge_collision: true,
+            cue_turn_finish: true,
+            cue_blocked_on_human: true,
+            cue_message_received: true,
+            cue_message_sent: true,
+            sound_theme: SoundTheme::Classic,
         }
     }
 }
@@ -585,6 +634,7 @@ impl AccentChoice {
         }
     }
 
+    #[cfg(feature = "gui")]
     pub fn rgb(self) -> gpui::Rgba {
         match self {
             AccentChoice::Amethyst => gpui::rgb(0xa87ffb),
@@ -1226,6 +1276,7 @@ impl SyntaxPalette {
 }
 
 /// Parses a hex color string (`#rrggbb` or `#rrggbbaa` or without `#`) into GPUI `Rgba`.
+#[cfg(feature = "gui")]
 pub fn parse_hex_color(s: &str) -> Option<gpui::Rgba> {
     let trimmed = s.trim().trim_start_matches('#');
     if trimmed.len() == 6 {
@@ -1369,7 +1420,7 @@ impl Default for ChamberPrefs {
             theme_preset: None,
             accent_choice: None,
             custom_theme: None,
-            audio: crate::app::audio::AudioConfig::default(),
+            audio: AudioConfig::default(),
             turn_deadline_secs: None,
             max_turn_wall_clock_secs: None,
             stale_after_secs: None,
@@ -1829,21 +1880,24 @@ mod tests {
         assert_eq!(loaded.status.success, "#73daca");
         assert_eq!(loaded.status.error, "#f7768e");
 
-        let c1 = parse_hex_color("#c084fc").unwrap();
-        assert_eq!((c1.r * 255.0).round() as u8, 0xc0);
-        assert_eq!((c1.g * 255.0).round() as u8, 0x84);
-        assert_eq!((c1.b * 255.0).round() as u8, 0xfc);
+        #[cfg(feature = "gui")]
+        {
+            let c1 = parse_hex_color("#c084fc").unwrap();
+            assert_eq!((c1.r * 255.0).round() as u8, 0xc0);
+            assert_eq!((c1.g * 255.0).round() as u8, 0x84);
+            assert_eq!((c1.b * 255.0).round() as u8, 0xfc);
 
-        let c2 = parse_hex_color("050505").unwrap();
-        assert_eq!((c2.r * 255.0).round() as u8, 0x05);
+            let c2 = parse_hex_color("050505").unwrap();
+            assert_eq!((c2.r * 255.0).round() as u8, 0x05);
 
-        assert_eq!(parse_hex_color("invalid"), None);
+            assert_eq!(parse_hex_color("invalid"), None);
+        }
     }
 
     #[test]
     fn test_new_adjustable_preferences_serde_roundtrip() {
         let prefs = ChamberPrefs {
-            audio: crate::app::audio::AudioConfig {
+            audio: AudioConfig {
                 enabled: true,
                 volume: 0.85,
                 haptic_enabled: true,

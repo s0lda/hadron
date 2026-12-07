@@ -65,54 +65,7 @@ impl MarkdownPlugin for MermaidPlugin {
     }
 }
 
-/// Preprocesses markdown text by unwrapping presentation HTML container tags like
-/// `<div align="center">`, `<div>`, `</div>`, `<center>`, `</center>`, `<br />` outside of
-/// fenced code blocks, ensuring CommonMark parses nested markdown elements (headings, bold,
-/// badges, images) into standard AST nodes instead of treating the entire block as raw HTML.
-pub fn format_html_wrappers(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut in_code_block = false;
-
-    for (i, line) in text.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_code_block = !in_code_block;
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(line);
-            continue;
-        }
-        if in_code_block {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(line);
-            continue;
-        }
-
-        let trimmed_line = line.trim();
-        if (trimmed_line.starts_with("<div") && trimmed_line.ends_with('>'))
-            || trimmed_line == "</div>"
-            || trimmed_line == "<center>"
-            || trimmed_line == "</center>"
-            || trimmed_line == "<br />"
-            || trimmed_line == "<br/>"
-            || trimmed_line == "<br>"
-        {
-            continue;
-        }
-
-        if i > 0 && !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
-    if text.ends_with('\n') && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
+pub use super::format_html_wrappers;
 
 /// Structured data for a single badge / pill item.
 #[derive(Clone, Debug, PartialEq)]

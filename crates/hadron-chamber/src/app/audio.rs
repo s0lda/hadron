@@ -7,15 +7,8 @@
 //! - Human input blocker / attention required
 
 use crate::config::SoundTheme;
+pub use crate::config::AudioConfig;
 use serde::{Deserialize, Serialize};
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_volume() -> f32 {
-    0.5
-}
 
 /// Distinct audio cues corresponding to swarm milestones and chat interaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,48 +117,6 @@ pub enum HapticPattern {
     DoublePulse,
     WarningThud,
     MessagePulse,
-}
-
-/// Configuration for audio and haptic telemetry feedback.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AudioConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_volume")]
-    pub volume: f32, // 0.0 to 1.0
-    #[serde(default = "default_true")]
-    pub haptic_enabled: bool,
-    #[serde(default = "default_true")]
-    pub cue_gate_approval: bool,
-    #[serde(default = "default_true")]
-    pub cue_merge_collision: bool,
-    #[serde(default = "default_true")]
-    pub cue_turn_finish: bool,
-    #[serde(default = "default_true")]
-    pub cue_blocked_on_human: bool,
-    #[serde(default = "default_true")]
-    pub cue_message_received: bool,
-    #[serde(default = "default_true")]
-    pub cue_message_sent: bool,
-    #[serde(default)]
-    pub sound_theme: SoundTheme,
-}
-
-impl Default for AudioConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            volume: 0.5,
-            haptic_enabled: true,
-            cue_gate_approval: true,
-            cue_merge_collision: true,
-            cue_turn_finish: true,
-            cue_blocked_on_human: true,
-            cue_message_received: true,
-            cue_message_sent: true,
-            sound_theme: SoundTheme::Classic,
-        }
-    }
 }
 
 /// Dispatcher for audio and haptic telemetry cues.

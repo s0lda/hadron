@@ -72,6 +72,25 @@ pub fn print_help() {
     println!("    update [--version <v>]  Self-update to latest or specific release version");
 }
 
+/// The numeric components of a `v`-prefixed release tag, or `None` for anything else.
+///
+/// **This repo's tags are not all releases.** `/abandon` writes an archive ref for every
+/// branch it discards (`archive/<slug>`, see the branch-deletion invariant), and there
+/// are several already. Without this filter, one `git push --tags` would make the update
+/// pill offer "update to version archive/cli-agy-auto-update-20260727" and a click would
+/// run `cargo install` against whatever `main` happened to be.
+///
+/// Returning the components rather than the string is what lets the caller order them
+/// NUMERICALLY: `git ls-remote` sorts its output lexicographically, under which
+/// `v0.10.0` sorts before `v0.9.0`, so "the last line" is not "the newest release".
+pub(crate) fn release_version(tag: &str) -> Option<Vec<u64>> {
+    // `git ls-remote` emits a peeled `refs/tags/v1.0^{}` line beside each annotated tag.
+    let tag = tag.strip_suffix("^{}").unwrap_or(tag);
+    let rest = tag.strip_prefix('v')?;
+    let parts: Vec<u64> = rest.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
 /// Validates that a version string contains only safe semver characters.
 pub fn validate_version_string(v: &str) -> Result<&str, String> {
     let clean = v.trim_start_matches('v');

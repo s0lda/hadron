@@ -59,6 +59,12 @@ Source builds require Rust `1.93+` (pinned `gpui_util` uses `[T]::as_array`, sta
 cargo install --locked --git https://github.com/s0lda/hadron.git hadron
 ```
 
+For headless Linux servers or CI runners without Vulkan/X11/Wayland, install the CLI/daemon/MCP binaries without GPUI:
+
+```bash
+cargo install --locked --git https://github.com/s0lda/hadron.git hadron --no-default-features
+```
+
 </details>
 
 ### 2. Run in Any Git Repository
