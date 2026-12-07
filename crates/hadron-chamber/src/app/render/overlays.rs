@@ -20,6 +20,24 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.82",
+        date: Some("2026-12-07"),
+        added: &[
+            "Standalone Diff Audit & Rules CLI Wedge (hadron-gatekeeper, hadron-gluon, hadron-forge, hadron-forge-mcp): Added typed DiffAuditReport with escaped GitHub Actions annotations, upgraded hadron-gluon audit-diff with --staged/--working-tree (including untracked non-ignored files), --format <markdown|json|github>, and --strict, added hadron-gluon rules [list|init|validate], and wired audit_diff_report_for_repo + detect_default_branch into Forge pre-flight and hadron_forge_audit_diff",
+            "Upgraded Headless hadron run / hadron ci Runner (hadron-chamber): Added --wait, --timeout, --repo, --json, '--' separator, unknown-flag rejection, loopback RPC daemon wake, fail-fast offline detection, and pure hub-and-spoke completion tracking",
+            "Promoted Backend Unbounded Subprocess Guard & Headless CI Workflow (hadron-gatekeeper, CI): Promoted Backend Unbounded Subprocess Guard blocking raw .output()/subprocess .status() calls in backend src/, and added .github/workflows/ci.yml running headless --no-default-features builds/tests, backend crate suites, installer tests, and PR audit-diff dogfooding",
+            "Cold-Reader Documentation & Architecture Deep-Dive (README.md, docs/): Rewrote README around isolated worktrees, Merge Gate, and standalone CLI/MCP wedges, added docs/architecture/engineering-deep-dive.md, and added a commands.md parity test",
+        ],
+        changed: &[
+            "Unified Forge CAS Hash SSOT & Dead FsTx Removal (hadron-forge, hadron-forge-mcp): Consolidated 8-hex short_hash and 64-hex blake3 matching into SSOT cas_digest_matches/cas_hash_matches across write_file_cas, delete_file_cas, BatchEditTransaction, and MCP write_file/batch_edit while rejecting empty/partial prefixes, and deleted redundant zero-caller fs_tx.rs",
+        ],
+        fixed: &[
+            "Headless --no-default-features Buildability (hadron-chamber): Restored zero-GPUI headless builds and lib tests with identical ChamberPrefs JSON schema via AudioConfig in config.rs, release_version in headless_runner.rs, format_html_wrappers in mermaid/mod.rs, and cfg(feature = \"gui\") gating",
+            "Bounded Async ACP Boot, Hidden WSL Reap & Subprocess Bounds (hadron-gluon, hadron-lattice, hadron-chamber): Converted AcpQuark::boot to non-blocking 120s async boot_with_timeout with BootAbortGuard teardown, detached 5s-bounded CREATE_NO_WINDOW WSL reap, pruned dead HeartbeatTracker, and bounded Windows taskkill (3s) and clipboard waits (5s)",
+            "CLI Ergonomics, /settle Skill Routing & Dialog Cancel Hygiene (hadron-gluon, hadron-chamber): Added exit-0 stdout --version/-V and --help/-h across hadron-gluon and subcommands, rejected --interval-ms 0, suppressed /settle debate hijack, and stopped canceled OS directory pickers from falling through",
+        ],
+    },
+    Release {
         version: "0.33.81",
         date: Some("2026-12-06"),
         added: &[],

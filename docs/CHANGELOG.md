@@ -5,6 +5,37 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.82] - 2026-12-07
+
+### Added
+- **Standalone Diff Audit & Rules CLI Wedge (`hadron-gatekeeper`, `hadron-gluon`, `hadron-forge`, `hadron-forge-mcp`)**:
+  - Added typed `DiffAuditReport` (`audit_diff_report_with_rules`, `audit_diff_report_for_repo`, `rejection()` preserving non-blocking warnings alongside blocking findings, and `to_github_annotations()` emitting escaped `::error` / `::warning` workflow annotations) in `crates/hadron-gatekeeper/src/merge.rs`, and pruned dead `lint_diff_in_repo`.
+  - Upgraded `hadron-gluon audit-diff` (`crates/hadron-gluon/src/{cli,merge}.rs`) with `--staged`/`--cached`, `--working-tree` (auditing both tracked working-tree diffs and synthesized diffs for untracked non-ignored files via `git ls-files --others --exclude-standard -z`, fail-closed with symlink/binary/`1 MiB`/`8 MiB` bounds), `--format <markdown|json|github>` / `--json`, and `--strict` warning-to-failure gating.
+  - Added `hadron-gluon rules [list | init <rust|typescript|python|general> [--force] | validate] [--repo <path>] [--json]` for managing `.hadron/rules.json` from terminals and CI without opening the desktop app.
+  - Wired `audit_diff_report_for_repo` and `detect_default_branch` across `hadron-forge` pre-flight (`crates/hadron-forge/src/gate.rs`) and `hadron-forge-mcp` (`hadron_forge_audit_diff`), preserving `audit_warnings` on rejection.
+- **Upgraded Headless `hadron run` / `hadron ci` Runner (`hadron-chamber`)**:
+  - Added `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`, `--` separator, and unknown-flag rejection to `hadron run` and `hadron ci` (`crates/hadron-chamber/src/headless_runner.rs`), waking a running `hadron-gluon` over loopback RPC (`notify_daemon_wake`), failing fast when offline under `--wait`, and tracking completion via a pure hub-and-spoke state machine (`evaluate_headless_wait_events`).
+- **Promoted Backend Unbounded Subprocess Guard & Headless CI Workflow (`hadron-gatekeeper`, `.github/workflows/ci.yml`)**:
+  - Promoted `Backend Unbounded Subprocess Guard` in `crates/hadron-gatekeeper/src/invariant_linter.rs`, blocking added production raw `.output()` / subprocess `.status()` calls across `crates/hadron-{gluon,forge,forge-mcp,gatekeeper,lattice}/src/` while allowlisting non-subprocess `.status()` getters (`scrub_non_subprocess_status`).
+  - Added `.github/workflows/ci.yml` on `push` (`main`) and `pull_request` running headless `--no-default-features` check/build/lib tests, backend crate test suites, installer script tests, and PR `hadron-gluon audit-diff --format github` dogfooding.
+- **Cold-Reader Documentation & Architecture Deep-Dive (`README.md`, `docs/`)**:
+  - Rewrote `README.md` around Hadron's isolated-worktree / Merge Gate / standalone CLI wedge and added `docs/architecture/engineering-deep-dive.md` detailing AST edit-by-hash, sandboxing, Merge Gate internals, and drop-in MCP/CI setups, plus a `commands.md` parity test against `hadron_chamber::text::COMMANDS`.
+
+### Changed
+- **Unified Forge CAS Hash SSOT & Dead `FsTx` Removal (`hadron-forge`, `hadron-forge-mcp`)**:
+  - Defined SSOT `cas_digest_matches` / `cas_hash_matches` (`FULL_HASH_LEN = 64`, `HASH_LEN = 8`) in `crates/hadron-forge/src/block.rs` accepting exact 8-hex `short_hash` or 64-hex `blake3` digests while rejecting empty strings and partial prefixes, and delegated `write_file_cas`, `delete_file_cas`, `BatchEditTransaction::hash_matches`, and `hadron-forge-mcp` `write_file` / `batch_edit` `TreeGuard` pre-checks to it.
+  - Removed redundant `FsTx` double-rollback staging from `hadron_forge_batch_edit` (`crates/hadron-forge-mcp/src/tools/edit.rs`) so `BatchEditTransaction::validate_and_apply` is the single atomic rollback SSOT, and deleted dead zero-caller `crates/hadron-forge/src/fs_tx.rs`.
+
+### Fixed
+- **Headless `--no-default-features` Buildability (`hadron-chamber`)**:
+  - Restored zero-GPUI headless builds (`cargo build -p hadron --no-default-features --bins` and `cargo test -p hadron --no-default-features --lib`) with identical `ChamberPrefs` JSON schema by relocating `AudioConfig` to `config.rs`, `release_version` to `headless_runner.rs`, and `format_html_wrappers` to `mermaid/mod.rs` and gating GPUI-only helpers/tests behind `#[cfg(feature = "gui")]`.
+- **Bounded Async ACP Boot, Hidden WSL Reap & Subprocess Bounds (`hadron-gluon`, `hadron-lattice`, `hadron-chamber`)**:
+  - Converted `AcpQuark::boot` (`crates/hadron-gluon/src/adapter/acp/session.rs`) to non-blocking async `boot_with_timeout` (`120s`) with `BootAbortGuard` teardown on timeout/cancellation, detached 5s-bounded `reap_wsl_tagged_processes` with `CREATE_NO_WINDOW` in `crates/hadron-gluon/src/adapter/runner.rs`, and pruned dead `HeartbeatTracker` (`crates/hadron-gluon/src/engine/heartbeat.rs`).
+  - Bounded Windows `kill_process_group` `taskkill` (3s via `wait_child_until_deadline` in `crates/hadron-lattice/src/sys/process.rs`) and `copy_to_system_clipboard` subprocess waits (`5s` via `pipe_stdin_and_wait_bounded` in `crates/hadron-chamber/src/sys.rs`).
+- **CLI Ergonomics, `/settle` Skill Routing & Dialog Cancel Hygiene (`hadron-gluon`, `hadron-chamber`)**:
+  - Added exit-0 stdout `--version`/`-V` and `--help`/`-h` handling across `hadron-gluon` top-level and `audit-diff`/`rules`/`eval` subcommands and rejected `--interval-ms 0` in `parse_top_level_args` (`crates/hadron-gluon/src/cli.rs`).
+  - Suppressed `/settle` debate-skill hijack (`crates/hadron-gluon/src/skills/select.rs`) and stopped canceled OS directory dialogs from falling through to fallback pickers (`crates/hadron-chamber/src/sys.rs`).
+
 ## [0.33.81] - 2026-12-06
 
 ### Changed

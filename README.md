@@ -97,7 +97,7 @@ hadron-gluon rules init rust              # seed .hadron/rules.json (rust|typesc
 hadron-gluon rules list                   # inspect active repo gate rules (--json supported)
 hadron-gluon rules validate               # verify schema and regexes fail-closed
 hadron-gluon audit-diff --staged          # pre-commit hook: audit staged changes
-hadron-gluon audit-diff --working-tree    # audit uncommitted edits locally
+hadron-gluon audit-diff --working-tree    # audit uncommitted tracked & untracked edits locally
 hadron-gluon audit-diff --base main --format github --strict  # GitHub Actions annotations
 hadron-gluon audit-diff --base main --format json             # structured JSON report
 ```

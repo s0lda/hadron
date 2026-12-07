@@ -28,8 +28,8 @@ Traditional line-based patches (`old_line..new_line`) break when concurrent edit
   * **>1 matches** (e.g. byte-identical blocks): returns `EditOutcome::Rejected` (`"ambiguous hash ..."`), refusing to guess which copy to rewrite.
 * **Path-jailed execution** (`crates/hadron-forge/src/file.rs`, `apply_block_edit`): resolves every target path through `resolve_jailed_path_for_write`, which rejects `..` components, canonicalizes the longest existing ancestor to defeat symlink escapes outside `Root` (or explicitly granted `ExternalRoot`s), rejects `Lang::Opaque` with `ForgeError::NotHashable` for AST block edits, and writes via `hadron_lattice::json_store::write_text_atomic`.
 * **Whole-file CAS and multi-file atomic batches**:
-  * `write_file_cas` and `delete_file_cas` (`crates/hadron-forge/src/file.rs`) verify `expected_hash` against `short_hash` of the current file before writing or removing.
-  * `hadron_forge_batch_edit` (`crates/hadron-forge-mcp/src/tools/edit.rs`) combines `TreeGuard::watch_file` (`crates/hadron-forge/src/tree_guard.rs`), `FsTx` (`crates/hadron-forge/src/fs_tx.rs`), and `BatchEditTransaction::validate_and_apply` (`crates/hadron-forge/src/transaction.rs`) to validate full `blake3` hashes across all operations before writing and roll back prior backups if any file fails validation or I/O.
+  * `write_file_cas` and `delete_file_cas` (`crates/hadron-forge/src/file.rs`) verify `expected_hash` via SSOT `cas_hash_matches` (`crates/hadron-forge/src/block.rs`), accepting either the canonical 8-hex `short_hash` or the full 64-hex `blake3` digest (and rejecting empty strings or partial prefixes) before writing or removing.
+  * `hadron_forge_batch_edit` (`crates/hadron-forge-mcp/src/tools/edit.rs`) combines `TreeGuard::watch_file` (`crates/hadron-forge/src/tree_guard.rs`) and `BatchEditTransaction::validate_and_apply` (`crates/hadron-forge/src/transaction.rs`) using the same SSOT `cas_digest_matches` matcher across all operations before writing and rolling back prior backups if any file fails validation or I/O.
 
 ---
 
@@ -130,7 +130,7 @@ usage: hadron-gluon audit-diff [--base <ref> | --staged | --cached | --working-t
 
 * `--base <ref>`: base ref to diff against via `<base>...HEAD` (defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters). Mutually exclusive with `--staged`/`--cached` and `--working-tree`.
 * `--staged` / `--cached`: audit only staged changes (`git diff --cached --`) for `pre-commit` hooks.
-* `--working-tree`: audit uncommitted working-tree changes (`git diff HEAD --`, or `git diff --` on an unborn `HEAD`).
+* `--working-tree`: audit uncommitted tracked changes (`git diff HEAD --`, or `git diff --` on an unborn `HEAD`) and untracked non-ignored files (`git ls-files --others --exclude-standard -z`, skipping symlinks, binaries, and oversized files).
 * `--format <markdown|json|github>` (and `--json` shorthand): emit human-readable Markdown (default), structured JSON (`DiffAuditReport`), or GitHub Actions `::error`/`::warning` workflow annotations.
 * `--strict`: fail with exit code `1` when non-blocking `warn` rules trigger.
 * `--repo <path>`: repository or worktree path (defaults to current directory).
