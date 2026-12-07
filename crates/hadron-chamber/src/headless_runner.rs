@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
-use hadron_lattice::io::append_event;
+use std::time::{Duration, Instant};
+
+use hadron_lattice::io::{append_event, read_events};
 use hadron_lattice::term::{self, Source};
-use hadron_lattice::{Actor, Event, Kind};
+use hadron_lattice::{Actor, AttentionUrgency, Event, Kind, Severity, Ulid};
+use serde::Serialize;
 
 /// High-level actions parsed from CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +67,8 @@ pub fn print_help() {
     println!("    --no-daemon      Attach to an already-running gluon daemon without auto-spawning one\n");
     println!("SUBCOMMANDS:");
     println!("    init                    Initialize Git repository and auto-discover Quark roster");
-    println!("    run <prompt>            Run a single headless swarm turn");
-    println!("    ci [--plan <path>]      Run autonomous headless CI execution");
+    println!("    run [FLAGS] <prompt>    Submit a headless swarm turn (`--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)");
+    println!("    ci [FLAGS] <plan>       Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)");
     println!("    update [--version <v>]  Self-update to latest or specific release version");
 }
 
@@ -522,79 +525,393 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// Default wall-clock wait timeout (seconds) for `hadron run --wait` / `hadron ci --wait`.
+pub const DEFAULT_HEADLESS_TIMEOUT_SECS: u64 = 600;
+
+/// Options controlling headless `hadron run` and `hadron ci` execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessOptions {
+    pub repo: Option<PathBuf>,
+    pub wait: bool,
+    pub timeout_secs: u64,
+    pub json: bool,
+}
+
+impl Default for HeadlessOptions {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            wait: false,
+            timeout_secs: DEFAULT_HEADLESS_TIMEOUT_SECS,
+            json: false,
+        }
+    }
+}
+
 /// Subcommands supported by Hadron in headless runner mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadlessCommand {
-    Run { prompt: String },
-    Ci { plan_path: PathBuf },
+    Run {
+        prompt: String,
+        options: HeadlessOptions,
+    },
+    Ci {
+        plan_path: PathBuf,
+        options: HeadlessOptions,
+    },
+    InvalidArgs(String),
+}
+
+/// Pure outcome of scanning `field.jsonl` events after a headless submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadlessWaitOutcome {
+    Pending,
+    Completed {
+        reply_id: Ulid,
+        from: String,
+        body: String,
+    },
+    Failed {
+        from: String,
+        error: String,
+    },
+}
+
+/// Structured result emitted by `run_headless_batch_report` (and serialized under `--json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeadlessBatchReport {
+    pub command: &'static str,
+    pub submission_id: String,
+    pub field_path: String,
+    pub daemon_running: bool,
+    pub daemon_woken: bool,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+fn parse_positive_timeout(raw: &str) -> Result<u64, String> {
+    let secs = raw
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid `--timeout` value '{raw}': expected positive integer seconds"))?;
+    if secs == 0 {
+        return Err("Invalid `--timeout` value '0': expected positive integer seconds".into());
+    }
+    Ok(secs)
 }
 
 /// Parses CLI arguments into a `HeadlessCommand` if matching `run` or `ci`.
+/// Returns `None` for non-headless commands or explicit help requests (`hadron run`, `-h`/`--help`).
 pub fn parse_headless_command(args: &[String]) -> Option<HeadlessCommand> {
     if args.len() < 2 {
         return None;
     }
-    match args[1].as_str() {
-        "run" => {
-            if args.len() >= 3 {
-                Some(HeadlessCommand::Run {
-                    prompt: args[2..].join(" "),
-                })
-            } else {
-                None
-            }
-        }
-        "ci" => {
-            let mut plan_path = None;
-            let mut iter = args[2..].iter();
-            while let Some(arg) = iter.next() {
-                if arg == "--plan" {
-                    if let Some(val) = iter.next() {
-                        plan_path = Some(PathBuf::from(val));
-                    }
-                } else if !arg.starts_with("--") {
-                    plan_path = Some(PathBuf::from(arg));
+    let sub = args[1].as_str();
+    if sub != "run" && sub != "ci" {
+        return None;
+    }
+    let tail = &args[2..];
+    if tail.is_empty() {
+        return None;
+    }
+
+    let mut options = HeadlessOptions::default();
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut plan_path: Option<PathBuf> = None;
+    let mut parsing_flags = true;
+    let mut idx = 0usize;
+
+    while idx < tail.len() {
+        let arg = tail[idx].as_str();
+        if parsing_flags {
+            match arg {
+                "-h" | "--help" => return None,
+                "--" => {
+                    parsing_flags = false;
+                    idx += 1;
+                    continue;
                 }
+                "--wait" => {
+                    options.wait = true;
+                    idx += 1;
+                    continue;
+                }
+                "--json" => {
+                    options.json = true;
+                    idx += 1;
+                    continue;
+                }
+                "--repo" => {
+                    let Some(val) = tail.get(idx + 1).filter(|s| !s.is_empty()) else {
+                        return Some(HeadlessCommand::InvalidArgs(
+                            "Missing path after `--repo`".into(),
+                        ));
+                    };
+                    options.repo = Some(PathBuf::from(val));
+                    idx += 2;
+                    continue;
+                }
+                "--timeout" => {
+                    let Some(val) = tail.get(idx + 1) else {
+                        return Some(HeadlessCommand::InvalidArgs(
+                            "Missing seconds value after `--timeout`".into(),
+                        ));
+                    };
+                    match parse_positive_timeout(val) {
+                        Ok(secs) => {
+                            options.timeout_secs = secs;
+                            options.wait = true;
+                        }
+                        Err(e) => return Some(HeadlessCommand::InvalidArgs(e)),
+                    }
+                    idx += 2;
+                    continue;
+                }
+                "--plan" if sub == "ci" => {
+                    let Some(val) = tail.get(idx + 1).filter(|s| !s.is_empty()) else {
+                        return Some(HeadlessCommand::InvalidArgs(
+                            "Missing path after `--plan`".into(),
+                        ));
+                    };
+                    plan_path = Some(PathBuf::from(val));
+                    idx += 2;
+                    continue;
+                }
+                _ if arg.starts_with("--repo=") => {
+                    let val = &arg["--repo=".len()..];
+                    if val.is_empty() {
+                        return Some(HeadlessCommand::InvalidArgs(
+                            "Missing path after `--repo=`".into(),
+                        ));
+                    }
+                    options.repo = Some(PathBuf::from(val));
+                    idx += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--timeout=") => {
+                    let val = &arg["--timeout=".len()..];
+                    match parse_positive_timeout(val) {
+                        Ok(secs) => {
+                            options.timeout_secs = secs;
+                            options.wait = true;
+                        }
+                        Err(e) => return Some(HeadlessCommand::InvalidArgs(e)),
+                    }
+                    idx += 1;
+                    continue;
+                }
+                _ if sub == "ci" && arg.starts_with("--plan=") => {
+                    let val = &arg["--plan=".len()..];
+                    if val.is_empty() {
+                        return Some(HeadlessCommand::InvalidArgs(
+                            "Missing path after `--plan=`".into(),
+                        ));
+                    }
+                    plan_path = Some(PathBuf::from(val));
+                    idx += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Some(HeadlessCommand::InvalidArgs(format!(
+                        "Unknown option '{arg}' for `hadron {sub}`"
+                    )));
+                }
+                _ => {}
             }
-            plan_path.map(|p| HeadlessCommand::Ci { plan_path: p })
         }
+
+        if sub == "run" {
+            prompt_parts.push(tail[idx].clone());
+        } else if plan_path.is_none() {
+            plan_path = Some(PathBuf::from(arg));
+        } else {
+            return Some(HeadlessCommand::InvalidArgs(format!(
+                "Unexpected extra argument '{arg}' for `hadron ci`"
+            )));
+        }
+        idx += 1;
+    }
+
+    match sub {
+        "run" => {
+            let prompt = prompt_parts.join(" ");
+            if prompt.trim().is_empty() {
+                Some(HeadlessCommand::InvalidArgs(
+                    "Missing prompt for `hadron run`".into(),
+                ))
+            } else {
+                Some(HeadlessCommand::Run { prompt, options })
+            }
+        }
+        "ci" => match plan_path {
+            Some(p) => Some(HeadlessCommand::Ci {
+                plan_path: p,
+                options,
+            }),
+            None => Some(HeadlessCommand::InvalidArgs(
+                "Missing plan path for `hadron ci` (pass `--plan <path>` or `<path>`)".into(),
+            )),
+        },
         _ => None,
     }
 }
 
-/// Executes a headless batch command, appending a turn event to the field.
-pub fn run_headless_batch(cmd: HeadlessCommand, repo_root: &Path) -> Result<(), String> {
-    let field_path = repo_root.join(".hadron").join("field.jsonl");
-    if let Some(parent) = field_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Returns `true` if a live `hadron-gluon` daemon holds `gluon.lock` for `field_dir`.
+pub(crate) fn is_gluon_running(field_dir: &Path) -> bool {
+    let lock_path = field_dir.join("gluon.lock");
+    if !lock_path.exists() {
+        return false;
     }
-
-    match cmd {
-        HeadlessCommand::Run { prompt } => {
-            term::info(
-                Source::Chamber,
-                &format!("Headless Runner: Submitting prompt to swarm: \"{}\"", prompt),
-            );
-            let ev = Event::new(Actor::Human, None, Kind::Message { body: prompt });
-            append_event(&field_path, &ev).map_err(|e| format!("Failed to append event: {e}"))?;
-            term::info(Source::Chamber, "Turn submitted successfully to field.");
-            Ok(())
+    if let Some(pid) = crate::sys::read_lock_pid(&lock_path) {
+        if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, field_dir) {
+            return true;
         }
-        HeadlessCommand::Ci { plan_path } => {
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            let lock_res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if lock_res == 0 {
+                unsafe { libc::flock(fd, libc::LOCK_UN) };
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates `field.jsonl` events after `submission_id` to determine whether the swarm has
+/// handed control back to the human, failed terminally, or is still working.
+///
+/// Internal worker traffic (`to: Some(_)`) and orchestrator delegations (line-start `@<quark>`
+/// mentions outside code fences) keep the state [`HeadlessWaitOutcome::Pending`].
+pub fn evaluate_headless_wait_events(submission_id: Ulid, events: &[Event]) -> HeadlessWaitOutcome {
+    let Some(pos) = events.iter().position(|e| e.id == submission_id) else {
+        return HeadlessWaitOutcome::Pending;
+    };
+
+    let mut outcome = HeadlessWaitOutcome::Pending;
+    for ev in &events[pos + 1..] {
+        match (&ev.from, &ev.to, &ev.kind) {
+            (Actor::Quark(q), None, Kind::Message { body }) => {
+                if body.trim().is_empty() {
+                    continue;
+                }
+                let routes_to_quark = crate::text::line_start_mentions(body)
+                    .iter()
+                    .any(|m| !m.eq_ignore_ascii_case("human"));
+                if !routes_to_quark {
+                    outcome = HeadlessWaitOutcome::Completed {
+                        reply_id: ev.id,
+                        from: q.as_str().to_string(),
+                        body: body.clone(),
+                    };
+                }
+            }
+            (Actor::Gluon, None, Kind::Message { body })
+                if ev.severity == Some(Severity::Error) =>
+            {
+                outcome = HeadlessWaitOutcome::Failed {
+                    from: "gluon".to_string(),
+                    error: body.clone(),
+                };
+            }
+            (_, None, Kind::AttentionRequired {
+                urgency: AttentionUrgency::Blocker | AttentionUrgency::Critical,
+                summary,
+                action_needed,
+            }) => {
+                let error = match action_needed.as_deref().map(str::trim) {
+                    Some(action) if !action.is_empty() => format!("{summary} ({action})"),
+                    _ => summary.clone(),
+                };
+                let from = match &ev.from {
+                    Actor::Quark(q) => q.as_str().to_string(),
+                    Actor::Gluon => "gluon".to_string(),
+                    Actor::Human => "human".to_string(),
+                };
+                outcome = HeadlessWaitOutcome::Failed { from, error };
+            }
+            _ => {}
+        }
+    }
+    outcome
+}
+
+fn wait_for_headless_completion(
+    field_path: &Path,
+    field_dir: &Path,
+    submission_id: Ulid,
+    timeout: Duration,
+) -> Result<HeadlessWaitOutcome, String> {
+    let deadline = Instant::now() + timeout;
+    let mut rpc_offset: u64 = 0;
+    let mut cached_events: Vec<Event> = Vec::new();
+    let mut used_rpc = false;
+
+    loop {
+        if let Some((chunk, next_offset)) =
+            crate::rpc_client::poll_field_via_rpc(field_dir, rpc_offset, 500)
+        {
+            if !used_rpc {
+                cached_events.clear();
+                used_rpc = true;
+            }
+            cached_events.extend(chunk);
+            rpc_offset = next_offset;
+        } else {
+            used_rpc = false;
+            rpc_offset = 0;
+            cached_events = read_events(field_path)
+                .map_err(|e| format!("Failed to read {}: {e}", field_path.display()))?;
+        }
+
+        match evaluate_headless_wait_events(submission_id, &cached_events) {
+            HeadlessWaitOutcome::Pending => {}
+            terminal => return Ok(terminal),
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "Timed out after {}s waiting for swarm response (submission {})",
+                timeout.as_secs(),
+                submission_id
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200).min(deadline - now));
+    }
+}
+
+/// Executes a headless batch command, returning a structured [`HeadlessBatchReport`].
+pub fn run_headless_batch_report(
+    cmd: HeadlessCommand,
+    repo_root: &Path,
+) -> Result<HeadlessBatchReport, String> {
+    let (command_name, options, body) = match cmd {
+        HeadlessCommand::InvalidArgs(msg) => return Err(msg),
+        HeadlessCommand::Run { prompt, options } => ("run", options, prompt),
+        HeadlessCommand::Ci { plan_path, options } => {
+            let target_repo = options.repo.as_deref().unwrap_or(repo_root);
             let resolved_plan = if plan_path.is_absolute() {
                 plan_path
             } else {
-                repo_root.join(plan_path)
+                target_repo.join(plan_path)
             };
-
             if !resolved_plan.exists() {
                 return Err(format!("Plan file not found: {}", resolved_plan.display()));
             }
-
-            term::info(
-                Source::Chamber,
-                &format!("Headless CI: Executing plan at {}", resolved_plan.display()),
-            );
             let content = std::fs::read_to_string(&resolved_plan)
                 .map_err(|e| format!("Failed to read plan: {e}"))?;
             let prompt = format!(
@@ -602,12 +919,126 @@ pub fn run_headless_batch(cmd: HeadlessCommand, repo_root: &Path) -> Result<(), 
                 resolved_plan.display(),
                 content
             );
-            let ev = Event::new(Actor::Human, None, Kind::Message { body: prompt });
-            append_event(&field_path, &ev).map_err(|e| format!("Failed to append event: {e}"))?;
-            term::info(Source::Chamber, "CI plan submitted successfully to field.");
-            Ok(())
+            ("ci", options, prompt)
+        }
+    };
+
+    let target_repo = options.repo.as_deref().unwrap_or(repo_root);
+    let field_dir = target_repo.join(".hadron");
+    let field_path = field_dir.join("field.jsonl");
+
+    if options.wait {
+        let daemon_alive =
+            is_gluon_running(&field_dir) || crate::rpc_client::notify_daemon_wake(&field_dir);
+        if !daemon_alive {
+            return Err(format!(
+                "hadron-gluon is not running for {} — start the daemon (`hadron-gluon {}`) before using `--wait`",
+                target_repo.display(),
+                field_path.display()
+            ));
         }
     }
+
+    if let Some(parent) = field_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+
+    if !options.json {
+        if command_name == "run" {
+            term::info(
+                Source::Chamber,
+                &format!("Headless Runner: Submitting prompt to swarm: \"{}\"", body),
+            );
+        } else {
+            term::info(
+                Source::Chamber,
+                &format!("Headless CI: Submitting plan to {}", field_path.display()),
+            );
+        }
+    }
+
+    let ev = Event::new(Actor::Human, None, Kind::Message { body });
+    let submission_id = ev.id;
+    append_event(&field_path, &ev).map_err(|e| format!("Failed to append event: {e}"))?;
+
+    let daemon_woken = crate::rpc_client::notify_daemon_wake(&field_dir);
+    let daemon_running = daemon_woken || is_gluon_running(&field_dir);
+
+    if options.wait {
+        match wait_for_headless_completion(
+            &field_path,
+            &field_dir,
+            submission_id,
+            Duration::from_secs(options.timeout_secs),
+        )? {
+            HeadlessWaitOutcome::Completed {
+                reply_id,
+                from,
+                body,
+            } => Ok(HeadlessBatchReport {
+                command: command_name,
+                submission_id: submission_id.to_string(),
+                field_path: field_path.display().to_string(),
+                daemon_running,
+                daemon_woken,
+                status: "completed",
+                reply_id: Some(reply_id.to_string()),
+                reply_from: Some(from),
+                reply: Some(body),
+            }),
+            HeadlessWaitOutcome::Failed { from, error } => {
+                Err(format!("Swarm failed ({from}): {error}"))
+            }
+            HeadlessWaitOutcome::Pending => Err("Wait ended without a terminal event".into()),
+        }
+    } else {
+        if !options.json {
+            if daemon_running {
+                term::info(
+                    Source::Chamber,
+                    &format!("Turn submitted to field ({submission_id}); daemon notified."),
+                );
+            } else {
+                term::warn(
+                    Source::Chamber,
+                    &format!(
+                        "Turn submitted to field ({submission_id}), but hadron-gluon is not running. Start `hadron-gluon {}` or launch `hadron` to execute it.",
+                        field_path.display()
+                    ),
+                );
+            }
+        }
+        Ok(HeadlessBatchReport {
+            command: command_name,
+            submission_id: submission_id.to_string(),
+            field_path: field_path.display().to_string(),
+            daemon_running,
+            daemon_woken,
+            status: "submitted",
+            reply_id: None,
+            reply_from: None,
+            reply: None,
+        })
+    }
+}
+
+/// Executes a headless batch command, appending a turn event to the field and optionally
+/// waiting for swarm completion.
+pub fn run_headless_batch(cmd: HeadlessCommand, repo_root: &Path) -> Result<(), String> {
+    let json = match &cmd {
+        HeadlessCommand::Run { options, .. } | HeadlessCommand::Ci { options, .. } => options.json,
+        HeadlessCommand::InvalidArgs(_) => false,
+    };
+    let report = run_headless_batch_report(cmd, repo_root)?;
+    if json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("Failed to serialize headless report: {e}"))?;
+        println!("{out}");
+    } else if let Some(reply) = &report.reply {
+        println!("{reply}");
+    }
+    Ok(())
 }
 
 /// Check whether `program` exists as an executable file on `PATH`.
@@ -761,9 +1192,68 @@ mod tests {
         assert_eq!(
             cmd,
             Some(HeadlessCommand::Run {
-                prompt: "Fix the bug".into()
+                prompt: "Fix the bug".into(),
+                options: HeadlessOptions::default(),
             })
         );
+    }
+
+    #[test]
+    fn test_parse_headless_command_run_flags_and_double_dash() {
+        let args = vec![
+            "hadron".into(),
+            "run".into(),
+            "--repo".into(),
+            "/tmp/proj".into(),
+            "--timeout".into(),
+            "45".into(),
+            "--json".into(),
+            "--".into(),
+            "--literal-flag".into(),
+            "prompt".into(),
+        ];
+        assert_eq!(
+            parse_headless_command(&args),
+            Some(HeadlessCommand::Run {
+                prompt: "--literal-flag prompt".into(),
+                options: HeadlessOptions {
+                    repo: Some(PathBuf::from("/tmp/proj")),
+                    wait: true,
+                    timeout_secs: 45,
+                    json: true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_headless_command_rejects_unknown_and_invalid_flags() {
+        let unknown = vec!["hadron".into(), "run".into(), "--bogus".into(), "hi".into()];
+        assert!(matches!(
+            parse_headless_command(&unknown),
+            Some(HeadlessCommand::InvalidArgs(msg)) if msg.contains("--bogus")
+        ));
+
+        let bad_timeout = vec![
+            "hadron".into(),
+            "run".into(),
+            "--timeout".into(),
+            "0".into(),
+            "hi".into(),
+        ];
+        assert!(matches!(
+            parse_headless_command(&bad_timeout),
+            Some(HeadlessCommand::InvalidArgs(msg)) if msg.contains("--timeout")
+        ));
+
+        let missing_prompt = vec!["hadron".into(), "run".into(), "--wait".into()];
+        assert!(matches!(
+            parse_headless_command(&missing_prompt),
+            Some(HeadlessCommand::InvalidArgs(msg)) if msg.contains("Missing prompt")
+        ));
+
+        let help = vec!["hadron".into(), "run".into(), "--help".into()];
+        assert_eq!(parse_headless_command(&help), None);
     }
 
     #[test]
@@ -773,12 +1263,19 @@ mod tests {
             "ci".into(),
             "--plan".into(),
             ".hadron/docs/plans/task.md".into(),
+            "--wait".into(),
+            "--json".into(),
         ];
         let cmd = parse_headless_command(&args);
         assert_eq!(
             cmd,
             Some(HeadlessCommand::Ci {
-                plan_path: PathBuf::from(".hadron/docs/plans/task.md")
+                plan_path: PathBuf::from(".hadron/docs/plans/task.md"),
+                options: HeadlessOptions {
+                    wait: true,
+                    json: true,
+                    ..HeadlessOptions::default()
+                },
             })
         );
     }
@@ -794,7 +1291,8 @@ mod tests {
         assert_eq!(
             cmd,
             Some(HeadlessCommand::Ci {
-                plan_path: PathBuf::from(".hadron/docs/plans/task.md")
+                plan_path: PathBuf::from(".hadron/docs/plans/task.md"),
+                options: HeadlessOptions::default(),
             })
         );
     }
@@ -815,19 +1313,221 @@ mod tests {
 
         let cmd = HeadlessCommand::Run {
             prompt: "Refactor router".into(),
+            options: HeadlessOptions::default(),
         };
-        let res = run_headless_batch(cmd, repo_root);
-        assert!(res.is_ok());
+        let report = run_headless_batch_report(cmd, repo_root).unwrap();
+        assert_eq!(report.command, "run");
+        assert_eq!(report.status, "submitted");
+        assert!(!report.daemon_running);
+        assert!(!report.daemon_woken);
 
         let field_path = repo_root.join(".hadron").join("field.jsonl");
         assert!(field_path.exists());
 
         let events = read_events(&field_path).unwrap();
         assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id.to_string(), report.submission_id);
         match &events[0].kind {
             Kind::Message { body } => assert_eq!(body, "Refactor router"),
             _ => panic!("Expected Message event"),
         }
+    }
+
+    #[test]
+    fn test_run_headless_batch_wait_fails_fast_when_daemon_offline_without_polluting_field() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+
+        let cmd = HeadlessCommand::Run {
+            prompt: "Run checks".into(),
+            options: HeadlessOptions {
+                wait: true,
+                timeout_secs: 5,
+                ..HeadlessOptions::default()
+            },
+        };
+        let err = run_headless_batch_report(cmd, repo_root).unwrap_err();
+        assert!(err.contains("hadron-gluon is not running"));
+        assert!(!repo_root.join(".hadron").join("field.jsonl").exists());
+    }
+
+    #[test]
+    fn test_wait_for_headless_completion_polls_until_reply_or_timeout() {
+        use hadron_lattice::QuarkId;
+
+        let dir = tempdir().unwrap();
+        let field_dir = dir.path().join(".hadron");
+        std::fs::create_dir_all(&field_dir).unwrap();
+        let field_path = field_dir.join("field.jsonl");
+
+        let submission = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "Summarize status".into(),
+            },
+        );
+        append_event(&field_path, &submission).unwrap();
+
+        // Short timeout with no reply must fail cleanly.
+        let timeout_err = wait_for_headless_completion(
+            &field_path,
+            &field_dir,
+            submission.id,
+            Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert!(timeout_err.contains("Timed out"));
+
+        // Appending a human-facing reply from another thread resolves the wait loop.
+        let writer_path = field_path.clone();
+        let reply = Event::new(
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::Message {
+                body: "Status: all green".into(),
+            },
+        );
+        let expected_id = reply.id;
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            append_event(&writer_path, &reply).unwrap();
+        });
+
+        let outcome = wait_for_headless_completion(
+            &field_path,
+            &field_dir,
+            submission.id,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            outcome,
+            HeadlessWaitOutcome::Completed {
+                reply_id: expected_id,
+                from: "cli-agy".into(),
+                body: "Status: all green".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_evaluate_headless_wait_events_state_machine() {
+        use hadron_lattice::QuarkId;
+
+        let pre_reply = Event::new(
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::Message {
+                body: "Older completed turn".into(),
+            },
+        );
+        let submission = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "Add parser tests".into(),
+            },
+        );
+        let dispatch = Event::new(
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::Message {
+                body: "Dispatching worker.\n\n@Antigravity Add parser tests.".into(),
+            },
+        );
+        let mut worker_err = Event::new(
+            Actor::Gluon,
+            Some(QuarkId::new("cli-agy")),
+            Kind::Message {
+                body: "Worker failed; orchestrator recovering".into(),
+            },
+        );
+        worker_err.severity = Some(Severity::Error);
+        let worker_reply = Event::new(
+            Actor::Quark(QuarkId::new("acp-agy")),
+            Some(QuarkId::new("cli-agy")),
+            Kind::Message {
+                body: "Done: added tests".into(),
+            },
+        );
+
+        // Pre-submission replies, orchestrator delegations, worker-addressed errors, and
+        // worker-to-orchestrator replies all stay Pending.
+        assert_eq!(
+            evaluate_headless_wait_events(
+                submission.id,
+                &[pre_reply.clone(), submission.clone(), dispatch.clone(), worker_err.clone(), worker_reply.clone()]
+            ),
+            HeadlessWaitOutcome::Pending
+        );
+
+        // Terminal unaddressed Gluon error fails.
+        let mut terminal_err = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: "Orchestrator quota exhausted".into(),
+            },
+        );
+        terminal_err.severity = Some(Severity::Error);
+        assert_eq!(
+            evaluate_headless_wait_events(
+                submission.id,
+                &[submission.clone(), terminal_err.clone()]
+            ),
+            HeadlessWaitOutcome::Failed {
+                from: "gluon".into(),
+                error: "Orchestrator quota exhausted".into(),
+            }
+        );
+
+        // Blocker attention event fails.
+        let blocker = Event::new(
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::AttentionRequired {
+                urgency: AttentionUrgency::Blocker,
+                summary: "Missing credentials".into(),
+                action_needed: Some("Set API key".into()),
+            },
+        );
+        assert_eq!(
+            evaluate_headless_wait_events(submission.id, &[submission.clone(), blocker]),
+            HeadlessWaitOutcome::Failed {
+                from: "cli-agy".into(),
+                error: "Missing credentials (Set API key)".into(),
+            }
+        );
+
+        // Unaddressed orchestrator reply without line-start quark mention completes
+        // (even if inline code mentions `@worker`).
+        let final_reply = Event::new(
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::Message {
+                body: "All tests pass (`@Antigravity` verified).".into(),
+            },
+        );
+        assert_eq!(
+            evaluate_headless_wait_events(
+                submission.id,
+                &[
+                    pre_reply,
+                    submission.clone(),
+                    dispatch,
+                    worker_err,
+                    worker_reply,
+                    final_reply.clone(),
+                ]
+            ),
+            HeadlessWaitOutcome::Completed {
+                reply_id: final_reply.id,
+                from: "cli-agy".into(),
+                body: "All tests pass (`@Antigravity` verified).".into(),
+            }
+        );
     }
 
     #[test]
@@ -837,6 +1537,7 @@ mod tests {
 
         let cmd = HeadlessCommand::Ci {
             plan_path: PathBuf::from("non_existent_plan.md"),
+            options: HeadlessOptions::default(),
         };
         let res = run_headless_batch(cmd, repo_root);
         assert!(res.is_err());
@@ -852,9 +1553,14 @@ mod tests {
 
         let cmd = HeadlessCommand::Ci {
             plan_path: PathBuf::from("plan.md"),
+            options: HeadlessOptions {
+                json: true,
+                ..HeadlessOptions::default()
+            },
         };
-        let res = run_headless_batch(cmd, repo_root);
-        assert!(res.is_ok());
+        let report = run_headless_batch_report(cmd, repo_root).unwrap();
+        assert_eq!(report.command, "ci");
+        assert_eq!(report.status, "submitted");
 
         let field_path = repo_root.join(".hadron").join("field.jsonl");
         let events = read_events(&field_path).unwrap();
@@ -896,7 +1602,10 @@ mod tests {
         );
         assert_eq!(
             parse_cli_action(&["hadron".into(), "run".into(), "test prompt".into()]),
-            CliAction::Batch(HeadlessCommand::Run { prompt: "test prompt".into() })
+            CliAction::Batch(HeadlessCommand::Run {
+                prompt: "test prompt".into(),
+                options: HeadlessOptions::default(),
+            })
         );
         assert_eq!(
             parse_cli_action(&["hadron".into(), "init".into()]),

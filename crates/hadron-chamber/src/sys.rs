@@ -870,6 +870,58 @@ pub fn is_wsl() -> bool {
     }
 }
 
+/// Maximum wall-clock wait for platform clipboard helper subprocesses (`clip.exe`,
+/// `powershell`, `wl-copy`, `xclip`, `xsel`, `pbcopy`) so a wedged clipboard daemon never
+/// leaks a background thread indefinitely.
+const CLIPBOARD_SUBPROCESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait for a spawned child process up to `deadline`, killing and reaping it if it hangs.
+/// Returns `true` iff the child exited cleanly with status 0 before the deadline.
+fn wait_child_bounded(child: &mut std::process::Child, deadline: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Spawn `cmd` with piped stdin and null stdout/stderr, write `bytes` to stdin, and wait
+/// up to `deadline` for a zero exit status.
+fn pipe_stdin_and_wait_bounded(
+    cmd: &mut Command,
+    bytes: &[u8],
+    deadline: std::time::Duration,
+) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(bytes);
+        drop(stdin);
+    }
+    wait_child_bounded(&mut child, deadline)
+}
+
 /// Write text to the system clipboard across all supported platforms (WSL, Wayland, X11, macOS, Windows).
 ///
 /// In addition to GPUI's internal clipboard, this bridges to native OS clipboard utilities
@@ -887,76 +939,52 @@ pub fn copy_to_system_clipboard(text: &str) {
                 // Under WSL, copy directly to the Windows host clipboard via clip.exe or PowerShell
                 let mut copied = false;
                 for prog in ["clip.exe", "/mnt/c/WINDOWS/system32/clip.exe"] {
-                    if let Ok(mut child) = Command::new(prog)
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            use std::io::Write;
-                            let _ = stdin.write_all(text.as_bytes());
-                            drop(stdin);
-                        }
-                        if child.wait().map(|s| s.success()).unwrap_or(false) {
-                            copied = true;
-                            break;
-                        }
+                    let mut cmd = Command::new(prog);
+                    if pipe_stdin_and_wait_bounded(
+                        &mut cmd,
+                        text.as_bytes(),
+                        CLIPBOARD_SUBPROCESS_DEADLINE,
+                    ) {
+                        copied = true;
+                        break;
                     }
                 }
                 if !copied {
-                    if let Ok(mut child) = hidden_powershell_command("$Input | Set-Clipboard")
-                        .stdin(std::process::Stdio::piped())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            use std::io::Write;
-                            let _ = stdin.write_all(text.as_bytes());
-                            drop(stdin);
-                        }
-                        let _ = child.wait();
-                    }
+                    let mut cmd = hidden_powershell_command("$Input | Set-Clipboard");
+                    let _ = pipe_stdin_and_wait_bounded(
+                        &mut cmd,
+                        text.as_bytes(),
+                        CLIPBOARD_SUBPROCESS_DEADLINE,
+                    );
                 }
             }
 
             // Also populate Wayland clipboard if Wayland is active and wl-copy is present
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some() {
-                if let Ok(mut child) = Command::new("wl-copy")
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(text.as_bytes());
-                        drop(stdin);
-                    }
-                    let _ = child.wait();
-                }
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_SOCKET").is_some()
+            {
+                let mut cmd = Command::new("wl-copy");
+                let _ = pipe_stdin_and_wait_bounded(
+                    &mut cmd,
+                    text.as_bytes(),
+                    CLIPBOARD_SUBPROCESS_DEADLINE,
+                );
             }
 
             // Also populate X11 clipboard if X11 is active (and not WSL)
             if std::env::var_os("DISPLAY").is_some() && !is_wsl() {
-                for cmd in ["xclip", "xsel"] {
-                    let mut cmd_builder = Command::new(cmd);
-                    if cmd == "xclip" {
+                for cmd_name in ["xclip", "xsel"] {
+                    let mut cmd_builder = Command::new(cmd_name);
+                    if cmd_name == "xclip" {
                         cmd_builder.args(["-selection", "clipboard", "-i"]);
                     } else {
                         cmd_builder.args(["-b", "-i"]);
                     }
-                    if let Ok(mut child) = cmd_builder
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            use std::io::Write;
-                            let _ = stdin.write_all(text.as_bytes());
-                            drop(stdin);
-                        }
-                        let _ = child.wait();
+                    if pipe_stdin_and_wait_bounded(
+                        &mut cmd_builder,
+                        text.as_bytes(),
+                        CLIPBOARD_SUBPROCESS_DEADLINE,
+                    ) {
                         break;
                     }
                 }
@@ -965,38 +993,24 @@ pub fn copy_to_system_clipboard(text: &str) {
 
         #[cfg(target_os = "macos")]
         {
-            if let Ok(mut child) = Command::new("pbcopy")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(text.as_bytes());
-                    drop(stdin);
-                }
-                let _ = child.wait();
-            }
+            let mut cmd = Command::new("pbcopy");
+            let _ = pipe_stdin_and_wait_bounded(
+                &mut cmd,
+                text.as_bytes(),
+                CLIPBOARD_SUBPROCESS_DEADLINE,
+            );
         }
 
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            if let Ok(mut child) = Command::new("clip.exe")
-                .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(text.as_bytes());
-                    drop(stdin);
-                }
-                let _ = child.wait();
-            }
+            let mut cmd = Command::new("clip.exe");
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            let _ = pipe_stdin_and_wait_bounded(
+                &mut cmd,
+                text.as_bytes(),
+                CLIPBOARD_SUBPROCESS_DEADLINE,
+            );
         }
     });
 }
@@ -2571,6 +2585,39 @@ mod tests {
                 DialogAttempt::Unavailable
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_bounded_handles_success_failure_and_timeout() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "cat >/dev/null"]);
+        assert!(pipe_stdin_and_wait_bounded(
+            &mut ok_cmd,
+            b"hello clipboard",
+            std::time::Duration::from_secs(2)
+        ));
+
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "exit 7"]);
+        assert!(!pipe_stdin_and_wait_bounded(
+            &mut fail_cmd,
+            b"",
+            std::time::Duration::from_secs(2)
+        ));
+
+        let start = std::time::Instant::now();
+        let mut hang_cmd = Command::new("sleep");
+        hang_cmd.arg("30");
+        assert!(!pipe_stdin_and_wait_bounded(
+            &mut hang_cmd,
+            b"",
+            std::time::Duration::from_millis(80)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded child wait must terminate hung processes promptly"
+        );
     }
 }
 

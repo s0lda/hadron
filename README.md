@@ -69,11 +69,11 @@ hadron init     # initializes .hadron/ and detects local CLI/ACP agents and API 
 hadron          # launches the desktop workspace and spawns hadron-gluon
 ```
 
-Or run headlessly from the terminal or CI:
+Or run headlessly from the terminal or CI (waking a running `hadron-gluon` over RPC, with optional `--wait`, `--timeout <secs>`, `--repo <path>`, and `--json`):
 
 ```bash
-hadron run "Add unit tests for the request parser"
-hadron ci --plan .hadron/docs/plans/<plan>.md
+hadron run --wait "Add unit tests for the request parser"
+hadron ci --plan .hadron/docs/plans/<plan>.md --wait --timeout 600 --json
 ```
 
 ---
