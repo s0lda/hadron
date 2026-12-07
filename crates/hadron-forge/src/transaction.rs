@@ -58,9 +58,19 @@ impl BatchEditTransaction {
         self.edits.push(edit);
     }
 
-    /// Compute hash hex string of content.
+    /// Compute full 64-hex `blake3` hash string of content.
     pub fn hash_content(content: &str) -> String {
         blake3::hash(content.as_bytes()).to_hex().to_string()
+    }
+
+    /// Returns `true` when `expected` matches either the full 64-hex `blake3` digest or
+    /// the canonical `short_hash` (`crate::block::HASH_LEN` hex chars, as emitted by
+    /// `read_blocks` and checked by `write_file_cas`) of `actual_full_hash`.
+    /// Rejects empty strings and arbitrary partial prefixes.
+    pub fn hash_matches(expected: &str, actual_full_hash: &str) -> bool {
+        expected == actual_full_hash
+            || (expected.len() == crate::block::HASH_LEN
+                && actual_full_hash.starts_with(expected))
     }
 
     /// Validate all file hashes and apply all edits atomically.
@@ -84,12 +94,13 @@ impl BatchEditTransaction {
 
                 if let Some(ref exp_hash) = op.expected_hash {
                     let actual_hash = Self::hash_content(&content);
-                    if exp_hash != &actual_hash {
+                    if !Self::hash_matches(exp_hash, &actual_hash) {
+                        let short = &actual_hash[..crate::block::HASH_LEN.min(actual_hash.len())];
                         return Err(BatchEditRollbackError {
                             failed_path: op.path.clone(),
                             reason: format!(
-                                "Hash mismatch: expected {}, found {}",
-                                exp_hash, actual_hash
+                                "Hash mismatch: expected {}, found {} (short {})",
+                                exp_hash, actual_hash, short
                             ),
                             restored_paths: Vec::new(),
                         });
@@ -211,5 +222,86 @@ mod tests {
         assert!(!created.exists());
         assert_eq!(errors.len(), 1, "expected 1 rollback error, got {errors:?}");
         assert!(errors[0].contains("blocked_as_dir"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn validate_and_apply_accepts_short_hash_and_full_hash_and_rejects_empty_or_partial() {
+        let dir = tempdir().unwrap();
+        let f_short = dir.path().join("short.rs");
+        let f_full = dir.path().join("full.rs");
+        fs::write(&f_short, "fn a() {}\n").unwrap();
+        fs::write(&f_full, "fn b() {}\n").unwrap();
+
+        let short_h = crate::block::short_hash("fn a() {}\n");
+        let full_h = BatchEditTransaction::hash_content("fn b() {}\n");
+
+        // Reject empty string and arbitrary short prefixes on existing files.
+        for bad in ["", &short_h[..4], &full_h[..12]] {
+            let mut tx = BatchEditTransaction::new();
+            tx.add_edit(FileEditOp {
+                path: f_short.clone(),
+                expected_hash: Some(bad.to_string()),
+                new_content: "should not write".into(),
+            });
+            let err = tx
+                .validate_and_apply()
+                .expect_err("empty or non-canonical prefix hash must fail on existing file");
+            assert!(err.reason.contains("Hash mismatch"), "{}", err.reason);
+            assert_eq!(fs::read_to_string(&f_short).unwrap(), "fn a() {}\n");
+        }
+
+        // Accept both 8-hex short_hash and 64-hex full blake3 hash in one transaction.
+        let mut tx = BatchEditTransaction::new();
+        tx.add_edit(FileEditOp {
+            path: f_short.clone(),
+            expected_hash: Some(short_h),
+            new_content: "fn a() { 1 }\n".into(),
+        });
+        tx.add_edit(FileEditOp {
+            path: f_full.clone(),
+            expected_hash: Some(full_h),
+            new_content: "fn b() { 2 }\n".into(),
+        });
+        let report = tx
+            .validate_and_apply()
+            .expect("both short_hash and full blake3 hash must validate");
+        assert_eq!(report.files_modified.len(), 2);
+        assert_eq!(fs::read_to_string(&f_short).unwrap(), "fn a() { 1 }\n");
+        assert_eq!(fs::read_to_string(&f_full).unwrap(), "fn b() { 2 }\n");
+    }
+
+    #[test]
+    fn validate_and_apply_rolls_back_applied_files_when_later_write_fails() {
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("a.rs");
+        let created = dir.path().join("created.rs");
+        let blocker_file = dir.path().join("not_a_dir");
+        fs::write(&existing, "original a").unwrap();
+        fs::write(&blocker_file, "file blocking mkdir").unwrap();
+
+        let mut tx = BatchEditTransaction::new();
+        tx.add_edit(FileEditOp {
+            path: existing.clone(),
+            expected_hash: Some(crate::block::short_hash("original a")),
+            new_content: "mutated a".into(),
+        });
+        tx.add_edit(FileEditOp {
+            path: created.clone(),
+            expected_hash: None,
+            new_content: "transient new file".into(),
+        });
+        tx.add_edit(FileEditOp {
+            path: blocker_file.join("impossible.rs"),
+            expected_hash: None,
+            new_content: "will fail parent create_dir_all".into(),
+        });
+
+        let err = tx
+            .validate_and_apply()
+            .expect_err("batch must fail and roll back when op 3 cannot create parent dir");
+        assert_eq!(err.failed_path, blocker_file.join("impossible.rs"));
+        assert_eq!(err.restored_paths, vec![existing.clone(), created.clone()]);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "original a");
+        assert!(!created.exists(), "newly created file must be unlinked on rollback");
     }
 }
