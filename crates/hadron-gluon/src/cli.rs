@@ -24,31 +24,112 @@ use hadron_lattice::{
 };
 
 /// Parsed command line: the field path, poll interval, and optional team path.
-struct Args {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Args {
     field_path: PathBuf,
     interval: Duration,
     team_path: Option<PathBuf>,
 }
 
-fn parse_args() -> Option<Args> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TopLevelCommand {
+    Version,
+    Help,
+    Daemon(Args),
+}
+
+pub(crate) fn format_version_line() -> String {
+    format!("hadron-gluon {}", env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn format_top_level_usage() -> String {
+    format!(
+        "usage: hadron-gluon <field.jsonl> [--interval-ms N] [--team team.json]\n\
+         \x20      hadron-gluon --mcp [field.jsonl]\n\
+         \x20      hadron-gluon --version | -V\n\
+         \x20      hadron-gluon --help | -h\n\
+         \x20      {}\n\
+         \x20      {}\n\
+         \x20      {}\n\
+         Team resolution: --team, else a team.json next to the field\n\
+         (e.g. .hadron/team.json), else ~/.hadron/team.json.\n\
+         With none, the daemon refuses to start — there are no stand-in quarks.",
+        EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE),
+        AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE),
+        RULES_USAGE.strip_prefix("usage: ").unwrap_or(RULES_USAGE),
+    )
+}
+
+pub(crate) fn parse_top_level_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<TopLevelCommand, String> {
     let mut field_path: Option<PathBuf> = None;
     let mut interval_ms: u64 = 400;
     let mut team_path: Option<PathBuf> = None;
-    let mut it = std::env::args().skip(1);
+    let mut saw_help = false;
+    let mut saw_version = false;
+    let mut it = args.into_iter();
+
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--interval-ms" => interval_ms = it.next()?.parse().ok()?,
-            "--team" => team_path = Some(PathBuf::from(it.next()?)),
-            "-h" | "--help" => return None,
-            other if !other.starts_with('-') => field_path = Some(PathBuf::from(other)),
-            _ => return None,
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                saw_help = true;
+            }
+            "-V" | "--version" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                saw_version = true;
+            }
+            "--interval-ms" => {
+                let raw = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--interval-ms requires a positive integer".to_string())?;
+                interval_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --interval-ms value `{raw}`"))?;
+            }
+            "--team" => {
+                let raw = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--team requires a file path".to_string())?;
+                team_path = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            positional => {
+                if field_path.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                field_path = Some(PathBuf::from(positional));
+            }
         }
     }
-    Some(Args {
-        field_path: field_path?,
+
+    if saw_help {
+        return Ok(TopLevelCommand::Help);
+    }
+    if saw_version {
+        return Ok(TopLevelCommand::Version);
+    }
+    let Some(field_path) = field_path else {
+        return Err("missing <field.jsonl> argument".to_string());
+    };
+    Ok(TopLevelCommand::Daemon(Args {
+        field_path,
         interval: Duration::from_millis(interval_ms),
         team_path,
-    })
+    }))
 }
 
 /// Resolve which `team.json` to load, in priority order:
@@ -553,6 +634,10 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
             }
             other => return Err(format!("unexpected argument for audit-diff: {other}")),
         }
+    }
+
+    if parsed.help {
+        return Ok(parsed);
     }
 
     if parsed.base.is_some() && parsed.staged {
@@ -1219,37 +1304,26 @@ pub async fn run() {
         return;
     }
 
-    let _shutdown_guard = crate::proc::ShutdownGuard::new();
-
-    let Some(args) = parse_args() else {
-        term::error(Source::Gluon, "usage: hadron-gluon <field.jsonl> [--interval-ms N] [--team team.json]");
-        term::error(Source::Gluon, "       hadron-gluon --mcp [field.jsonl]");
-        term::error(
-            Source::Gluon,
-            &format!(
-                "       {}",
-                EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE)
-            ),
-        );
-        term::error(
-            Source::Gluon,
-            &format!(
-                "       {}",
-                AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE)
-            ),
-        );
-        term::error(
-            Source::Gluon,
-            &format!(
-                "       {}",
-                RULES_USAGE.strip_prefix("usage: ").unwrap_or(RULES_USAGE)
-            ),
-        );
-        term::error(Source::Gluon, "Team resolution: --team, else a team.json next to the field");
-        term::error(Source::Gluon, "(e.g. .hadron/team.json), else ~/.hadron/team.json.");
-        term::error(Source::Gluon, "With none, the daemon refuses to start — there are no stand-in quarks.");
-        std::process::exit(2);
+    let args = match parse_top_level_args(std::env::args().skip(1)) {
+        Ok(TopLevelCommand::Version) => {
+            println!("{}", format_version_line());
+            return;
+        }
+        Ok(TopLevelCommand::Help) => {
+            println!("{}", format_top_level_usage());
+            return;
+        }
+        Ok(TopLevelCommand::Daemon(args)) => args,
+        Err(err) => {
+            term::error(Source::Gluon, &err);
+            for line in format_top_level_usage().lines() {
+                term::error(Source::Gluon, line);
+            }
+            std::process::exit(2);
+        }
     };
+
+    let _shutdown_guard = crate::proc::ShutdownGuard::new();
 
     let field_dir = hadron_lattice::hadron_dir_of(&args.field_path);
     let _ = std::fs::create_dir_all(&field_dir);
@@ -2531,5 +2605,80 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("schema_version"));
+    }
+
+    #[test]
+    fn top_level_version_help_and_subcommand_help_exits() {
+        assert_eq!(
+            format_version_line(),
+            format!("hadron-gluon {}", env!("CARGO_PKG_VERSION"))
+        );
+        let usage = format_top_level_usage();
+        assert!(usage.contains("hadron-gluon --version | -V"), "{usage}");
+        assert!(usage.contains("hadron-gluon --help | -h"), "{usage}");
+        assert!(usage.contains("audit-diff"), "{usage}");
+        assert!(usage.contains("rules"), "{usage}");
+        assert!(usage.contains("eval"), "{usage}");
+
+        assert_eq!(
+            parse_top_level_args(argv(&["--version"])).unwrap(),
+            TopLevelCommand::Version
+        );
+        assert_eq!(
+            parse_top_level_args(argv(&["-V"])).unwrap(),
+            TopLevelCommand::Version
+        );
+        assert_eq!(
+            parse_top_level_args(argv(&["--help"])).unwrap(),
+            TopLevelCommand::Help
+        );
+        assert_eq!(
+            parse_top_level_args(argv(&["-h"])).unwrap(),
+            TopLevelCommand::Help
+        );
+
+        let daemon = parse_top_level_args(argv(&[
+            ".hadron/field.jsonl",
+            "--interval-ms",
+            "250",
+            "--team=/tmp/team.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            daemon,
+            TopLevelCommand::Daemon(Args {
+                field_path: PathBuf::from(".hadron/field.jsonl"),
+                interval: Duration::from_millis(250),
+                team_path: Some(PathBuf::from("/tmp/team.json")),
+            })
+        );
+
+        // Invalid flags and missing args return Err (mapped to exit 2 on stderr).
+        assert!(parse_top_level_args(argv(&[])).is_err());
+        assert!(parse_top_level_args(argv(&["--bogus"])).is_err());
+        assert!(parse_top_level_args(argv(&["--version", "--bogus"])).is_err());
+        assert!(parse_top_level_args(argv(&["--version=1"])).is_err());
+        assert!(parse_top_level_args(argv(&["--help=1"])).is_err());
+        assert!(parse_top_level_args(argv(&["--interval-ms"])).is_err());
+        assert!(parse_top_level_args(argv(&["--interval-ms", "abc", "f.jsonl"])).is_err());
+        assert!(parse_top_level_args(argv(&["--team"])).is_err());
+        assert!(parse_top_level_args(argv(&["a.jsonl", "b.jsonl"])).is_err());
+
+        // Subcommand `--help` / `-h` return exit 0, while invalid args return exit 2.
+        assert_eq!(run_audit_diff_cli(argv(&["audit-diff", "--help"])), 0);
+        assert_eq!(run_audit_diff_cli(argv(&["audit-diff", "-h"])), 0);
+        assert_eq!(run_audit_diff_cli(argv(&["audit-diff", "--bogus"])), 2);
+        assert_eq!(run_audit_diff_cli(argv(&["audit-diff", "--base"])), 2);
+
+        assert_eq!(run_rules_cli(argv(&["rules", "--help"])), 0);
+        assert_eq!(run_rules_cli(argv(&["rules", "-h"])), 0);
+        assert_eq!(run_rules_cli(argv(&["rules", "init", "--help"])), 0);
+        assert_eq!(run_rules_cli(argv(&["rules", "--bogus"])), 2);
+        assert_eq!(run_rules_cli(argv(&["rules", "init"])), 2);
+
+        assert_eq!(run_eval_cli(argv(&["eval", "--help"])).unwrap(), 0);
+        assert_eq!(run_eval_cli(argv(&["eval", "-h"])).unwrap(), 0);
+        assert_eq!(run_eval_cli(argv(&["eval", "--bogus"])).unwrap(), 2);
+        assert_eq!(run_eval_cli(argv(&["eval", "--recent"])).unwrap(), 2);
     }
 }

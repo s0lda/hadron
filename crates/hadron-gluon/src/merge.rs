@@ -1088,6 +1088,95 @@ fn audit_branch_report(repo: &Path, base: &str, head: &str) -> StructuredDiffAud
     }
 }
 
+/// Per-file byte cap when synthesizing unified diffs for untracked working-tree files.
+const MAX_UNTRACKED_AUDIT_FILE_BYTES: u64 = 1024 * 1024;
+/// Total byte cap across all untracked working-tree files audited in one pass.
+const MAX_UNTRACKED_AUDIT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_safe_relative_untracked_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    !Path::new(rel).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+fn append_synthetic_new_file_diff(buf: &mut String, rel_forward: &str, bytes: &[u8]) {
+    use std::fmt::Write;
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let _ = writeln!(buf, "diff --git a/{rel_forward} b/{rel_forward}");
+    let _ = writeln!(buf, "new file mode 100644");
+    let _ = writeln!(buf, "--- /dev/null");
+    let _ = writeln!(buf, "+++ b/{rel_forward}");
+    if !lines.is_empty() {
+        let _ = writeln!(buf, "@@ -0,0 +1,{} @@", lines.len());
+        for line in lines {
+            let _ = writeln!(buf, "+{line}");
+        }
+    }
+}
+
+fn synthesize_untracked_working_tree_diff(repo: &Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let raw_paths = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .map_err(|e| format!("git ls-files --others --exclude-standard -z failed: {e:#}"))?;
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+
+    for raw_rel in raw_paths.split('\0').filter(|p| !p.is_empty()) {
+        let rel_forward = raw_rel.replace('\\', "/");
+        if !is_safe_relative_untracked_path(&rel_forward) {
+            continue;
+        }
+        let full_path = repo.join(Path::new(&rel_forward));
+        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_UNTRACKED_AUDIT_FILE_BYTES {
+            continue;
+        }
+        let remaining = MAX_UNTRACKED_AUDIT_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            break;
+        }
+        if meta.len() as usize > remaining {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&full_path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_UNTRACKED_AUDIT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if bytes.len() as u64 > MAX_UNTRACKED_AUDIT_FILE_BYTES || bytes.len() > remaining {
+            continue;
+        }
+        if bytes.contains(&0) {
+            continue;
+        }
+        total_bytes += bytes.len();
+        append_synthetic_new_file_diff(&mut out, &rel_forward, &bytes);
+    }
+
+    Ok(out)
+}
+
 /// Run the static diff audit over `scope` in `repo` via
 /// [`hadron_gatekeeper::audit_diff_report_for_repo`], enforcing built-in guards and
 /// `.hadron/rules.json` and failing closed when the diff cannot be computed.
@@ -1113,13 +1202,24 @@ pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAu
             } else {
                 git(repo, &["diff", "--"])
             };
-            match res {
-                Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff),
+            let mut diff = match res {
+                Ok(diff) => diff,
                 Err(e) => {
                     let label = if has_head { "git diff HEAD" } else { "git diff" };
-                    StructuredDiffAudit::Unavailable(format!("{label} failed: {e:#}"))
+                    return StructuredDiffAudit::Unavailable(format!("{label} failed: {e:#}"));
                 }
+            };
+            let untracked = match synthesize_untracked_working_tree_diff(repo) {
+                Ok(u) => u,
+                Err(reason) => return StructuredDiffAudit::Unavailable(reason),
+            };
+            if !untracked.is_empty() {
+                if !diff.is_empty() && !diff.ends_with('\n') {
+                    diff.push('\n');
+                }
+                diff.push_str(&untracked);
             }
+            audit_diff_text_for_repo_structured(repo, &diff)
         }
     }
 }
@@ -2906,6 +3006,110 @@ mod tests {
             audit_diff_with_scope(non_git.path(), &DiffScope::WorkingTree),
             StructuredDiffAudit::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn audit_diff_working_tree_audits_untracked_files_and_skips_ignored_binary_and_oversized() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity,
+            RULES_SCHEMA_VERSION,
+        };
+
+        let repo = git_repo();
+        std::fs::write(repo.path().join(".gitignore"), ".hadron/\nignored.rs\n").unwrap();
+        git(repo.path(), &["add", ".gitignore"]).unwrap();
+        git(repo.path(), &["commit", "-m", "ignore hadron and ignored.rs"]).unwrap();
+
+        save_project_rules(
+            repo.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![ProjectGateRule {
+                    id: "block-todo".into(),
+                    name: "No todo!".into(),
+                    enabled: true,
+                    pattern: r"\btodo!\(".into(),
+                    path_globs: vec!["**/*.rs".into()],
+                    exclude_globs: vec![],
+                    skip_tests: true,
+                    severity: RuleSeverity::Block,
+                    message: "Finish it".into(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let fake_secret = concat!("sk-", "ant-untrackedsecret1234567890ab");
+
+        // Ignored file with secret + rule violation must be skipped cleanly.
+        std::fs::write(
+            repo.path().join("ignored.rs"),
+            format!("pub fn x() {{ let _k = \"{fake_secret}\"; todo!(); }}\n"),
+        )
+        .unwrap();
+        // Binary file containing NUL bytes must be skipped safely.
+        std::fs::write(
+            repo.path().join("blob.bin"),
+            format!("\0binary\0{fake_secret}\0"),
+        )
+        .unwrap();
+        // Oversized file (> 1 MiB) must be skipped safely.
+        std::fs::write(
+            repo.path().join("huge.txt"),
+            vec![b'a'; (MAX_UNTRACKED_AUDIT_FILE_BYTES as usize) + 64],
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(repo.path().join("ignored.rs"), repo.path().join("link.rs"))
+            .unwrap();
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::WorkingTree) {
+            StructuredDiffAudit::Report(report) => {
+                assert!(report.passed, "ignored/binary/oversized/symlink must not trigger: {report:?}");
+            }
+            other => panic!("expected clean WorkingTree Report, got {other:?}"),
+        }
+
+        // Untracked source file violating `.hadron/rules.json` must be caught.
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        let rule_target = repo.path().join("sub").join("untracked_rule.rs");
+        std::fs::write(&rule_target, "pub fn unfinished() { todo!(); }\n").unwrap();
+        match audit_diff_with_scope(repo.path(), &DiffScope::WorkingTree) {
+            StructuredDiffAudit::Report(report) => {
+                assert!(!report.passed);
+                assert!(
+                    report
+                        .invariant_blocks
+                        .iter()
+                        .any(|v| v.file_path == "sub/untracked_rule.rs" && v.rule_name == "No todo!"),
+                    "expected block on sub/untracked_rule.rs, got: {:?}",
+                    report.invariant_blocks
+                );
+            }
+            other => panic!("expected WorkingTree rule violation, got {other:?}"),
+        }
+        std::fs::remove_file(&rule_target).unwrap();
+
+        // Untracked file leaking a secret must be caught by RedTeamAuditor.
+        let leak_target = repo.path().join("sub").join("leak.txt");
+        std::fs::write(&leak_target, format!("API_KEY=\"{fake_secret}\"\n")).unwrap();
+        match audit_diff_with_scope(repo.path(), &DiffScope::WorkingTree) {
+            StructuredDiffAudit::Report(report) => {
+                assert!(!report.passed);
+                assert!(!report.red_team.passed);
+                assert!(
+                    report
+                        .red_team
+                        .findings
+                        .iter()
+                        .any(|f| f.file == "sub/leak.txt"),
+                    "expected finding on sub/leak.txt, got: {:?}",
+                    report.red_team.findings
+                );
+            }
+            other => panic!("expected WorkingTree secret rejection, got {other:?}"),
+        }
     }
 }
 
