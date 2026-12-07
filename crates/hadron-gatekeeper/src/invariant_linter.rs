@@ -195,25 +195,88 @@ fn has_raw_git_or_gh_command(trimmed: &str) -> bool {
     trimmed.contains(RAW_GIT) || trimmed.contains(RAW_GH)
 }
 
+fn replace_ident_boundary_token(haystack: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let mut rest = haystack;
+    while let Some(idx) = rest.find(needle) {
+        let preceded_by_ident = idx > 0
+            && rest[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if preceded_by_ident {
+            let end = idx + needle.len();
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..idx]);
+            out.push_str(replacement);
+            rest = &rest[idx + needle.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_non_subprocess_status(code: &str) -> String {
+    const ALLOWLISTED_STATUS_RECEIVERS: [&str; 8] = [
+        "audio_intercom.status()",
+        "intercom.status()",
+        "bridge.status()",
+        "response.status()",
+        "resp.status()",
+        "acc.status()",
+        "output.status()",
+        "out.status()",
+    ];
+    let mut scrubbed = code.to_string();
+    for pat in ALLOWLISTED_STATUS_RECEIVERS {
+        scrubbed = replace_ident_boundary_token(&scrubbed, pat, "__NON_SUBPROCESS_STATUS__");
+    }
+    scrubbed
+}
+
 fn has_ui_subprocess_call(trimmed: &str) -> bool {
     const CMD_NEW: &str = concat!("Command::", "new(");
     const GIT_CMD: &str = concat!("git_", "command(");
     const WSL_CMD: &str = concat!("wsl_aware_", "command(");
     const HIDDEN_PS: &str = concat!("hidden_", "powershell_");
     let code = strip_line_comments_and_strings(trimmed);
-    let scrubbed = code
-        .replace("audio_intercom.status()", "__NON_SUBPROCESS_STATUS__")
-        .replace("intercom.status()", "__NON_SUBPROCESS_STATUS__")
-        .replace("bridge.status()", "__NON_SUBPROCESS_STATUS__")
-        .replace("resp.status()", "__NON_SUBPROCESS_STATUS__")
-        .replace("response.status()", "__NON_SUBPROCESS_STATUS__")
-        .replace("acc.status()", "__NON_SUBPROCESS_STATUS__");
+    let scrubbed = scrub_non_subprocess_status(&code);
     scrubbed.contains(CMD_NEW)
         || contains_ident_token(&scrubbed, GIT_CMD)
         || contains_ident_token(&scrubbed, WSL_CMD)
         || contains_ident_token(&scrubbed, HIDDEN_PS)
         || scrubbed.contains(".output()")
         || scrubbed.contains(".status()")
+}
+
+fn is_backend_subprocess_guarded_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    if !norm.ends_with(".rs") {
+        return false;
+    }
+    if norm.ends_with("crates/hadron-lattice/src/sys/process.rs")
+        || norm.ends_with("crates/hadron-gatekeeper/src/invariant_linter.rs")
+    {
+        return false;
+    }
+    const BACKEND_SRC_PREFIXES: [&str; 5] = [
+        "crates/hadron-gluon/src/",
+        "crates/hadron-forge/src/",
+        "crates/hadron-forge-mcp/src/",
+        "crates/hadron-gatekeeper/src/",
+        "crates/hadron-lattice/src/",
+    ];
+    BACKEND_SRC_PREFIXES
+        .iter()
+        .any(|prefix| norm.contains(prefix))
+}
+
+fn has_backend_unbounded_subprocess_call(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    let scrubbed = scrub_non_subprocess_status(&code);
+    scrubbed.contains(".output()") || scrubbed.contains(".status()")
 }
 
 fn has_raw_powershell_command(trimmed: &str) -> bool {
@@ -1228,6 +1291,24 @@ impl InvariantLinter {
                         file_path: current_file.clone(),
                         line_number: current_line,
                         snippet: trimmed.to_string(),
+                    });
+                }
+
+                // 12. Backend Unbounded Subprocess Guard (`always.md`): production backend
+                // commands must run through SSOT `hadron_lattice::sys::process::run_bounded`
+                // (or `hadron_forge::exec::run_bounded`), never unbounded `.output()` / `.status()`.
+                if is_prod_rs
+                    && is_backend_subprocess_guarded_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_backend_unbounded_subprocess_call(trimmed)
+                {
+                    violations.push(InvariantViolation {
+                        rule_name: "Backend Unbounded Subprocess Guard".to_string(),
+                        file_path: current_file.clone(),
+                        line_number: current_line,
+                        snippet: format!(
+                            "{trimmed} // use hadron_lattice::sys::process::run_bounded (or hadron_forge::exec::run_bounded)"
+                        ),
                     });
                 }
 
@@ -2451,5 +2532,91 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
         let traversal_eval = linter.lint_diff_split_in_repo(&traversal_diff, Some(&repo));
         assert_eq!(traversal_eval.blocks.len(), 2, "traversal must not exempt via outside file");
         assert_eq!(traversal_eval.blocks[0].line_number, 2);
+    }
+
+    #[test]
+    fn test_backend_unbounded_subprocess_guard_blocks_prod_and_allows_getters_tests_and_ssot() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-gluon/src/merge.rs b/crates/hadron-gluon/src/merge.rs
++++ b/crates/hadron-gluon/src/merge.rs
+@@ -10,1 +10,16 @@ fn helper()
++    let _ = Command::new(\"cargo\").arg(\"--version\").output();
++    let _ = cmd.status();
++    let _ = git_out.status();
++    let _ = cmd_output.status();
++    let _ = resp.status();
++    let _ = response.status();
++    let _ = acc.status();
++    let _ = audio_intercom.status();
++    let _ = intercom.status();
++    let _ = bridge.status();
++    let _ = out.status();
++    let _ = output.status();
++    // Never call cmd.output() or cmd.status() here
++    let s = \"cmd.output() and cmd.status()\";
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = Command::new(\"git\").output(); let _ = cmd.status(); }
++}
+diff --git a/crates/hadron-forge/src/peers.rs b/crates/hadron-forge/src/peers.rs
++++ b/crates/hadron-forge/src/peers.rs
+@@ -5,1 +5,2 @@ fn probe()
++    let _ = git_in_dir(root).output();
+diff --git a/crates/hadron-forge-mcp/src/tools/exec.rs b/crates/hadron-forge-mcp/src/tools/exec.rs
++++ b/crates/hadron-forge-mcp/src/tools/exec.rs
+@@ -5,1 +5,2 @@ fn run_tool()
++    let _ = cmd.status();
+diff --git a/crates/hadron-gatekeeper/src/red_team.rs b/crates/hadron-gatekeeper/src/red_team.rs
++++ b/crates/hadron-gatekeeper/src/red_team.rs
+@@ -5,1 +5,2 @@ fn scan()
++    let _ = cmd.output();
+diff --git a/crates/hadron-lattice/src/wsl.rs b/crates/hadron-lattice/src/wsl.rs
++++ b/crates/hadron-lattice/src/wsl.rs
+@@ -5,1 +5,2 @@ fn probe_wsl()
++    let _ = wsl_cmd.output();
+diff --git a/crates/hadron-lattice/src/sys/process.rs b/crates/hadron-lattice/src/sys/process.rs
++++ b/crates/hadron-lattice/src/sys/process.rs
+@@ -5,1 +5,2 @@ pub fn kill_process_group()
++    let _ = Command::new(\"taskkill\").status();
+diff --git a/crates/hadron-gatekeeper/src/invariant_linter.rs b/crates/hadron-gatekeeper/src/invariant_linter.rs
++++ b/crates/hadron-gatekeeper/src/invariant_linter.rs
+@@ -5,1 +5,2 @@ fn self_check()
++    let _ = cmd.output();
+diff --git a/crates/hadron-gluon/build.rs b/crates/hadron-gluon/build.rs
++++ b/crates/hadron-gluon/build.rs
+@@ -5,1 +5,2 @@ fn main()
++    let _ = Command::new(\"git\").output();
+diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smoke.rs
++++ b/crates/hadron-gluon/tests/smoke.rs
+@@ -5,1 +5,2 @@ fn smoke()
++    let _ = Command::new(\"git\").status();
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            8,
+            "expected 8 Backend Unbounded Subprocess Guard violations, got: {violations:?}"
+        );
+        assert!(violations
+            .iter()
+            .all(|v| v.rule_name == "Backend Unbounded Subprocess Guard"));
+        assert!(violations
+            .iter()
+            .all(|v| v.snippet.contains("run_bounded")));
+        let files: Vec<&str> = violations.iter().map(|v| v.file_path.as_str()).collect();
+        assert_eq!(
+            files,
+            vec![
+                "crates/hadron-gluon/src/merge.rs",
+                "crates/hadron-gluon/src/merge.rs",
+                "crates/hadron-gluon/src/merge.rs",
+                "crates/hadron-gluon/src/merge.rs",
+                "crates/hadron-forge/src/peers.rs",
+                "crates/hadron-forge-mcp/src/tools/exec.rs",
+                "crates/hadron-gatekeeper/src/red_team.rs",
+                "crates/hadron-lattice/src/wsl.rs",
+            ]
+        );
     }
 }

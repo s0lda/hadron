@@ -91,6 +91,38 @@ pub fn run_bounded(
     }
 }
 
+/// Wall-clock deadline for `taskkill /F /T /PID` inside [`kill_process_group`].
+#[cfg(any(windows, test))]
+const TASKKILL_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Poll a spawned child with `try_wait()` until it exits or `deadline` expires,
+/// killing and reaping the child on timeout.
+///
+/// Used by [`kill_process_group`] so `taskkill` cannot hang indefinitely without
+/// recursing back through [`run_bounded`].
+#[cfg(any(windows, test))]
+fn wait_child_until_deadline(child: &mut std::process::Child, deadline: Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Signal/terminate a child process and all its subprocesses (process group).
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
@@ -106,12 +138,15 @@ pub fn kill_process_group(pid: u32) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = wait_child_until_deadline(&mut child, TASKKILL_DEADLINE);
+        }
 
         unsafe {
             let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
@@ -303,6 +338,26 @@ mod tests {
             assert!(!slow.success());
             assert_eq!(slow.code, None);
             assert!(slow.stderr_lossy().contains("test-slow timed out"));
+        }
+    }
+
+    #[test]
+    fn wait_child_until_deadline_covers_exit_failure_and_timeout_reap() {
+        assert_eq!(TASKKILL_DEADLINE, Duration::from_secs(3));
+        #[cfg(unix)]
+        {
+            let mut ok_child = Command::new("true").spawn().unwrap();
+            assert!(wait_child_until_deadline(&mut ok_child, Duration::from_secs(2)));
+
+            let mut fail_child = Command::new("false").spawn().unwrap();
+            assert!(!wait_child_until_deadline(&mut fail_child, Duration::from_secs(2)));
+
+            let mut slow_child = Command::new("sleep").arg("10").spawn().unwrap();
+            assert!(!wait_child_until_deadline(&mut slow_child, Duration::from_millis(80)));
+            assert!(
+                slow_child.try_wait().unwrap().is_some(),
+                "timed out child must be killed and reaped"
+            );
         }
     }
 }
