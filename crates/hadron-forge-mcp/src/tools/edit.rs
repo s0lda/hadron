@@ -98,9 +98,7 @@ impl ForgeMcpServer {
         if full_path.exists() {
             if let Ok(hash) = guard.watch_file(&full_path) {
                 if let Some(expected) = &args.expected_hash {
-                    if !hadron_forge::transaction::BatchEditTransaction::hash_matches(
-                        expected, &hash,
-                    ) {
+                    if !hadron_forge::cas_digest_matches(expected, &hash) {
                         return Json(ToolResponse::error(format!(
                             "TreeGuard detected stale buffer conflict on {}: expected hash {} but disk has {}",
                             args.path, expected, hash
@@ -152,9 +150,7 @@ impl ForgeMcpServer {
             if full_path.exists() {
                 if let Ok(hash) = guard.watch_file(&full_path) {
                     if let Some(expected) = &op.expected_hash {
-                        if !hadron_forge::transaction::BatchEditTransaction::hash_matches(
-                            expected, &hash,
-                        ) {
+                        if !hadron_forge::cas_digest_matches(expected, &hash) {
                             return Json(ToolResponse::error(format!(
                                 "TreeGuard detected stale buffer conflict on {}: expected hash {} but disk has {}",
                                 op.path, expected, hash
@@ -455,5 +451,86 @@ mod tests {
             !dir.path().join("new_temp.rs").exists(),
             "newly created file in failed batch must be removed on rollback"
         );
+    }
+
+    #[tokio::test]
+    async fn write_file_and_delete_file_accept_short_and_full_hash_and_reject_empty_or_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ForgeMcpServer::new(dir.path());
+        std::fs::write(dir.path().join("cas.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let short1 = hadron_forge::block::short_hash("pub fn v() -> i32 { 1 }\n");
+        let full1 = hadron_forge::transaction::BatchEditTransaction::hash_content(
+            "pub fn v() -> i32 { 1 }\n",
+        );
+
+        // Reject empty, partial, and stale hashes on write_file.
+        for bad in ["", &short1[..4], &full1[..12], "00000000"] {
+            let err = server
+                .write_file(Parameters(WriteFileArgs {
+                    path: "cas.rs".into(),
+                    content: "pub fn v() -> i32 { 99 }\n".into(),
+                    expected_hash: Some(bad.to_string()),
+                }))
+                .await;
+            assert!(!err.0.ok, "write_file must reject bad expected_hash {bad:?}");
+        }
+
+        // Accept full 64-hex blake3 hash on write_file.
+        let ok_full = server
+            .write_file(Parameters(WriteFileArgs {
+                path: "cas.rs".into(),
+                content: "pub fn v() -> i32 { 2 }\n".into(),
+                expected_hash: Some(full1),
+            }))
+            .await;
+        assert!(ok_full.0.ok, "write_file with full hash failed: {:?}", ok_full.0.reason);
+
+        // Accept 8-hex short_hash on write_file.
+        let short2 = hadron_forge::block::short_hash("pub fn v() -> i32 { 2 }\n");
+        let ok_short = server
+            .write_file(Parameters(WriteFileArgs {
+                path: "cas.rs".into(),
+                content: "pub fn v() -> i32 { 3 }\n".into(),
+                expected_hash: Some(short2),
+            }))
+            .await;
+        assert!(ok_short.0.ok, "write_file with short_hash failed: {:?}", ok_short.0.reason);
+
+        // Reject empty, partial, and stale hashes on delete_file.
+        let short3 = hadron_forge::block::short_hash("pub fn v() -> i32 { 3 }\n");
+        let full3 = hadron_forge::transaction::BatchEditTransaction::hash_content(
+            "pub fn v() -> i32 { 3 }\n",
+        );
+        for bad in ["", &short3[..4], &full3[..12], "00000000"] {
+            let err = server
+                .delete_file(Parameters(DeleteFileArgs {
+                    path: "cas.rs".into(),
+                    expected_hash: Some(bad.to_string()),
+                }))
+                .await;
+            assert!(!err.0.ok, "delete_file must reject bad expected_hash {bad:?}");
+            assert!(dir.path().join("cas.rs").exists());
+        }
+
+        // Accept full 64-hex blake3 hash on delete_file, then short_hash on a second file.
+        let del_full = server
+            .delete_file(Parameters(DeleteFileArgs {
+                path: "cas.rs".into(),
+                expected_hash: Some(full3),
+            }))
+            .await;
+        assert!(del_full.0.ok, "delete_file with full hash failed: {:?}", del_full.0.reason);
+        assert!(!dir.path().join("cas.rs").exists());
+
+        std::fs::write(dir.path().join("cas2.rs"), "pub fn w() {}\n").unwrap();
+        let del_short = server
+            .delete_file(Parameters(DeleteFileArgs {
+                path: "cas2.rs".into(),
+                expected_hash: Some(hadron_forge::block::short_hash("pub fn w() {}\n")),
+            }))
+            .await;
+        assert!(del_short.0.ok, "delete_file with short_hash failed: {:?}", del_short.0.reason);
+        assert!(!dir.path().join("cas2.rs").exists());
     }
 }

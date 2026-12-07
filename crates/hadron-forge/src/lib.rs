@@ -57,13 +57,12 @@ pub mod trace_slicer;
 pub mod tree_checkpoint;
 pub mod vcr;
 pub mod profile_runner;
-pub mod fs_tx;
-pub mod tree_guard;
+pub use block::{cas_digest_matches, cas_hash_matches};
 pub mod lsp_daemon;
 pub mod mock_synth;
 pub mod timelapse;
 
-pub use fs_tx::*;
+pub mod tree_guard;
 pub use tree_guard::*;
 pub use lsp_daemon::*;
 pub use mock_synth::*;

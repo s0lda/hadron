@@ -68,9 +68,7 @@ impl BatchEditTransaction {
     /// `read_blocks` and checked by `write_file_cas`) of `actual_full_hash`.
     /// Rejects empty strings and arbitrary partial prefixes.
     pub fn hash_matches(expected: &str, actual_full_hash: &str) -> bool {
-        expected == actual_full_hash
-            || (expected.len() == crate::block::HASH_LEN
-                && actual_full_hash.starts_with(expected))
+        crate::block::cas_digest_matches(expected, actual_full_hash)
     }
 
     /// Validate all file hashes and apply all edits atomically.

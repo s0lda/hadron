@@ -5,6 +5,9 @@ use crate::lang::Lang;
 /// 8 hex = 32 bits — enough to disambiguate blocks within files for production.
 pub const HASH_LEN: usize = 8;
 
+/// Full hex digest length of a 256-bit `blake3` hash (64 hex chars).
+pub const FULL_HASH_LEN: usize = blake3::OUT_LEN * 2;
+
 /// The kind of top-level item a [`Block`] represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
@@ -136,6 +139,23 @@ pub struct Block {
 /// blake3 of `text`, hex, truncated to [`HASH_LEN`] chars.
 pub fn short_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..HASH_LEN].to_string()
+}
+
+/// Returns `true` when `expected` matches either the full 64-hex `blake3` digest or
+/// the canonical [`HASH_LEN`] (8-hex) [`short_hash`] of `actual_full_hash`.
+/// Rejects empty strings and arbitrary partial prefixes.
+pub fn cas_digest_matches(expected: &str, actual_full_hash: &str) -> bool {
+    actual_full_hash.len() == FULL_HASH_LEN
+        && (expected == actual_full_hash
+            || (expected.len() == HASH_LEN && actual_full_hash.starts_with(expected)))
+}
+
+/// Returns `true` when `expected` matches either the canonical 8-hex [`short_hash`]
+/// or the full 64-hex `blake3` digest of `content`. Rejects empty strings and
+/// arbitrary partial prefixes.
+pub fn cas_hash_matches(content: &str, expected: &str) -> bool {
+    let actual = blake3::hash(content.as_bytes()).to_hex();
+    cas_digest_matches(expected, actual.as_str())
 }
 
 /// Human name of a top-level item: `name` field for fn/struct/enum/trait;
@@ -373,6 +393,24 @@ trait Shape { fn area(&self) -> f64; }
         assert_eq!(short_hash("fn a() {}"), short_hash("fn a() {}"));
         assert_ne!(short_hash("fn a() {}"), short_hash("fn a() { }"));
         assert_eq!(short_hash("anything").len(), HASH_LEN);
+    }
+
+    #[test]
+    fn cas_hash_matches_accepts_short_and_full_and_rejects_empty_or_partial() {
+        let content = "pub fn cas_demo() -> u32 { 42 }\n";
+        let short = short_hash(content);
+        let full = blake3::hash(content.as_bytes()).to_hex().to_string();
+        assert_eq!(full.len(), FULL_HASH_LEN);
+
+        assert!(cas_hash_matches(content, &short));
+        assert!(cas_hash_matches(content, &full));
+
+        assert!(!cas_hash_matches(content, ""));
+        assert!(!cas_hash_matches(content, &short[..4]));
+        assert!(!cas_hash_matches(content, &full[..12]));
+        assert!(!cas_hash_matches(content, &short.to_uppercase()));
+        assert!(!cas_hash_matches(content, "00000000"));
+        assert!(!cas_digest_matches("", ""));
     }
 
     #[test]

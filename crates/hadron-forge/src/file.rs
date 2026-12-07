@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use crate::block::{annotate_lang, short_hash};
+use crate::block::{annotate_lang, cas_hash_matches, short_hash};
 use crate::edit::{apply_edit_lang, EditOutcome, HashedEdit};
 use crate::lang::{lang_for_path, Lang};
 
@@ -252,8 +252,8 @@ pub fn write_file_cas(
     let full_path = resolve_jailed_path_for_write(root, rel_path)?;
     if let Some(expected) = expected_hash {
         let current = std::fs::read_to_string(&full_path).map_err(|_| ForgeError::NotFound)?;
-        let cur_hash = short_hash(&current);
-        if cur_hash != expected {
+        if !cas_hash_matches(&current, expected) {
+            let cur_hash = short_hash(&current);
             return Err(ForgeError::Rejected(format!(
                 "stale file hash {expected}: current file hashes to {cur_hash}"
             )));
@@ -280,8 +280,8 @@ pub fn delete_file_cas(
     }
     if let Some(expected) = expected_hash {
         let current = std::fs::read_to_string(&full_path).map_err(|e| ForgeError::Io(e.to_string()))?;
-        let cur_hash = short_hash(&current);
-        if cur_hash != expected {
+        if !cas_hash_matches(&current, expected) {
+            let cur_hash = short_hash(&current);
             return Err(ForgeError::Rejected(format!(
                 "stale file hash {expected}: current file hashes to {cur_hash}"
             )));
@@ -580,6 +580,52 @@ mod tests {
         ));
         let cur = short_hash(&std::fs::read_to_string(dir.path().join("c.toml")).unwrap());
         assert!(write_file_cas(&root, "c.toml", "a = 2\n", Some(&cur)).is_ok());
+    }
+
+    #[test]
+    fn write_and_delete_cas_accept_short_and_full_hash_and_reject_empty_or_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let initial = "key = 1\n";
+        std::fs::write(dir.path().join("d.toml"), initial).unwrap();
+
+        let short = short_hash(initial);
+        let full = blake3::hash(initial.as_bytes()).to_hex().to_string();
+
+        // Reject empty, partial, and mismatched hashes on write_file_cas.
+        for bad in ["", &short[..4], &full[..12], "deadbeef"] {
+            assert!(
+                matches!(
+                    write_file_cas(&root, "d.toml", "key = 2\n", Some(bad)),
+                    Err(ForgeError::Rejected(_))
+                ),
+                "write_file_cas must reject bad hash {bad:?}"
+            );
+        }
+
+        // Accept full 64-hex digest on write_file_cas.
+        assert!(write_file_cas(&root, "d.toml", "key = 2\n", Some(&full)).is_ok());
+
+        // Accept 8-hex short_hash on write_file_cas.
+        let short2 = short_hash("key = 2\n");
+        assert!(write_file_cas(&root, "d.toml", "key = 3\n", Some(&short2)).is_ok());
+
+        // Reject empty, partial, and mismatched hashes on delete_file_cas.
+        let full3 = blake3::hash(b"key = 3\n").to_hex().to_string();
+        for bad in ["", &full3[..4], &full3[..12], "deadbeef"] {
+            assert!(
+                matches!(
+                    delete_file_cas(&root, "d.toml", Some(bad)),
+                    Err(ForgeError::Rejected(_))
+                ),
+                "delete_file_cas must reject bad hash {bad:?}"
+            );
+            assert!(dir.path().join("d.toml").exists());
+        }
+
+        // Accept full 64-hex digest on delete_file_cas.
+        assert!(delete_file_cas(&root, "d.toml", Some(&full3)).is_ok());
+        assert!(!dir.path().join("d.toml").exists());
     }
 
     #[test]
