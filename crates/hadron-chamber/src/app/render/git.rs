@@ -1199,6 +1199,56 @@ impl super::Chamber {
         .detach();
     }
 
+    pub(crate) fn format_worktree_collision_badge(
+        collisions: &[crate::vcs::WorktreeFileCollision],
+    ) -> Option<String> {
+        match collisions.len() {
+            0 => None,
+            1 => Some("⚠ 1 file overlap".to_string()),
+            n => Some(format!("⚠ {n} file overlaps")),
+        }
+    }
+
+    pub(crate) fn format_worktree_collision_detail(
+        collision: &crate::vcs::WorktreeFileCollision,
+    ) -> String {
+        format!(
+            "{} (with {})",
+            collision.path,
+            collision.peer_worktrees.join(", ")
+        )
+    }
+
+    pub(crate) fn format_worktree_collision_banner(
+        worktrees: &[crate::vcs::WorktreeInfo],
+    ) -> Option<(String, Vec<String>)> {
+        let mut unique_files = std::collections::BTreeSet::new();
+        let mut affected_worktrees = 0usize;
+        for wt in worktrees {
+            if !wt.colliding_files.is_empty() {
+                affected_worktrees += 1;
+                for c in &wt.colliding_files {
+                    unique_files.insert(c.path.clone());
+                }
+            }
+        }
+        if unique_files.is_empty() {
+            return None;
+        }
+        let file_word = if unique_files.len() == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        let summary = format!(
+            "⚠ Collision radar: {} {} touched across {} worktrees",
+            unique_files.len(),
+            file_word,
+            affected_worktrees
+        );
+        Some((summary, unique_files.into_iter().collect()))
+    }
+
     fn git_worktrees_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let refresh_btn = div()
             .id("git-worktrees-refresh-btn")
@@ -1233,6 +1283,57 @@ impl super::Chamber {
             Some(worktrees) => {
                 let mono_font = cx.theme().mono_font_family.clone();
                 let mut list = v_flex().w_full().gap_1();
+
+                if let Some((banner_summary, colliding_paths)) =
+                    Self::format_worktree_collision_banner(worktrees)
+                {
+                    let mut banner = v_flex()
+                        .id("worktree-collision-banner")
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap_1()
+                        .px_2p5()
+                        .py_1p5()
+                        .mb_1()
+                        .rounded_md()
+                        .bg(theme::warning().opacity(0.12))
+                        .border_1()
+                        .border_color(theme::warning().opacity(0.45))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::warning())
+                                .child(banner_summary),
+                        );
+                    let preview_limit = 4usize;
+                    for path in colliding_paths.iter().take(preview_limit) {
+                        banner = banner.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(mono_font.clone())
+                                .text_color(theme::text_secondary())
+                                .child(format!("• {path}")),
+                        );
+                    }
+                    if colliding_paths.len() > preview_limit {
+                        banner = banner.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!(
+                                    "+{} more overlapping file(s)",
+                                    colliding_paths.len() - preview_limit
+                                )),
+                        );
+                    }
+                    list = list.child(banner);
+                }
+
                 for (ix, wt) in worktrees.iter().enumerate() {
                     // Colour the commit token by the branch's merged status; a
                     // detached HEAD has no branch to be merged, so it stays neutral.
@@ -1246,9 +1347,11 @@ impl super::Chamber {
                     let is_selected =
                         selects.is_some() && self.git_selected_branch == selects;
                     let is_cursor = self.git_cursor_worktree == Some(ix);
-                    let card = v_flex()
+                    let collision_badge = Self::format_worktree_collision_badge(&wt.colliding_files);
+                    let mut card = v_flex()
                         .id(("worktree-row", ix))
                         .w_full()
+                        .min_w_0()
                         .gap_1()
                         .py_1()
                         .px_2()
@@ -1273,10 +1376,27 @@ impl super::Chamber {
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_w_0()
                                 .gap_2()
                                 .justify_between()
                                 .items_center()
                                 .child(Self::commit_token(&wt.head, color, &mono_font))
+                                .when_some(collision_badge, |row, badge| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::warning().opacity(0.15))
+                                            .border_1()
+                                            .border_color(theme::warning().opacity(0.45))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::warning())
+                                            .child(badge),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -1290,11 +1410,47 @@ impl super::Chamber {
                         .child(
                             div()
                                 .w_full()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .font_family(mono_font.clone())
                                 .text_color(theme::text_muted())
                                 .child(wt.path.clone()),
                         );
+
+                    if !wt.colliding_files.is_empty() {
+                        let row_preview_limit = 3usize;
+                        let mut detail_box = v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .pt_0p5();
+                        for c in wt.colliding_files.iter().take(row_preview_limit) {
+                            detail_box = detail_box.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .text_color(theme::warning())
+                                    .child(Self::format_worktree_collision_detail(c)),
+                            );
+                        }
+                        if wt.colliding_files.len() > row_preview_limit {
+                            detail_box = detail_box.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "+{} more",
+                                        wt.colliding_files.len() - row_preview_limit
+                                    )),
+                            );
+                        }
+                        card = card.child(detail_box);
+                    }
                     // The diff panel goes UNDER the row that was clicked, not after the
                     // whole list — the same accordion the branch rows use, and the same
                     // reason (a panel below 100 rows reads as a dead click).
@@ -2995,14 +3151,63 @@ impl super::Chamber {
 #[cfg(test)]
 mod tests {
     use super::Chamber;
-    use crate::vcs::{RefDecoration, RefKind, WorktreeInfo};
+    use crate::vcs::{RefDecoration, RefKind, WorktreeFileCollision, WorktreeInfo};
 
     fn worktree(branch: Option<&str>) -> WorktreeInfo {
         WorktreeInfo {
             path: "/tmp/wt".into(),
             head: "abc1234".into(),
             branch: branch.map(str::to_string),
+            colliding_files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn worktree_collision_badge_and_banner_format_correctly() {
+        assert_eq!(Chamber::format_worktree_collision_badge(&[]), None);
+        let one = WorktreeFileCollision {
+            path: "crates/hadron-chamber/src/vcs.rs".into(),
+            peer_worktrees: vec!["acp-agy".into()],
+        };
+        assert_eq!(
+            Chamber::format_worktree_collision_badge(std::slice::from_ref(&one)),
+            Some("⚠ 1 file overlap".to_string())
+        );
+        assert_eq!(
+            Chamber::format_worktree_collision_detail(&one),
+            "crates/hadron-chamber/src/vcs.rs (with acp-agy)"
+        );
+
+        let two = WorktreeFileCollision {
+            path: "crates/hadron-chamber/src/app/render/git.rs".into(),
+            peer_worktrees: vec!["acp-agy".into(), "main".into()],
+        };
+        assert_eq!(
+            Chamber::format_worktree_collision_badge(&[one.clone(), two.clone()]),
+            Some("⚠ 2 file overlaps".to_string())
+        );
+
+        assert_eq!(
+            Chamber::format_worktree_collision_banner(&[worktree(Some("main"))]),
+            None
+        );
+        let mut wt1 = worktree(Some("quark/cli-agy/01A"));
+        wt1.colliding_files = vec![one.clone(), two];
+        let mut wt2 = worktree(Some("quark/acp-agy/01B"));
+        wt2.colliding_files = vec![one];
+        let (summary, paths) =
+            Chamber::format_worktree_collision_banner(&[wt1, wt2]).expect("banner expected");
+        assert_eq!(
+            summary,
+            "⚠ Collision radar: 2 files touched across 2 worktrees"
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "crates/hadron-chamber/src/app/render/git.rs".to_string(),
+                "crates/hadron-chamber/src/vcs.rs".to_string(),
+            ]
+        );
     }
 
     /// Worktree rows used to be inert while branch rows were clickable — the same

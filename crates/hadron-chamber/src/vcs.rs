@@ -89,7 +89,7 @@ pub fn branch_diff(repo_root: &Path, base: &str, branch: &str) -> Option<Vec<Fil
         return None;
     }
     if branch != base {
-        if let Some(wt) = list_worktrees(repo_root)
+        if let Some(wt) = list_worktrees_raw(repo_root)
             .into_iter()
             .find(|wt| wt.branch.as_deref() == Some(branch))
         {
@@ -627,6 +627,15 @@ pub fn fetch_remotes(repo_root: &Path) -> Result<String, String> {
     Ok("Fetched and pruned remote-tracking branches.".to_string())
 }
 
+/// A repo-relative file actively modified (uncommitted or ahead of the base branch)
+/// in this worktree AND at least one peer live worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeFileCollision {
+    pub path: String,
+    /// Sorted, deduplicated display labels of sibling live worktrees touching `path`.
+    pub peer_worktrees: Vec<String>,
+}
+
 /// One `git worktree list --porcelain` entry — a checkout of this repo living
 /// somewhere on disk, e.g. a quark's isolated `.hadron/trees/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -635,6 +644,154 @@ pub struct WorktreeInfo {
     pub head: String,
     /// `None` for a detached-HEAD worktree.
     pub branch: Option<String>,
+    /// Active cross-worktree file overlaps detected against sibling live worktrees.
+    pub colliding_files: Vec<WorktreeFileCollision>,
+}
+
+/// Compact display label for a worktree used in collision radar summaries
+/// (`quark/<seat>/<ulid>` -> `<seat>`, other branches verbatim, detached -> dir basename).
+pub fn worktree_display_label(wt: &WorktreeInfo) -> String {
+    if let Some(branch) = wt.branch.as_deref().filter(|b| !b.is_empty()) {
+        if let Some(rest) = branch.strip_prefix("quark/") {
+            if let Some((seat, _)) = rest.split_once('/') {
+                if !seat.is_empty() {
+                    return seat.to_string();
+                }
+            }
+        }
+        return branch.to_string();
+    }
+    wt.path
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(&wt.path)
+        .to_string()
+}
+
+/// Normalize a repo-relative path for cross-worktree comparison, returning `None`
+/// for empty entries or untracked `.hadron/` internal workspace paths.
+fn normalize_collision_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if norm.is_empty() || norm == ".hadron" || norm.starts_with(".hadron/") {
+        return None;
+    }
+    Some(norm.to_string())
+}
+
+/// Compute per-worktree cross-worktree file collisions from `(label, touched_files)` pairs.
+///
+/// Output vector matches `worktree_files` order 1:1. Duplicate paths within the same worktree
+/// are deduplicated (a worktree never collides with itself), `.hadron/` paths are excluded,
+/// and both collision paths and `peer_worktrees` are deterministically sorted.
+pub fn compute_worktree_collisions(
+    worktree_files: &[(String, Vec<String>)],
+) -> Vec<Vec<WorktreeFileCollision>> {
+    if worktree_files.len() < 2 {
+        return vec![Vec::new(); worktree_files.len()];
+    }
+
+    let per_wt_sets: Vec<std::collections::BTreeSet<String>> = worktree_files
+        .iter()
+        .map(|(_, files)| {
+            files
+                .iter()
+                .filter_map(|f| normalize_collision_path(f))
+                .collect()
+        })
+        .collect();
+
+    let mut owners: std::collections::BTreeMap<String, Vec<(usize, &str)>> =
+        std::collections::BTreeMap::new();
+    for (idx, ((label, _), files)) in worktree_files.iter().zip(&per_wt_sets).enumerate() {
+        for path in files {
+            owners.entry(path.clone()).or_default().push((idx, label.as_str()));
+        }
+    }
+
+    per_wt_sets
+        .iter()
+        .enumerate()
+        .map(|(idx, files)| {
+            let mut collisions = Vec::new();
+            for path in files {
+                if let Some(touchers) = owners.get(path) {
+                    let peers: std::collections::BTreeSet<String> = touchers
+                        .iter()
+                        .filter(|(peer_idx, _)| *peer_idx != idx)
+                        .map(|(_, label)| (*label).to_string())
+                        .collect();
+                    if !peers.is_empty() {
+                        collisions.push(WorktreeFileCollision {
+                            path: path.clone(),
+                            peer_worktrees: peers.into_iter().collect(),
+                        });
+                    }
+                }
+            }
+            collisions
+        })
+        .collect()
+}
+
+/// Collect repo-relative paths actively touched by `wt` (uncommitted tracked/untracked edits
+/// plus commits ahead of its merge-base with `base`). Runs strictly via bounded git calls.
+fn collect_worktree_touched_files(repo_root: &Path, wt: &WorktreeInfo, base: &str) -> Vec<String> {
+    let mut files = Vec::new();
+
+    let diff_target = if wt.branch.as_deref() != Some(base) && hadron_gatekeeper::is_safe_git_ref(base) {
+        run_git_stdout_bounded(repo_root, &["-C", &wt.path, "merge-base", base, "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|mb| !mb.is_empty() && hadron_gatekeeper::is_safe_git_ref(mb))
+            .unwrap_or_else(|| "HEAD".to_string())
+    } else {
+        "HEAD".to_string()
+    };
+
+    if let Some(raw) = run_git_stdout_bounded(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "-C",
+            &wt.path,
+            "diff",
+            "--name-only",
+            &diff_target,
+            "--",
+        ],
+    ) {
+        for line in raw.lines() {
+            if let Some(norm) = normalize_collision_path(line) {
+                files.push(norm);
+            }
+        }
+    }
+
+    if let Some(raw) = run_git_stdout_bounded(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "-C",
+            &wt.path,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ],
+    ) {
+        for line in raw.lines() {
+            if let Some(norm) = normalize_collision_path(line) {
+                files.push(norm);
+            }
+        }
+    }
+
+    files
 }
 
 /// Parse `git worktree list --porcelain` output — blank-line-separated blocks of
@@ -650,7 +807,12 @@ pub fn parse_worktrees(raw: &str) -> Vec<WorktreeInfo> {
         }
         if let Some(p) = line.strip_prefix("worktree ") {
             out.extend(current.take());
-            current = Some(WorktreeInfo { path: p.to_string(), head: String::new(), branch: None });
+            current = Some(WorktreeInfo {
+                path: p.to_string(),
+                head: String::new(),
+                branch: None,
+                colliding_files: Vec::new(),
+            });
         } else if let Some(h) = line.strip_prefix("HEAD ") {
             if let Some(entry) = current.as_mut() {
                 entry.head = h.chars().take(8).collect();
@@ -666,10 +828,32 @@ pub fn parse_worktrees(raw: &str) -> Vec<WorktreeInfo> {
     out
 }
 
-/// Every worktree of this repo (the human's checkout plus every quark's).
-pub fn list_worktrees(repo_root: &Path) -> Vec<WorktreeInfo> {
+fn list_worktrees_raw(repo_root: &Path) -> Vec<WorktreeInfo> {
     let raw = run_git(repo_root, &["worktree", "list", "--porcelain"]);
     parse_worktrees(&raw)
+}
+
+/// Every worktree of this repo (the human's checkout plus every quark's),
+/// enriched with cross-worktree file collision warnings when 2+ live worktrees exist.
+pub fn list_worktrees(repo_root: &Path) -> Vec<WorktreeInfo> {
+    let mut worktrees = list_worktrees_raw(repo_root);
+    if worktrees.len() >= 2 {
+        let base = hadron_gluon::worktree::default_branch(repo_root);
+        let touched: Vec<(String, Vec<String>)> = worktrees
+            .iter()
+            .map(|wt| {
+                (
+                    worktree_display_label(wt),
+                    collect_worktree_touched_files(repo_root, wt, &base),
+                )
+            })
+            .collect();
+        let collisions = compute_worktree_collisions(&touched);
+        for (wt, wt_collisions) in worktrees.iter_mut().zip(collisions) {
+            wt.colliding_files = wt_collisions;
+        }
+    }
+    worktrees
 }
 
 /// Which branch `/abandon @quark` should act on, and where to look for it when
@@ -1084,7 +1268,7 @@ fn count_unpicked_cherry_commits(repo_root: &Path, base: &str, branch: &str) -> 
 pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String {
     let base = hadron_gluon::worktree::default_branch(repo_root);
     let branches = list_branches(repo_root, &base);
-    let checked_out: std::collections::HashSet<String> = list_worktrees(repo_root)
+    let checked_out: std::collections::HashSet<String> = list_worktrees_raw(repo_root)
         .into_iter()
         .filter_map(|w| w.branch)
         .collect();
@@ -2943,23 +3127,119 @@ detached
         let worktrees = parse_worktrees(raw);
         assert_eq!(worktrees.len(), 3);
         assert_eq!(worktrees[0], WorktreeInfo {
-            path: "/home/user/project".into(), head: "f33de6e1".into(), branch: Some("main".into()),
+            path: "/home/user/project".into(),
+            head: "f33de6e1".into(),
+            branch: Some("main".into()),
+            colliding_files: Vec::new(),
         });
         assert_eq!(worktrees[1], WorktreeInfo {
             path: "/home/user/project/.hadron/trees/acp-claude-2".into(),
             head: "abcdef01".into(),
             branch: Some("quark/acp-claude-2/01K".into()),
+            colliding_files: Vec::new(),
         });
         assert_eq!(worktrees[2], WorktreeInfo {
             path: "/home/user/project/.hadron/trees/detached-scratch".into(),
             head: "00112233".into(),
             branch: None,
+            colliding_files: Vec::new(),
         });
     }
 
     #[test]
     fn parse_worktrees_of_empty_input_is_empty() {
         assert_eq!(parse_worktrees(""), Vec::new());
+    }
+
+    #[test]
+    fn compute_worktree_collisions_handles_empty_single_and_disjoint() {
+        assert!(compute_worktree_collisions(&[]).is_empty());
+        assert_eq!(
+            compute_worktree_collisions(&[("main".into(), vec!["src/lib.rs".into()])]),
+            vec![Vec::new()]
+        );
+        let disjoint = compute_worktree_collisions(&[
+            ("main".into(), vec![]),
+            ("quark-a".into(), vec!["src/a.rs".into(), ".hadron/field.jsonl".into()]),
+            ("quark-b".into(), vec!["src/b.rs".into(), ".hadron/field.jsonl".into()]),
+        ]);
+        assert_eq!(disjoint, vec![Vec::new(), Vec::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn compute_worktree_collisions_detects_two_way_and_three_way_overlaps() {
+        let input = vec![
+            (
+                "main".into(),
+                vec!["src/shared.rs".into(), "src/only_main.rs".into()],
+            ),
+            (
+                "acp-agy".into(),
+                vec![
+                    r"src\shared.rs".into(),
+                    "src/pair.rs".into(),
+                    "src/pair.rs".into(), // duplicate within same worktree
+                ],
+            ),
+            (
+                "cli-agy".into(),
+                vec!["./src/shared.rs".into(), "src/pair.rs".into()],
+            ),
+        ];
+        let out = compute_worktree_collisions(&input);
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out[0],
+            vec![WorktreeFileCollision {
+                path: "src/shared.rs".into(),
+                peer_worktrees: vec!["acp-agy".into(), "cli-agy".into()],
+            }]
+        );
+        assert_eq!(
+            out[1],
+            vec![
+                WorktreeFileCollision {
+                    path: "src/pair.rs".into(),
+                    peer_worktrees: vec!["cli-agy".into()],
+                },
+                WorktreeFileCollision {
+                    path: "src/shared.rs".into(),
+                    peer_worktrees: vec!["cli-agy".into(), "main".into()],
+                },
+            ]
+        );
+        assert_eq!(
+            out[2],
+            vec![
+                WorktreeFileCollision {
+                    path: "src/pair.rs".into(),
+                    peer_worktrees: vec!["acp-agy".into()],
+                },
+                WorktreeFileCollision {
+                    path: "src/shared.rs".into(),
+                    peer_worktrees: vec!["acp-agy".into(), "main".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_display_label_elides_quark_branch_and_handles_detached() {
+        let quark_wt = WorktreeInfo {
+            path: "/repo/.hadron/trees/acp-agy".into(),
+            head: "12345678".into(),
+            branch: Some("quark/acp-agy/01M9BH".into()),
+            colliding_files: Vec::new(),
+        };
+        assert_eq!(worktree_display_label(&quark_wt), "acp-agy");
+
+        let detached_wt = WorktreeInfo {
+            path: "/repo/.hadron/trees/scratch".into(),
+            head: "12345678".into(),
+            branch: None,
+            colliding_files: Vec::new(),
+        };
+        assert_eq!(worktree_display_label(&detached_wt), "scratch");
     }
 
     /// `/abandon`'s git plumbing, run against a REAL repo — not just parsed
@@ -4085,6 +4365,102 @@ index a1b2c3d..e4f5g6h 100644
         )
         .unwrap();
         assert!(ok_one_parse_one_fail.is_empty());
+    }
+
+    #[test]
+    fn list_worktrees_populates_live_collisions_for_dirty_and_ahead_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("git invocation");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("only_a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let wt_a = dir.path().join("wt-alpha");
+        let wt_b = dir.path().join("wt-beta");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "quark/alpha/01A",
+                wt_a.to_str().unwrap(),
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "quark/beta/01B",
+                wt_b.to_str().unwrap(),
+            ],
+        );
+
+        // wt-alpha commits changes ahead of main to shared.txt and only_a.txt
+        std::fs::write(wt_a.join("shared.txt"), "alpha\n").unwrap();
+        std::fs::write(wt_a.join("only_a.txt"), "alpha-only\n").unwrap();
+        git(&wt_a, &["add", "."]);
+        git(&wt_a, &["commit", "-m", "alpha edits"]);
+
+        // wt-beta leaves uncommitted edit on shared.txt plus an untracked disjoint file
+        std::fs::write(wt_b.join("shared.txt"), "beta\n").unwrap();
+        std::fs::write(wt_b.join("beta_new.txt"), "new\n").unwrap();
+
+        let wts = list_worktrees(&repo);
+        assert_eq!(wts.len(), 3);
+
+        let main_wt = wts
+            .iter()
+            .find(|w| w.branch.as_deref() == Some("main"))
+            .expect("main worktree");
+        let alpha_wt = wts
+            .iter()
+            .find(|w| w.branch.as_deref() == Some("quark/alpha/01A"))
+            .expect("alpha worktree");
+        let beta_wt = wts
+            .iter()
+            .find(|w| w.branch.as_deref() == Some("quark/beta/01B"))
+            .expect("beta worktree");
+
+        assert!(main_wt.colliding_files.is_empty());
+        assert_eq!(
+            alpha_wt.colliding_files,
+            vec![WorktreeFileCollision {
+                path: "shared.txt".into(),
+                peer_worktrees: vec!["beta".into()],
+            }]
+        );
+        assert_eq!(
+            beta_wt.colliding_files,
+            vec![WorktreeFileCollision {
+                path: "shared.txt".into(),
+                peer_worktrees: vec!["alpha".into()],
+            }]
+        );
     }
 }
 

@@ -16,6 +16,50 @@ pub(crate) fn show_dag_inline_stats(inspector_width: f32) -> bool {
     inspector_width >= DAG_HEADER_STATS_MIN_WIDTH
 }
 
+/// Filter a wave's tasks down to those that are uncompleted and ready for dispatch.
+pub(crate) fn wave_ready_tasks<'a>(
+    wave: &'a [hadron_lattice::task_graph::TaskNode],
+    ready_ids: &std::collections::HashSet<String>,
+) -> Vec<&'a hadron_lattice::task_graph::TaskNode> {
+    wave.iter()
+        .filter(|t| !t.completed && ready_ids.contains(&t.id))
+        .collect()
+}
+
+/// Button label for a wave's one-click parallel fan-out action (`None` when no tasks are ready).
+pub(crate) fn format_run_wave_button_label(ready_count: usize) -> Option<String> {
+    if ready_count == 0 {
+        None
+    } else {
+        Some(format!("▶ Run Wave ({ready_count})"))
+    }
+}
+
+/// Build the structured `@orchestrator` parallel fan-out directive for a wave's ready tasks.
+pub(crate) fn format_wave_dispatch_prompt(
+    wave_number: usize,
+    ready_tasks: &[&hadron_lattice::task_graph::TaskNode],
+) -> Option<String> {
+    if ready_tasks.is_empty() {
+        return None;
+    }
+    let noun = if ready_tasks.len() == 1 {
+        "task"
+    } else {
+        "tasks"
+    };
+    let mut prompt = format!(
+        "@orchestrator Dispatch Wave {} in parallel ({} ready {}):",
+        wave_number,
+        ready_tasks.len(),
+        noun
+    );
+    for task in ready_tasks {
+        prompt.push_str(&format!("\n- {}: {}", task.id, task.title));
+    }
+    Some(prompt)
+}
+
 pub trait ScrollbarExt {
     fn both<H: gpui_component::scroll::ScrollbarHandle + Clone>(scroll_handle: &H) -> Scrollbar;
 }
@@ -234,32 +278,69 @@ impl Chamber {
                 .min_w(px(180.0))
                 .max_w(px(240.0));
 
-            col = col.child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .pb_1()
-                    .border_b_1()
-                    .border_color(theme::glass_highlight())
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::bg_base())
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::accent())
-                            .child(format!("Wave {}", wave_idx + 1)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(theme::text_muted())
-                            .child(format!("{} tasks", wave.len())),
-                    ),
-            );
+            let ready_in_wave = wave_ready_tasks(wave, ready_ids);
+            let run_wave_btn = format_run_wave_button_label(ready_in_wave.len())
+                .zip(format_wave_dispatch_prompt(wave_idx + 1, &ready_in_wave));
+
+            let mut wave_header = v_flex()
+                .gap_1()
+                .pb_1()
+                .border_b_1()
+                .border_color(theme::glass_highlight())
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme::bg_base())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::accent())
+                                .child(format!("Wave {}", wave_idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(theme::text_muted())
+                                .child(format!("{} tasks", wave.len())),
+                        ),
+                );
+
+            if let Some((label, prompt)) = run_wave_btn {
+                wave_header = wave_header.child(
+                    div()
+                        .id(SharedString::from(format!("dag-run-wave-{}", wave_idx + 1)))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme::bg_base())
+                        .border_1()
+                        .border_color(theme::halo_active().opacity(0.45))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::halo_active())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.post_chat_message(
+                                hadron_lattice::Actor::Human,
+                                prompt.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(label),
+                );
+            }
+
+            col = col.child(wave_header);
 
             for task in wave {
                 let is_ready = ready_ids.contains(&task.id);
@@ -439,6 +520,43 @@ mod tests {
         let h3 = compute_plan_content_hash("- [x] Task 1.1: Setup\n- [x] Task 1.2: Next\n");
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn test_wave_ready_tasks_and_dispatch_prompt_formatting() {
+        let md = r#"
+- [x] Task 1.1: Done earlier (commit abc1234)
+- [ ] Task 1.2: Ready A (after: task-1.1)
+- [ ] Task 1.3: Ready B (after: task-1.1)
+- [ ] Task 1.4: Blocked C (after: task-1.2)
+"#;
+        let graph = TaskGraph::parse_from_markdown(md);
+        let waves = graph.compute_waves().unwrap();
+        let ready_ids: std::collections::HashSet<String> =
+            graph.ready_tasks().into_iter().map(|t| t.id).collect();
+
+        // Wave 1 only has the completed task -> no ready tasks, no button/prompt.
+        let w1_ready = wave_ready_tasks(&waves[0], &ready_ids);
+        assert!(w1_ready.is_empty());
+        assert_eq!(format_run_wave_button_label(w1_ready.len()), None);
+        assert_eq!(format_wave_dispatch_prompt(1, &w1_ready), None);
+
+        // Wave 2 has 2 ready uncompleted tasks -> button + structured @orchestrator prompt.
+        let w2_ready = wave_ready_tasks(&waves[1], &ready_ids);
+        assert_eq!(w2_ready.len(), 2);
+        assert_eq!(
+            format_run_wave_button_label(w2_ready.len()),
+            Some("▶ Run Wave (2)".to_string())
+        );
+        let prompt = format_wave_dispatch_prompt(2, &w2_ready).expect("wave 2 prompt");
+        assert!(prompt.starts_with("@orchestrator Dispatch Wave 2 in parallel (2 ready tasks):"));
+        assert!(prompt.contains("- task-1.2: Ready A"));
+        assert!(prompt.contains("- task-1.3: Ready B"));
+
+        // Wave 3 has only blocked task -> no ready tasks.
+        let w3_ready = wave_ready_tasks(&waves[2], &ready_ids);
+        assert!(w3_ready.is_empty());
+        assert_eq!(format_wave_dispatch_prompt(3, &w3_ready), None);
     }
 
     #[test]
