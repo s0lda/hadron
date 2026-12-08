@@ -414,7 +414,8 @@ impl Chamber {
                     artifact_kind_badge_color(&meta.kind),
                 )),
             ),
-            _ => ("Loading preview…".to_string(), None),
+            Some(Err(_)) => ("Preview unavailable".to_string(), None),
+            None => ("Loading preview…".to_string(), None),
         };
 
         let mut header = h_flex()
