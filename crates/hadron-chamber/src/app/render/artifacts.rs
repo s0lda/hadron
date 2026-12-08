@@ -1,106 +1,831 @@
 use super::*;
-use gpui_component::{ActiveTheme, StyledExt};
-use hadron_lattice::artifacts::ArtifactMeta;
+use gpui_component::ActiveTheme;
+use hadron_lattice::artifacts::{ArtifactMeta, ArtifactPayload};
+
+/// Filter tabs displayed above the Artifact Bus list.
+pub(super) const ARTIFACT_KIND_FILTERS: [(&str, Option<&str>); 5] = [
+    ("All", None),
+    ("Mermaid", Some("mermaid")),
+    ("Markdown", Some("markdown")),
+    ("Diff", Some("diff")),
+    ("OpenAPI", Some("openapi")),
+];
+
+/// Classification of a single line inside a `UnifiedDiff` artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiffLineKind {
+    Header,
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+/// Classify a unified diff line for tokenized styling.
+pub(super) fn classify_diff_line(line: &str) -> DiffLineKind {
+    if line.starts_with("diff --git ")
+        || line.starts_with("index ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+    {
+        DiffLineKind::Header
+    } else if line.starts_with("@@ ") {
+        DiffLineKind::Hunk
+    } else if line.starts_with('+') {
+        DiffLineKind::Added
+    } else if line.starts_with('-') {
+        DiffLineKind::Removed
+    } else {
+        DiffLineKind::Context
+    }
+}
+
+/// Filter artifact metadata entries by optional kind string (case-insensitive).
+pub(super) fn filter_artifacts<'a>(
+    artifacts: &'a [ArtifactMeta],
+    kind_filter: Option<&str>,
+) -> Vec<&'a ArtifactMeta> {
+    let Some(kind) = kind_filter.filter(|k| !k.is_empty()) else {
+        return artifacts.iter().collect();
+    };
+    artifacts
+        .iter()
+        .filter(|a| a.kind.eq_ignore_ascii_case(kind))
+        .collect()
+}
+
+/// Format an [`ArtifactPayload`] as plain copyable text.
+pub(super) fn format_artifact_raw_text(payload: &ArtifactPayload) -> String {
+    match payload {
+        ArtifactPayload::Markdown(s)
+        | ArtifactPayload::DiagramMermaid(s)
+        | ArtifactPayload::UnifiedDiff(s) => s.clone(),
+        ArtifactPayload::OpenApiJson(val) => {
+            serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+        }
+    }
+}
+
+/// Wrap raw Mermaid diagram source in a safe fenced `mermaid` block for `TextView::markdown`.
+pub(super) fn format_mermaid_markdown(source: &str) -> String {
+    let trimmed = source.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix("```mermaid") {
+        rest.trim_start_matches(['\r', '\n'])
+            .strip_suffix("```")
+            .map(str::trim_end)
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in inner.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat((max_run + 1).max(3));
+    format!("{fence}mermaid\n{inner}\n{fence}")
+}
+
+/// Human-readable short badge label for an artifact kind.
+pub(super) fn artifact_kind_label(kind: &str) -> &'static str {
+    if kind.eq_ignore_ascii_case("mermaid") {
+        "Mermaid"
+    } else if kind.eq_ignore_ascii_case("openapi") {
+        "OpenAPI"
+    } else if kind.eq_ignore_ascii_case("diff") {
+        "Diff"
+    } else if kind.eq_ignore_ascii_case("markdown") {
+        "Markdown"
+    } else {
+        "Artifact"
+    }
+}
+
+/// Theme-aware badge accent color for an artifact kind.
+pub(super) fn artifact_kind_badge_color(kind: &str) -> gpui::Rgba {
+    if kind.eq_ignore_ascii_case("mermaid") {
+        theme::accent()
+    } else if kind.eq_ignore_ascii_case("openapi") {
+        theme::info()
+    } else if kind.eq_ignore_ascii_case("diff") {
+        theme::warning()
+    } else if kind.eq_ignore_ascii_case("markdown") {
+        theme::success()
+    } else {
+        theme::text_muted()
+    }
+}
 
 impl Chamber {
-    /// Renders the Artifact Bus drawer in the Chamber UI from background-cached metadata.
+    /// Renders the interactive Artifact Bus drawer strictly from in-memory cached state.
     pub(super) fn render_artifacts_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let artifacts = &self.cached_artifacts;
+        let all_artifacts = &self.cached_artifacts;
+        let filtered = filter_artifacts(all_artifacts, self.artifact_kind_filter.as_deref());
+        let has_selection = self.selected_artifact_id.is_some();
 
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child("📦")
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .text_sm()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Shared Artifact Bus"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} artifacts", artifacts.len())),
-                    ),
-            )
-            .child(
-                if artifacts.is_empty() {
-                    v_flex()
-                        .size_full()
-                        .justify_center()
-                        .items_center()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No typed artifacts published yet. Quarks can publish diagrams, plans, OpenAPI contracts, and diffs via Lattice Artifact Bus.")
-                } else {
-                    v_flex()
-                        .gap_2()
-                        .children(artifacts.iter().map(|a| self.render_artifact_card(a, cx)))
-                },
-            )
-    }
-
-    fn render_artifact_card(&self, artifact: &ArtifactMeta, cx: &Context<Self>) -> impl IntoElement {
-        let icon = match artifact.kind.as_str() {
-            "mermaid" => "📊",
-            "openapi" => "🔌",
-            "diff" => "📝",
-            _ => "📄",
+        let count_text = if self.artifact_kind_filter.is_some() {
+            format!("{} / {} artifacts", filtered.len(), all_artifacts.len())
+        } else {
+            format!("{} artifacts", all_artifacts.len())
         };
 
-        h_flex()
-            .p_2p5()
-            .rounded_md()
-            .bg(cx.theme().secondary)
+        let header = h_flex()
+            .w_full()
+            .flex_shrink_0()
             .justify_between()
             .items_center()
+            .gap_2()
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(icon)
                     .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(artifact.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("by {} · {}", artifact.author, artifact.kind)),
-                            ),
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_sm()
+                            .text_color(theme::text())
+                            .child("Shared Artifact Bus"),
                     ),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(theme::text_muted())
+                    .child(count_text),
+            );
+
+        let mut filter_bar = h_flex().w_full().flex_shrink_0().gap_1().flex_wrap();
+        for (ix, (label, kind_opt)) in ARTIFACT_KIND_FILTERS.iter().enumerate() {
+            let is_active = self.artifact_kind_filter.as_deref() == *kind_opt;
+            let next_filter = kind_opt.map(str::to_string);
+            filter_bar = filter_bar.child(
+                div()
+                    .id(("artifact-kind-filter", ix))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if is_active {
+                        theme::accent().opacity(0.6).into()
+                    } else {
+                        theme::glass_highlight()
+                    })
+                    .bg(if is_active {
+                        theme::accent_soft()
+                    } else {
+                        theme::bg_surface()
+                    })
+                    .text_color(if is_active {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .when(is_active, |s| s.font_weight(gpui::FontWeight::BOLD))
+                    .when(!is_active, |s| s.hover(|h| h.text_color(theme::text())))
+                    .child(*label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artifact_kind_filter = next_filter.clone();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let list_section: gpui::AnyElement = if all_artifacts.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .justify_center()
+                .items_center()
+                .p_4()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .text_center()
+                        .child("No typed artifacts published yet. Quarks can publish diagrams, markdown, OpenAPI contracts, and diffs via `hadron_forge_artifact_publish`."),
+                )
+                .into_any_element()
+        } else if filtered.is_empty() {
+            v_flex()
+                .flex_shrink_0()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .items_center()
+                .rounded_md()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::glass_highlight())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("No artifacts match this filter."),
+                )
+                .child(
+                    div()
+                        .id("artifact-filter-reset-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(theme::accent_soft())
+                        .text_xs()
+                        .text_color(theme::accent())
+                        .child("Show All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.artifact_kind_filter = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else {
+            let cards = v_flex()
+                .w_full()
+                .gap_1p5()
+                .children(
+                    filtered
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, a)| self.render_artifact_card(ix, a, cx)),
+                );
+
+            let mut scroll_box = div()
+                .id("artifacts-list-scroll")
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.artifact_list_scroll)
+                .child(cards);
+            if has_selection {
+                scroll_box = scroll_box.max_h(px(190.0));
+            } else {
+                scroll_box = scroll_box.flex_1().min_h_0().max_h(px(640.0));
+            }
+
+            let mut wrapper = div().relative().w_full();
+            if !has_selection {
+                wrapper = wrapper.flex_1().min_h_0();
+            } else {
+                wrapper = wrapper.flex_shrink_0();
+            }
+            wrapper
+                .child(scroll_box)
+                .child(
+                    div().absolute().top_0().bottom_0().right_0().child(
+                        Scrollbar::vertical(&self.artifact_list_scroll)
+                            .scrollbar_show(ScrollbarShow::Hover),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        let mut root = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p_3()
+            .gap_2p5()
+            .child(header)
+            .child(filter_bar)
+            .child(list_section);
+
+        if let Some(selected_id) = self.selected_artifact_id.as_deref() {
+            root = root.child(self.render_artifact_preview(selected_id, cx));
+        }
+
+        root
+    }
+
+    fn render_artifact_card(
+        &self,
+        ix: usize,
+        artifact: &ArtifactMeta,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_selected = self.selected_artifact_id.as_deref() == Some(artifact.id.as_str());
+        let badge_color = artifact_kind_badge_color(&artifact.kind);
+        let badge_label = artifact_kind_label(&artifact.kind);
+        let artifact_id = artifact.id.clone();
+
+        h_flex()
+            .id(("artifact-card", ix))
+            .w_full()
+            .px_2p5()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if is_selected {
+                theme::bg_surface_raised()
+            } else {
+                theme::bg_surface()
+            })
+            .border_1()
+            .border_color(if is_selected {
+                theme::accent().into()
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(|s| s.bg(theme::bg_surface_raised()))
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_artifact(artifact_id.clone(), cx);
+            }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(badge_color.opacity(0.16))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(badge_color)
+                            .child(badge_label),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_xs()
+                                    .text_color(theme::text())
+                                    .truncate()
+                                    .child(artifact.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(format!("by {}", artifact.author)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme::text_muted())
                     .child(artifact.created_at.chars().take(10).collect::<String>()),
+            )
+    }
+
+    fn render_artifact_preview(
+        &self,
+        selected_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let copy_payload = self
+            .selected_artifact_payload
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map(|(_, payload)| format_artifact_raw_text(payload));
+        let copy_id = selected_id.to_string();
+
+        let (meta_line, kind_badge) = match &self.selected_artifact_payload {
+            Some(Ok((meta, _))) => (
+                format!(
+                    "by {} · {}",
+                    meta.author,
+                    meta.created_at.chars().take(19).collect::<String>()
+                ),
+                Some((
+                    artifact_kind_label(&meta.kind),
+                    artifact_kind_badge_color(&meta.kind),
+                )),
+            ),
+            _ => ("Loading preview…".to_string(), None),
+        };
+
+        let mut header = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .bg(theme::bg_elevated())
+            .border_b_1()
+            .border_color(theme::glass_highlight())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .when_some(kind_badge, |row, (label, color)| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(color.opacity(0.16))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(color)
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .truncate()
+                                    .child(selected_id.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(meta_line),
+                    ),
+            );
+
+        let mut actions = h_flex().flex_shrink_0().items_center().gap_1p5();
+        if let Some(raw_text) = copy_payload {
+            actions = actions.child(
+                div()
+                    .id("artifact-copy-btn")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::glass_highlight())
+                    .text_xs()
+                    .text_color(theme::text())
+                    .hover(|s| s.bg(theme::bg_surface_raised()))
+                    .child("Copy")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        crate::sys::copy_to_system_clipboard(&raw_text);
+                        this.show_toast(
+                            ToastKind::Info,
+                            format!("Copied `{copy_id}` to clipboard"),
+                            Some(3),
+                            cx,
+                        );
+                    })),
+            );
+        }
+        actions = actions
+            .child(
+                div()
+                    .id("artifact-delete-btn")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(theme::error().opacity(0.14))
+                    .border_1()
+                    .border_color(theme::error().opacity(0.45))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::error())
+                    .hover(|s| s.bg(theme::error().opacity(0.24)))
+                    .child("Delete")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.delete_selected_artifact(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("artifact-close-preview-btn")
+                    .px_1p5()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.artifact_load_seq = this.artifact_load_seq.wrapping_add(1);
+                        this.selected_artifact_id = None;
+                        this.selected_artifact_payload = None;
+                        cx.notify();
+                    })),
+            );
+        header = header.child(actions);
+
+        let body: gpui::AnyElement = match &self.selected_artifact_payload {
+            None => div()
+                .p_3()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(format!("Loading artifact `{selected_id}`…"))
+                .into_any_element(),
+            Some(Err(err)) => div()
+                .p_3()
+                .rounded_md()
+                .bg(theme::error().opacity(0.12))
+                .border_1()
+                .border_color(theme::error().opacity(0.4))
+                .text_xs()
+                .text_color(theme::error())
+                .child(format!("Failed to load artifact: {err}"))
+                .into_any_element(),
+            Some(Ok((meta, payload))) => match payload {
+                ArtifactPayload::DiagramMermaid(source) => {
+                    let md = format_mermaid_markdown(source);
+                    div()
+                        .id(SharedString::from(format!(
+                            "artifact-mermaid-wrap-{}-{}",
+                            meta.id, meta.created_at
+                        )))
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(self.prefs.ui_font_size.unwrap_or(14.0)))
+                        .line_height(gpui::relative(1.5))
+                        .child(
+                            gpui_component::text::TextView::markdown(
+                                SharedString::from(format!(
+                                    "artifact-mermaid-{}-{}",
+                                    meta.id, meta.created_at
+                                )),
+                                md,
+                            )
+                            .selectable(true)
+                            .style(widgets::markdown_style(
+                                self.prefs.ui_font_size,
+                                self.prefs.code_block_word_wrap,
+                            ))
+                            .markdown_extensions(
+                                crate::mermaid::plugin::chamber_markdown_extensions(),
+                            )
+                            .on_link_click(crate::app::handle_chat_link_click),
+                        )
+                        .into_any_element()
+                }
+                ArtifactPayload::Markdown(md) => div()
+                    .id(SharedString::from(format!(
+                        "artifact-md-wrap-{}-{}",
+                        meta.id, meta.created_at
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(self.prefs.ui_font_size.unwrap_or(14.0)))
+                    .line_height(gpui::relative(1.5))
+                    .child(
+                        gpui_component::text::TextView::markdown(
+                            SharedString::from(format!(
+                                "artifact-md-{}-{}",
+                                meta.id, meta.created_at
+                            )),
+                            md.clone(),
+                        )
+                        .selectable(true)
+                        .style(widgets::markdown_style(
+                            self.prefs.ui_font_size,
+                            self.prefs.code_block_word_wrap,
+                        ))
+                        .markdown_extensions(
+                            crate::mermaid::plugin::chamber_markdown_extensions(),
+                        )
+                        .on_link_click(crate::app::handle_chat_link_click),
+                    )
+                    .into_any_element(),
+                ArtifactPayload::UnifiedDiff(diff_text) => {
+                    let mut col = v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .rounded_md()
+                        .bg(theme::input_bg())
+                        .border_1()
+                        .border_color(theme::border())
+                        .py_1()
+                        .font_family(mono_font.clone());
+                    for (line_ix, line) in diff_text.lines().enumerate() {
+                        let kind = classify_diff_line(line);
+                        let mut row = div()
+                            .id(("artifact-diff-line", line_ix))
+                            .w_full()
+                            .min_w_0()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs();
+                        row = match kind {
+                            DiffLineKind::Header => row
+                                .bg(theme::bg_elevated())
+                                .text_color(theme::text())
+                                .font_weight(gpui::FontWeight::BOLD),
+                            DiffLineKind::Hunk => row
+                                .bg(theme::bg_surface_raised())
+                                .text_color(theme::info()),
+                            DiffLineKind::Added => row
+                                .bg(theme::git_added().opacity(0.12))
+                                .text_color(theme::success()),
+                            DiffLineKind::Removed => row
+                                .bg(theme::git_deleted().opacity(0.12))
+                                .text_color(theme::error()),
+                            DiffLineKind::Context => row.text_color(theme::text_secondary()),
+                        };
+                        col = col.child(row.child(line.to_string()));
+                    }
+                    col.into_any_element()
+                }
+                ArtifactPayload::OpenApiJson(val) => {
+                    let pretty = format_artifact_raw_text(&ArtifactPayload::OpenApiJson(val.clone()));
+                    let mut col = v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme::input_bg())
+                        .border_1()
+                        .border_color(theme::border())
+                        .font_family(mono_font);
+                    for (line_ix, line) in pretty.lines().enumerate() {
+                        col = col.child(
+                            div()
+                                .id(("artifact-json-line", line_ix))
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .child(crate::syntax::highlight_code_line_element(
+                                    line,
+                                    Some("openapi.json"),
+                                )),
+                        );
+                    }
+                    col.into_any_element()
+                }
+            },
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::glass_highlight())
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("artifact-preview-scroll")
+                            .size_full()
+                            .max_h(px(640.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.artifact_preview_scroll)
+                            .p_3()
+                            .child(body),
+                    )
+                    .child(
+                        div().absolute().top_0().bottom_0().right_0().child(
+                            Scrollbar::vertical(&self.artifact_preview_scroll)
+                                .scrollbar_show(ScrollbarShow::Always),
+                        ),
+                    ),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn sample_meta(id: &str, kind: &str) -> ArtifactMeta {
+        ArtifactMeta {
+            id: id.to_string(),
+            author: "@orchestrator".to_string(),
+            kind: kind.to_string(),
+            created_at: "2026-12-08T19:00:00Z".to_string(),
+            file_name: format!("{id}.json"),
+        }
+    }
+
     #[test]
-    fn test_artifact_view_smoke() {
-        assert!(true);
+    fn test_filter_artifacts_by_kind() {
+        let items = vec![
+            sample_meta("arch-flow", "mermaid"),
+            sample_meta("spec-doc", "markdown"),
+            sample_meta("api-v1", "openapi"),
+            sample_meta("fix-patch", "diff"),
+        ];
+
+        assert_eq!(filter_artifacts(&items, None).len(), 4);
+        assert_eq!(filter_artifacts(&items, Some("")).len(), 4);
+
+        let mermaid = filter_artifacts(&items, Some("mermaid"));
+        assert_eq!(mermaid.len(), 1);
+        assert_eq!(mermaid[0].id, "arch-flow");
+
+        let upper_openapi = filter_artifacts(&items, Some("OpenAPI"));
+        assert_eq!(upper_openapi.len(), 1);
+        assert_eq!(upper_openapi[0].id, "api-v1");
+
+        assert!(filter_artifacts(&items, Some("unknown")).is_empty());
+    }
+
+    #[test]
+    fn test_format_artifact_raw_text_and_mermaid_fencing() {
+        let md = ArtifactPayload::Markdown("# Heading\nBody".to_string());
+        assert_eq!(format_artifact_raw_text(&md), "# Heading\nBody");
+
+        let diff = ArtifactPayload::UnifiedDiff("+added\n-removed".to_string());
+        assert_eq!(format_artifact_raw_text(&diff), "+added\n-removed");
+
+        let openapi = ArtifactPayload::OpenApiJson(serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Hadron", "version": "1.0.0" }
+        }));
+        let pretty = format_artifact_raw_text(&openapi);
+        assert!(pretty.contains('\n'), "OpenAPI JSON must be pretty-printed");
+        assert!(pretty.contains("\"openapi\": \"3.1.0\""));
+
+        let raw_mermaid = ArtifactPayload::DiagramMermaid("flowchart LR\n  A --> B".to_string());
+        assert_eq!(
+            format_artifact_raw_text(&raw_mermaid),
+            "flowchart LR\n  A --> B"
+        );
+        assert_eq!(
+            format_mermaid_markdown("flowchart LR\n  A --> B"),
+            "```mermaid\nflowchart LR\n  A --> B\n```"
+        );
+        assert_eq!(
+            format_mermaid_markdown("```mermaid\ngraph TD\n  X-->Y\n```"),
+            "```mermaid\ngraph TD\n  X-->Y\n```"
+        );
+        assert_eq!(
+            format_mermaid_markdown("graph TD\n  A[\"```code```\"]-->B"),
+            "````mermaid\ngraph TD\n  A[\"```code```\"]-->B\n````"
+        );
+    }
+
+    #[test]
+    fn test_classify_diff_line() {
+        assert_eq!(
+            classify_diff_line("diff --git a/foo.rs b/foo.rs"),
+            DiffLineKind::Header
+        );
+        assert_eq!(
+            classify_diff_line("index 1234567..89abcdef 100644"),
+            DiffLineKind::Header
+        );
+        assert_eq!(classify_diff_line("--- a/foo.rs"), DiffLineKind::Header);
+        assert_eq!(classify_diff_line("+++ b/foo.rs"), DiffLineKind::Header);
+        assert_eq!(
+            classify_diff_line("@@ -10,4 +10,6 @@ fn demo()"),
+            DiffLineKind::Hunk
+        );
+        assert_eq!(classify_diff_line("+    let x = 1;"), DiffLineKind::Added);
+        assert_eq!(classify_diff_line("-    let x = 0;"), DiffLineKind::Removed);
+        assert_eq!(classify_diff_line("     let y = 2;"), DiffLineKind::Context);
+    }
+
+    #[test]
+    fn test_artifact_kind_labels_and_badge_colors() {
+        let _guard = theme::lock_obsidian_theme();
+        assert_eq!(artifact_kind_label("mermaid"), "Mermaid");
+        assert_eq!(artifact_kind_label("OpenAPI"), "OpenAPI");
+        assert_eq!(artifact_kind_label("diff"), "Diff");
+        assert_eq!(artifact_kind_label("markdown"), "Markdown");
+        assert_eq!(artifact_kind_label("other"), "Artifact");
+
+        assert_eq!(artifact_kind_badge_color("mermaid"), theme::accent());
+        assert_eq!(artifact_kind_badge_color("openapi"), theme::info());
+        assert_eq!(artifact_kind_badge_color("diff"), theme::warning());
+        assert_eq!(artifact_kind_badge_color("markdown"), theme::success());
+        assert_eq!(artifact_kind_badge_color("other"), theme::text_muted());
     }
 }

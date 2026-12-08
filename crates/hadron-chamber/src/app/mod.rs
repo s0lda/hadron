@@ -841,6 +841,20 @@ struct Chamber {
     pub(super) cached_schedule_due_statuses:
         std::collections::HashMap<String, hadron_lattice::DueStatus>,
     pub(super) cached_artifacts: Vec<hadron_lattice::artifacts::ArtifactMeta>,
+    pub(super) selected_artifact_id: Option<String>,
+    pub(super) selected_artifact_payload: Option<
+        Result<
+            (
+                hadron_lattice::artifacts::ArtifactMeta,
+                hadron_lattice::artifacts::ArtifactPayload,
+            ),
+            String,
+        >,
+    >,
+    pub(super) artifact_load_seq: u64,
+    pub(super) artifact_kind_filter: Option<String>,
+    pub(super) artifact_preview_scroll: ScrollHandle,
+    pub(super) artifact_list_scroll: ScrollHandle,
     pub(super) cached_research_titles: std::collections::HashMap<String, Option<String>>,
     pub(super) pending_research_title_paths: std::collections::HashSet<String>,
     pub(super) visualizer_last_tick: Option<std::time::Instant>,
@@ -2441,6 +2455,12 @@ impl Chamber {
             cached_project_rules_error: None,
             cached_schedule_due_statuses,
             cached_artifacts,
+            selected_artifact_id: None,
+            selected_artifact_payload: None,
+            artifact_load_seq: 0,
+            artifact_kind_filter: None,
+            artifact_preview_scroll: ScrollHandle::new(),
+            artifact_list_scroll: ScrollHandle::new(),
             cached_dream_summary,
             cached_wslconfig_advisory: None,
             cached_auto_test_max_threads: None,
@@ -2769,6 +2789,101 @@ impl Chamber {
     pub fn dismiss_toast(&mut self, id: usize, cx: &mut Context<Self>) {
         self.toast_manager.dismiss(id);
         cx.notify();
+    }
+
+    /// Select an artifact from the Artifact Bus and load its full payload off-thread.
+    pub(super) fn select_artifact(&mut self, id: String, cx: &mut Context<Self>) {
+        self.artifact_load_seq = self.artifact_load_seq.wrapping_add(1);
+        let seq = self.artifact_load_seq;
+        self.selected_artifact_id = Some(id.clone());
+        self.selected_artifact_payload = None;
+        self.artifact_preview_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let expected_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    hadron_lattice::artifacts::read_artifact_full(&root, &id)
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.artifact_load_seq == seq
+                    && chamber.selected_artifact_id.as_deref() == Some(expected_id.as_str())
+                {
+                    chamber.selected_artifact_payload = Some(res);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Delete the currently selected artifact off-thread with optimistic removal.
+    pub(super) fn delete_selected_artifact(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_artifact_id.clone() else {
+            return;
+        };
+        let removed_entry = self
+            .cached_artifacts
+            .iter()
+            .find(|a| a.id == id)
+            .cloned();
+        self.artifact_load_seq = self.artifact_load_seq.wrapping_add(1);
+        self.cached_artifacts.retain(|a| a.id != id);
+        self.selected_artifact_id = None;
+        self.selected_artifact_payload = None;
+        cx.notify();
+
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let id_toast = id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    hadron_lattice::artifacts::delete_artifact(&root, &id)
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| match res {
+                Ok(true) => {
+                    chamber.show_toast(
+                        ToastKind::Success,
+                        format!("Deleted artifact `{id_toast}`"),
+                        Some(3),
+                        cx,
+                    );
+                }
+                Ok(false) => {
+                    chamber.show_toast(
+                        ToastKind::Info,
+                        format!("Artifact `{id_toast}` was already removed"),
+                        Some(3),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(entry) = removed_entry {
+                        if !chamber.cached_artifacts.iter().any(|a| a.id == entry.id) {
+                            chamber.cached_artifacts.push(entry);
+                            chamber
+                                .cached_artifacts
+                                .sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                        }
+                    }
+                    chamber.show_toast(
+                        ToastKind::Error,
+                        format!("Failed to delete artifact `{id_toast}`: {err}"),
+                        Some(5),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     /// Apply typography preferences (families and font sizes) and color presets to gpui-component's Theme.

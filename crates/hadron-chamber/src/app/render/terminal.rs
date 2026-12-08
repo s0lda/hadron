@@ -1029,6 +1029,8 @@ impl super::Chamber {
                             format!("{} ({active_gate_count} running)", t.label())
                         } else if t == MissionSubtab::Gate && failed_gate_count > 0 {
                             format!("{} ({failed_gate_count} failed)", t.label())
+                        } else if t == MissionSubtab::Artifacts && !self.cached_artifacts.is_empty() {
+                            format!("{} ({})", t.label(), self.cached_artifacts.len())
                         } else {
                             t.label().to_string()
                         };
