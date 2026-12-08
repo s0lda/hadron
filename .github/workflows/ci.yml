@@ -52,3 +52,25 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           ./target/debug/hadron-gluon audit-diff --base "origin/${BASE_REF}" --format github
+
+  windows-headless-and-backend:
+    name: Windows headless build & backend tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Headless check, build & lib tests (no GPUI/Vulkan)
+        run: |
+          cargo check -p hadron --no-default-features --bins
+          cargo build -p hadron --no-default-features --bins
+          cargo test -p hadron --no-default-features --lib
+
+      - name: Backend crate tests
+        run: |
+          cargo test -p hadron-lattice -p hadron-gatekeeper -p hadron-forge -p hadron-forge-mcp -p hadron-gluon

@@ -52,21 +52,44 @@ impl SemanticCas {
         format!("{:x}", hasher.finalize())
     }
 
-    /// Stores artifact data keyed by `key_hash`.
+    /// Returns `true` if `key` is a single, path-traversal-safe CAS filename key
+    /// (1..=128 ASCII alphanumeric, `-`, or `_` bytes; rejects `.`, `..`, `/`, `\`, NUL).
+    pub fn is_valid_cas_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= 128
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    fn resolve_key_path(&self, key_hash: &str) -> io::Result<PathBuf> {
+        if !Self::is_valid_cas_key(key_hash) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid CAS key: {key_hash:?}"),
+            ));
+        }
+        Ok(self.root_dir.join(key_hash))
+    }
+
+    /// Stores artifact data atomically keyed by `key_hash`.
     pub fn store(&self, key_hash: &str, artifact_data: &[u8]) -> io::Result<PathBuf> {
-        let target_path = self.root_dir.join(key_hash);
-        fs::write(&target_path, artifact_data)?;
+        let target_path = self.resolve_key_path(key_hash)?;
+        hadron_lattice::json_store::write_bytes_atomic(&target_path, artifact_data)
+            .map_err(io::Error::other)?;
         Ok(target_path)
     }
 
     /// Checks if an artifact exists for `key_hash`.
     pub fn contains(&self, key_hash: &str) -> bool {
-        self.root_dir.join(key_hash).is_file()
+        self.resolve_key_path(key_hash)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
     }
 
     /// Retrieves artifact data for `key_hash`.
     pub fn retrieve(&self, key_hash: &str) -> io::Result<Option<Vec<u8>>> {
-        let path = self.root_dir.join(key_hash);
+        let path = self.resolve_key_path(key_hash)?;
         if path.is_file() {
             Ok(Some(fs::read(path)?))
         } else {
@@ -136,5 +159,38 @@ mod tests {
 
         cas.clear().unwrap();
         assert!(!cas.contains(&hash));
+    }
+
+    #[test]
+    fn test_cas_rejects_invalid_and_traversal_keys() {
+        let tmp = tempdir().unwrap();
+        let cas = SemanticCas::new(tmp.path()).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"untouched").unwrap();
+
+        let long_key = "a".repeat(129);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside.txt",
+            "../../outside.txt",
+            "sub/file",
+            "sub\\file",
+            "/etc/passwd",
+            "bad.key",
+            "key\0null",
+            long_key.as_str(),
+        ] {
+            assert!(!SemanticCas::is_valid_cas_key(bad), "must reject {bad:?}");
+            let store_err = cas.store(bad, b"pwned").unwrap_err();
+            assert_eq!(store_err.kind(), io::ErrorKind::InvalidInput, "store {bad:?}");
+            assert!(!cas.contains(bad), "contains {bad:?}");
+            let retrieve_err = cas.retrieve(bad).unwrap_err();
+            assert_eq!(retrieve_err.kind(), io::ErrorKind::InvalidInput, "retrieve {bad:?}");
+        }
+
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        assert_eq!(cas.stats().unwrap().entries, 0);
     }
 }

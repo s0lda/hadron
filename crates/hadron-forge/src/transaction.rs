@@ -139,7 +139,7 @@ impl BatchEditTransaction {
                 }
             }
 
-            if let Err(e) = fs::write(&op.path, &op.new_content) {
+            if let Err(e) = hadron_lattice::json_store::write_text_atomic(&op.path, &op.new_content) {
                 let (restored, rollback_errors) = self.rollback(&applied_paths, &original_backups);
                 let mut reason = format!("Write failed: {}", e);
                 if !rollback_errors.is_empty() {
@@ -172,9 +172,9 @@ impl BatchEditTransaction {
         for path in applied {
             if let Some((_, orig)) = backups.iter().find(|(p, _)| p == path) {
                 let res = if let Some(ref content) = orig {
-                    fs::write(path, content)
+                    hadron_lattice::json_store::write_text_atomic(path, content)
                 } else {
-                    fs::remove_file(path)
+                    fs::remove_file(path).map_err(|e| e.to_string())
                 };
                 match res {
                     Ok(()) => restored.push(path.clone()),

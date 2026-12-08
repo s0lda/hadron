@@ -446,6 +446,50 @@ pub(crate) fn build_installer_exec_command(
     cmd
 }
 
+/// Hard wall-clock deadline for `cargo install` self-updates (SSOT shared with `app::update`).
+pub(crate) const CARGO_INSTALL_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// Hard wall-clock deadline for running `install.sh` / `install.ps1` binary self-updates
+/// (SSOT shared with `app::update`).
+pub(crate) const BINARY_INSTALL_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// Formats the outcome of a `run_bounded` CLI self-update subprocess into `Result<(), String>`.
+pub(crate) fn format_bounded_update_outcome(
+    label: &str,
+    out: &hadron_forge::exec::BoundedOutput,
+) -> Result<(), String> {
+    if !out.timed_out && out.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = stderr
+        .lines()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail_str = tail.join("\n");
+    if out.timed_out {
+        if tail_str.trim().is_empty() {
+            Err(format!("{label} timed out"))
+        } else {
+            Err(format!("{label} timed out: {}", tail_str.trim()))
+        }
+    } else {
+        let code_str = out
+            .code
+            .map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "terminated by signal".to_string());
+        if tail_str.trim().is_empty() {
+            Err(format!("{label} failed with {code_str}"))
+        } else {
+            Err(format!("{label} failed with {code_str}:\n{}", tail_str.trim()))
+        }
+    }
+}
+
 /// Runs self-update from the CLI.
 pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
     if let Some(v) = target_version {
@@ -473,22 +517,19 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
                 .stdin(std::process::Stdio::null())
                 .env("GIT_TERMINAL_PROMPT", "0");
             term::info(Source::Chamber, &format!("Executing cargo: {:?}", cmd));
-            let res = cmd.status();
+            let res = hadron_forge::exec::run_bounded(cmd, CARGO_INSTALL_DEADLINE, "cargo install");
 
             #[cfg(windows)]
-            if !matches!(&res, Ok(s) if s.success()) {
+            if !matches!(&res, Ok(o) if !o.timed_out && o.success()) {
                 if let Some(ref dir) = cargo_bin {
                     restore_windows_bin_if_missing_in(dir);
                 }
             }
 
-            let status = res.map_err(|e| format!("Failed to run cargo: {e}"))?;
-            if status.success() {
-                term::info(Source::Chamber, "Hadron updated successfully via Cargo.");
-                Ok(())
-            } else {
-                Err(format!("Cargo install failed with status: {status}"))
-            }
+            let out = res.map_err(|e| format!("Failed to run cargo: {e}"))?;
+            format_bounded_update_outcome("Cargo install", &out)?;
+            term::info(Source::Chamber, "Hadron updated successfully via Cargo.");
+            Ok(())
         }
         InstallMethod::Binary => {
             let parent = exe
@@ -524,22 +565,19 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
             #[cfg(windows)]
             prepare_windows_bin_overwrite_in(parent);
 
-            let mut cmd = build_installer_exec_command(&script_path, target_version, parent);
+            let cmd = build_installer_exec_command(&script_path, target_version, parent);
             term::info(Source::Chamber, &format!("Executing installer: {:?}", cmd));
-            let res = cmd.status();
+            let res = hadron_forge::exec::run_bounded(cmd, BINARY_INSTALL_DEADLINE, "installer");
 
             #[cfg(windows)]
-            if !matches!(&res, Ok(s) if s.success()) {
+            if !matches!(&res, Ok(o) if !o.timed_out && o.success()) {
                 restore_windows_bin_if_missing_in(parent);
             }
 
-            let status = res.map_err(|e| format!("Failed to run installer: {e}"))?;
-            if status.success() {
-                term::info(Source::Chamber, "Hadron updated successfully.");
-                Ok(())
-            } else {
-                Err(format!("Installer failed with status: {status}"))
-            }
+            let out = res.map_err(|e| format!("Failed to run installer: {e}"))?;
+            format_bounded_update_outcome("Installer", &out)?;
+            term::info(Source::Chamber, "Hadron updated successfully.");
+            Ok(())
         }
     }
 }
@@ -1784,6 +1822,37 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!latest_args.iter().any(|a| a == "--version" || a == "-Version"));
+    }
+
+    #[test]
+    fn test_format_bounded_update_outcome_handles_success_failure_and_timeout() {
+        let ok = hadron_forge::exec::BoundedOutput {
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+        };
+        assert_eq!(format_bounded_update_outcome("Cargo install", &ok), Ok(()));
+
+        let failed = hadron_forge::exec::BoundedOutput {
+            code: Some(101),
+            stdout: Vec::new(),
+            stderr: b"line1\nerror: failed to compile\n".to_vec(),
+            timed_out: false,
+        };
+        let err = format_bounded_update_outcome("Cargo install", &failed).unwrap_err();
+        assert!(err.contains("exit code 101"), "{err}");
+        assert!(err.contains("failed to compile"), "{err}");
+
+        let timed_out = hadron_forge::exec::BoundedOutput {
+            code: None,
+            stdout: Vec::new(),
+            stderr: b"installer timed out after 300s".to_vec(),
+            timed_out: true,
+        };
+        let err = format_bounded_update_outcome("Installer", &timed_out).unwrap_err();
+        assert!(err.contains("Installer timed out"), "{err}");
+        assert!(err.contains("300s"), "{err}");
     }
 }
 

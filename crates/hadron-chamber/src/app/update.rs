@@ -10,8 +10,8 @@ pub use crate::headless_runner::{
     CARGO_INSTALL_ARGV, InstallMethod, detect_install_method_from_path, installer_script_urls,
 };
 use crate::headless_runner::{
-    FetchInstallerError, HOMEBREW_UPDATE_GUIDANCE, bounded_output_to_process_output,
-    build_installer_exec_command, download_installer_script,
+    BINARY_INSTALL_DEADLINE, CARGO_INSTALL_DEADLINE, FetchInstallerError, HOMEBREW_UPDATE_GUIDANCE,
+    bounded_output_to_process_output, build_installer_exec_command, download_installer_script,
 };
 #[cfg(windows)]
 use crate::headless_runner::prepare_windows_cargo_bin_overwrite;
@@ -235,14 +235,8 @@ fn release_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-/// Hard wall-clock deadline for `cargo install` self-updates.
-const CARGO_INSTALL_DEADLINE: Duration = Duration::from_secs(30 * 60);
-
 /// Hard wall-clock deadline for GitHub Release asset `curl -fsIL` readiness probes.
 const RELEASE_READY_PROBE_DEADLINE: Duration = Duration::from_secs(20);
-
-/// Hard wall-clock deadline for running `install.sh` / `install.ps1` binary self-updates.
-const BINARY_INSTALL_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 pub fn perform_cargo_install(target_version: &str) -> UpdateState {
     #[cfg(windows)]

@@ -105,10 +105,7 @@ pub fn status_line(t: &AgyTelemetry) -> String {
 fn persist(payload: &str, out_env: Option<PathBuf>, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut written = Vec::new();
     let mut write = |p: PathBuf| {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(&p, payload).is_ok() {
+        if hadron_lattice::json_store::write_text_atomic(&p, payload).is_ok() {
             written.push(p);
         }
     };
@@ -369,5 +366,20 @@ mod tests {
             ],
         };
         assert_eq!(t.usage, want);
+    }
+
+    #[test]
+    fn persist_writes_atomically_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("nested").join("turn.json");
+        let written = persist(LIVE_PAYLOAD, Some(out.clone()), None);
+        assert_eq!(written, vec![out.clone()]);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), LIVE_PAYLOAD);
+
+        let entries: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["turn.json".to_string()]);
     }
 }
