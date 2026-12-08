@@ -46,6 +46,9 @@ pub struct AuditDiffArgs {
     /// Audit index-staged changes (`git diff --cached --`) instead of `<base>...HEAD` and working-tree changes (defaults to false).
     #[serde(default)]
     pub staged: Option<bool>,
+    /// Audit a single commit (`git show --format= --patch --first-parent <rev> --`) instead of branch, staged, or working-tree changes.
+    #[serde(default)]
+    pub commit: Option<String>,
     /// Treat non-blocking warnings as audit failure (`ok: false`) while preserving `warnings` in JSON output (defaults to false).
     #[serde(default)]
     pub strict: Option<bool>,
@@ -63,6 +66,8 @@ struct AuditDiffWarning {
 struct AuditDiffReport {
     ok: bool,
     base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
     include_working_tree: bool,
     staged: bool,
     strict: bool,
@@ -121,6 +126,21 @@ fn run_audit_diff(
 ) -> Result<AuditDiffReport, String> {
     let staged = args.staged.unwrap_or(false);
     let strict = args.strict.unwrap_or(false);
+    let commit_rev = args.commit.as_deref().map(str::trim);
+    if let Some(rev) = commit_rev {
+        if args.base.is_some() {
+            return Err("`commit` cannot be combined with `base`".to_string());
+        }
+        if staged {
+            return Err("`commit` cannot be combined with `staged: true`".to_string());
+        }
+        if args.include_working_tree == Some(true) {
+            return Err("`commit` cannot be combined with `include_working_tree: true`".to_string());
+        }
+        if !hadron_gatekeeper::is_safe_git_ref(rev) || !hadron_forge::exec::arg_is_jailed(rev) {
+            return Err(format!("commit {rev:?} is not a safe git ref"));
+        }
+    }
     if staged {
         if args.base.is_some() {
             return Err("`staged: true` cannot be combined with `base`".to_string());
@@ -131,7 +151,7 @@ fn run_audit_diff(
             );
         }
     }
-    let include_working_tree = if staged {
+    let include_working_tree = if staged || commit_rev.is_some() {
         false
     } else {
         args.include_working_tree.unwrap_or(true)
@@ -140,7 +160,14 @@ fn run_audit_diff(
     let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
 
-    let (base_branch, diff) = if staged {
+    let (base_branch, diff) = if let Some(rev) = commit_rev {
+        let commit_diff = run_git_diff(
+            &cwd,
+            &["show", "--format=", "--patch", "--first-parent", rev, "--"],
+            &format!("git show {rev}"),
+        )?;
+        (rev.to_string(), commit_diff)
+    } else if staged {
         let staged_diff = run_git_diff(&cwd, &["diff", "--cached", "--"], "git diff --cached")?;
         ("--cached".to_string(), staged_diff)
     } else {
@@ -224,6 +251,7 @@ fn run_audit_diff(
                 Ok(AuditDiffReport {
                     ok: false,
                     base: base_branch,
+                    commit: commit_rev.map(str::to_string),
                     include_working_tree,
                     staged,
                     strict,
@@ -252,6 +280,7 @@ fn run_audit_diff(
                 Ok(AuditDiffReport {
                     ok: false,
                     base: base_branch,
+                    commit: commit_rev.map(str::to_string),
                     include_working_tree,
                     staged,
                     strict,
@@ -273,6 +302,7 @@ fn run_audit_diff(
                 Ok(AuditDiffReport {
                     ok: true,
                     base: base_branch,
+                    commit: commit_rev.map(str::to_string),
                     include_working_tree,
                     staged,
                     strict,
@@ -286,6 +316,7 @@ fn run_audit_diff(
         Err(findings) => Ok(AuditDiffReport {
             ok: false,
             base: base_branch,
+            commit: commit_rev.map(str::to_string),
             include_working_tree,
             staged,
             strict,
@@ -413,7 +444,7 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_audit_diff",
-        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files) or `--staged` (`git diff --cached`), with optional `strict` warning enforcement"
+        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files), `--staged` (`git diff --cached`), or a single `commit` (`git show`), with optional `strict` warning enforcement"
     )]
     pub async fn audit_diff(&self, Parameters(args): Parameters<AuditDiffArgs>) -> Json<ToolResponse> {
         let root = self.root.clone();
@@ -906,6 +937,124 @@ mod tests {
                 .contains("RedTeamAuditor"),
             "{parsed}"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_audits_single_commit_and_rejects_unsafe_or_conflicting_commit() {
+        let dir = fixture_repo();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let git_out = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let fake_secret = concat!("sk-", "ant-mcpcommitsecret1234567890ab");
+        std::fs::write(
+            dir.path().join("src/secret.rs"),
+            format!("pub const K: &str = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+        run(&["add", "src/secret.rs"]);
+        run(&["commit", "-q", "-m", "secret commit"]);
+        let bad_sha = git_out(&["rev-parse", "HEAD"]);
+
+        std::fs::write(dir.path().join("src/clean.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        run(&["add", "src/clean.rs"]);
+        run(&["commit", "-q", "-m", "clean commit"]);
+        let clean_sha = git_out(&["rev-parse", "HEAD"]);
+
+        let server = ForgeMcpServer::new(dir.path());
+
+        for bad_rev in ["--output=/tmp/evil", "HEAD..main", "HEAD:src/lib.rs", ""] {
+            let res = server
+                .audit_diff(Parameters(AuditDiffArgs {
+                    commit: Some(bad_rev.to_string()),
+                    ..Default::default()
+                }))
+                .await;
+            assert!(!res.0.ok, "unsafe commit ref {bad_rev:?} must be rejected");
+            assert!(
+                res.0.reason.as_deref().unwrap_or("").contains("not a safe git ref"),
+                "{:?}",
+                res.0.reason
+            );
+        }
+
+        for conflict in [
+            AuditDiffArgs {
+                commit: Some(clean_sha.clone()),
+                base: Some("main".to_string()),
+                ..Default::default()
+            },
+            AuditDiffArgs {
+                commit: Some(clean_sha.clone()),
+                staged: Some(true),
+                ..Default::default()
+            },
+            AuditDiffArgs {
+                commit: Some(clean_sha.clone()),
+                include_working_tree: Some(true),
+                ..Default::default()
+            },
+        ] {
+            let res = server.audit_diff(Parameters(conflict)).await;
+            assert!(!res.0.ok);
+            assert!(
+                res.0.reason.as_deref().unwrap_or("").contains("cannot be combined"),
+                "{:?}",
+                res.0.reason
+            );
+        }
+
+        let clean_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                commit: Some(clean_sha.clone()),
+                ..Default::default()
+            }))
+            .await;
+        assert!(clean_res.0.ok, "clean commit must pass: {:?}", clean_res.0);
+        let clean_json: serde_json::Value =
+            serde_json::from_str(clean_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(clean_json["commit"], clean_sha);
+        assert_eq!(clean_json["include_working_tree"], false);
+
+        let bad_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                commit: Some(bad_sha.clone()),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!bad_res.0.ok, "historical secret commit must fail");
+        let bad_json: serde_json::Value =
+            serde_json::from_str(bad_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(bad_json["commit"], bad_sha);
+        assert!(
+            bad_json["findings"]
+                .as_str()
+                .unwrap_or("")
+                .contains("RedTeamAuditor"),
+            "{bad_json}"
+        );
+
+        let missing_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                commit: Some("deadbeefdeadbeef".to_string()),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!missing_res.0.ok, "unknown commit must fail closed");
     }
 }
 

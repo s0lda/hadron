@@ -515,15 +515,16 @@ pub(crate) fn is_rules_invocation<I: IntoIterator<Item = String>>(args: I) -> bo
     args.into_iter().next().as_deref() == Some("rules")
 }
 
-const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree] [--repo <path>] [--format <markdown|json|github> | --json] [--strict]";
+const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--strict]";
 
 const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter + .hadron/rules.json)\n\
-over a branch diff (`<base>...HEAD`), staged changes (`--staged`), or working tree (`--working-tree`).\n\
+over a branch diff (`<base>...HEAD`), staged changes (`--staged`), working tree (`--working-tree`), or a single commit (`--commit <rev>`).\n\
   --base <ref>                 base ref to diff against (default: repository default branch)\n\
   --staged, --cached           audit index-staged changes (`git diff --cached --`)\n\
   --working-tree               audit uncommitted tracked changes (`git diff HEAD --`) and untracked non-ignored files\n\
+  --commit <rev>               audit a single commit (`git show --format= --patch --first-parent <rev> --`)\n\
   --repo <path>                repository or worktree to audit (default: current directory)\n\
-  --format <markdown|json|github>\n\
+  --format <markdown|json|github|sarif>\n\
                                output format (default: markdown)\n\
   --json                       shorthand for `--format json`\n\
   --strict                     treat non-blocking warnings as exit status 1\n\
@@ -536,11 +537,13 @@ pub(crate) enum AuditDiffFormat {
     Markdown,
     Json,
     Github,
+    Sarif,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditDiffArgs {
     base: Option<String>,
+    commit: Option<String>,
     repo: Option<PathBuf>,
     staged: bool,
     working_tree: bool,
@@ -556,6 +559,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     let _subcmd = it.next();
     let mut parsed = AuditDiffArgs {
         base: None,
+        commit: None,
         repo: None,
         staged: false,
         working_tree: false,
@@ -606,14 +610,17 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                 let value = inline
                     .or_else(|| it.next())
                     .filter(|v| !v.is_empty())
-                    .ok_or_else(|| "--format requires one of: markdown, json, github".to_string())?;
+                    .ok_or_else(|| {
+                        "--format requires one of: markdown, json, github, sarif".to_string()
+                    })?;
                 let fmt = match value.to_ascii_lowercase().as_str() {
                     "markdown" => AuditDiffFormat::Markdown,
                     "json" => AuditDiffFormat::Json,
                     "github" => AuditDiffFormat::Github,
+                    "sarif" => AuditDiffFormat::Sarif,
                     _ => {
                         return Err(format!(
-                            "unsupported --format {value:?} (expected markdown, json, or github)"
+                            "unsupported --format {value:?} (expected markdown, json, github, or sarif)"
                         ));
                     }
                 };
@@ -625,7 +632,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                 explicit_format = Some(fmt);
                 parsed.format = fmt;
             }
-            "--base" | "--repo" => {
+            "--base" | "--commit" | "--repo" => {
                 let value = inline
                     .or_else(|| it.next())
                     .filter(|v| !v.is_empty())
@@ -636,6 +643,11 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                         return Err(format!("--base {value:?} is not a safe git ref"));
                     }
                     parsed.base = Some(value);
+                } else if flag == "--commit" {
+                    if !hadron_gatekeeper::is_safe_git_ref(&value) {
+                        return Err(format!("--commit {value:?} is not a safe git ref"));
+                    }
+                    parsed.commit = Some(value);
                 } else {
                     parsed.repo = Some(PathBuf::from(value));
                 }
@@ -657,6 +669,15 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     if parsed.staged && parsed.working_tree {
         return Err("--staged/--cached cannot be combined with --working-tree".to_string());
     }
+    if parsed.commit.is_some() && parsed.base.is_some() {
+        return Err("--commit cannot be combined with --base".to_string());
+    }
+    if parsed.commit.is_some() && parsed.staged {
+        return Err("--commit cannot be combined with --staged/--cached".to_string());
+    }
+    if parsed.commit.is_some() && parsed.working_tree {
+        return Err("--commit cannot be combined with --working-tree".to_string());
+    }
 
     Ok(parsed)
 }
@@ -667,7 +688,9 @@ pub(crate) fn resolve_audit_diff_base(base: Option<&str>, repo: &Path) -> String
 }
 
 fn resolve_audit_diff_scope(parsed: &AuditDiffArgs, repo: &Path) -> crate::merge::DiffScope {
-    if parsed.staged {
+    if let Some(rev) = &parsed.commit {
+        crate::merge::DiffScope::Commit { rev: rev.clone() }
+    } else if parsed.staged {
         crate::merge::DiffScope::Staged
     } else if parsed.working_tree {
         crate::merge::DiffScope::WorkingTree
@@ -683,6 +706,7 @@ fn scope_description(scope: &crate::merge::DiffScope) -> String {
         crate::merge::DiffScope::Branch { base } => format!("`{base}...HEAD`"),
         crate::merge::DiffScope::Staged => "staged changes (`--cached`)".to_string(),
         crate::merge::DiffScope::WorkingTree => "working tree changes".to_string(),
+        crate::merge::DiffScope::Commit { rev } => format!("commit `{rev}`"),
     }
 }
 
@@ -797,6 +821,7 @@ pub(crate) fn audit_diff_cli_outcome(
                     )
                 }
                 AuditDiffFormat::Github => (exit_code, report.to_github_annotations()),
+                AuditDiffFormat::Sarif => (exit_code, report.to_sarif(env!("CARGO_PKG_VERSION"))),
             }
         }
         StructuredDiffAudit::RuleError(reason) => match format {
@@ -806,6 +831,14 @@ pub(crate) fn audit_diff_cli_outcome(
                 format_audit_diff_json(false, strict, 1, scope_label, None, Some(reason)),
             ),
             AuditDiffFormat::Github => (1, format!("::error ::{}", github_escape_data(&reason))),
+            AuditDiffFormat::Sarif => (
+                1,
+                hadron_gatekeeper::sarif_error_document(
+                    env!("CARGO_PKG_VERSION"),
+                    "hadron/project-rules/error",
+                    &reason,
+                ),
+            ),
         },
         StructuredDiffAudit::Unavailable(err) => {
             let msg = format!(
@@ -818,6 +851,14 @@ pub(crate) fn audit_diff_cli_outcome(
                     format_audit_diff_json(false, strict, 3, scope_label, None, Some(msg)),
                 ),
                 AuditDiffFormat::Github => (3, format!("::error ::{}", github_escape_data(&msg))),
+                AuditDiffFormat::Sarif => (
+                    3,
+                    hadron_gatekeeper::sarif_error_document(
+                        env!("CARGO_PKG_VERSION"),
+                        "hadron/audit/unavailable",
+                        &msg,
+                    ),
+                ),
             }
         }
     }
@@ -1981,6 +2022,7 @@ mod tests {
             d,
             AuditDiffArgs {
                 base: None,
+                commit: None,
                 repo: None,
                 staged: false,
                 working_tree: false,
@@ -2004,6 +2046,7 @@ mod tests {
             p,
             AuditDiffArgs {
                 base: Some("dev".into()),
+                commit: None,
                 repo: Some(PathBuf::from("/tmp/r")),
                 staged: false,
                 working_tree: false,
@@ -2012,6 +2055,16 @@ mod tests {
                 help: false,
             }
         );
+
+        let commit_sarif = parse_audit_diff_args(argv(&[
+            "audit-diff",
+            "--commit=HEAD~1",
+            "--format",
+            "sarif",
+        ]))
+        .unwrap();
+        assert_eq!(commit_sarif.commit.as_deref(), Some("HEAD~1"));
+        assert_eq!(commit_sarif.format, AuditDiffFormat::Sarif);
 
         let staged_json =
             parse_audit_diff_args(argv(&["audit-diff", "--cached", "--json"])).unwrap();
@@ -2041,11 +2094,19 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "main", "--staged"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--base", "main", "--working-tree"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--staged", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "--output=/tmp/x"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "a..b"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--base", "main"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--staged"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--working-tree"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "xml"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "github", "--json"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "sarif", "--json"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--strict=1"])).is_err());
         assert!(AUDIT_DIFF_HELP.contains("Exit status"));
         assert!(AUDIT_DIFF_HELP.contains("untracked non-ignored files"));
+        assert!(AUDIT_DIFF_HELP.contains("--commit <rev>"));
+        assert!(AUDIT_DIFF_HELP.contains("sarif"));
     }
 
     #[test]
@@ -2205,6 +2266,65 @@ mod tests {
         assert_eq!(parsed_json["exit_code"], 1);
         assert_eq!(parsed_json["report"]["invariant_blocks"][0]["rule_name"], "No todo!");
         assert_eq!(parsed_json["report"]["warnings"][0]["rule_name"], "Flag FIXME");
+
+        // SARIF format emits valid SARIF 2.1.0 JSON for Report, strict warnings, RuleError, and Unavailable.
+        let (sarif_code, sarif_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Branch { base: "main".into() },
+            ),
+            "`main...HEAD`",
+            AuditDiffFormat::Sarif,
+            false,
+        );
+        assert_eq!(sarif_code, 1, "{sarif_out}");
+        let sarif_json: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
+        assert_eq!(sarif_json["version"], "2.1.0");
+        assert_eq!(sarif_json["runs"][0]["tool"]["driver"]["name"], "hadron");
+        assert_eq!(sarif_json["runs"][0]["results"].as_array().unwrap().len(), 2);
+
+        // Single-commit audit on the warn-only commit exits 0 (and 1 under --strict) with valid SARIF.
+        let warn_sha = crate::snapshot::git(&wt.path, &["rev-parse", "HEAD~1"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let (commit_code, commit_sarif) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Commit { rev: warn_sha.clone() },
+            ),
+            &format!("commit `{warn_sha}`"),
+            AuditDiffFormat::Sarif,
+            false,
+        );
+        assert_eq!(commit_code, 0, "{commit_sarif}");
+        let commit_json: serde_json::Value = serde_json::from_str(&commit_sarif).unwrap();
+        assert_eq!(commit_json["runs"][0]["results"][0]["level"], "warning");
+
+        let (commit_strict_code, _) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope(
+                &wt.path,
+                &crate::merge::DiffScope::Commit { rev: warn_sha },
+            ),
+            "commit",
+            AuditDiffFormat::Sarif,
+            true,
+        );
+        assert_eq!(commit_strict_code, 1);
+
+        let (unavail_code, unavail_sarif) = audit_diff_cli_outcome(
+            crate::merge::StructuredDiffAudit::Unavailable("missing rev".into()),
+            "commit `missing`",
+            AuditDiffFormat::Sarif,
+            false,
+        );
+        assert_eq!(unavail_code, 3);
+        let unavail_json: serde_json::Value = serde_json::from_str(&unavail_sarif).unwrap();
+        assert_eq!(unavail_json["version"], "2.1.0");
+        assert_eq!(
+            unavail_json["runs"][0]["results"][0]["ruleId"],
+            "hadron/audit/unavailable"
+        );
     }
 
     #[test]

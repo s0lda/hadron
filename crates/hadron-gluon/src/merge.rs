@@ -1057,6 +1057,8 @@ pub enum DiffScope {
     Staged,
     /// Uncommitted working-tree diff `git diff HEAD --` (or `git diff --` when `HEAD` is unborn).
     WorkingTree,
+    /// Single commit diff `git show --format= --patch --first-parent <rev> --`.
+    Commit { rev: String },
 }
 
 /// Structured result of [`audit_diff_with_scope`], preserving the typed
@@ -1137,6 +1139,20 @@ pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAu
                 diff.push_str(&untracked);
             }
             audit_diff_text_for_repo_structured(repo, &diff)
+        }
+        DiffScope::Commit { rev } => {
+            if let Err(err) = validate_git_refs("audit_commit_diff", &[rev.as_str()]) {
+                return StructuredDiffAudit::Unavailable(format!("{err:#}"));
+            }
+            match git(
+                repo,
+                &["show", "--format=", "--patch", "--first-parent", rev, "--"],
+            ) {
+                Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff),
+                Err(e) => {
+                    StructuredDiffAudit::Unavailable(format!("git show {rev} failed: {e:#}"))
+                }
+            }
         }
     }
 }
@@ -3027,6 +3043,77 @@ mod tests {
             }
             other => panic!("expected WorkingTree secret rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn audit_diff_with_scope_commit_audits_single_commit_and_fails_closed() {
+        let repo = git_repo();
+
+        // Clean commit on main.
+        std::fs::write(repo.path().join("clean.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        git(repo.path(), &["add", "clean.rs"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "clean commit"]).unwrap();
+        let clean_sha = git(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Bad commit on main (with a secret) followed by another clean commit so HEAD moved past bad_sha.
+        let fake_secret = concat!("sk-", "ant-commitonlysecret1234567890");
+        std::fs::write(
+            repo.path().join("secret.rs"),
+            format!("pub const K: &str = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+        git(repo.path(), &["add", "secret.rs"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "secret commit"]).unwrap();
+        let bad_sha = git(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.path().join("later.rs"), "pub fn later() -> u8 { 2 }\n").unwrap();
+        git(repo.path(), &["add", "later.rs"]).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "later clean commit"]).unwrap();
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::Commit { rev: clean_sha }) {
+            StructuredDiffAudit::Report(report) => assert!(report.passed),
+            other => panic!("expected clean commit Report, got {other:?}"),
+        }
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::Commit { rev: bad_sha }) {
+            StructuredDiffAudit::Report(report) => {
+                assert!(!report.passed);
+                assert!(!report.red_team.passed);
+                assert!(report.red_team.findings.iter().any(|f| f.file == "secret.rs"));
+            }
+            other => panic!("expected secret commit rejection, got {other:?}"),
+        }
+
+        match audit_diff_with_scope(repo.path(), &DiffScope::Commit { rev: "HEAD".into() }) {
+            StructuredDiffAudit::Report(report) => assert!(report.passed),
+            other => panic!("expected HEAD clean commit Report, got {other:?}"),
+        }
+
+        // Unsafe git ref and unknown commit fail closed with Unavailable.
+        assert!(matches!(
+            audit_diff_with_scope(
+                repo.path(),
+                &DiffScope::Commit {
+                    rev: "--output=/tmp/evil".into()
+                }
+            ),
+            StructuredDiffAudit::Unavailable(msg) if msg.contains("refusing unsafe git ref")
+        ));
+        assert!(matches!(
+            audit_diff_with_scope(
+                repo.path(),
+                &DiffScope::Commit {
+                    rev: "deadbeefdeadbeef".into()
+                }
+            ),
+            StructuredDiffAudit::Unavailable(_)
+        ));
     }
 }
 
