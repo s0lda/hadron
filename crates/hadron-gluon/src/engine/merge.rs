@@ -661,6 +661,41 @@ pub(super) fn format_gate_advisory(
     }
 }
 
+/// Format an actionable remediation block when a failing merge gate (`tests_passed == false`)
+/// saw a `--lib`-only or `--bin`-only test claim from `ClaimAuditor` against a broader failing
+/// gate command. Returns `None` when no narrow-scope mismatch is present or `gate_cmd` is empty.
+pub(super) fn format_scope_mismatch_remediation(
+    claim: Option<&hadron_gatekeeper::ClaimAuditReport>,
+    gate_cmd: &str,
+) -> Option<String> {
+    let claim = claim?;
+    let gate_cmd = gate_cmd.trim();
+    if gate_cmd.is_empty() {
+        return None;
+    }
+    let scope_kind = if claim.detail.contains("`--bin`-only") {
+        "`--bin`-only"
+    } else if claim.detail.contains("`--lib`-only") {
+        "`--lib`-only"
+    } else {
+        return None;
+    };
+    let claimed_suffix = claim
+        .claimed_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cmd| format!(" (`{cmd}`)"))
+        .unwrap_or_default();
+    Some(format!(
+        "### Test Scope Mismatch (Action Required)\n\
+         Your previous verification ran a {scope_kind} command{claimed_suffix}, which omits doc/integration/other crate targets that failed at the merge gate.\n\
+         - **Mismatch**: {}\n\
+         - **Run the exact full gate command before ending your turn**: `{gate_cmd}`",
+        claim.detail
+    ))
+}
+
 impl super::Engine {
     /// Whether `e` is a merge-gate hand-back already issued to `target` for `assignment`.
     pub(super) fn is_gate_handback(e: &Event, target: &QuarkId, assignment: ulid::Ulid) -> bool {
@@ -706,6 +741,7 @@ impl super::Engine {
         target: &QuarkId,
         assignment: ulid::Ulid,
         why: &str,
+        extra_remediation: Option<&str>,
     ) -> anyhow::Result<()> {
         // Re-read rather than take the caller's snapshot: the gate's test run takes
         // minutes, and a concurrent sibling may have moved the field since.
@@ -715,12 +751,18 @@ impl super::Engine {
             .filter(|e| Self::is_gate_handback(e, target, assignment))
             .count();
 
+        let extra_section = extra_remediation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n\n{s}"))
+            .unwrap_or_default();
+
         if prior >= MAX_GATE_HANDBACKS {
             return self
                 .reroute_blocked_with_severity(
                     target,
                     &format!(
-                        "{why}\n\n`@{}` has already had {prior} repair turn(s) on this branch and it \
+                        "{why}{extra_section}\n\n`@{}` has already had {prior} repair turn(s) on this branch and it \
                          still cannot land, so the gate is escalating rather than spending another. \
                          The branch is preserved — it needs a human.",
                         target.as_str()
@@ -752,7 +794,7 @@ impl super::Engine {
                 Kind::Message {
                     body: format!(
                         "@{id} {GATE_HANDBACK_MARKER} Nothing was merged and nothing was lost.\n\n\
-                         {quoted_why}{remediation_section}\n\n\
+                         {quoted_why}{remediation_section}{extra_section}\n\n\
                          You are still on your own branch in your own worktree — fix it THERE and \
                          end your turn as you normally would; the gate retries the merge on its own. \
                          Do not touch the main checkout, and do not start new work until this lands. \
@@ -968,6 +1010,7 @@ impl super::Engine {
                     target,
                     t.assignment,
                     &crate::merge::Landed::Conflicted(err).describe(&t.wt.branch, &t.base),
+                    None,
                 )
                 .await?;
                 return Ok(true);
@@ -1273,6 +1316,7 @@ impl super::Engine {
                             "AST block conflict detected landing `{}` onto `{}`:\n{}\n\nResolve block conflicts before merging.",
                             t.wt.branch, t.base, details
                         ),
+                        None,
                     )
                     .await?;
                     return Ok(true);
@@ -1330,7 +1374,7 @@ impl super::Engine {
                         &desc,
                     )
                     .await;
-                    self.hand_back_to_quark(target, t.assignment, &desc).await?;
+                    self.hand_back_to_quark(target, t.assignment, &desc, None).await?;
                     return Ok(true);
                 }
 
@@ -1611,7 +1655,20 @@ impl super::Engine {
                     // its code, and an uncommitted tree is its uncommitted work. It is
                     // already standing in the right place to fix them.
                     BlockReason::TestsFailed | BlockReason::DirtyWorktree => {
-                        self.hand_back_to_quark(target, t.assignment, &why).await?;
+                        let scope_remediation = if !tests_passed
+                            && matches!(reason, BlockReason::TestsFailed)
+                        {
+                            format_scope_mismatch_remediation(claim_report.as_ref(), &gate_cmd)
+                        } else {
+                            None
+                        };
+                        self.hand_back_to_quark(
+                            target,
+                            t.assignment,
+                            &why,
+                            scope_remediation.as_deref(),
+                        )
+                        .await?;
                     }
                     // `BranchIsDefault` is a discipline violation the quark cannot undo
                     // from inside (it is standing ON the branch it must never be on), and
@@ -2314,6 +2371,7 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
         .unwrap();
 
         let field_path = repo.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field_path.parent().unwrap()).unwrap();
         let q = QuarkId::new("opus");
         let assign_ev = Event::new(
             Actor::Human,
@@ -2538,6 +2596,145 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
         assert_eq!(safe_branch_diff_range("--output=/tmp/pwn", "HEAD"), None);
         assert_eq!(safe_branch_diff_range("main", "--output=/tmp/pwn"), None);
         assert_eq!(safe_branch_diff_range("main", ""), None);
+    }
+
+    #[test]
+    fn format_scope_mismatch_remediation_detects_lib_and_bin_only_mismatches() {
+        let gate_cmd = "cargo test -p hadron -p hadron-gluon";
+        let lib_claim = hadron_gatekeeper::audit_evidence_claims(
+            "- **Evidence**: `cargo test -p hadron --lib` -> test result: ok. 10 passed; 0 failed",
+            false,
+            gate_cmd,
+        );
+        let lib_note = format_scope_mismatch_remediation(Some(&lib_claim), gate_cmd)
+            .expect("expected --lib scope mismatch remediation");
+        assert!(lib_note.contains("### Test Scope Mismatch (Action Required)"));
+        assert!(lib_note.contains("`--lib`-only"));
+        assert!(lib_note.contains("`cargo test -p hadron --lib`"));
+        assert!(lib_note.contains(&format!("`{gate_cmd}`")));
+
+        let bin_claim = hadron_gatekeeper::audit_evidence_claims(
+            "- **Evidence**: `cargo test -p hadron --bin hadron` -> test result: ok. 2 passed; 0 failed",
+            false,
+            gate_cmd,
+        );
+        let bin_note = format_scope_mismatch_remediation(Some(&bin_claim), gate_cmd)
+            .expect("expected --bin scope mismatch remediation");
+        assert!(bin_note.contains("`--bin`-only"));
+        assert!(bin_note.contains(&format!("`{gate_cmd}`")));
+
+        let full_claim = hadron_gatekeeper::audit_evidence_claims(
+            "- **Evidence**: `cargo test -p hadron -p hadron-gluon` -> test result: ok. 10 passed; 0 failed",
+            false,
+            gate_cmd,
+        );
+        assert_eq!(
+            format_scope_mismatch_remediation(Some(&full_claim), gate_cmd),
+            None
+        );
+        assert_eq!(
+            format_scope_mismatch_remediation(Some(&lib_claim), "   "),
+            None
+        );
+        assert_eq!(format_scope_mismatch_remediation(None, gate_cmd), None);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_injects_scope_mismatch_remediation_into_tests_failed_handback() {
+        let repo = crate::worktree::tests::git_repo();
+        // Add a Cargo.toml so `detect_affected_runner` selects `cargo test`.
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let _ = crate::snapshot::git(repo.path(), &["add", "Cargo.toml"]).unwrap();
+        let _ = crate::snapshot::git(repo.path(), &["commit", "-m", "add manifest"]).unwrap();
+
+        let field_path = repo.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field_path.parent().unwrap()).unwrap();
+        let q = QuarkId::new("opus");
+        let assign_ev = Event::new(
+            Actor::Human,
+            Some(q.clone()),
+            Kind::Assign {
+                task: "Fix integration test".into(),
+                invariants: vec![],
+            },
+        );
+        let mode_ev = Event::new(
+            Actor::Human,
+            Some(q.clone()),
+            Kind::ModeSet {
+                mode: hadron_gatekeeper::Mode::Bypass,
+            },
+        );
+        let reply_ev = Event::new(
+            Actor::Quark(q.clone()),
+            None,
+            Kind::Message {
+                body: "**Done**: updated code\n\n- **Evidence**: `cargo test -p demo --lib` -> test result: ok. 3 passed; 0 failed".into(),
+            },
+        )
+        .with_answers(assign_ev.id);
+        hadron_lattice::io::append_event(&field_path, &assign_ev).unwrap();
+        hadron_lattice::io::append_event(&field_path, &mode_ev).unwrap();
+        hadron_lattice::io::append_event(&field_path, &reply_ev).unwrap();
+
+        let wt = crate::worktree::ensure(repo.path(), &q, "01SCOPEMIS").unwrap();
+        std::fs::create_dir_all(wt.path.join("src")).unwrap();
+        std::fs::write(wt.path.join("src/lib.rs"), "pub fn demo() -> u8 { 1 }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: lib change").unwrap();
+
+        let (gate_prog, gate_args) = crate::merge::detect_affected_runner(&wt.path, "main");
+        let expected_gate_cmd = if gate_args.is_empty() {
+            gate_prog.to_string()
+        } else {
+            format!("{gate_prog} {}", gate_args.join(" "))
+        };
+
+        let runner = Arc::new(CountingRunner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            pass_on_call: 99, // always fail
+        });
+        let engine = Engine::new(field_path.clone(), vec![], 10)
+            .with_git(repo.path().to_path_buf())
+            .with_merge_gate(runner);
+
+        let tree = TurnTree {
+            wt,
+            base: "main".into(),
+            head_before: None,
+            assignment: assign_ev.id,
+        };
+        let parked = engine.merge_gate(&q, &tree).await.unwrap();
+        assert!(parked, "failing tests must park/hand back the branch");
+
+        let events = crate::field::read_events(&field_path).unwrap();
+        let handback_body = events
+            .iter()
+            .rev()
+            .find_map(|e| {
+                if Engine::is_gate_handback(e, &q, assign_ev.id) {
+                    if let Kind::Message { body } = &e.kind {
+                        return Some(body.as_str());
+                    }
+                }
+                None
+            })
+            .expect("expected gate hand-back event in field");
+        assert!(
+            handback_body.contains("### Test Scope Mismatch (Action Required)"),
+            "expected scope mismatch section in hand-back: {handback_body}"
+        );
+        assert!(
+            handback_body.contains("`--lib`-only"),
+            "expected --lib-only diagnostic in hand-back: {handback_body}"
+        );
+        assert!(
+            handback_body.contains(&format!("`{expected_gate_cmd}`")),
+            "expected full failing gate command `{expected_gate_cmd}` in hand-back: {handback_body}"
+        );
     }
 }
 
