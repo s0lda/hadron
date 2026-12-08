@@ -44,13 +44,58 @@ fn def_re() -> &'static Regex {
     })
 }
 
+fn any_item_def_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern\s+"[^"]*")\s+)*(fn|struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b"#)
+            .expect("static regex")
+    })
+}
+
+fn is_item_definition_line(line: &str, kind: &str, symbol: &str) -> bool {
+    let code = strip_trailing_line_comment(line);
+    any_item_def_re()
+        .captures(code)
+        .is_some_and(|c| c[1] == *kind && c[2] == *symbol)
+}
+
+fn starts_use_statement(trimmed: &str) -> bool {
+    if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+        return true;
+    }
+    if let Some(after_pub) = trimmed.strip_prefix("pub(") {
+        if let Some((_, rest)) = after_pub.split_once(')') {
+            return rest.trim_start().starts_with("use ");
+        }
+    }
+    false
+}
+
+/// 0-based per-line mask marking single-line and multi-line `use` / `pub use` statements.
+fn use_statement_line_mask(lines: &[&str]) -> Vec<bool> {
+    let mut mask = Vec::with_capacity(lines.len());
+    let mut in_use = false;
+    for line in lines {
+        let code = strip_trailing_line_comment(line);
+        let trimmed = code.trim();
+        if !in_use && starts_use_statement(trimmed) {
+            in_use = true;
+        }
+        mask.push(in_use);
+        if in_use && code.contains(';') {
+            in_use = false;
+        }
+    }
+    mask
+}
+
 /// Attributes that never dispatch a call on their own.
 const INERT_ATTRS: [&str; 10] =
     ["derive", "inline", "must_use", "allow", "warn", "deny", "doc", "serde", "cfg_attr", "deprecated"];
 
 fn is_test_path(path: &str) -> bool {
     let p = format!("/{}", path.replace('\\', "/"));
-    ["/tests/", "/benches/", "/examples/"].iter().any(|d| p.contains(d))
+    ["/tests/", "/benches/", "/examples/"].iter().any(|d| p.contains(d)) || p.ends_with("/tests.rs")
 }
 
 /// New `pub` items in the `+` lines of production `.rs` files of a unified diff.
@@ -193,7 +238,10 @@ fn is_dispatching_attr_header(attr_body: &str) -> bool {
 /// Walks backward across single-line and multi-line `#[...]` attribute blocks
 /// (such as multi-line `#[tool(\n name = ...\n)]`), doc comments, and blank lines.
 fn has_dispatching_attribute(file_lines: &[String], line_number: usize) -> bool {
-    let mut idx = line_number.saturating_sub(1);
+    if line_number == 0 || line_number > file_lines.len() {
+        return false;
+    }
+    let mut idx = line_number - 1;
     let mut attr_bracket_depth: usize = 0;
 
     while idx > 0 {
@@ -270,7 +318,7 @@ fn production_rs_files(root: &Path) -> Vec<PathBuf> {
                 if !name.starts_with('.') && !SKIP.contains(&name.as_str()) {
                     stack.push(path);
                 }
-            } else if ft.is_file() && name.ends_with(".rs") {
+            } else if ft.is_file() && name.ends_with(".rs") && name != "tests.rs" {
                 out.push(path);
             }
         }
@@ -294,6 +342,7 @@ fn count_references(root: &Path, candidates: &[Candidate], finder: Option<Refere
         let Ok(content) = std::fs::read_to_string(&path) else { continue };
         let lines: Vec<&str> = content.lines().collect();
         let cfg_mask = CfgTestTracker::cfg_test_line_mask(&lines);
+        let use_mask = use_statement_line_mask(&lines);
         // Preserve 1-based line numbers when passing production source to `ReferenceFinder`
         // by blanking `#[cfg(test)]` lines rather than truncating the file at the first test item.
         let prod_src = finder.map(|_| {
@@ -318,20 +367,18 @@ fn count_references(root: &Path, candidates: &[Candidate], finder: Option<Refere
                     .collect()
             };
             for n in hits {
-                if cfg_mask.get(n.wrapping_sub(1)).copied().unwrap_or(false) {
+                let idx = n.wrapping_sub(1);
+                if cfg_mask.get(idx).copied().unwrap_or(false) {
                     continue;
                 }
-                let Some(t) = lines.get(n.wrapping_sub(1)).map(|l| l.trim_start()) else { continue };
+                let Some(t) = lines.get(idx).map(|l| l.trim_start()) else { continue };
                 if t.starts_with("//") {
                     continue;
                 }
-                if def_re().captures(t).is_some_and(|c| c[2] == candidates[i].symbol)
-                    || t.contains(&format!("{} {}", candidates[i].kind, candidates[i].symbol))
-                {
+                if is_item_definition_line(t, &candidates[i].kind, &candidates[i].symbol) {
                     continue; // the definition itself
                 }
-                let is_use = ["use ", "pub use ", "pub(crate) use ", "pub(super) use "].iter().any(|p| t.starts_with(p));
-                if is_use {
+                if use_mask.get(idx).copied().unwrap_or(false) {
                     counts[i].1 += 1;
                 } else {
                     counts[i].0 += 1;
@@ -559,5 +606,96 @@ pub fn inert_multiline_unwired() {}
         let names: Vec<&str> = report.unwired.iter().map(|u| u.symbol.as_str()).collect();
         assert_eq!(names, vec!["inert_multiline_unwired"], "{report:?}");
         assert_eq!(report.checked_symbols, 1, "only inert_multiline_unwired should be audited");
+    }
+
+    #[test]
+    fn counts_cross_crate_callers_and_call_sites_with_definition_like_trailing_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gatekeeper_merge = "\
+pub struct Report;
+impl Report {
+    pub fn to_github_annotations(&self) -> String { String::new() }
+}
+pub fn save_project_rules() {}
+pub fn commented_call_target() -> u8 { 1 }
+pub fn genuinely_unwired() {}
+";
+        let gluon_cli = "\
+use gatekeeper::{
+    save_project_rules,
+    Report,
+};
+pub fn run_cli(r: &Report) -> String {
+    save_project_rules();
+    let _ = commented_call_target(); // calls fn commented_call_target
+    r.to_github_annotations()
+}
+";
+        write(root, "crates/gatekeeper/src/merge.rs", gatekeeper_merge);
+        write(root, "crates/gluon/src/cli.rs", gluon_cli);
+
+        let diff = diff_adding("crates/gatekeeper/src/merge.rs", gatekeeper_merge);
+        let report = audit_diff_liveness(root, &diff, None);
+        let names: Vec<&str> = report.unwired.iter().map(|u| u.symbol.as_str()).collect();
+        assert_eq!(names, vec!["genuinely_unwired"], "{report:?}");
+        assert_eq!(report.checked_symbols, 5);
+    }
+
+    #[test]
+    fn flags_multiline_pub_use_reexport_only_and_ignores_sibling_tests_rs_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lib_rs = "\
+pub mod merge;
+pub use merge::{
+    reexported_only,
+    wired_fn,
+};
+";
+        let merge_rs = "\
+pub fn reexported_only() {}
+pub fn wired_fn() {}
+pub fn tests_rs_only() {}
+";
+        let caller_rs = "pub fn run() { wired_fn(); }\n";
+        let sibling_tests_rs = "\
+pub fn test_helper_not_prod() {}
+fn t() { tests_rs_only(); }
+";
+        write(root, "crates/a/src/lib.rs", lib_rs);
+        write(root, "crates/a/src/merge.rs", merge_rs);
+        write(root, "crates/b/src/main.rs", caller_rs);
+        write(root, "crates/a/src/merge/tests.rs", sibling_tests_rs);
+
+        let mut diff = diff_adding("crates/a/src/merge.rs", merge_rs);
+        diff.push_str(&diff_adding("crates/a/src/merge/tests.rs", sibling_tests_rs));
+
+        let report = audit_diff_liveness(root, &diff, None);
+        let unwired: Vec<(&str, bool)> = report
+            .unwired
+            .iter()
+            .map(|u| (u.symbol.as_str(), u.reexport_only))
+            .collect();
+        assert_eq!(
+            unwired,
+            vec![("reexported_only", true), ("tests_rs_only", false)],
+            "{report:?}"
+        );
+        assert_eq!(report.checked_symbols, 3, "tests.rs pub helper must not be audited");
+    }
+
+    #[test]
+    fn handles_missing_file_on_disk_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let diff = diff_adding(
+            "crates/a/src/ghost.rs",
+            "// line 1\npub fn missing_file_symbol() {}\n",
+        );
+        let report = audit_diff_liveness(root, &diff, None);
+        assert_eq!(report.checked_symbols, 1);
+        assert_eq!(report.unwired.len(), 1);
+        assert_eq!(report.unwired[0].symbol, "missing_file_symbol");
     }
 }

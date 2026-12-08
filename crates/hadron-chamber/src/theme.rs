@@ -19,16 +19,72 @@
 //! named token, not a raw hex.
 #![allow(dead_code)]
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use gpui::{rgb, rgba, Hsla, Rgba};
 
 use hadron_lattice::QuarkState;
 
+#[cfg(not(test))]
 static ACTIVE_PRESET: AtomicU8 = AtomicU8::new(0); // 0: Obsidian, 1: Oled, 2: Midnight, 3: Tokyo, 4: Nord, 5: Catppuccin, 6: Gruvbox
+#[cfg(not(test))]
 static ACTIVE_ACCENT: AtomicU32 = AtomicU32::new(0xa87ffb); // 0xRRGGBB (warm violet default)
+#[cfg(not(test))]
 static ACTIVE_CUSTOM_THEME: std::sync::RwLock<Option<ResolvedTheme>> = std::sync::RwLock::new(None);
 static ACTIVE_WORKSPACE_PATH: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ACTIVE_PRESET: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TEST_ACTIVE_ACCENT: std::cell::Cell<u32> = const { std::cell::Cell::new(0xa87ffb) };
+    static TEST_ACTIVE_CUSTOM_THEME: std::cell::RefCell<Option<ResolvedTheme>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn load_active_preset_id() -> u8 {
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_PRESET.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        ACTIVE_PRESET.load(Ordering::Relaxed)
+    }
+}
+
+fn store_active_preset_id(val: u8) {
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_PRESET.with(|c| c.set(val));
+    }
+    #[cfg(not(test))]
+    {
+        ACTIVE_PRESET.store(val, Ordering::Relaxed);
+    }
+}
+
+fn load_active_accent_bits() -> u32 {
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_ACCENT.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        ACTIVE_ACCENT.load(Ordering::Relaxed)
+    }
+}
+
+fn store_active_accent_bits(val: u32) {
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_ACCENT.with(|c| c.set(val));
+    }
+    #[cfg(not(test))]
+    {
+        ACTIVE_ACCENT.store(val, Ordering::Relaxed);
+    }
+}
 
 /// Fully resolved, GPU-ready theme colors parsed from a `ThemeDefinition`.
 #[derive(Debug, Clone, PartialEq)]
@@ -179,13 +235,27 @@ impl ResolvedTheme {
 
 pub fn set_active_custom_theme(def: Option<crate::config::ThemeDefinition>) {
     let resolved = def.map(|d| ResolvedTheme::from_definition(&d));
-    if let Ok(mut lock) = ACTIVE_CUSTOM_THEME.write() {
-        *lock = resolved;
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_CUSTOM_THEME.with(|cell| *cell.borrow_mut() = resolved);
+    }
+    #[cfg(not(test))]
+    {
+        if let Ok(mut lock) = ACTIVE_CUSTOM_THEME.write() {
+            *lock = resolved;
+        }
     }
 }
 
 pub fn active_custom_theme() -> Option<ResolvedTheme> {
-    ACTIVE_CUSTOM_THEME.read().ok().and_then(|lock| lock.clone())
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_CUSTOM_THEME.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        ACTIVE_CUSTOM_THEME.read().ok().and_then(|lock| lock.clone())
+    }
 }
 
 pub use crate::config::THEME_SCHEMA_VERSION;
@@ -398,13 +468,13 @@ pub fn set_active_preset(preset: crate::config::ThemePreset) {
         crate::config::ThemePreset::Catppuccin => 5,
         crate::config::ThemePreset::Gruvbox => 6,
     };
-    ACTIVE_PRESET.store(val, Ordering::Relaxed);
+    store_active_preset_id(val);
     // Clear custom theme override when selecting a curated preset
     set_active_custom_theme(None);
 }
 
 pub fn active_preset() -> crate::config::ThemePreset {
-    match ACTIVE_PRESET.load(Ordering::Relaxed) {
+    match load_active_preset_id() {
         1 => crate::config::ThemePreset::Oled,
         2 => crate::config::ThemePreset::Midnight,
         3 => crate::config::ThemePreset::Tokyo,
@@ -424,14 +494,14 @@ pub fn set_active_accent_rgb(color: Rgba) {
     let g = (color.g * 255.0).round() as u32;
     let b = (color.b * 255.0).round() as u32;
     let val = (r << 16) | (g << 8) | b;
-    ACTIVE_ACCENT.store(val, Ordering::Relaxed);
+    store_active_accent_bits(val);
 }
 
 pub fn active_accent() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         return custom.primary_accent;
     }
-    let val = ACTIVE_ACCENT.load(Ordering::Relaxed);
+    let val = load_active_accent_bits();
     let r = ((val >> 16) & 0xff) as f32 / 255.0;
     let g = ((val >> 8) & 0xff) as f32 / 255.0;
     let b = (val & 0xff) as f32 / 255.0;
@@ -1064,12 +1134,26 @@ pub fn actor_hue(actor: &str) -> Rgba {
 static THEME_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-pub(crate) fn lock_obsidian_theme() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) struct ObsidianThemeGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ObsidianThemeGuard {
+    fn drop(&mut self) {
+        set_active_preset(crate::config::ThemePreset::Obsidian);
+        set_active_accent(crate::config::AccentChoice::Amethyst);
+        set_active_custom_theme(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_obsidian_theme() -> ObsidianThemeGuard {
     let guard = THEME_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     set_active_preset(crate::config::ThemePreset::Obsidian);
     set_active_accent(crate::config::AccentChoice::Amethyst);
     set_active_custom_theme(None);
-    guard
+    ObsidianThemeGuard { _guard: guard }
 }
 
 #[cfg(test)]
@@ -1546,6 +1630,53 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "atomic write must leave no temp files");
+    }
+
+    #[test]
+    fn test_obsidian_theme_guard_restores_defaults_on_drop_and_recovers_from_poison() {
+        {
+            let _guard = lock_obsidian_theme();
+            set_active_preset(crate::config::ThemePreset::Tokyo);
+            set_active_accent(crate::config::AccentChoice::Emerald);
+            assert_eq!(active_preset(), crate::config::ThemePreset::Tokyo);
+        }
+        assert_eq!(active_preset(), crate::config::ThemePreset::Obsidian);
+        assert_eq!(accent(), rgb(0xa87ffb));
+        assert_eq!(active_custom_theme(), None);
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = lock_obsidian_theme();
+            set_active_preset(crate::config::ThemePreset::Nord);
+            panic!("simulated test failure while holding theme guard");
+        });
+        assert!(panicked.is_err());
+
+        // Guard drop restored defaults and next lock recovers from mutex poison cleanly.
+        let _guard = lock_obsidian_theme();
+        assert_eq!(active_preset(), crate::config::ThemePreset::Obsidian);
+        assert_eq!(accent(), rgb(0xa87ffb));
+        assert_eq!(active_custom_theme(), None);
+    }
+
+    #[test]
+    fn test_theme_state_is_isolated_across_parallel_test_threads() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            set_active_preset(crate::config::ThemePreset::Tokyo);
+            b1.wait();
+            assert_eq!(active_preset(), crate::config::ThemePreset::Tokyo);
+            assert_eq!(success(), rgb(0x73daca));
+        });
+        let b2 = barrier;
+        let t2 = std::thread::spawn(move || {
+            set_active_preset(crate::config::ThemePreset::Nord);
+            b2.wait();
+            assert_eq!(active_preset(), crate::config::ThemePreset::Nord);
+            assert_eq!(success(), rgb(0xa3be8c));
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
     }
 }
 

@@ -270,12 +270,11 @@ fn is_backend_subprocess_guarded_path(path: &str) -> bool {
     ];
     // Non-UI Chamber backend modules must also route subprocesses through `run_bounded`,
     // while `crates/hadron-chamber/src/sys.rs` stays excluded for interactive OS file dialogs.
-    const CHAMBER_BACKEND_FILES: [&str; 6] = [
+    const CHAMBER_BACKEND_FILES: [&str; 5] = [
         "crates/hadron-chamber/src/headless_runner.rs",
         "crates/hadron-chamber/src/launcher.rs",
         "crates/hadron-chamber/src/vcs.rs",
         "crates/hadron-chamber/src/rpc_client.rs",
-        "crates/hadron-chamber/src/update.rs",
         "crates/hadron-chamber/src/app/update.rs",
     ];
     BACKEND_SRC_PREFIXES
@@ -2658,10 +2657,6 @@ diff --git a/crates/hadron-chamber/src/rpc_client.rs b/crates/hadron-chamber/src
 +++ b/crates/hadron-chamber/src/rpc_client.rs
 @@ -10,1 +10,2 @@ fn probe()
 +    let _ = cmd.status();
-diff --git a/crates/hadron-chamber/src/update.rs b/crates/hadron-chamber/src/update.rs
-+++ b/crates/hadron-chamber/src/update.rs
-@@ -10,1 +10,2 @@ fn install()
-+    let _ = cmd.output();
 diff --git a/crates/hadron-chamber/src/app/update.rs b/crates/hadron-chamber/src/app/update.rs
 +++ b/crates/hadron-chamber/src/app/update.rs
 @@ -10,1 +10,2 @@ fn install()
@@ -2688,10 +2683,47 @@ diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
                 "crates/hadron-chamber/src/launcher.rs",
                 "crates/hadron-chamber/src/vcs.rs",
                 "crates/hadron-chamber/src/rpc_client.rs",
-                "crates/hadron-chamber/src/update.rs",
                 "crates/hadron-chamber/src/app/update.rs",
             ],
             "expected Chamber backend modules blocked and sys.rs/tests/getters allowed, got: {violations:?}"
         );
+    }
+
+    #[test]
+    fn test_cfg_test_host_interop_and_theme_guard_boundaries_stay_clean() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
++++ b/crates/hadron-chamber/src/sys.rs
+@@ -10,1 +10,8 @@ pub fn send_desktop_notification()
++    if cfg!(test) {
++        return;
++    }
++    let _ = run_bounded(&mut cmd, NOTIFICATION_SUBPROCESS_DEADLINE);
++#[cfg(test)]
++mod tests {
++    fn ok_test() { let _ = std::sync::Mutex::new(()).lock().unwrap(); }
++}
+diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs
++++ b/crates/hadron-chamber/src/theme.rs
+@@ -1060,1 +1060,11 @@
++#[cfg(test)]
++static THEME_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
++#[cfg(test)]
++pub(crate) fn lock_obsidian_theme() -> std::sync::MutexGuard<'static, ()> {
++    THEME_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
++}
++pub fn prod_bad_lock() {
++    let _ = ACTIVE_CUSTOM_THEME.read().unwrap();
++}
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected only production lock unwrap violation after inline #[cfg(test)] items, got: {violations:?}"
+        );
+        assert_eq!(violations[0].rule_name, "Production Lock Unwrap/Expect Guard");
+        assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/theme.rs");
     }
 }
