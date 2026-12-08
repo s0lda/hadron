@@ -531,8 +531,6 @@ pub struct Engine {
     pub rpc_bus: hadron_lattice::MicroRpcBus,
     /// Per-quark depletion/cooldown reasons populated by [`Engine::refresh_roster_energy`].
     depletion_reasons: HashMap<QuarkId, String>,
-    /// Content-addressable storage for build and test artifacts.
-    pub cas: Option<crate::cas::SemanticCas>,
     git_author_name: Option<String>,
     git_author_email: Option<String>,
     git_auto_prune_worktrees: bool,
@@ -607,7 +605,6 @@ impl Engine {
                 (id, Lanes { work: Arc::new(AsyncMutex::new(q)) as SharedQuark, chat: None })
             })
             .collect();
-        let cas = crate::cas::SemanticCas::new(field_path.parent().unwrap_or(Path::new(".hadron"))).ok();
         Engine {
             field_path,
             quarks,
@@ -644,7 +641,6 @@ impl Engine {
                 bus
             },
             depletion_reasons: HashMap::new(),
-            cas,
             git_author_name: None,
             git_author_email: None,
             git_auto_prune_worktrees: true,
@@ -839,11 +835,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    /// Semantic CAS for build and artifact caching.
-    pub fn cas(&self) -> Option<&crate::cas::SemanticCas> {
-        self.cas.as_ref()
     }
 
     /// Explicitly set the No-Human-Mode toggle, overriding whatever

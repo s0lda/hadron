@@ -931,6 +931,11 @@ pub fn copy_to_system_clipboard(text: &str) {
     if text.is_empty() {
         return;
     }
+    // Structural guard: unit tests must never spawn host clip.exe / powershell.exe / wl-copy
+    // or overwrite the developer's clipboard (notes/chamber-unit-tests-must-not-spawn-host-interop.md).
+    if cfg!(test) {
+        return;
+    }
     let text = text.to_string();
     std::thread::spawn(move || {
         #[cfg(target_os = "linux")]
@@ -1034,6 +1039,10 @@ pub fn copy_to_system_clipboard(text: &str) {
 pub fn open_path_or_url(target: &str) {
     let trimmed = target.trim();
     if trimmed.is_empty() {
+        return;
+    }
+    // Structural guard: unit tests must never launch a host browser or file explorer via WSL interop.
+    if cfg!(test) {
         return;
     }
     let target = trimmed.to_string();
@@ -1485,9 +1494,18 @@ fn powershell_beep_script(freq_hz: u32, duration_ms: u32) -> String {
     )
 }
 
+/// Maximum wait for asynchronous desktop notification helpers so a stalled host
+/// notifier never leaks a background thread indefinitely.
+const NOTIFICATION_SUBPROCESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Send a native desktop OS notification asynchronously (Linux notify-send, WSL PowerShell toast, macOS osascript, Windows PowerShell).
 pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
     if title.is_empty() && body.is_empty() {
+        return;
+    }
+    // Structural guard: unit tests must never spawn host powershell.exe / notify-send
+    // toast notifications or steal Windows focus via WSL interop.
+    if cfg!(test) {
         return;
     }
     let title = title.to_string();
@@ -1500,23 +1518,26 @@ pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
                 // Deliberately do NOT run Linux notify-send here: WSLg does not implement
                 // the zwlr_layer_shell_v1 protocol, causing xfce4-notifyd to crash and timeout.
                 let ps_script = powershell_toast_script(&title, &body);
-                if let Ok(mut child) = hidden_powershell_command(&ps_script)
-                    .stdin(std::process::Stdio::null())
-                    .spawn()
-                {
-                    let _ = child.wait();
-                }
+                let mut cmd = hidden_powershell_command(&ps_script);
+                cmd.stdin(std::process::Stdio::null());
+                let _ = hadron_forge::exec::run_bounded(
+                    cmd,
+                    NOTIFICATION_SUBPROCESS_DEADLINE,
+                    "powershell-toast",
+                );
             } else {
                 // Native Linux desktop (X11 / Wayland): notify-send via DBus.
                 // Stdio is nulled so broken notification daemons never pollute the terminal.
-                if let Ok(mut child) = Command::new("notify-send")
-                    .args(["-a", "Hadron", &title, &body])
+                let mut cmd = Command::new("notify-send");
+                cmd.args(["-a", "Hadron", &title, &body])
+                    .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    let _ = child.wait();
-                }
+                    .stderr(std::process::Stdio::null());
+                let _ = hadron_forge::exec::run_bounded(
+                    cmd,
+                    NOTIFICATION_SUBPROCESS_DEADLINE,
+                    "notify-send",
+                );
             }
         }
 
@@ -1527,25 +1548,28 @@ pub fn send_desktop_notification(title: &str, body: &str, _sound: bool) {
                 body.replace('"', "\\\""),
                 title.replace('"', "\\\"")
             );
-            if let Ok(mut child) = Command::new("osascript")
-                .args(["-e", &script])
+            let mut cmd = Command::new("osascript");
+            cmd.args(["-e", &script])
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-            }
+                .stderr(std::process::Stdio::null());
+            let _ = hadron_forge::exec::run_bounded(
+                cmd,
+                NOTIFICATION_SUBPROCESS_DEADLINE,
+                "osascript-notify",
+            );
         }
 
         #[cfg(target_os = "windows")]
         {
             let ps_script = powershell_toast_script(&title, &body);
-            if let Ok(mut child) = hidden_powershell_command(&ps_script)
-                .stdin(std::process::Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-            }
+            let mut cmd = hidden_powershell_command(&ps_script);
+            cmd.stdin(std::process::Stdio::null());
+            let _ = hadron_forge::exec::run_bounded(
+                cmd,
+                NOTIFICATION_SUBPROCESS_DEADLINE,
+                "powershell-toast",
+            );
         }
     });
 }
@@ -1558,6 +1582,10 @@ fn audio_tone_deadline(duration_ms: u32) -> std::time::Duration {
 
 pub fn play_audio_tone(freq_hz: u32, duration_ms: u32, volume: f32) {
     if volume <= 0.0 || freq_hz == 0 || duration_ms == 0 {
+        return;
+    }
+    // Structural guard: unit tests must never spawn host powershell.exe / beep / osascript.
+    if cfg!(test) {
         return;
     }
     let deadline = audio_tone_deadline(duration_ms);
@@ -2343,6 +2371,20 @@ mod tests {
         assert_eq!(audio_tone_deadline(1), std::time::Duration::from_millis(5010));
         assert_eq!(audio_tone_deadline(50), std::time::Duration::from_millis(5050));
         assert_eq!(audio_tone_deadline(99999), std::time::Duration::from_millis(10000));
+    }
+
+    #[test]
+    fn test_host_interop_spawners_are_structurally_noops_under_cfg_test() {
+        // Non-empty inputs must return immediately under cfg(test) without spawning
+        // host powershell.exe / clip.exe / notify-send / browser processes.
+        send_desktop_notification("Hadron Test", "Must not spawn host toast", true);
+        copy_to_system_clipboard("must-not-overwrite-host-clipboard");
+        play_audio_tone(880, 50, 0.5);
+        open_path_or_url("https://example.invalid/hadron-test");
+        assert_eq!(
+            NOTIFICATION_SUBPROCESS_DEADLINE,
+            std::time::Duration::from_secs(10)
+        );
     }
 
     #[test]
