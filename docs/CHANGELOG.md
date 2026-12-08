@@ -5,6 +5,23 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.84] - 2026-12-08
+
+### Added
+- **Live Typed Artifact Bus & Interactive Chamber Previewer (`hadron-lattice`, `hadron-forge-mcp`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-chamber`, `docs/`)**:
+  - Hardened `crates/hadron-lattice/src/artifacts.rs` with `ARTIFACT_SCHEMA_VERSION = 1` + `check_schema_version` (transparent v0 reads, forward `> 1` rejection), strict `validate_artifact_id` (`[a-zA-Z0-9_-]`, 1..=128 chars rejecting traversal/separators/NUL), `MAX_ARTIFACT_BYTES` (`2 MiB`), `read_artifact_full`, and `delete_artifact` on SSOT `write_json_atomic`.
+  - Added 4 MCP tools under `ToolCategory::Nucleus` in `crates/hadron-forge-mcp/src/tools/artifacts.rs` (`hadron_forge_artifact_publish`, `hadron_forge_artifact_read`, `hadron_forge_artifact_list`, `hadron_forge_artifact_delete`) resolving shared `<repo_root>/.hadron/artifacts/` across isolated quark worktrees, synced `AVAILABLE_FORGE_TOOLS_DESCRIPTION` in `crates/hadron-gluon/src/adapter/prompt/mod.rs`, and added `"artifacts"` to `SANDBOX_RW_HADRON_SUBDIRS` (`crates/hadron-gatekeeper/src/sandbox.rs`) and `reconcile_worktree_dot_hadron` (`crates/hadron-gluon/src/worktree.rs`).
+  - Upgraded `Mission > Artifacts` in Chamber (`crates/hadron-chamber/src/app/render/artifacts.rs`, `app/mod.rs`, `app/render/terminal.rs`) into a strictly display-only interactive previewer with `All`/`Mermaid`/`Markdown`/`Diff`/`OpenAPI` filter pills, live subtab `(N)` badge, stable-border clickable cards, sequence-guarded off-thread `select_artifact`, optimistic rollback-safe `delete_selected_artifact`, `Copy`/`Delete` controls, native GPUI `TextView::markdown` Mermaid & Markdown rendering (`chamber_markdown_extensions()`), tokenized unified diff rows, and syntax-highlighted OpenAPI JSON.
+- **Parallel Wave Fan-Out (`▶ Run Wave`) & Cross-Worktree File-Collision Radar (`hadron-chamber`)**:
+  - Added `WorktreeFileCollision`, pure `compute_worktree_collisions`, and bounded off-thread `collect_worktree_touched_files` (`run_git_stdout_bounded`, `is_safe_git_ref`, `--`, `.hadron/` exclusion) wired into `vcs::list_worktrees` (`crates/hadron-chamber/src/vcs.rs`) to detect overlapping modified files across active worktrees.
+  - Surfaced a top `#worktree-collision-banner` and per-row `⚠ N file overlap(s)` badges with overlapping paths and peer worktree names in `Git > Worktrees` (`crates/hadron-chamber/src/app/render/git.rs`).
+  - Added one-click `"▶ Run Wave (N)"` parallel dispatch buttons (`wave_ready_tasks`, `format_wave_dispatch_prompt`) on ready wave headers in `Mission > Plan & Waves` (`crates/hadron-chamber/src/app/render/dag_visualizer.rs`) posting structured fan-out directives to `@orchestrator`.
+
+### Fixed
+- **Windows CI Tilde Path Normalization & ConPTY Test Harness (`hadron-chamber`)**:
+  - Normalized `/` and `\` subpath segments in `resolve_field_path_with_home` (`join_normalized_subpath` in `crates/hadron-chamber/src/launcher.rs`) so tilde paths (`~/...`, `~\...`) never mix separators on Windows.
+  - Added cross-platform `send_shell_line` (`\r` + prompt-readiness wait + PowerShell syntax on `cfg!(windows)`, `\n` + POSIX syntax on Unix) across all 5 interactive PTY tests in `crates/hadron-chamber/src/pty.rs`, resolving all 4 `windows-headless-and-backend` CI failures from `v0.33.83`.
+
 ## [0.33.83] - 2026-12-08
 
 ### Added

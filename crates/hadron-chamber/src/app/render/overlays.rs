@@ -20,6 +20,18 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.84",
+        date: Some("2026-12-08"),
+        added: &[
+            "Live Typed Artifact Bus & Interactive Chamber Previewer (hadron-lattice, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon, hadron-chamber, docs/): Hardened artifacts.rs with ARTIFACT_SCHEMA_VERSION = 1, validate_artifact_id, MAX_ARTIFACT_BYTES (2 MiB), read_artifact_full, and delete_artifact; added hadron_forge_artifact_{publish,read,list,delete} MCP tools, sandbox/reconcile \"artifacts\" wiring, and interactive Mission > Artifacts previewer with kind filters, off-thread loading/deletion, Copy/Delete, native GPUI Mermaid/Markdown, tokenized diffs, and syntax-highlighted OpenAPI JSON",
+            "Parallel Wave Fan-Out (▶ Run Wave) & Cross-Worktree File-Collision Radar (hadron-chamber): Added bounded off-thread compute_worktree_collisions in vcs.rs with top collision banner and per-row overlap badges in Git > Worktrees, plus one-click \"▶ Run Wave (N)\" parallel fan-out dispatch buttons on ready wave headers in Mission > Plan & Waves",
+        ],
+        changed: &[],
+        fixed: &[
+            "Windows CI Tilde Path Normalization & ConPTY Test Harness (hadron-chamber): Added join_normalized_subpath in launcher.rs so Windows tilde subpaths normalize '/' and '\\' cleanly, and updated interactive pty.rs tests with cross-platform send_shell_line (\\r + PowerShell syntax on Windows), fixing all 4 windows-headless-and-backend CI failures",
+        ],
+    },
+    Release {
         version: "0.33.83",
         date: Some("2026-12-08"),
         added: &[
