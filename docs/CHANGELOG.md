@@ -5,6 +5,35 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.83] - 2026-12-08
+
+### Added
+- **SARIF 2.1.0 Export, Single-Commit Auditing & `hadron rules test` (`hadron-gatekeeper`, `hadron-gluon`, `hadron-forge-mcp`, `hadron-chamber`, `docs/`)**:
+  - Added `DiffAuditReport::to_sarif` and `sarif_error_document` in `crates/hadron-gatekeeper/src/merge.rs`, emitting SARIF 2.1.0 JSON (`hadron` driver, deduplicated rules, `error`/`warning` levels, normalized `physicalLocation` URIs/`startLine`, and redacted RedTeam descriptions without raw secrets) for clean, violating, and fail-closed error outcomes.
+  - Added `DiffScope::Commit { rev }` (`--commit <rev>`) and `--format sarif` across `hadron-gluon audit-diff` (`crates/hadron-gluon/src/{cli,merge}.rs`) and `hadron_forge_audit_diff` (`crates/hadron-forge-mcp/src/tools/gate.rs`), auditing `git show --format= --patch --first-parent <rev> --` with `is_safe_git_ref`/`arg_is_jailed` validation and mutual-exclusivity checks.
+  - Added `hadron rules test` (`--path <rel> --line <text>` and `--file <path> [--path <rel>]` with `--repo`, `--json`, `--strict`) in `crates/hadron-gluon/src/cli.rs` to dry-run `.hadron/rules.json` without git, enforcing repo-relative path validation plus symlink, non-file, NUL-binary, and `1 MiB` (`MAX_UNTRACKED_AUDIT_FILE_BYTES`) guards.
+  - Wired `hadron audit-diff`, `hadron rules`, and `hadron eval` forwarding directly through the `hadron` binary (`crates/hadron-chamber/src/{headless_runner,launcher}.rs`) via SSOT `hadron_gluon::cli::{run_audit_diff_cli, run_rules_cli, run_eval_cli}`, updating CLI help parity, `README.md`, and `docs/architecture/engineering-deep-dive.md`.
+- **Untracked Diff SSOT, MCP `staged`/`strict` Parity & Windows Headless CI (`hadron-gatekeeper`, `hadron-gluon`, `hadron-forge-mcp`, `.github/workflows/ci.yml`)**:
+  - Promoted `is_safe_relative_untracked_path`, `append_synthetic_new_file_diff`, and `synthesize_untracked_files_diff` into SSOT `hadron_gatekeeper::merge`, upgraded `hadron_forge_audit_diff` with `staged`, `strict`, untracked non-ignored working-tree synthesis, and unborn-`HEAD` handling.
+  - Added `windows-headless-and-backend` (`runs-on: windows-latest`) headless build/lib-test and backend crate suite job to `.github/workflows/ci.yml`.
+- **Gate Scope-Mismatch Remediation & Chamber Backend Subprocess Guard (`hadron-gluon`, `hadron-gatekeeper`)**:
+  - Injected exact failing gate command and `--lib`/`--bin` scope-mismatch remediation directly into `Engine::hand_back_to_quark` when merge gate tests fail (`crates/hadron-gluon/src/engine/merge.rs`).
+  - Extended `InvariantLinter`'s `Backend Unbounded Subprocess Guard` (`crates/hadron-gatekeeper/src/invariant_linter.rs`) to guard non-UI Chamber backend modules (`headless_runner.rs`, `launcher.rs`, `vcs.rs`, `rpc_client.rs`, `app/update.rs`) while keeping interactive OS dialogs in `sys.rs` exempt.
+
+### Changed
+- **Rule 1/10 Cleanup & Unified CLI Self-Update Deadlines (`hadron-gluon`, `hadron-chamber`)**:
+  - Pruned unwired `Engine.cas`, `Engine::cas()`, eager `.hadron/cache/cas` startup directory creation, and zero-caller `BakeOffManager::cache_winner_artifact` (`crates/hadron-gluon/src/{engine,bakeoff}.rs`, keeping `SemanticCas` live for `worktree/build_cache.rs`), and removed unused `audio_intercom::*` re-export in `crates/hadron-chamber/src/app/mod.rs`.
+  - Unified `CARGO_INSTALL_DEADLINE` / `BINARY_INSTALL_DEADLINE` SSOT across `headless_runner.rs` and `app/update.rs` and bounded `run_cli_update` via `run_bounded` while preserving Windows `.exe.old` rollback.
+
+### Fixed
+- **Storage Safety, Bounded Notifications & Hermetic CI Fixtures (`hadron-gluon`, `hadron-forge`, `hadron-chamber`, `.github/workflows/ci.yml`)**:
+  - Added `SemanticCas::is_valid_cas_key` path-traversal rejection and atomic `write_bytes_atomic` persistence in `crates/hadron-gluon/src/cas.rs`, and switched `statusline::persist` (`crates/hadron-gluon/src/statusline.rs`) and `BatchEditTransaction` apply/rollback (`crates/hadron-forge/src/transaction.rs`) to SSOT `write_text_atomic`.
+  - Bounded `send_desktop_notification` via `run_bounded` (`10s`) and enforced structural `if cfg!(test) { return; }` host-interop guards across `sys.rs` (`copy_to_system_clipboard`, `open_path_or_url`, `send_desktop_notification`, `play_audio_tone`) so unit tests never spawn host OS subprocesses.
+  - Stopped overriding test git author in CI and made `git_log` fixtures hermetic (`fc623d2b`).
+- **Rule 1 Liveness Accuracy & Parallel Theme Test Isolation (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Fixed multi-line `use`/`pub use` re-export masking, `tests.rs` exclusion, trailing-comment definition false positives, and `has_dispatching_attribute` line bounds in `crates/hadron-gatekeeper/src/liveness.rs`.
+  - Isolated `#[cfg(test)]` theme/font globals via `thread_local!` and upgraded `lock_obsidian_theme()` to poison-resilient RAII `ObsidianThemeGuard` in `crates/hadron-chamber/src/theme.rs`, eliminating parallel workspace theme test races.
+
 ## [0.33.82] - 2026-12-07
 
 ### Added
