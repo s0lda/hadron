@@ -733,9 +733,27 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
-    /// Poll the grid until `pred` holds or ~5s elapse, then return the snapshot.
+    /// Line terminator expected by the interactive shell on the target platform.
+    /// Windows ConPTY + PowerShell PSReadLine executes commands on `\r` (Enter);
+    /// bare `\n` enters multiline continuation (`>> `) instead of running the line.
+    fn shell_line_terminator(is_windows: bool) -> &'static str {
+        if is_windows {
+            "\r"
+        } else {
+            "\n"
+        }
+    }
+
+    /// Append the platform-appropriate Enter terminator to a shell command.
+    fn format_shell_line(cmd: &str, is_windows: bool) -> String {
+        format!("{cmd}{}", shell_line_terminator(is_windows))
+    }
+
+    /// Poll the grid until `pred` holds or the platform timeout elapses, then return the snapshot.
+    /// Windows ConPTY + PowerShell startup under parallel `cargo test` needs a wider budget than Unix.
     fn wait_for(term: &PtyTerminal, pred: impl Fn(&TermSnapshot) -> bool) -> TermSnapshot {
-        for _ in 0..100 {
+        let max_iters = if cfg!(windows) { 300 } else { 100 };
+        for _ in 0..max_iters {
             let snap = term.snapshot();
             if pred(&snap) {
                 return snap;
@@ -745,19 +763,35 @@ mod tests {
         term.snapshot()
     }
 
+    /// Send a single command line to the PTY shell using the platform's native Enter key.
+    fn send_shell_line(term: &mut PtyTerminal, cmd: &str) {
+        if cfg!(windows) {
+            // Wait for PowerShell/cmd inside ConPTY to finish booting and draw its
+            // prompt before typing so PSReadLine is initialized and accepts `\r`.
+            let _ = wait_for(term, |s| s.plain_text().contains('>'));
+        }
+        let line = format_shell_line(cmd, cfg!(windows));
+        term.send_input(line.as_bytes());
+    }
+
     fn is_red(c: (u8, u8, u8)) -> bool {
         c.0 > 150 && c.1 < 90 && c.2 < 90
     }
 
     /// The spine: a real PTY runs a real shell, and the shell's *computed* output
-    /// lands in the parsed grid. `42` can only appear if the child ran
-    /// `echo $((6 * 7))` and its stdout flowed PTY → VTE → grid. A styled `div`
+    /// lands in the parsed grid. `42` can only appear if the child evaluated
+    /// `6 * 7` and its stdout flowed PTY → VTE → grid. A styled `div`
     /// cannot make this pass.
     #[test]
     fn a_real_pty_feeds_a_real_vte_grid() {
         let dir = tempdir().unwrap();
         let mut term = PtyTerminal::new(dir.path(), 80, 24).unwrap();
-        term.send_input(b"echo $((6 * 7))\n");
+        let cmd = if cfg!(windows) {
+            "Write-Output (6 * 7)"
+        } else {
+            "echo $((6 * 7))"
+        };
+        send_shell_line(&mut term, cmd);
         let snap = wait_for(&term, |s| s.plain_text().contains("42"));
         assert!(
             snap.plain_text().contains("42"),
@@ -767,13 +801,18 @@ mod tests {
     }
 
     /// ANSI colour from a program's stdout is parsed into the cell's colour — not
-    /// stored as literal escape text. Only the `printf` *output* is red; the
+    /// stored as literal escape text. Only the emitted *output* is red; the
     /// echoed command line is not, so a red run named REDWORD proves the parse.
     #[test]
     fn ansi_color_escapes_reach_the_grid_as_color() {
         let dir = tempdir().unwrap();
         let mut term = PtyTerminal::new(dir.path(), 80, 24).unwrap();
-        term.send_input(b"printf '\\033[31mREDWORD\\033[0m\\n'\n");
+        let cmd = if cfg!(windows) {
+            r#"[Console]::WriteLine("$([char]27)[31mREDWORD$([char]27)[0m")"#
+        } else {
+            r"printf '\033[31mREDWORD\033[0m\n'"
+        };
+        send_shell_line(&mut term, cmd);
         let snap = wait_for(&term, |s| {
             s.lines
                 .iter()
@@ -872,12 +911,17 @@ mod tests {
     fn mouse_selection_yields_the_marked_text() {
         let marker = "ZZSELZZ";
         let dir = tempdir().unwrap();
-        let mut term = PtyTerminal::new(dir.path(), 40, 12).unwrap();
-        // `printf ZZSELZZ` prints the literal (no `%`), so the marker lands on the
-        // grid — the echoed command line carries it too, either occurrence works.
-        term.send_input(b"printf ZZSELZZ\n");
-        let snap = wait_for(&term, |s| s.plain_text().contains(marker));
-        let (row, col) = find_text(&snap, marker).expect("marker on grid");
+        let mut term = PtyTerminal::new(dir.path(), 80, 12).unwrap();
+        let cmd = if cfg!(windows) {
+            "Write-Output ZZSELZZ"
+        } else {
+            "printf ZZSELZZ"
+        };
+        send_shell_line(&mut term, cmd);
+        let snap = wait_for(&term, |s| find_text(s, marker).is_some());
+        let (row, col) = find_text(&snap, marker).unwrap_or_else(|| {
+            panic!("marker `{marker}` not found on grid:\n{}", snap.plain_text())
+        });
 
         term.selection_start(row, col, false, 1);
         // Extend through the marker's last cell (right half → inclusive).
@@ -898,15 +942,21 @@ mod tests {
     #[test]
     fn terminal_scrollback_scrolling() {
         let dir = tempdir().unwrap();
-        let mut term = PtyTerminal::new(dir.path(), 40, 5).unwrap();
+        let mut term = PtyTerminal::new(dir.path(), 80, 5).unwrap();
         // Print 20 lines to overflow the 5-row screen
-        term.send_input(b"for i in $(seq 1 20); do echo \"LINE_$i\"; done\n");
+        let cmd = if cfg!(windows) {
+            r#"1..20 | ForEach-Object { "LINE_$_" }"#
+        } else {
+            r#"for i in $(seq 1 20); do echo "LINE_$i"; done"#
+        };
+        send_shell_line(&mut term, cmd);
         wait_for(&term, |s| s.plain_text().contains("LINE_20"));
 
         let bottom_snap = term.snapshot();
         assert!(
             bottom_snap.plain_text().contains("LINE_20"),
-            "bottom view should contain LINE_20"
+            "bottom view should contain LINE_20, got:\n{}",
+            bottom_snap.plain_text()
         );
 
         // Scroll up into history
@@ -914,7 +964,8 @@ mod tests {
         let scrolled_snap = term.snapshot();
         assert!(
             scrolled_snap.plain_text().contains("LINE_1"),
-            "scrolled up view should contain earlier lines like LINE_1"
+            "scrolled up view should contain earlier lines like LINE_1, got:\n{}",
+            scrolled_snap.plain_text()
         );
 
         // Scroll back to bottom
@@ -922,7 +973,8 @@ mod tests {
         let reset_snap = term.snapshot();
         assert!(
             reset_snap.plain_text().contains("LINE_20"),
-            "reset to bottom view should contain LINE_20 again"
+            "reset to bottom view should contain LINE_20 again, got:\n{}",
+            reset_snap.plain_text()
         );
     }
 
@@ -941,15 +993,21 @@ mod tests {
         let mut term1 = PtyTerminal::new(dir.path(), 80, 24).expect("term1 spawn");
         let mut term2 = PtyTerminal::new(dir.path(), 80, 24).expect("term2 spawn");
 
-        term1.send_input(b"echo TERM_ALPHA_MARKER\n");
-        term2.send_input(b"echo TERM_BETA_MARKER\n");
+        let (cmd1, cmd2) = if cfg!(windows) {
+            ("Write-Output TERM_ALPHA_MARKER", "Write-Output TERM_BETA_MARKER")
+        } else {
+            ("echo TERM_ALPHA_MARKER", "echo TERM_BETA_MARKER")
+        };
+        send_shell_line(&mut term1, cmd1);
+        send_shell_line(&mut term2, cmd2);
 
         let snap1 = wait_for(&term1, |s| s.plain_text().contains("TERM_ALPHA_MARKER"));
         let snap2 = wait_for(&term2, |s| s.plain_text().contains("TERM_BETA_MARKER"));
 
         assert!(
             snap1.plain_text().contains("TERM_ALPHA_MARKER"),
-            "term1 grid must contain TERM_ALPHA_MARKER"
+            "term1 grid must contain TERM_ALPHA_MARKER, got:\n{}",
+            snap1.plain_text()
         );
         assert!(
             !snap1.plain_text().contains("TERM_BETA_MARKER"),
@@ -958,12 +1016,24 @@ mod tests {
 
         assert!(
             snap2.plain_text().contains("TERM_BETA_MARKER"),
-            "term2 grid must contain TERM_BETA_MARKER"
+            "term2 grid must contain TERM_BETA_MARKER, got:\n{}",
+            snap2.plain_text()
         );
         assert!(
             !snap2.plain_text().contains("TERM_ALPHA_MARKER"),
             "term2 grid must NOT be contaminated by term1 output"
         );
+    }
+
+    #[test]
+    fn test_shell_line_terminator_and_formatting() {
+        assert_eq!(shell_line_terminator(true), "\r");
+        assert_eq!(shell_line_terminator(false), "\n");
+        assert_eq!(
+            format_shell_line("Write-Output (6 * 7)", true),
+            "Write-Output (6 * 7)\r"
+        );
+        assert_eq!(format_shell_line("echo $((6 * 7))", false), "echo $((6 * 7))\n");
     }
 
     #[test]

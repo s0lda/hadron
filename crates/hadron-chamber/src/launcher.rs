@@ -535,6 +535,18 @@ fn resolve_field_path_in(cwd: &std::path::Path, args: &[String]) -> Option<Strin
     resolve_field_path_with_home(cwd, args, hadron_lattice::user_home_dir().as_deref())
 }
 
+/// Joins a user-supplied relative subpath onto `base`, splitting on both `/` and `\`
+/// so tilde-expanded paths always use the host OS's native path separator.
+fn join_normalized_subpath(base: &std::path::Path, subpath: &str) -> std::path::PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in subpath.split(['/', '\\']) {
+        if !segment.is_empty() && segment != "." {
+            path.push(segment);
+        }
+    }
+    path
+}
+
 /// [`resolve_field_path`] with explicit `home` directory parameter for testability.
 fn resolve_field_path_with_home(
     cwd: &std::path::Path,
@@ -578,7 +590,7 @@ fn resolve_field_path_with_home(
                 .or_else(|| trimmed.strip_prefix("~\\"))
             {
                 if let Some(h) = home {
-                    h.join(stripped)
+                    join_normalized_subpath(h, stripped)
                 } else {
                     std::path::PathBuf::from(trimmed)
                 }
@@ -1018,11 +1030,24 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("dev").join("my_repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let args = vec!["hadron".to_string(), "~/dev/my_repo".to_string()];
-        let resolved =
-            resolve_field_path_with_home(tmp.path(), &args, Some(home.path())).unwrap();
-        let expected = repo.join(".hadron").join("field.jsonl");
-        assert_eq!(resolved, expected.to_string_lossy().to_string());
+        let expected = repo.join(".hadron").join("field.jsonl").to_string_lossy().to_string();
+
+        for input in ["~/dev/my_repo", r"~\dev\my_repo", r"~/dev\my_repo"] {
+            let args = vec!["hadron".to_string(), input.to_string()];
+            let resolved =
+                resolve_field_path_with_home(tmp.path(), &args, Some(home.path())).unwrap();
+            assert_eq!(resolved, expected, "tilde expansion failed for input `{input}`");
+        }
+    }
+
+    #[test]
+    fn test_join_normalized_subpath_normalizes_separators() {
+        let base = std::path::Path::new("home_root");
+        let expected = base.join("dev").join("my_repo");
+        assert_eq!(join_normalized_subpath(base, "dev/my_repo"), expected);
+        assert_eq!(join_normalized_subpath(base, r"dev\my_repo"), expected);
+        assert_eq!(join_normalized_subpath(base, r"dev/./my_repo\"), expected);
+        assert_eq!(join_normalized_subpath(base, ""), base.to_path_buf());
     }
 
     #[test]
