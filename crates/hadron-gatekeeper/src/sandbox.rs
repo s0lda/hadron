@@ -20,6 +20,7 @@ pub const SANDBOX_RW_HADRON_SUBDIRS: &[&str] = &[
     "live",
     "evidence",
     "clipboard",
+    "artifacts",
     "cache",
     "screenshots",
 ];
@@ -850,7 +851,7 @@ mod tests {
         assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/target".to_string()));
 
         let macos_profile = build_macos_sandbox_profile(wt, SandboxMode::WorktreeOnly, false);
-        assert_eq!(SANDBOX_RW_HADRON_SUBDIRS.len(), 9);
+        assert_eq!(SANDBOX_RW_HADRON_SUBDIRS.len(), 10);
         for sub in SANDBOX_RW_HADRON_SUBDIRS {
             let expected_path = format!("/home/user/dev/my-cloud/.hadron/{sub}");
             assert!(
@@ -892,7 +893,7 @@ mod tests {
             false,
         );
 
-        for sub in ["evidence", "clipboard", "cache", "screenshots"] {
+        for sub in ["artifacts", "evidence", "clipboard", "cache", "screenshots"] {
             assert!(SANDBOX_RW_HADRON_SUBDIRS.contains(&sub));
             let expected = repo_root.join(".hadron").join(sub);
             assert!(expected.is_dir(), "expected {} to be pre-created", expected.display());

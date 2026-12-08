@@ -5,6 +5,7 @@
 //! is not cosmetic: it is what lets separate families be written, reviewed and
 //! landed independently without three branches all editing one file.
 
+pub mod artifacts;
 pub mod browser;
 pub mod cargo_tree;
 pub mod diagnostics;
@@ -159,6 +160,7 @@ impl ForgeMcpServer {
         }
         if filter.categories.contains(&pruning::ToolCategory::Nucleus) {
             tool_router = tool_router
+                + Self::artifacts_router()
                 + Self::nucleus_router()
                 + Self::nucleus_lint_router()
                 + Self::nucleus_graph_router()
