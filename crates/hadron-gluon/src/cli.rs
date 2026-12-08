@@ -899,22 +899,34 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     code
 }
 
-const RULES_USAGE: &str = "usage: hadron-gluon rules [list | init <rust|typescript|python|general> [--force] | validate] [--repo <path>] [--json]";
+const RULES_USAGE: &str = "usage: hadron-gluon rules [list | init <rust|typescript|python|general> [--force] | validate | test (--path <rel> --line <text> | --file <path> [--path <rel>])] [--repo <path>] [--json] [--strict]";
 
-const RULES_HELP: &str = "Inspect, initialize, or validate declarative .hadron/rules.json project gate rules.\n\
+const RULES_HELP: &str = "Inspect, initialize, validate, or test declarative .hadron/rules.json project gate rules.\n\
   list                 list configured rules (default action)\n\
   init <preset>        seed starter rules (rust, typescript, python, general)\n\
     --force            overwrite an existing .hadron/rules.json\n\
   validate             fail-closed validation of schema, rule IDs, and regexes\n\
+  test                 dry-run rules against a sample line or file without git\n\
+    --path <rel>       repository-relative path used for path_globs / exclude_globs\n\
+    --line <text>      sample added line to evaluate (requires --path)\n\
+    --file <path>      file on disk to evaluate (optional --path override)\n\
+    --strict           treat matched warn-severity rules as exit status 1\n\
   --repo <path>        repository or worktree path (default: current directory)\n\
   --json               emit machine-readable JSON output\n\
-Exit status: 0 success, 1 invalid rules/regex or existing rules without --force, 2 usage error.";
+Exit status: 0 success, 1 invalid rules/file, existing rules without --force, or matched violation, 2 usage error.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RulesTestInput {
+    Line { path: String, line: String },
+    File { file: PathBuf, path: Option<String> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RulesAction {
     List,
     Init { preset: String, force: bool },
     Validate,
+    Test { input: RulesTestInput, strict: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -925,12 +937,30 @@ pub(crate) struct RulesArgs {
     help: bool,
 }
 
+fn normalize_and_validate_repo_rel_path(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if trimmed.is_empty()
+        || trimmed == "."
+        || !hadron_gatekeeper::is_safe_relative_untracked_path(trimmed)
+    {
+        return Err(format!(
+            "--path {raw:?} must be a safe repository-relative file path"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Result<RulesArgs, String> {
     let mut it = args.into_iter();
     let _subcmd = it.next();
     let mut repo: Option<PathBuf> = None;
     let mut json = false;
     let mut force = false;
+    let mut strict = false;
+    let mut test_path: Option<String> = None;
+    let mut test_line: Option<String> = None;
+    let mut test_file: Option<PathBuf> = None;
     let mut help = false;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -953,12 +983,41 @@ pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Resul
                 }
                 force = true;
             }
+            "--strict" => {
+                if inline.is_some() {
+                    return Err("--strict does not take a value".to_string());
+                }
+                strict = true;
+            }
             "--repo" => {
                 let value = inline
                     .or_else(|| it.next())
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| "--repo requires a path".to_string())?;
                 repo = Some(PathBuf::from(value));
+            }
+            "--path" => {
+                let value = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--path requires a repository-relative file path".to_string())?;
+                test_path = Some(normalize_and_validate_repo_rel_path(&value)?);
+            }
+            "--line" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .ok_or_else(|| "--line requires sample text".to_string())?,
+                };
+                test_line = Some(value);
+            }
+            "--file" => {
+                let value = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--file requires a file path".to_string())?;
+                test_file = Some(PathBuf::from(value));
             }
             other if other.starts_with('-') => {
                 return Err(format!("unexpected flag for rules: {other}"));
@@ -976,6 +1035,22 @@ pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Resul
         });
     }
 
+    let reject_test_only_flags = || -> Result<(), String> {
+        if strict {
+            return Err("--strict is only valid with `rules test`".to_string());
+        }
+        if test_path.is_some() {
+            return Err("--path is only valid with `rules test`".to_string());
+        }
+        if test_line.is_some() {
+            return Err("--line is only valid with `rules test`".to_string());
+        }
+        if test_file.is_some() {
+            return Err("--file is only valid with `rules test`".to_string());
+        }
+        Ok(())
+    };
+
     let action = match positionals.first().map(String::as_str) {
         None | Some("list") => {
             if positionals.len() > 1 {
@@ -984,6 +1059,7 @@ pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Resul
             if force {
                 return Err("--force is only valid with `rules init`".to_string());
             }
+            reject_test_only_flags()?;
             RulesAction::List
         }
         Some("validate") => {
@@ -996,6 +1072,7 @@ pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Resul
             if force {
                 return Err("--force is only valid with `rules init`".to_string());
             }
+            reject_test_only_flags()?;
             RulesAction::Validate
         }
         Some("init") => {
@@ -1007,6 +1084,7 @@ pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Resul
             if positionals.len() > 2 {
                 return Err(format!("unexpected extra argument for rules init: {}", positionals[2]));
             }
+            reject_test_only_flags()?;
             let normalized = preset.trim().to_ascii_lowercase();
             hadron_lattice::gate_rules::starter_preset_rules(&normalized)?;
             RulesAction::Init {
@@ -1014,9 +1092,38 @@ pub(crate) fn parse_rules_args<I: IntoIterator<Item = String>>(args: I) -> Resul
                 force,
             }
         }
+        Some("test") => {
+            if positionals.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument for rules test: {}",
+                    positionals[1]
+                ));
+            }
+            if force {
+                return Err("--force is only valid with `rules init`".to_string());
+            }
+            if test_file.is_some() && test_line.is_some() {
+                return Err("--file cannot be combined with --line".to_string());
+            }
+            let input = match (test_file, test_line, test_path) {
+                (Some(file), None, path) => RulesTestInput::File { file, path },
+                (None, Some(line), Some(path)) => RulesTestInput::Line { path, line },
+                (None, Some(_), None) => {
+                    return Err("rules test --line requires --path <repo-rel-path>".to_string());
+                }
+                (None, None, _) => {
+                    return Err(
+                        "rules test requires either --path <rel> --line <text> or --file <path>"
+                            .to_string(),
+                    );
+                }
+                (Some(_), Some(_), _) => unreachable!(),
+            };
+            RulesAction::Test { input, strict }
+        }
         Some(other) => {
             return Err(format!(
-                "unknown rules subcommand {other:?} (expected list, init, or validate)"
+                "unknown rules subcommand {other:?} (expected list, init, validate, or test)"
             ));
         }
     };
@@ -1045,12 +1152,142 @@ struct RulesCliJsonOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     rules: Option<Vec<hadron_lattice::gate_rules::ProjectGateRule>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    target_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<Vec<hadron_gatekeeper::InvariantViolation>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<Vec<hadron_gatekeeper::InvariantViolation>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
 fn render_rules_json(payload: &RulesCliJsonOutput) -> String {
     serde_json::to_string_pretty(payload)
         .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"json serialization failed: {e}\"}}"))
+}
+
+fn resolve_rules_test_target(
+    input: &RulesTestInput,
+    repo: &Path,
+    cwd: &Path,
+) -> Result<(String, Vec<u8>), String> {
+    use std::io::Read;
+    match input {
+        RulesTestInput::Line { path, line } => Ok((path.clone(), line.as_bytes().to_vec())),
+        RulesTestInput::File { file, path } => {
+            let disk_path = if file.is_absolute() {
+                file.clone()
+            } else {
+                let in_repo = repo.join(file);
+                if std::fs::symlink_metadata(&in_repo).is_ok() {
+                    in_repo
+                } else {
+                    cwd.join(file)
+                }
+            };
+            let meta = std::fs::symlink_metadata(&disk_path)
+                .map_err(|e| format!("cannot stat {}: {e}", disk_path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink file {}", disk_path.display()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("{} is not a regular file", disk_path.display()));
+            }
+            if meta.len() > hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES {
+                return Err(format!(
+                    "{} exceeds {} byte limit ({} bytes)",
+                    disk_path.display(),
+                    hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES,
+                    meta.len()
+                ));
+            }
+            let handle = std::fs::File::open(&disk_path)
+                .map_err(|e| format!("cannot open {}: {e}", disk_path.display()))?;
+            let mut bytes = Vec::new();
+            handle
+                .take(hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("cannot read {}: {e}", disk_path.display()))?;
+            if bytes.len() as u64 > hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES {
+                return Err(format!(
+                    "{} exceeds {} byte limit",
+                    disk_path.display(),
+                    hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES
+                ));
+            }
+            if bytes.contains(&0) {
+                return Err(format!(
+                    "{} appears to be binary (contains NUL byte)",
+                    disk_path.display()
+                ));
+            }
+            let rel_path = match path {
+                Some(explicit) => explicit.clone(),
+                None => {
+                    let from_repo = disk_path
+                        .strip_prefix(repo)
+                        .ok()
+                        .and_then(|p| p.to_str().map(str::to_string))
+                        .or_else(|| {
+                            let canon_repo = hadron_lattice::sys::paths::canonicalize(repo).ok()?;
+                            let canon_file =
+                                hadron_lattice::sys::paths::canonicalize(&disk_path).ok()?;
+                            canon_file
+                                .strip_prefix(&canon_repo)
+                                .ok()?
+                                .to_str()
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            disk_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "could not derive repo-relative path for {}; pass --path <rel>",
+                                disk_path.display()
+                            )
+                        })?;
+                    normalize_and_validate_repo_rel_path(&from_repo)?
+                }
+            };
+            Ok((rel_path, bytes))
+        }
+    }
+}
+
+fn rules_test_error_output(
+    json: bool,
+    rules_path_str: String,
+    strict: bool,
+    err: String,
+) -> (i32, String) {
+    if json {
+        (
+            1,
+            render_rules_json(&RulesCliJsonOutput {
+                ok: false,
+                action: "test",
+                path: rules_path_str,
+                schema_version: None,
+                preset: None,
+                rule_count: None,
+                enabled_count: None,
+                rules: None,
+                target_path: None,
+                strict: Some(strict),
+                blocks: None,
+                warnings: None,
+                error: Some(err),
+            }),
+        )
+    } else {
+        (1, format!("rules test: {err}"))
+    }
 }
 
 pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String) {
@@ -1077,6 +1314,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                         rule_count: Some(file.rules.len()),
                         enabled_count: Some(enabled_count),
                         rules: Some(file.rules),
+                        target_path: None,
+                        strict: None,
+                        blocks: None,
+                        warnings: None,
                         error: None,
                     });
                     (0, out)
@@ -1117,6 +1358,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                             rule_count: None,
                             enabled_count: None,
                             rules: None,
+                            target_path: None,
+                            strict: None,
+                            blocks: None,
+                            warnings: None,
                             error: Some(err),
                         }),
                     )
@@ -1140,6 +1385,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                             rule_count: None,
                             enabled_count: None,
                             rules: None,
+                            target_path: None,
+                            strict: None,
+                            blocks: None,
+                            warnings: None,
                             error: Some(err),
                         }),
                     );
@@ -1171,6 +1420,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                             rule_count: None,
                             enabled_count: None,
                             rules: None,
+                            target_path: None,
+                            strict: None,
+                            blocks: None,
+                            warnings: None,
                             error: Some(err),
                         }),
                     );
@@ -1190,6 +1443,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                         rule_count: Some(file.rules.len()),
                         enabled_count: Some(enabled_count),
                         rules: Some(file.rules),
+                        target_path: None,
+                        strict: None,
+                        blocks: None,
+                        warnings: None,
                         error: None,
                     }),
                 )
@@ -1224,6 +1481,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                                 rule_count: Some(file.rules.len()),
                                 enabled_count: Some(enabled_count),
                                 rules: None,
+                                target_path: None,
+                                strict: None,
+                                blocks: None,
+                                warnings: None,
                                 error: None,
                             }),
                         )
@@ -1250,6 +1511,10 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                                 rule_count: None,
                                 enabled_count: None,
                                 rules: None,
+                                target_path: None,
+                                strict: None,
+                                blocks: None,
+                                warnings: None,
                                 error: Some(err),
                             }),
                         )
@@ -1258,6 +1523,90 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
                     }
                 }
             }
+        }
+        RulesAction::Test { input, strict } => {
+            let file = match load_project_rules(repo) {
+                Ok(f) => f,
+                Err(err) => {
+                    return rules_test_error_output(
+                        parsed.json,
+                        path_str,
+                        *strict,
+                        format!("invalid {path}: {err}", path = path.display()),
+                    );
+                }
+            };
+            let (rel_path, bytes) = match resolve_rules_test_target(input, repo, cwd) {
+                Ok(pair) => pair,
+                Err(err) => return rules_test_error_output(parsed.json, path_str, *strict, err),
+            };
+            let mut diff = String::new();
+            hadron_gatekeeper::append_synthetic_new_file_diff(&mut diff, &rel_path, &bytes);
+            let eval = match hadron_gatekeeper::lint_candidate_diff_with_rules(&diff, &file.rules) {
+                Ok(e) => e,
+                Err(err) => {
+                    return rules_test_error_output(parsed.json, path_str, *strict, err);
+                }
+            };
+            let has_block = !eval.blocks.is_empty();
+            let has_warn = !eval.warnings.is_empty();
+            let code = if has_block || (*strict && has_warn) { 1 } else { 0 };
+            let enabled_count = file.rules.iter().filter(|r| r.enabled).count();
+            if parsed.json {
+                let out = render_rules_json(&RulesCliJsonOutput {
+                    ok: code == 0,
+                    action: "test",
+                    path: path_str,
+                    schema_version: Some(file.schema_version),
+                    preset: None,
+                    rule_count: Some(file.rules.len()),
+                    enabled_count: Some(enabled_count),
+                    rules: None,
+                    target_path: Some(rel_path),
+                    strict: Some(*strict),
+                    blocks: Some(eval.blocks),
+                    warnings: Some(eval.warnings),
+                    error: None,
+                });
+                return (code, out);
+            }
+            if !has_block && !has_warn {
+                return (
+                    0,
+                    format!("rules test ({rel_path}): clean — 0 blocking violation(s), 0 warning(s)."),
+                );
+            }
+            let header = if has_block {
+                format!(
+                    "rules test ({rel_path}): {} blocking violation(s), {} warning(s):",
+                    eval.blocks.len(),
+                    eval.warnings.len()
+                )
+            } else if *strict {
+                format!(
+                    "rules test ({rel_path}): rejected under --strict ({} warning(s)):",
+                    eval.warnings.len()
+                )
+            } else {
+                format!(
+                    "rules test ({rel_path}): clean with {} non-blocking warning(s):",
+                    eval.warnings.len()
+                )
+            };
+            let mut lines = vec![header];
+            for v in &eval.blocks {
+                lines.push(format!(
+                    "- [BLOCK] `{}` (line {}): {}",
+                    v.rule_name, v.line_number, v.snippet
+                ));
+            }
+            for v in &eval.warnings {
+                lines.push(format!(
+                    "- [WARN] `{}` (line {}): {}",
+                    v.rule_name, v.line_number, v.snippet
+                ));
+            }
+            (code, lines.join("\n"))
         }
     }
 }
@@ -2818,12 +3167,245 @@ mod tests {
         assert_eq!(run_rules_cli(argv(&["rules", "--help"])), 0);
         assert_eq!(run_rules_cli(argv(&["rules", "-h"])), 0);
         assert_eq!(run_rules_cli(argv(&["rules", "init", "--help"])), 0);
+        assert_eq!(run_rules_cli(argv(&["rules", "test", "--help"])), 0);
         assert_eq!(run_rules_cli(argv(&["rules", "--bogus"])), 2);
         assert_eq!(run_rules_cli(argv(&["rules", "init"])), 2);
+        assert_eq!(run_rules_cli(argv(&["rules", "test"])), 2);
+        assert!(RULES_HELP.contains("test"));
+        assert!(RULES_HELP.contains("--strict"));
 
         assert_eq!(run_eval_cli(argv(&["eval", "--help"])).unwrap(), 0);
         assert_eq!(run_eval_cli(argv(&["eval", "-h"])).unwrap(), 0);
         assert_eq!(run_eval_cli(argv(&["eval", "--bogus"])).unwrap(), 2);
         assert_eq!(run_eval_cli(argv(&["eval", "--recent"])).unwrap(), 2);
+    }
+
+    #[test]
+    fn rules_test_parses_evaluates_line_and_file_and_enforces_guards() {
+        assert_eq!(
+            parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--path",
+                "./src/app.ts",
+                "--line",
+                "console.log(1)",
+                "--strict",
+                "--json",
+            ]))
+            .unwrap(),
+            RulesArgs {
+                action: RulesAction::Test {
+                    input: RulesTestInput::Line {
+                        path: "src/app.ts".to_string(),
+                        line: "console.log(1)".to_string(),
+                    },
+                    strict: true,
+                },
+                repo: None,
+                json: true,
+                help: false,
+            }
+        );
+        assert_eq!(
+            parse_rules_args(argv(&["rules", "test", "--file=/tmp/sample.rs"])).unwrap(),
+            RulesArgs {
+                action: RulesAction::Test {
+                    input: RulesTestInput::File {
+                        file: PathBuf::from("/tmp/sample.rs"),
+                        path: None,
+                    },
+                    strict: false,
+                },
+                repo: None,
+                json: false,
+                help: false,
+            }
+        );
+
+        // Usage errors (exit 2 at CLI boundary).
+        assert!(parse_rules_args(argv(&["rules", "test"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "test", "--line", "x"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "test", "--path", "a.rs"])).is_err());
+        assert!(parse_rules_args(argv(&[
+            "rules",
+            "test",
+            "--file",
+            "a.rs",
+            "--line",
+            "x",
+        ]))
+        .is_err());
+        assert!(parse_rules_args(argv(&[
+            "rules",
+            "test",
+            "--path",
+            "../secret.rs",
+            "--line",
+            "x",
+        ]))
+        .is_err());
+        assert!(parse_rules_args(argv(&[
+            "rules",
+            "test",
+            "--path",
+            "/etc/passwd",
+            "--line",
+            "x",
+        ]))
+        .is_err());
+        assert!(parse_rules_args(argv(&["rules", "test", "--file", "a.rs", "--force"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "list", "--strict"])).is_err());
+        assert!(parse_rules_args(argv(&["rules", "list", "--path", "a.rs"])).is_err());
+
+        let repo = tempdir().unwrap();
+        let (code, _) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "init", "typescript"])).unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 0);
+
+        // Warn rule exits 0 without --strict and 1 with --strict.
+        let (code, out) = execute_rules_cli(
+            &parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--path",
+                "src/app.ts",
+                "--line",
+                "console.log('hi');",
+            ]))
+            .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("[WARN]"), "{out}");
+
+        let (strict_code, strict_out) = execute_rules_cli(
+            &parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--path",
+                "src/app.ts",
+                "--line",
+                "console.log('hi');",
+                "--strict",
+                "--json",
+            ]))
+            .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(strict_code, 1, "{strict_out}");
+        let strict_json: serde_json::Value = serde_json::from_str(&strict_out).unwrap();
+        assert_eq!(strict_json["ok"], false);
+        assert_eq!(strict_json["action"], "test");
+        assert_eq!(strict_json["target_path"], "src/app.ts");
+        assert_eq!(strict_json["strict"], true);
+        assert!(strict_json["warnings"].as_array().unwrap().len() >= 1);
+
+        // Block rule exits 1 (`ts-no-ts-ignore` in typescript preset).
+        let (block_code, block_out) = execute_rules_cli(
+            &parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--path",
+                "src/app.ts",
+                "--line",
+                "// @ts-ignore",
+            ]))
+            .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(block_code, 1, "{block_out}");
+        assert!(block_out.contains("[BLOCK]"), "{block_out}");
+
+        // Clean line exits 0.
+        let (clean_code, clean_out) = execute_rules_cli(
+            &parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--path",
+                "src/app.ts",
+                "--line",
+                "export const answer = 42;",
+            ]))
+            .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(clean_code, 0, "{clean_out}");
+        assert!(clean_out.contains("clean"), "{clean_out}");
+
+        // `--file` reads disk file cleanly and honors implicit repo-relative path.
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        let src_file = repo.path().join("src/bad.ts");
+        std::fs::write(&src_file, "// @ts-ignore\nexport const x = 1;\n").unwrap();
+        let (file_code, file_out) = execute_rules_cli(
+            &parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--file",
+                src_file.to_str().unwrap(),
+                "--json",
+            ]))
+            .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(file_code, 1, "{file_out}");
+        let file_json: serde_json::Value = serde_json::from_str(&file_out).unwrap();
+        assert_eq!(file_json["target_path"], "src/bad.ts");
+        assert!(file_json["blocks"].as_array().unwrap().len() >= 1);
+
+        // Binary (NUL), directory, oversized, and symlink files fail closed with exit 1.
+        let bin_file = repo.path().join("src/bin.ts");
+        std::fs::write(&bin_file, b"// @ts-ignore\0").unwrap();
+        let (bin_code, bin_out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "test", "--file", bin_file.to_str().unwrap()]))
+                .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(bin_code, 1, "{bin_out}");
+        assert!(bin_out.contains("NUL"), "{bin_out}");
+
+        let (dir_code, dir_out) = execute_rules_cli(
+            &parse_rules_args(argv(&[
+                "rules",
+                "test",
+                "--file",
+                repo.path().join("src").to_str().unwrap(),
+            ]))
+            .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(dir_code, 1, "{dir_out}");
+
+        let big_file = repo.path().join("src/big.ts");
+        let f = std::fs::File::create(&big_file).unwrap();
+        f.set_len(hadron_gatekeeper::MAX_UNTRACKED_AUDIT_FILE_BYTES + 1)
+            .unwrap();
+        let (big_code, big_out) = execute_rules_cli(
+            &parse_rules_args(argv(&["rules", "test", "--file", big_file.to_str().unwrap()]))
+                .unwrap(),
+            repo.path(),
+        );
+        assert_eq!(big_code, 1, "{big_out}");
+        assert!(big_out.contains("limit"), "{big_out}");
+
+        #[cfg(unix)]
+        {
+            let link_file = repo.path().join("src/link.ts");
+            std::os::unix::fs::symlink(&src_file, &link_file).unwrap();
+            let (link_code, link_out) = execute_rules_cli(
+                &parse_rules_args(argv(&[
+                    "rules",
+                    "test",
+                    "--file",
+                    link_file.to_str().unwrap(),
+                ]))
+                .unwrap(),
+                repo.path(),
+            );
+            assert_eq!(link_code, 1, "{link_out}");
+            assert!(link_out.contains("symlink"), "{link_out}");
+        }
     }
 }

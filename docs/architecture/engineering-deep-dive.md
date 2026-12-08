@@ -123,31 +123,34 @@ claude mcp add hadron-forge -- hadron-forge-mcp "$(pwd)"
 `hadron` (`crates/hadron-chamber/src/launcher.rs`) forwards `audit-diff`, `rules`, and `eval` directly to `hadron_gluon::cli::{run_audit_diff_cli, run_rules_cli, run_eval_cli}` (`crates/hadron-gluon/src/cli.rs`), so both `hadron` and `hadron-gluon` execute the exact same parser, `RedTeamAuditor` + `InvariantLinter` + `.hadron/rules.json` engine (`hadron_gatekeeper::audit_diff_report_for_repo`), and exit codes:
 
 ```text
-usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree]
-                         [--format <markdown|json|github>] [--json] [--strict]
+usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree | --commit <rev>]
+                         [--format <markdown|json|github|sarif>] [--json] [--strict]
                          [--repo <path>]
 # (equivalently: `hadron-gluon audit-diff ...`)
 ```
 
-* `--base <ref>`: base ref to diff against via `<base>...HEAD` (defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters). Mutually exclusive with `--staged`/`--cached` and `--working-tree`.
+* `--base <ref>`: base ref to diff against via `<base>...HEAD` (defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters). Mutually exclusive with `--staged`/`--cached`, `--working-tree`, and `--commit`.
 * `--staged` / `--cached`: audit only staged changes (`git diff --cached --`) for `pre-commit` hooks.
 * `--working-tree`: audit uncommitted tracked changes (`git diff HEAD --`, or `git diff --` on an unborn `HEAD`) and untracked non-ignored files (`git ls-files --others --exclude-standard -z`, skipping symlinks, binaries, and oversized files).
-* `--format <markdown|json|github>` (and `--json` shorthand): emit human-readable Markdown (default), structured JSON (`DiffAuditReport`), or GitHub Actions `::error`/`::warning` workflow annotations.
+* `--commit <rev>`: audit a single commit (`git show --format= --patch --first-parent <rev> --`). Must satisfy `is_safe_git_ref` and is mutually exclusive with `--base`, `--staged`/`--cached`, and `--working-tree`.
+* `--format <markdown|json|github|sarif>` (and `--json` shorthand): emit human-readable Markdown (default), structured JSON (`DiffAuditReport`), GitHub Actions `::error`/`::warning` workflow annotations, or SARIF 2.1.0 JSON (`hadron` driver, `error`/`warning` levels, redacted finding descriptions).
 * `--strict`: fail with exit code `1` when non-blocking `warn` rules trigger.
 * `--repo <path>`: repository or worktree path (defaults to current directory).
 * **Exit codes**:
   * `0` — clean, or clean with non-blocking `warn` advisories when `--strict` is not set.
   * `1` — rejected by `RedTeamAuditor`, `InvariantLinter`, a blocking `.hadron/rules.json` rule, or warnings under `--strict`.
-  * `2` — CLI usage error, conflicting scope flags, or unsafe `--base` ref.
+  * `2` — CLI usage error, conflicting scope flags, or unsafe `--base`/`--commit` ref.
   * `3` — diff could not be computed (fail-closed).
 
-**Manage `.hadron/rules.json` and trajectory evaluation from the CLI (`crates/hadron-lattice/src/gate_rules.rs`, `crates/hadron-gluon/src/eval.rs`):**
+**Manage and dry-run `.hadron/rules.json` and trajectory evaluation from the CLI (`crates/hadron-lattice/src/gate_rules.rs`, `crates/hadron-gluon/src/eval.rs`):**
 
 ```bash
-hadron rules init rust              # seed starter preset: rust | typescript | python | general (--force to overwrite)
-hadron rules list                   # inspect active rules (--json for machine output)
-hadron rules validate               # validate schema_version, rule IDs, and compiled regexes fail-closed
-hadron eval --recent 5              # evaluate field.jsonl trajectory metrics (`--baseline`, `--json`)
+hadron rules init rust                                  # seed starter preset: rust | typescript | python | general (--force to overwrite)
+hadron rules list                                       # inspect active rules (--json for machine output)
+hadron rules validate                                   # validate schema_version, rule IDs, and compiled regexes fail-closed
+hadron rules test --path src/lib.rs --line "todo!()"    # dry-run rules against a sample added line (--strict, --json supported)
+hadron rules test --file src/app.ts --strict            # dry-run rules against a file on disk (optional --path override)
+hadron eval --recent 5                                  # evaluate field.jsonl trajectory metrics (`--baseline`, `--json`)
 # Also available as `hadron-gluon rules ...` and `hadron-gluon eval ...`
 ```
 
@@ -167,11 +170,14 @@ set -eu
 hadron audit-diff --base main
 ```
 
-**GitHub Actions step with inline PR annotations (requires full history or `fetch-depth: 0` so `<base>...HEAD` resolves):**
+**GitHub Actions step with inline PR annotations or SARIF 2.1.0 upload (requires full history or `fetch-depth: 0` so `<base>...HEAD` resolves):**
 
 ```yaml
-- name: Audit branch diff
+- name: Audit branch diff (PR annotations)
   run: hadron audit-diff --base origin/main --format github --strict
+
+- name: Audit commit and export SARIF 2.1.0
+  run: hadron audit-diff --commit "${{ github.sha }}" --format sarif > hadron.sarif
 ```
 
 **Custom `.hadron/rules.json` schema (`crates/hadron-lattice/src/gate_rules.rs`):**

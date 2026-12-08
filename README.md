@@ -96,9 +96,12 @@ Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.
 hadron rules init rust              # seed .hadron/rules.json (rust|typescript|python|general)
 hadron rules list                   # inspect active repo gate rules (--json supported)
 hadron rules validate               # verify schema and regexes fail-closed
+hadron rules test --path src/lib.rs --line "todo!()"  # dry-run rules against a line or --file
 hadron audit-diff --staged          # pre-commit hook: audit staged changes
 hadron audit-diff --working-tree    # audit uncommitted tracked & untracked edits locally
+hadron audit-diff --commit HEAD     # audit a single commit (--first-parent patch)
 hadron audit-diff --base main --format github --strict  # GitHub Actions annotations
+hadron audit-diff --base main --format sarif            # SARIF 2.1.0 for code scanning
 hadron audit-diff --base main --format json             # structured JSON report
 ```
 

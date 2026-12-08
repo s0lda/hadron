@@ -76,8 +76,8 @@ pub fn format_help() -> String {
          \x20   init                        Initialize Git repository and auto-discover Quark roster\n\
          \x20   run [FLAGS] <prompt>        Submit a headless swarm turn (`--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
          \x20   ci [FLAGS] <plan>           Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
-         \x20   audit-diff [FLAGS]          Run fail-closed static diff audit (`--base <ref>`, `--staged`, `--working-tree`, `--format`, `--strict`, `--repo <path>`)\n\
-         \x20   rules [ACTION] [FLAGS]      Manage `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `--repo <path>`, `--json`)\n\
+         \x20   audit-diff [FLAGS]          Run fail-closed static diff audit (`--base <ref>`, `--staged`, `--working-tree`, `--commit <rev>`, `--format <markdown|json|github|sarif>`, `--strict`, `--repo <path>`)\n\
+         \x20   rules [ACTION] [FLAGS]      Manage and test `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `test`, `--strict`, `--repo <path>`, `--json`)\n\
          \x20   eval [FIELD] [FLAGS]        Evaluate trajectory metrics from `field.jsonl` (`--recent <N>`, `--baseline <path>`, `--team <path>`, `--json`)\n\
          \x20   update [--version <v>]      Self-update to latest or specific release version\n"
     )
@@ -1735,6 +1735,9 @@ mod tests {
         }
         assert!(help.contains("--staged"));
         assert!(help.contains("--working-tree"));
+        assert!(help.contains("--commit"));
+        assert!(help.contains("sarif"));
+        assert!(help.contains("test"));
         assert!(help.contains("--strict"));
         assert!(help.contains("--recent"));
     }
