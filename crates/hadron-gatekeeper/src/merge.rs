@@ -360,6 +360,98 @@ pub fn audit_diff_text_for_repo(
     Ok(report.warnings)
 }
 
+/// Per-file byte cap when synthesizing unified diffs for untracked working-tree files.
+pub const MAX_UNTRACKED_AUDIT_FILE_BYTES: u64 = 1024 * 1024;
+/// Total byte cap across all untracked working-tree files audited in one pass.
+pub const MAX_UNTRACKED_AUDIT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// True when `rel` is a safe repo-relative path for untracked diff synthesis
+/// (non-empty, no leading slash/backslash, no NUL, no parent/root/prefix components).
+pub fn is_safe_relative_untracked_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        return false;
+    }
+    !std::path::Path::new(rel).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+/// Append a synthetic unified `new file mode 100644` diff section for `rel_forward`
+/// with raw file `bytes` into `buf`.
+pub fn append_synthetic_new_file_diff(buf: &mut String, rel_forward: &str, bytes: &[u8]) {
+    use std::fmt::Write;
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let _ = writeln!(buf, "diff --git a/{rel_forward} b/{rel_forward}");
+    let _ = writeln!(buf, "new file mode 100644");
+    let _ = writeln!(buf, "--- /dev/null");
+    let _ = writeln!(buf, "+++ b/{rel_forward}");
+    if !lines.is_empty() {
+        let _ = writeln!(buf, "@@ -0,0 +1,{} @@", lines.len());
+        for line in lines {
+            let _ = writeln!(buf, "+{line}");
+        }
+    }
+}
+
+/// Synthesize unified diffs for NUL-delimited untracked paths (`git ls-files --others --exclude-standard -z`)
+/// under `repo`, enforcing traversal, symlink/non-file, NUL-binary, `1 MiB` per-file, and `8 MiB` total caps.
+pub fn synthesize_untracked_files_diff(repo: &std::path::Path, raw_nul_paths: &str) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+
+    for raw_rel in raw_nul_paths.split('\0').filter(|p| !p.is_empty()) {
+        let rel_forward = raw_rel.replace('\\', "/");
+        if !is_safe_relative_untracked_path(&rel_forward) {
+            continue;
+        }
+        let full_path = repo.join(std::path::Path::new(&rel_forward));
+        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_UNTRACKED_AUDIT_FILE_BYTES {
+            continue;
+        }
+        let remaining = MAX_UNTRACKED_AUDIT_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            break;
+        }
+        if meta.len() as usize > remaining {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&full_path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_UNTRACKED_AUDIT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if bytes.len() as u64 > MAX_UNTRACKED_AUDIT_FILE_BYTES || bytes.len() > remaining {
+            continue;
+        }
+        if bytes.contains(&0) {
+            continue;
+        }
+        total_bytes += bytes.len();
+        append_synthetic_new_file_diff(&mut out, &rel_forward, &bytes);
+    }
+
+    out
+}
+
 /// Distill and persist a failure recovery lesson into the nucleus if candidate matches failure pattern.
 pub fn distill_failure_recovery_lesson(
     repo_root: &std::path::Path,
@@ -802,5 +894,54 @@ mod tests {
             "::error file=src/a%3Ab%2Cc%251.rs::RedTeamAuditor (Critical/SecretLeak): 100%25 leaked%0D%0Aline2 — rotate%0Anow\n\
              ::warning file=src/lib.rs::ProjectRule (Warn%25Rule): 50%25%0D%0Anext"
         );
+    }
+
+    #[test]
+    fn untracked_path_guard_and_diff_synthesis_enforce_caps_and_safety() {
+        for ok in ["src/lib.rs", "a/b/c.txt", "README.md"] {
+            assert!(is_safe_relative_untracked_path(ok), "{ok} must pass");
+        }
+        for bad in ["", "/etc/passwd", "\\\\host\\share", "../escape.rs", "a/../b.rs", "a\0b"] {
+            assert!(!is_safe_relative_untracked_path(bad), "{bad:?} must be rejected");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/good.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"\0\x01\x02").unwrap();
+        std::fs::write(
+            root.join("oversized.txt"),
+            vec![b'x'; (MAX_UNTRACKED_AUDIT_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("sub/good.rs"), root.join("link.rs")).unwrap();
+
+        let raw = "sub\\good.rs\0bin.dat\0oversized.txt\0link.rs\0../escape.rs\0missing.rs\0";
+        let diff = synthesize_untracked_files_diff(root, raw);
+        assert!(diff.contains("+++ b/sub/good.rs"), "expected sub/good.rs in diff: {diff}");
+        assert!(diff.contains("+pub fn ok() {}"), "expected line content: {diff}");
+        assert!(!diff.contains("bin.dat"), "binary NUL file must be skipped: {diff}");
+        assert!(!diff.contains("oversized.txt"), "oversized file must be skipped: {diff}");
+        assert!(!diff.contains("link.rs"), "symlink must be skipped: {diff}");
+        assert!(!diff.contains("escape.rs"), "traversal must be skipped: {diff}");
+
+        // Total 8 MiB cap across multiple <=1 MiB files stops admitting once budget is exhausted.
+        let cap_dir = tempfile::tempdir().unwrap();
+        let mut cap_paths = String::new();
+        for idx in 0..10 {
+            let name = format!("chunk_{idx}.txt");
+            std::fs::write(
+                cap_dir.path().join(&name),
+                vec![b'a'; MAX_UNTRACKED_AUDIT_FILE_BYTES as usize],
+            )
+            .unwrap();
+            cap_paths.push_str(&name);
+            cap_paths.push('\0');
+        }
+        let capped = synthesize_untracked_files_diff(cap_dir.path(), &cap_paths);
+        assert!(capped.contains("+++ b/chunk_7.txt"), "8th 1 MiB file fits 8 MiB cap");
+        assert!(!capped.contains("+++ b/chunk_8.txt"), "9th 1 MiB file must exceed 8 MiB cap");
     }
 }

@@ -23,10 +23,12 @@ pub use matrix::{
     AllowRules, Decision, DenyRules,
 };
 pub use merge::{
-    audit_diff_report_for_repo, audit_diff_report_with_rules, audit_diff_text,
-    audit_diff_text_for_repo, audit_diff_text_with_rules, distill_failure_recovery_lesson,
-    is_safe_git_ref, lint_candidate_diff, lint_candidate_diff_with_rules, merge_approved,
-    merge_decision, merge_op, BlockReason, BranchState, DiffAuditReport, MergeVerdict,
+    append_synthetic_new_file_diff, audit_diff_report_for_repo, audit_diff_report_with_rules,
+    audit_diff_text, audit_diff_text_for_repo, audit_diff_text_with_rules,
+    distill_failure_recovery_lesson, is_safe_git_ref, is_safe_relative_untracked_path,
+    lint_candidate_diff, lint_candidate_diff_with_rules, merge_approved, merge_decision, merge_op,
+    synthesize_untracked_files_diff, BlockReason, BranchState, DiffAuditReport, MergeVerdict,
+    MAX_UNTRACKED_AUDIT_FILE_BYTES, MAX_UNTRACKED_AUDIT_TOTAL_BYTES,
 };
 pub use invariant_synthesis::*;
 pub use sandbox::*;

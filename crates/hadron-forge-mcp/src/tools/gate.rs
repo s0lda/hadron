@@ -40,9 +40,15 @@ pub struct AuditDiffArgs {
     /// Base branch or ref to diff against via `<base>...HEAD` (defaults to the repository default branch).
     #[serde(default)]
     pub base: Option<String>,
-    /// Include uncommitted working-tree changes (`git diff HEAD --`) in addition to `<base>...HEAD` (defaults to true).
+    /// Include uncommitted working-tree changes (`git diff HEAD --` and untracked non-ignored files) in addition to `<base>...HEAD` (defaults to true unless `staged` is true).
     #[serde(default)]
     pub include_working_tree: Option<bool>,
+    /// Audit index-staged changes (`git diff --cached --`) instead of `<base>...HEAD` and working-tree changes (defaults to false).
+    #[serde(default)]
+    pub staged: Option<bool>,
+    /// Treat non-blocking warnings as audit failure (`ok: false`) while preserving `warnings` in JSON output (defaults to false).
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -58,6 +64,8 @@ struct AuditDiffReport {
     ok: bool,
     base: String,
     include_working_tree: bool,
+    staged: bool,
+    strict: bool,
     diff_bytes: usize,
     summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,32 +89,114 @@ fn run_git_diff(cwd: &std::path::Path, args: &[&str], label: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn git_has_head(cwd: &std::path::Path) -> Result<bool, String> {
+    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, "git");
+    cmd.args(["rev-parse", "--verify", "HEAD"]);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let out = hadron_forge::exec::run_bounded(cmd, AUDIT_DIFF_TIMEOUT, "git rev-parse --verify HEAD")
+        .map_err(|e| format!("failed to execute `git rev-parse --verify HEAD`: {e}"))?;
+    if out.timed_out {
+        return Err("git rev-parse --verify HEAD timed out".to_string());
+    }
+    if out.code == Some(0) {
+        return Ok(true);
+    }
+    run_git_diff(cwd, &["rev-parse", "--git-dir"], "git rev-parse --git-dir")?;
+    Ok(false)
+}
+
+fn append_diff_segment(buf: &mut String, segment: &str) {
+    if segment.trim().is_empty() {
+        return;
+    }
+    if !buf.is_empty() && !buf.ends_with('\n') {
+        buf.push('\n');
+    }
+    buf.push_str(segment);
+}
+
 fn run_audit_diff(
     root: &hadron_forge::file::Root,
-    base: Option<&str>,
-    include_working_tree: bool,
+    args: &AuditDiffArgs,
 ) -> Result<AuditDiffReport, String> {
-    let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
-        .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
-    let base_branch = match base {
-        Some(b) => b.trim().to_string(),
-        None => hadron_forge::peers::detect_default_branch(&cwd),
-    };
-    let range = format!("{base_branch}...HEAD");
-    if !hadron_gatekeeper::is_safe_git_ref(&base_branch) || !hadron_forge::exec::arg_is_jailed(&range) {
-        return Err(format!("base {base_branch:?} is not a safe git ref"));
-    }
-
-    let mut diff = run_git_diff(&cwd, &["diff", &range, "--"], &format!("git diff {range}"))?;
-    if include_working_tree {
-        let wt_diff = run_git_diff(&cwd, &["diff", "HEAD", "--"], "git diff HEAD")?;
-        if !wt_diff.trim().is_empty() {
-            if !diff.is_empty() && !diff.ends_with('\n') {
-                diff.push('\n');
-            }
-            diff.push_str(&wt_diff);
+    let staged = args.staged.unwrap_or(false);
+    let strict = args.strict.unwrap_or(false);
+    if staged {
+        if args.base.is_some() {
+            return Err("`staged: true` cannot be combined with `base`".to_string());
+        }
+        if args.include_working_tree == Some(true) {
+            return Err(
+                "`staged: true` cannot be combined with `include_working_tree: true`".to_string(),
+            );
         }
     }
+    let include_working_tree = if staged {
+        false
+    } else {
+        args.include_working_tree.unwrap_or(true)
+    };
+
+    let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
+        .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
+
+    let (base_branch, diff) = if staged {
+        let staged_diff = run_git_diff(&cwd, &["diff", "--cached", "--"], "git diff --cached")?;
+        ("--cached".to_string(), staged_diff)
+    } else {
+        if let Some(raw_base) = args.base.as_deref() {
+            let trimmed = raw_base.trim();
+            let range = format!("{trimmed}...HEAD");
+            if !hadron_gatekeeper::is_safe_git_ref(trimmed)
+                || !hadron_forge::exec::arg_is_jailed(&range)
+            {
+                return Err(format!("base {trimmed:?} is not a safe git ref"));
+            }
+        }
+
+        let has_head = git_has_head(&cwd)?;
+        let base_branch = match args.base.as_deref() {
+            Some(b) => b.trim().to_string(),
+            None => hadron_forge::peers::detect_default_branch(&cwd),
+        };
+        let range = format!("{base_branch}...HEAD");
+        if !hadron_gatekeeper::is_safe_git_ref(&base_branch)
+            || !hadron_forge::exec::arg_is_jailed(&range)
+        {
+            return Err(format!("base {base_branch:?} is not a safe git ref"));
+        }
+
+        let mut diff = if has_head {
+            run_git_diff(&cwd, &["diff", &range, "--"], &format!("git diff {range}"))?
+        } else if args.base.is_some() || !include_working_tree {
+            return Err(
+                "repository has an unborn HEAD; omit `base` with `include_working_tree: true` or use `staged: true`"
+                    .to_string(),
+            );
+        } else {
+            String::new()
+        };
+
+        if include_working_tree {
+            let wt_diff = if has_head {
+                run_git_diff(&cwd, &["diff", "HEAD", "--"], "git diff HEAD")?
+            } else {
+                run_git_diff(&cwd, &["diff", "--"], "git diff")?
+            };
+            append_diff_segment(&mut diff, &wt_diff);
+
+            let raw_untracked = run_git_diff(
+                &cwd,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                "git ls-files --others --exclude-standard -z",
+            )?;
+            let untracked_diff =
+                hadron_gatekeeper::synthesize_untracked_files_diff(&cwd, &raw_untracked);
+            append_diff_segment(&mut diff, &untracked_diff);
+        }
+
+        (base_branch, diff)
+    };
 
     let diff_bytes = diff.len();
     match hadron_gatekeeper::audit_diff_report_for_repo(&cwd, &diff, "Audit diff") {
@@ -121,6 +211,7 @@ fn run_audit_diff(
                     snippet: w.snippet.clone(),
                 })
                 .collect();
+            let total_warnings = warnings.len() + report.red_team.findings.len();
             if let Some(findings) = report.rejection("Audit diff") {
                 let summary = if warnings.is_empty() {
                     "Diff audit FAILED: blocking findings detected".to_string()
@@ -134,23 +225,57 @@ fn run_audit_diff(
                     ok: false,
                     base: base_branch,
                     include_working_tree,
+                    staged,
+                    strict,
                     diff_bytes,
                     summary,
                     findings: Some(findings),
                     warnings,
                 })
+            } else if strict && total_warnings > 0 {
+                let mut strict_notes = Vec::new();
+                if !warnings.is_empty() {
+                    let lines: Vec<String> = warnings
+                        .iter()
+                        .map(|w| {
+                            format!(
+                                "- Rule `{}` in `{}:{}`: {}",
+                                w.rule_name, w.file_path, w.line_number, w.snippet
+                            )
+                        })
+                        .collect();
+                    strict_notes.push(format!("ProjectRule warnings:\n{}", lines.join("\n")));
+                }
+                if !report.red_team.findings.is_empty() {
+                    strict_notes.push(report.red_team.to_markdown().trim().to_string());
+                }
+                Ok(AuditDiffReport {
+                    ok: false,
+                    base: base_branch,
+                    include_working_tree,
+                    staged,
+                    strict,
+                    diff_bytes,
+                    summary: format!(
+                        "Diff audit FAILED under strict mode: {total_warnings} warning(s) present"
+                    ),
+                    findings: Some(strict_notes.join("\n\n")),
+                    warnings,
+                })
             } else {
                 let summary = if diff.trim().is_empty() {
                     "Diff audit passed: no changes to audit".to_string()
-                } else if warnings.is_empty() {
+                } else if total_warnings == 0 {
                     "Diff audit passed: 0 blocking findings, 0 warnings".to_string()
                 } else {
-                    format!("Diff audit passed with {} warning(s)", warnings.len())
+                    format!("Diff audit passed with {total_warnings} warning(s)")
                 };
                 Ok(AuditDiffReport {
                     ok: true,
                     base: base_branch,
                     include_working_tree,
+                    staged,
+                    strict,
                     diff_bytes,
                     summary,
                     findings: None,
@@ -162,6 +287,8 @@ fn run_audit_diff(
             ok: false,
             base: base_branch,
             include_working_tree,
+            staged,
+            strict,
             diff_bytes,
             summary: "Diff audit FAILED: blocking findings detected".to_string(),
             findings: Some(findings),
@@ -286,17 +413,12 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_audit_diff",
-        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` (and optional working-tree changes)"
+        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files) or `--staged` (`git diff --cached`), with optional `strict` warning enforcement"
     )]
     pub async fn audit_diff(&self, Parameters(args): Parameters<AuditDiffArgs>) -> Json<ToolResponse> {
         let root = self.root.clone();
-        let base = args.base;
-        let include_working_tree = args.include_working_tree.unwrap_or(true);
 
-        let res = tokio::task::spawn_blocking(move || {
-            run_audit_diff(&root, base.as_deref(), include_working_tree)
-        })
-        .await;
+        let res = tokio::task::spawn_blocking(move || run_audit_diff(&root, &args)).await;
 
         match res {
             Ok(Ok(report)) => {
@@ -430,6 +552,7 @@ mod tests {
                 .audit_diff(Parameters(AuditDiffArgs {
                     base: Some(bad_ref.to_string()),
                     include_working_tree: Some(true),
+                    ..Default::default()
                 }))
                 .await;
             assert!(!res.0.ok, "unsafe ref {bad_ref:?} must be rejected");
@@ -460,6 +583,7 @@ mod tests {
             .audit_diff(Parameters(AuditDiffArgs {
                 base: Some("main".to_string()),
                 include_working_tree: Some(true),
+                ..Default::default()
             }))
             .await;
         assert!(!dirty_fail.0.ok, "lock().unwrap() in working tree must be rejected");
@@ -470,6 +594,7 @@ mod tests {
             .audit_diff(Parameters(AuditDiffArgs {
                 base: Some("main".to_string()),
                 include_working_tree: Some(false),
+                ..Default::default()
             }))
             .await;
         assert!(
@@ -529,6 +654,7 @@ mod tests {
             .audit_diff(Parameters(AuditDiffArgs {
                 base: Some("main".to_string()),
                 include_working_tree: Some(true),
+                ..Default::default()
             }))
             .await;
 
@@ -571,6 +697,7 @@ mod tests {
             .audit_diff(Parameters(AuditDiffArgs {
                 base: None,
                 include_working_tree: Some(false),
+                ..Default::default()
             }))
             .await;
 
@@ -581,6 +708,203 @@ mod tests {
         assert!(
             parsed["findings"].as_str().unwrap_or("").contains("InvariantLinter"),
             "expected InvariantLinter finding: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_rejects_conflicting_scope_flags_and_supports_staged_and_strict() {
+        use hadron_lattice::gate_rules::{
+            save_project_rules, ProjectGateRule, ProjectRulesFile, RuleSeverity, RULES_SCHEMA_VERSION,
+        };
+
+        let dir = fixture_repo();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let server = ForgeMcpServer::new(dir.path());
+
+        // Conflicting scope flags must fail cleanly.
+        let staged_and_wt = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                include_working_tree: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!staged_and_wt.0.ok);
+        assert!(
+            staged_and_wt
+                .0
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be combined"),
+            "{:?}",
+            staged_and_wt.0.reason
+        );
+
+        let staged_and_base = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                base: Some("main".to_string()),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!staged_and_base.0.ok);
+        assert!(
+            staged_and_base
+                .0
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be combined"),
+            "{:?}",
+            staged_and_base.0.reason
+        );
+
+        save_project_rules(
+            dir.path(),
+            &ProjectRulesFile {
+                schema_version: RULES_SCHEMA_VERSION,
+                rules: vec![ProjectGateRule {
+                    id: "warn-fixme".into(),
+                    name: "Flag FIXME".into(),
+                    enabled: true,
+                    pattern: r"\bFIXME\b".into(),
+                    path_globs: vec!["**/*.rs".into()],
+                    exclude_globs: vec![],
+                    skip_tests: true,
+                    severity: RuleSeverity::Warn,
+                    message: "Track FIXME".into(),
+                }],
+            },
+        )
+        .unwrap();
+
+        // Stage a warning-only file, while keeping an unstaged blocking violation in working tree.
+        std::fs::write(
+            dir.path().join("src/staged_ok.rs"),
+            "// FIXME: follow-up\npub fn staged_ok() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        run(&["add", "src/staged_ok.rs"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn bad(m: &std::sync::Mutex<i32>) -> i32 { *m.lock().unwrap() }\n",
+        )
+        .unwrap();
+
+        // `staged: true` + `strict: false` ignores unstaged working-tree violation and passes with warning.
+        let staged_lenient = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                strict: Some(false),
+                ..Default::default()
+            }))
+            .await;
+        assert!(staged_lenient.0.ok, "staged lenient should pass: {:?}", staged_lenient.0);
+        let lenient_json: serde_json::Value =
+            serde_json::from_str(staged_lenient.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(lenient_json["ok"], true);
+        assert_eq!(lenient_json["staged"], true);
+        assert_eq!(lenient_json["strict"], false);
+        assert_eq!(lenient_json["warnings"][0]["rule_name"], "Flag FIXME");
+
+        // `staged: true` + `strict: true` fails on the warning while preserving `warnings`.
+        let staged_strict = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                strict: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!staged_strict.0.ok, "staged strict must fail on warning");
+        let strict_json: serde_json::Value =
+            serde_json::from_str(staged_strict.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(strict_json["ok"], false);
+        assert_eq!(strict_json["staged"], true);
+        assert_eq!(strict_json["strict"], true);
+        assert_eq!(strict_json["warnings"][0]["rule_name"], "Flag FIXME");
+        assert!(
+            strict_json["findings"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Flag FIXME"),
+            "{strict_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_audits_untracked_files_and_unborn_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), ".hadron/\nignored.rs\n").unwrap();
+
+        let server = ForgeMcpServer::new(dir.path());
+        let fake_secret = concat!("sk-", "ant-unbornuntracked1234567890ab");
+
+        // Ignored file must not trigger even on unborn HEAD.
+        std::fs::write(
+            dir.path().join("ignored.rs"),
+            format!("pub const IGNORED: &str = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+        let clean_unborn = server
+            .audit_diff(Parameters(AuditDiffArgs::default()))
+            .await;
+        assert!(clean_unborn.0.ok, "ignored file on unborn HEAD must pass: {:?}", clean_unborn.0);
+
+        // Staged file on unborn HEAD is audited cleanly by `staged: true`.
+        std::fs::write(dir.path().join("init.rs"), "pub fn init() -> u8 { 1 }\n").unwrap();
+        run(&["add", "init.rs"]);
+        let staged_unborn = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(staged_unborn.0.ok, "staged unborn HEAD must pass: {:?}", staged_unborn.0);
+
+        // Unborn HEAD rejects committed-only diff (`include_working_tree: false`) fail-closed.
+        let unborn_no_wt = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                include_working_tree: Some(false),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!unborn_no_wt.0.ok);
+
+        // Untracked non-ignored secret on unborn HEAD must be caught.
+        std::fs::write(
+            dir.path().join("leak.rs"),
+            format!("pub const LEAK: &str = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+        let untracked_fail = server
+            .audit_diff(Parameters(AuditDiffArgs::default()))
+            .await;
+        assert!(!untracked_fail.0.ok, "untracked secret on unborn HEAD must fail");
+        let parsed: serde_json::Value =
+            serde_json::from_str(untracked_fail.0.blocks.as_deref().unwrap()).unwrap();
+        assert!(
+            parsed["findings"]
+                .as_str()
+                .unwrap_or("")
+                .contains("RedTeamAuditor"),
+            "{parsed}"
         );
     }
 }
