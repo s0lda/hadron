@@ -441,7 +441,11 @@ pub(crate) fn resolve_default_eval_field_path(cwd: &std::path::Path) -> PathBuf 
     PathBuf::from(".hadron/field.jsonl")
 }
 
-fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> {
+/// Evaluates trajectory metrics for `field.jsonl` (`eval` subcommand).
+///
+/// Expects `args` to start with the subcommand name (e.g. `["eval", "--recent", "5"]`,
+/// matching `std::env::args().skip(1)`). Shared as SSOT by `hadron` and `hadron-gluon`.
+pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i32> {
     let parsed = match parse_eval_args(args) {
         Ok(p) => p,
         Err(err) => {
@@ -819,7 +823,11 @@ pub(crate) fn audit_diff_cli_outcome(
     }
 }
 
-fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
+/// Runs the fail-closed static diff audit (`audit-diff` subcommand), returning exit code `0`/`1`/`2`/`3`.
+///
+/// Expects `args` to start with the subcommand name (e.g. `["audit-diff", "--staged"]`,
+/// matching `std::env::args().skip(1)`). Shared as SSOT by `hadron` and `hadron-gluon`.
+pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let parsed = match parse_audit_diff_args(args) {
         Ok(p) => p,
         Err(err) => {
@@ -1213,7 +1221,11 @@ pub(crate) fn execute_rules_cli(parsed: &RulesArgs, cwd: &Path) -> (i32, String)
     }
 }
 
-fn run_rules_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
+/// Inspects, initializes, or validates `.hadron/rules.json` (`rules` subcommand), returning exit code `0`/`1`/`2`.
+///
+/// Expects `args` to start with the subcommand name (e.g. `["rules", "list"]`,
+/// matching `std::env::args().skip(1)`). Shared as SSOT by `hadron` and `hadron-gluon`.
+pub fn run_rules_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let parsed = match parse_rules_args(args) {
         Ok(p) => p,
         Err(err) => {

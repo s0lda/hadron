@@ -90,19 +90,19 @@ You do not need to adopt the desktop app to use Hadron's core guards.
 
 ### Diff & Invariant Auditing in CI or Git Hooks
 
-Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.hadron/rules.json` rules against any branch, staged diff, or working tree without starting a daemon or compiling your project:
+Run fail-closed secret scanning, built-in invariant checks, and repo-specific `.hadron/rules.json` rules against any branch, staged diff, or working tree without starting a daemon or compiling your project (via either `hadron` or `hadron-gluon`):
 
 ```bash
-hadron-gluon rules init rust              # seed .hadron/rules.json (rust|typescript|python|general)
-hadron-gluon rules list                   # inspect active repo gate rules (--json supported)
-hadron-gluon rules validate               # verify schema and regexes fail-closed
-hadron-gluon audit-diff --staged          # pre-commit hook: audit staged changes
-hadron-gluon audit-diff --working-tree    # audit uncommitted tracked & untracked edits locally
-hadron-gluon audit-diff --base main --format github --strict  # GitHub Actions annotations
-hadron-gluon audit-diff --base main --format json             # structured JSON report
+hadron rules init rust              # seed .hadron/rules.json (rust|typescript|python|general)
+hadron rules list                   # inspect active repo gate rules (--json supported)
+hadron rules validate               # verify schema and regexes fail-closed
+hadron audit-diff --staged          # pre-commit hook: audit staged changes
+hadron audit-diff --working-tree    # audit uncommitted tracked & untracked edits locally
+hadron audit-diff --base main --format github --strict  # GitHub Actions annotations
+hadron audit-diff --base main --format json             # structured JSON report
 ```
 
-Exit codes: `0` clean (or non-blocking warnings only, unless `--strict`), `1` blocking finding (or warnings under `--strict`), `2` CLI usage error, `3` git diff or audit unavailable.
+`hadron-gluon rules` and `hadron-gluon audit-diff` share the exact same parser, flags, and exit codes: `0` clean (or non-blocking warnings only, unless `--strict`), `1` blocking finding (or warnings under `--strict`), `2` CLI usage error, `3` git diff or audit unavailable.
 
 ### Content-Addressed AST Editing via MCP
 
@@ -117,8 +117,8 @@ Copy-paste MCP client configurations and CI examples are in [Engineering Deep-Di
 ### Headless Swarm MCP & Trajectory Evaluation
 
 ```bash
+hadron eval --recent 5           # compute gate pass rates and reliability stats from field.jsonl (or `hadron-gluon eval`)
 hadron-gluon --mcp               # expose swarm status and dispatch over stdio MCP
-hadron-gluon eval --recent 5     # compute gate pass rates and reliability stats from field.jsonl
 ```
 
 ---

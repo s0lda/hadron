@@ -14,6 +14,9 @@ pub enum CliAction {
     Init,
     Update { version: Option<String> },
     Batch(HeadlessCommand),
+    AuditDiff(Vec<String>),
+    Rules(Vec<String>),
+    Eval(Vec<String>),
     LaunchChamber,
 }
 
@@ -49,27 +52,40 @@ pub fn parse_cli_action(args: &[String]) -> CliAction {
                 CliAction::Help
             }
         }
+        "audit-diff" => CliAction::AuditDiff(args[2..].to_vec()),
+        "rules" => CliAction::Rules(args[2..].to_vec()),
+        "eval" => CliAction::Eval(args[2..].to_vec()),
         _ => CliAction::LaunchChamber,
     }
 }
 
+/// Formats top-level CLI help text.
+pub fn format_help() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "Hadron {version}\n\
+         A desktop chamber for orchestrating a swarm of AI coding agents across isolated git worktrees\n\n\
+         USAGE:\n\
+         \x20   hadron [OPTIONS] [FIELD_PATH]\n\
+         \x20   hadron <SUBCOMMAND>\n\n\
+         OPTIONS:\n\
+         \x20   -h, --help       Print help information\n\
+         \x20   -V, --version    Print version information\n\
+         \x20   --no-daemon      Attach to an already-running gluon daemon without auto-spawning one\n\n\
+         SUBCOMMANDS:\n\
+         \x20   init                        Initialize Git repository and auto-discover Quark roster\n\
+         \x20   run [FLAGS] <prompt>        Submit a headless swarm turn (`--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
+         \x20   ci [FLAGS] <plan>           Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
+         \x20   audit-diff [FLAGS]          Run fail-closed static diff audit (`--base <ref>`, `--staged`, `--working-tree`, `--format`, `--strict`, `--repo <path>`)\n\
+         \x20   rules [ACTION] [FLAGS]      Manage `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `--repo <path>`, `--json`)\n\
+         \x20   eval [FIELD] [FLAGS]        Evaluate trajectory metrics from `field.jsonl` (`--recent <N>`, `--baseline <path>`, `--team <path>`, `--json`)\n\
+         \x20   update [--version <v>]      Self-update to latest or specific release version\n"
+    )
+}
+
 /// Prints top-level CLI help text.
 pub fn print_help() {
-    let version = env!("CARGO_PKG_VERSION");
-    println!("Hadron {version}");
-    println!("A desktop chamber for orchestrating a swarm of AI coding agents across isolated git worktrees\n");
-    println!("USAGE:");
-    println!("    hadron [OPTIONS] [FIELD_PATH]");
-    println!("    hadron <SUBCOMMAND>\n");
-    println!("OPTIONS:");
-    println!("    -h, --help       Print help information");
-    println!("    -V, --version    Print version information");
-    println!("    --no-daemon      Attach to an already-running gluon daemon without auto-spawning one\n");
-    println!("SUBCOMMANDS:");
-    println!("    init                    Initialize Git repository and auto-discover Quark roster");
-    println!("    run [FLAGS] <prompt>    Submit a headless swarm turn (`--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)");
-    println!("    ci [FLAGS] <plan>       Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)");
-    println!("    update [--version <v>]  Self-update to latest or specific release version");
+    print!("{}", format_help());
 }
 
 /// The numeric components of a `v`-prefixed release tag, or `None` for anything else.
@@ -1673,9 +1689,54 @@ mod tests {
             CliAction::Init
         );
         assert_eq!(
+            parse_cli_action(&["hadron".into(), "audit-diff".into()]),
+            CliAction::AuditDiff(Vec::new())
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "audit-diff".into(),
+                "--staged".into(),
+                "--strict".into(),
+            ]),
+            CliAction::AuditDiff(vec!["--staged".into(), "--strict".into()])
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "rules".into(),
+                "init".into(),
+                "rust".into(),
+                "--force".into(),
+            ]),
+            CliAction::Rules(vec!["init".into(), "rust".into(), "--force".into()])
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "eval".into(),
+                "--recent".into(),
+                "5".into(),
+                "--json".into(),
+            ]),
+            CliAction::Eval(vec!["--recent".into(), "5".into(), "--json".into()])
+        );
+        assert_eq!(
             parse_cli_action(&["hadron".into()]),
             CliAction::LaunchChamber
         );
+    }
+
+    #[test]
+    fn test_print_help_parity_with_subcommands() {
+        let help = format_help();
+        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "eval", "update"] {
+            assert!(help.contains(sub), "help output missing `{sub}`:\n{help}");
+        }
+        assert!(help.contains("--staged"));
+        assert!(help.contains("--working-tree"));
+        assert!(help.contains("--strict"));
+        assert!(help.contains("--recent"));
     }
 
     #[test]

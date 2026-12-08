@@ -8,6 +8,40 @@ use hadron_lattice::term::{self, Source};
 
 use crate::sys::read_lock_pid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GluonSubcommand {
+    AuditDiff,
+    Rules,
+    Eval,
+}
+
+impl GluonSubcommand {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AuditDiff => "audit-diff",
+            Self::Rules => "rules",
+            Self::Eval => "eval",
+        }
+    }
+}
+
+/// Forwards a standalone CLI subcommand from `hadron` to `hadron_gluon::cli`'s SSOT entrypoint,
+/// returning the exact exit code (`0`/`1`/`2`/`3`).
+fn dispatch_gluon_subcommand(sub: GluonSubcommand, args: Vec<String>) -> i32 {
+    let forwarded = std::iter::once(sub.as_str().to_string()).chain(args);
+    match sub {
+        GluonSubcommand::AuditDiff => hadron_gluon::cli::run_audit_diff_cli(forwarded),
+        GluonSubcommand::Rules => hadron_gluon::cli::run_rules_cli(forwarded),
+        GluonSubcommand::Eval => match hadron_gluon::cli::run_eval_cli(forwarded) {
+            Ok(code) => code,
+            Err(e) => {
+                term::error(Source::Gluon, &format!("eval error: {e:#}"));
+                2
+            }
+        },
+    }
+}
+
 /// Main entrypoint invoked by the `hadron` binary (`src/main.rs`).
 pub fn run_cli() {
     // `--no-daemon` attaches to an already-running gluon without auto-spawning one;
@@ -53,6 +87,15 @@ pub fn run_cli() {
                     std::process::exit(1);
                 }
             }
+        }
+        crate::headless_runner::CliAction::AuditDiff(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::AuditDiff, sub_args));
+        }
+        crate::headless_runner::CliAction::Rules(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Rules, sub_args));
+        }
+        crate::headless_runner::CliAction::Eval(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Eval, sub_args));
         }
         crate::headless_runner::CliAction::LaunchChamber => {
             #[cfg(feature = "gui")]
@@ -980,5 +1023,43 @@ mod tests {
             resolve_field_path_with_home(tmp.path(), &args, Some(home.path())).unwrap();
         let expected = repo.join(".hadron").join("field.jsonl");
         assert_eq!(resolved, expected.to_string_lossy().to_string());
+    }
+
+    #[test]
+    fn test_dispatch_gluon_subcommand_forwards_help_and_usage_errors() {
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::AuditDiff, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::AuditDiff, vec!["--bogus".into()]),
+            2
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Rules, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Rules, vec!["init".into()]),
+            2
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Eval, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Eval, vec!["--bogus".into()]),
+            2
+        );
+
+        let missing = tempfile::tempdir().unwrap();
+        let missing_field = missing.path().join("missing-field.jsonl");
+        assert_eq!(
+            dispatch_gluon_subcommand(
+                GluonSubcommand::Eval,
+                vec![missing_field.to_string_lossy().to_string()],
+            ),
+            2
+        );
     }
 }
