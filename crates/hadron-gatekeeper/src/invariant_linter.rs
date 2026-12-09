@@ -285,10 +285,38 @@ fn is_backend_subprocess_guarded_path(path: &str) -> bool {
             .any(|suffix| norm.ends_with(suffix))
 }
 
+fn has_sync_wait_with_output(code: &str) -> bool {
+    const NEEDLE: &str = ".wait_with_output(";
+    let mut rest = code;
+    while let Some(idx) = rest.find(NEEDLE) {
+        let after = &rest[idx + NEEDLE.len()..];
+        let is_awaited = after
+            .trim_start()
+            .strip_prefix(')')
+            .map(|tail| {
+                let t = tail.trim_start();
+                t.strip_prefix(".await").is_some_and(|after_await| {
+                    after_await
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                })
+            })
+            .unwrap_or(false);
+        if !is_awaited {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 fn has_backend_unbounded_subprocess_call(trimmed: &str) -> bool {
     let code = strip_line_comments_and_strings(trimmed);
     let scrubbed = scrub_non_subprocess_status(&code);
-    scrubbed.contains(".output()") || scrubbed.contains(".status()")
+    scrubbed.contains(".output()")
+        || scrubbed.contains(".status()")
+        || has_sync_wait_with_output(&scrubbed)
 }
 
 fn has_raw_powershell_command(trimmed: &str) -> bool {
@@ -1308,7 +1336,8 @@ impl InvariantLinter {
 
                 // 12. Backend Unbounded Subprocess Guard (`always.md`): production backend
                 // commands must run through SSOT `hadron_lattice::sys::process::run_bounded`
-                // (or `hadron_forge::exec::run_bounded`), never unbounded `.output()` / `.status()`.
+                // (or `hadron_forge::exec::run_bounded`), never unbounded `.output()`,
+                // `.status()`, or synchronous `.wait_with_output()`.
                 if is_prod_rs
                     && is_backend_subprocess_guarded_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
@@ -2554,6 +2583,9 @@ diff --git a/crates/hadron-gluon/src/merge.rs b/crates/hadron-gluon/src/merge.rs
 +++ b/crates/hadron-gluon/src/merge.rs
 @@ -10,1 +10,16 @@ fn helper()
 +    let _ = Command::new(\"cargo\").arg(\"--version\").output();
++    let _ = child.wait_with_output()?;
++    let _ = child.wait_with_output().await;
++    let _ = child.wait_with_output().await?;
 +    let _ = cmd.status();
 +    let _ = git_out.status();
 +    let _ = cmd_output.status();
@@ -2565,12 +2597,16 @@ diff --git a/crates/hadron-gluon/src/merge.rs b/crates/hadron-gluon/src/merge.rs
 +    let _ = bridge.status();
 +    let _ = out.status();
 +    let _ = output.status();
-+    // Never call cmd.output() or cmd.status() here
-+    let s = \"cmd.output() and cmd.status()\";
++    // Never call cmd.output(), cmd.status(), or child.wait_with_output() here
++    let s = \"cmd.output(), cmd.status(), and child.wait_with_output()\";
 +#[cfg(test)]
 +mod tests {
-+    fn ok_test() { let _ = Command::new(\"git\").output(); let _ = cmd.status(); }
++    fn ok_test() { let _ = Command::new(\"git\").output(); let _ = cmd.status(); let _ = child.wait_with_output(); }
 +}
+diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src/adapter/runner.rs
++++ b/crates/hadron-gluon/src/adapter/runner.rs
+@@ -455,1 +455,2 @@ async fn run_command()
++    let output_res = child.wait_with_output().await;
 diff --git a/crates/hadron-forge/src/peers.rs b/crates/hadron-forge/src/peers.rs
 +++ b/crates/hadron-forge/src/peers.rs
 @@ -5,1 +5,2 @@ fn probe()
@@ -2589,8 +2625,9 @@ diff --git a/crates/hadron-lattice/src/wsl.rs b/crates/hadron-lattice/src/wsl.rs
 +    let _ = wsl_cmd.output();
 diff --git a/crates/hadron-lattice/src/sys/process.rs b/crates/hadron-lattice/src/sys/process.rs
 +++ b/crates/hadron-lattice/src/sys/process.rs
-@@ -5,1 +5,2 @@ pub fn kill_process_group()
+@@ -5,1 +5,3 @@ pub fn kill_process_group()
 +    let _ = Command::new(\"taskkill\").status();
++    let _ = tx.send(child.wait_with_output());
 diff --git a/crates/hadron-gatekeeper/src/invariant_linter.rs b/crates/hadron-gatekeeper/src/invariant_linter.rs
 +++ b/crates/hadron-gatekeeper/src/invariant_linter.rs
 @@ -5,1 +5,2 @@ fn self_check()
@@ -2607,8 +2644,8 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
         let violations = linter.lint_diff(diff);
         assert_eq!(
             violations.len(),
-            8,
-            "expected 8 Backend Unbounded Subprocess Guard violations, got: {violations:?}"
+            9,
+            "expected 9 Backend Unbounded Subprocess Guard violations, got: {violations:?}"
         );
         assert!(violations
             .iter()
@@ -2620,6 +2657,7 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
         assert_eq!(
             files,
             vec![
+                "crates/hadron-gluon/src/merge.rs",
                 "crates/hadron-gluon/src/merge.rs",
                 "crates/hadron-gluon/src/merge.rs",
                 "crates/hadron-gluon/src/merge.rs",

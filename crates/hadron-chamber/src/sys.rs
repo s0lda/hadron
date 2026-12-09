@@ -1056,6 +1056,9 @@ pub fn open_path_or_url(target: &str) {
 fn open_path_or_url_blocking(trimmed: &str) {
     #[cfg(target_os = "linux")]
     {
+        const OPEN_PATH_SUBPROCESS_DEADLINE: std::time::Duration =
+            std::time::Duration::from_secs(10);
+
         if is_wsl() {
             let file_target = if let Some(stripped) = trimmed.strip_prefix("file://") {
                 stripped
@@ -1070,7 +1073,7 @@ fn open_path_or_url_blocking(trimmed: &str) {
                     .stdin(std::process::Stdio::null())
                     .spawn()
                 {
-                    let _ = child.wait();
+                    let _ = wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE);
                     return;
                 }
             } else {
@@ -1081,7 +1084,7 @@ fn open_path_or_url_blocking(trimmed: &str) {
                         .stdin(std::process::Stdio::null())
                         .spawn()
                     {
-                        let _ = child.wait();
+                        let _ = wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE);
                         return;
                     }
                 }
@@ -1095,7 +1098,7 @@ fn open_path_or_url_blocking(trimmed: &str) {
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
-                let _ = child.wait();
+                let _ = wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE);
                 return;
             }
         }

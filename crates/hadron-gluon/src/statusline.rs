@@ -158,23 +158,89 @@ pub fn run_shim() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wall-clock deadline for chained human statusline scripts so a wedged hook cannot hang `agy`.
+const STATUSLINE_CHAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Run the displaced statusline command with the identical stdin agy gave us.
 fn chain_to(command: &str, payload: &str) -> anyhow::Result<String> {
-    use std::io::Write;
+    chain_to_with_timeout(command, payload, STATUSLINE_CHAIN_DEADLINE)
+}
+
+/// Run the displaced statusline command with piped stdin and captured stdout, bounded by `deadline`.
+fn chain_to_with_timeout(
+    command: &str,
+    payload: &str,
+    deadline: std::time::Duration,
+) -> anyhow::Result<String> {
+    use hadron_lattice::sys::ConfigureProcessGroup;
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    cmd.set_process_group();
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes())?;
+        let bytes = payload.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
     }
-    let out = child.wait_with_output()?;
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = stdout.read_to_end(&mut buf).map(|_| buf);
+            let _ = tx.send(res);
+        });
+    } else {
+        let _ = tx.send(Ok(Vec::new()));
+    }
+
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let remaining = deadline
+                    .saturating_sub(start.elapsed())
+                    .max(std::time::Duration::from_millis(50));
+                let bytes = match rx.recv_timeout(remaining) {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => {
+                        hadron_lattice::sys::process::kill_process_group(pid);
+                        anyhow::bail!(
+                            "statusline chain command stdout timed out after {deadline:?}"
+                        );
+                    }
+                };
+                return Ok(String::from_utf8_lossy(&bytes).to_string());
+            }
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    hadron_lattice::sys::process::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("statusline chain command timed out after {deadline:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                hadron_lattice::sys::process::kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        }
+    }
 }
 
 /// Read back the telemetry an agy turn produced.
@@ -381,5 +447,28 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["turn.json".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chain_to_pipes_stdin_captures_stdout_and_kills_on_timeout() {
+        let out = chain_to_with_timeout(
+            "cat",
+            "hello-statusline",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(out, "hello-statusline");
+
+        let err = chain_to_with_timeout(
+            "sleep 10",
+            "{}",
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
     }
 }
