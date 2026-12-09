@@ -17,6 +17,7 @@ pub enum CliAction {
     AuditDiff(Vec<String>),
     Rules(Vec<String>),
     Eval(Vec<String>),
+    Mcp(Vec<String>),
     LaunchChamber,
 }
 
@@ -55,6 +56,7 @@ pub fn parse_cli_action(args: &[String]) -> CliAction {
         "audit-diff" => CliAction::AuditDiff(args[2..].to_vec()),
         "rules" => CliAction::Rules(args[2..].to_vec()),
         "eval" => CliAction::Eval(args[2..].to_vec()),
+        "mcp" => CliAction::Mcp(args[2..].to_vec()),
         _ => CliAction::LaunchChamber,
     }
 }
@@ -79,6 +81,7 @@ pub fn format_help() -> String {
          \x20   audit-diff [FLAGS]          Run fail-closed static diff audit (`--base <ref>`, `--staged`, `--working-tree`, `--commit <rev>`, `--format <markdown|json|github|sarif>`, `--strict`, `--repo <path>`)\n\
          \x20   rules [ACTION] [FLAGS]      Manage and test `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `test`, `--strict`, `--repo <path>`, `--json`)\n\
          \x20   eval [FIELD] [FLAGS]        Evaluate trajectory metrics from `field.jsonl` (`--recent <N>`, `--baseline <path>`, `--team <path>`, `--json`)\n\
+         \x20   mcp [FIELD] [FLAGS]         Run stdio MCP bridge to the running gluon daemon (`--field <path>`)\n\
          \x20   update [--version <v>]      Self-update to latest or specific release version\n"
     )
 }
@@ -188,9 +191,21 @@ pub(crate) fn hide_console_window(cmd: &mut std::process::Command) {
     }
 }
 
+/// Builds the base bounded `curl` command with null stdin and hidden Windows console.
+fn base_curl_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.stdin(std::process::Stdio::null());
+    hide_console_window(&mut cmd);
+    cmd
+}
+
+/// Hard wall-clock deadline for GitHub Release asset `curl -fsIL` readiness probes
+/// (SSOT shared with `app::update`).
+pub(crate) const RELEASE_READY_PROBE_DEADLINE: Duration = Duration::from_secs(20);
+
 /// Builds the bounded, retrying `curl` command used to download `install.sh` / `install.ps1`.
 pub fn build_installer_curl_command(url: &str, script_path: &Path) -> std::process::Command {
-    let mut curl_cmd = std::process::Command::new("curl");
+    let mut curl_cmd = base_curl_command();
     curl_cmd
         .args([
             "-fsSL",
@@ -205,10 +220,30 @@ pub fn build_installer_curl_command(url: &str, script_path: &Path) -> std::proce
             url,
             "-o",
         ])
-        .arg(script_path)
-        .stdin(std::process::Stdio::null());
-    hide_console_window(&mut curl_cmd);
+        .arg(script_path);
     curl_cmd
+}
+
+/// Builds the bounded `curl -fsIL` HEAD probe command used to check GitHub Release asset
+/// readiness (SSOT shared with `app::update`).
+pub(crate) fn build_curl_head_probe_command(url: &str) -> std::process::Command {
+    let mut cmd = base_curl_command();
+    cmd.args([
+        "-fsIL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "15",
+        url,
+    ]);
+    cmd
+}
+
+/// Probes `url` with a bounded `curl -fsIL` HEAD request, returning `true` only on success.
+pub(crate) fn probe_url_head_ready(url: &str, deadline: Duration) -> bool {
+    let cmd = build_curl_head_probe_command(url);
+    hadron_forge::exec::run_bounded(cmd, deadline, "curl release probe")
+        .is_ok_and(|o| !o.timed_out && o.success())
 }
 
 /// Returns `true` when `curl -w %{http_code}` reported HTTP 404.
@@ -1722,6 +1757,23 @@ mod tests {
             CliAction::Eval(vec!["--recent".into(), "5".into(), "--json".into()])
         );
         assert_eq!(
+            parse_cli_action(&["hadron".into(), "mcp".into()]),
+            CliAction::Mcp(Vec::new())
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "mcp".into(),
+                "--field".into(),
+                ".hadron/field.jsonl".into(),
+            ]),
+            CliAction::Mcp(vec!["--field".into(), ".hadron/field.jsonl".into()])
+        );
+        assert_eq!(
+            parse_cli_action(&["hadron".into(), "mcp".into(), "--help".into()]),
+            CliAction::Mcp(vec!["--help".into()])
+        );
+        assert_eq!(
             parse_cli_action(&["hadron".into()]),
             CliAction::LaunchChamber
         );
@@ -1730,7 +1782,7 @@ mod tests {
     #[test]
     fn test_print_help_parity_with_subcommands() {
         let help = format_help();
-        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "eval", "update"] {
+        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "eval", "mcp ", "update"] {
             assert!(help.contains(sub), "help output missing `{sub}`:\n{help}");
         }
         assert!(help.contains("--staged"));
@@ -1825,6 +1877,21 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-w" && w[1] == "%{http_code}"));
         assert!(args.contains(&url.to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == "/tmp/hadron-install.sh"));
+    }
+
+    #[test]
+    fn test_build_curl_head_probe_command_sets_head_and_timeouts() {
+        let url = "https://github.com/s0lda/hadron/releases/download/v0.33.84/hadron-v0.33.84-x86_64-unknown-linux-gnu.tar.gz";
+        let cmd = build_curl_head_probe_command(url);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd.get_program().to_string_lossy(), "curl");
+        assert!(args.contains(&"-fsIL".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "--connect-timeout" && w[1] == "10"));
+        assert!(args.windows(2).any(|w| w[0] == "--max-time" && w[1] == "15"));
+        assert_eq!(args.last().map(String::as_str), Some(url));
     }
 
     #[test]

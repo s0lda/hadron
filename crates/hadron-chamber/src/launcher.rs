@@ -13,6 +13,7 @@ enum GluonSubcommand {
     AuditDiff,
     Rules,
     Eval,
+    Mcp,
 }
 
 impl GluonSubcommand {
@@ -21,13 +22,116 @@ impl GluonSubcommand {
             Self::AuditDiff => "audit-diff",
             Self::Rules => "rules",
             Self::Eval => "eval",
+            Self::Mcp => "mcp",
         }
     }
 }
 
-/// Forwards a standalone CLI subcommand from `hadron` to `hadron_gluon::cli`'s SSOT entrypoint,
+const MCP_USAGE: &str = "usage: hadron mcp [<field.jsonl> | --field <field.jsonl>]";
+
+const MCP_HELP: &str = "Run the headless Swarm MCP server over stdio, bridging tool calls to hadron-gluon.\n\
+  <field.jsonl>        Optional path to field.jsonl (or repo directory containing .hadron/field.jsonl)\n\
+  --field <path>       Explicit path to field.jsonl (default: ./.hadron/field.jsonl)\n\
+  -h, --help           Print help information";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McpCliAction {
+    Help,
+    Run(std::path::PathBuf),
+}
+
+fn resolve_mcp_field_target(raw: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(raw);
+    if p.is_dir() {
+        if p.file_name() == Some(std::ffi::OsStr::new(".hadron")) {
+            p.join("field.jsonl")
+        } else {
+            p.join(".hadron").join("field.jsonl")
+        }
+    } else {
+        p
+    }
+}
+
+fn parse_mcp_args(args: &[String], cwd: &std::path::Path) -> Result<McpCliAction, String> {
+    let mut field_path: Option<std::path::PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(McpCliAction::Help);
+        }
+        if let Some(val) = arg.strip_prefix("--field=") {
+            if val.trim().is_empty() {
+                return Err("--field requires a non-empty path".to_string());
+            }
+            if field_path.is_some() {
+                return Err("unexpected duplicate field path argument".to_string());
+            }
+            field_path = Some(resolve_mcp_field_target(val));
+            continue;
+        }
+        if arg == "--field" {
+            let Some(val) = it.next() else {
+                return Err("--field requires a path".to_string());
+            };
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err("--field requires a valid path".to_string());
+            }
+            if field_path.is_some() {
+                return Err("unexpected duplicate field path argument".to_string());
+            }
+            field_path = Some(resolve_mcp_field_target(val));
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}`"));
+        }
+        if field_path.is_some() {
+            return Err(format!("unexpected positional argument `{arg}`"));
+        }
+        field_path = Some(resolve_mcp_field_target(arg));
+    }
+    Ok(McpCliAction::Run(
+        field_path.unwrap_or_else(|| cwd.join(".hadron").join("field.jsonl")),
+    ))
+}
+
+/// Forwards a standalone CLI subcommand from `hadron` to `hadron_gluon`'s SSOT entrypoint,
 /// returning the exact exit code (`0`/`1`/`2`/`3`).
 fn dispatch_gluon_subcommand(sub: GluonSubcommand, args: Vec<String>) -> i32 {
+    if sub == GluonSubcommand::Mcp {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        return match parse_mcp_args(&args, &cwd) {
+            Ok(McpCliAction::Help) => {
+                println!("{MCP_USAGE}\n{MCP_HELP}");
+                0
+            }
+            Ok(McpCliAction::Run(field_path)) => {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        term::error(Source::Gluon, &format!("MCP runtime error: {e:#}"));
+                        return 1;
+                    }
+                };
+                match rt.block_on(hadron_gluon::mcp_bridge::run_stdio(&field_path)) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        term::error(Source::Gluon, &format!("MCP bridge error: {e:#}"));
+                        1
+                    }
+                }
+            }
+            Err(err) => {
+                term::error(Source::Gluon, &format!("mcp: {err}"));
+                term::error(Source::Gluon, MCP_USAGE);
+                2
+            }
+        };
+    }
     let forwarded = std::iter::once(sub.as_str().to_string()).chain(args);
     match sub {
         GluonSubcommand::AuditDiff => hadron_gluon::cli::run_audit_diff_cli(forwarded),
@@ -39,6 +143,7 @@ fn dispatch_gluon_subcommand(sub: GluonSubcommand, args: Vec<String>) -> i32 {
                 2
             }
         },
+        GluonSubcommand::Mcp => unreachable!("handled above"),
     }
 }
 
@@ -96,6 +201,9 @@ pub fn run_cli() {
         }
         crate::headless_runner::CliAction::Eval(sub_args) => {
             std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Eval, sub_args));
+        }
+        crate::headless_runner::CliAction::Mcp(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Mcp, sub_args));
         }
         crate::headless_runner::CliAction::LaunchChamber => {
             #[cfg(feature = "gui")]
@@ -1086,5 +1194,69 @@ mod tests {
             ),
             2
         );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Mcp, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Mcp, vec!["-h".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Mcp, vec!["--bogus".into()]),
+            2
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Mcp, vec!["--field".into()]),
+            2
+        );
+    }
+
+    #[test]
+    fn test_parse_mcp_args_resolves_default_flag_and_dir_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+
+        assert_eq!(
+            parse_mcp_args(&[], cwd).unwrap(),
+            McpCliAction::Run(cwd.join(".hadron").join("field.jsonl"))
+        );
+        assert_eq!(
+            parse_mcp_args(&["--help".into()], cwd).unwrap(),
+            McpCliAction::Help
+        );
+        assert_eq!(
+            parse_mcp_args(&["-h".into()], cwd).unwrap(),
+            McpCliAction::Help
+        );
+        assert_eq!(
+            parse_mcp_args(&["custom/field.jsonl".into()], cwd).unwrap(),
+            McpCliAction::Run(std::path::PathBuf::from("custom/field.jsonl"))
+        );
+        assert_eq!(
+            parse_mcp_args(&["--field".into(), "alt/field.jsonl".into()], cwd).unwrap(),
+            McpCliAction::Run(std::path::PathBuf::from("alt/field.jsonl"))
+        );
+        assert_eq!(
+            parse_mcp_args(&["--field=eq/field.jsonl".into()], cwd).unwrap(),
+            McpCliAction::Run(std::path::PathBuf::from("eq/field.jsonl"))
+        );
+
+        let repo_dir = tmp.path().join("repo");
+        let hadron_dir = repo_dir.join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        assert_eq!(
+            parse_mcp_args(&[repo_dir.to_string_lossy().to_string()], cwd).unwrap(),
+            McpCliAction::Run(hadron_dir.join("field.jsonl"))
+        );
+        assert_eq!(
+            parse_mcp_args(&[hadron_dir.to_string_lossy().to_string()], cwd).unwrap(),
+            McpCliAction::Run(hadron_dir.join("field.jsonl"))
+        );
+
+        assert!(parse_mcp_args(&["--bogus".into()], cwd).is_err());
+        assert!(parse_mcp_args(&["--field".into()], cwd).is_err());
+        assert!(parse_mcp_args(&["--field=".into()], cwd).is_err());
+        assert!(parse_mcp_args(&["a.jsonl".into(), "b.jsonl".into()], cwd).is_err());
     }
 }

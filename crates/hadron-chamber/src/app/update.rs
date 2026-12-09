@@ -11,7 +11,8 @@ pub use crate::headless_runner::{
 };
 use crate::headless_runner::{
     BINARY_INSTALL_DEADLINE, CARGO_INSTALL_DEADLINE, FetchInstallerError, HOMEBREW_UPDATE_GUIDANCE,
-    bounded_output_to_process_output, build_installer_exec_command, download_installer_script,
+    RELEASE_READY_PROBE_DEADLINE, bounded_output_to_process_output, build_installer_exec_command,
+    download_installer_script, probe_url_head_ready,
 };
 #[cfg(windows)]
 use crate::headless_runner::prepare_windows_cargo_bin_overwrite;
@@ -235,9 +236,6 @@ fn release_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-/// Hard wall-clock deadline for GitHub Release asset `curl -fsIL` readiness probes.
-const RELEASE_READY_PROBE_DEADLINE: Duration = Duration::from_secs(20);
-
 pub fn perform_cargo_install(target_version: &str) -> UpdateState {
     #[cfg(windows)]
     let cargo_bin = prepare_windows_cargo_bin_overwrite();
@@ -291,10 +289,6 @@ pub fn perform_cargo_install(target_version: &str) -> UpdateState {
     }
 }
 
-fn hide_console_window(cmd: &mut Command) {
-    crate::headless_runner::hide_console_window(cmd);
-}
-
 /// Returns the target triple matching `.github/workflows/release.yml` for the current OS/arch.
 pub fn current_platform_target_triple() -> Option<&'static str> {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -343,20 +337,7 @@ pub fn is_release_build_ready(version: &str) -> bool {
         None => format!("https://github.com/s0lda/hadron/releases/tag/v{clean}"),
     };
 
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsIL",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "15",
-        &url,
-    ])
-    .stdin(std::process::Stdio::null());
-    hide_console_window(&mut cmd);
-
-    hadron_forge::exec::run_bounded(cmd, RELEASE_READY_PROBE_DEADLINE, "curl release probe")
-        .is_ok_and(|o| !o.timed_out && o.success())
+    probe_url_head_ready(&url, RELEASE_READY_PROBE_DEADLINE)
 }
 
 /// How quickly to re-check in the background when a newer git tag exists on origin

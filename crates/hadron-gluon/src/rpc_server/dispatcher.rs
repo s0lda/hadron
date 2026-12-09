@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::Sender;
@@ -140,6 +140,9 @@ impl RpcDispatcher {
                         None,
                     );
                 };
+                if let Err(reason) = check_quark_dispatch_eligibility(field, quark) {
+                    return JsonRpcResponse::error(&request.id, -32000, reason, None);
+                }
 
                 let event = hadron_lattice::Event::new(
                     hadron_lattice::Actor::Human,
@@ -308,5 +311,84 @@ fn poll_field_page(
     };
 
     Ok((events, next_offset, total_hint))
+}
+
+fn resolve_seat_for_dispatch(
+    field: &Path,
+    quark: &str,
+) -> (Option<hadron_lattice::Seat>, bool) {
+    let repo_team = hadron_lattice::repo_team_for_field(field).map(|p| hadron_lattice::load_team(&p));
+    let override_disabled = repo_team.as_ref().is_some_and(|repo| {
+        repo.roster
+            .iter()
+            .any(|ov| ov.id.as_str() == quark && ov.enabled == Some(false))
+    });
+    let load_global = || -> hadron_lattice::Team {
+        #[cfg(not(test))]
+        {
+            let mut global = hadron_lattice::team_config_path()
+                .map(|p| hadron_lattice::load_team(&p))
+                .unwrap_or_default();
+            hadron_lattice::merge_wsl_catalogue(&mut global, field);
+            global
+        }
+        #[cfg(test)]
+        {
+            hadron_lattice::Team::default()
+        }
+    };
+    let resolved = match repo_team {
+        Some(repo) if !repo.roster.is_empty() => {
+            let global = load_global();
+            hadron_lattice::resolve_team(&repo, &global)
+        }
+        Some(repo) => repo,
+        None => load_global(),
+    };
+    let seat = resolved
+        .quarks
+        .into_iter()
+        .find(|seat| seat.id.as_str() == quark);
+    (seat, override_disabled)
+}
+
+fn check_quark_dispatch_eligibility(field: &Path, quark: &str) -> Result<(), String> {
+    let (seat, override_disabled) = resolve_seat_for_dispatch(field, quark);
+    if seat.as_ref().is_some_and(|s| !s.enabled) || (seat.is_none() && override_disabled) {
+        return Err(format!("Quark '{quark}' is disabled"));
+    }
+
+    let quota_dir = hadron_lattice::quota::quota_dir(field);
+    let now = chrono::Utc::now();
+    if let Ok(store) = hadron_lattice::quota::load_cooldowns(&quota_dir) {
+        if let Some(cooldown) = store.cooldowns.get(quark).filter(|entry| entry.until > now) {
+            let reason_suffix = if cooldown.reason.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", cooldown.reason.trim())
+            };
+            return Err(format!(
+                "Quark '{quark}' is quota-depleted/benched until {}{}",
+                cooldown.until.to_rfc3339(),
+                reason_suffix
+            ));
+        }
+    }
+
+    let quark_id = hadron_lattice::QuarkId::new(quark);
+    let buckets = hadron_lattice::quota::load(&quota_dir, &quark_id);
+    let model = seat.as_ref().map(|s| s.model.as_str()).unwrap_or("");
+    if let Some(bucket) = hadron_lattice::quota::depleted_bucket_for_model(&buckets, model, now) {
+        let reset_suffix = bucket
+            .reset_time
+            .map(|t| format!(" (resets {})", t.to_rfc3339()))
+            .unwrap_or_default();
+        return Err(format!(
+            "Quark '{quark}' is quota-depleted (bucket `{}` exhausted{reset_suffix})",
+            bucket.key
+        ));
+    }
+
+    Ok(())
 }
 
