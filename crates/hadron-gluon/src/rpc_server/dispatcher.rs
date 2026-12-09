@@ -313,37 +313,39 @@ fn poll_field_page(
     Ok((events, next_offset, total_hint))
 }
 
-fn resolve_seat_for_dispatch(
-    field: &Path,
+fn load_global_team(field: &Path) -> hadron_lattice::Team {
+    #[cfg(not(test))]
+    {
+        let mut global = hadron_lattice::team_config_path()
+            .map(|p| hadron_lattice::load_team(&p))
+            .unwrap_or_default();
+        hadron_lattice::merge_wsl_catalogue(&mut global, field);
+        global
+    }
+    #[cfg(test)]
+    {
+        let _ = field;
+        hadron_lattice::Team::default()
+    }
+}
+
+pub(super) fn resolve_seat_with_global(
+    repo_team: Option<&hadron_lattice::Team>,
     quark: &str,
+    load_global: impl FnOnce() -> hadron_lattice::Team,
 ) -> (Option<hadron_lattice::Seat>, bool) {
-    let repo_team = hadron_lattice::repo_team_for_field(field).map(|p| hadron_lattice::load_team(&p));
-    let override_disabled = repo_team.as_ref().is_some_and(|repo| {
+    let override_disabled = repo_team.is_some_and(|repo| {
         repo.roster
             .iter()
             .any(|ov| ov.id.as_str() == quark && ov.enabled == Some(false))
     });
-    let load_global = || -> hadron_lattice::Team {
-        #[cfg(not(test))]
-        {
-            let mut global = hadron_lattice::team_config_path()
-                .map(|p| hadron_lattice::load_team(&p))
-                .unwrap_or_default();
-            hadron_lattice::merge_wsl_catalogue(&mut global, field);
-            global
-        }
-        #[cfg(test)]
-        {
-            hadron_lattice::Team::default()
-        }
-    };
     let resolved = match repo_team {
         Some(repo) if !repo.roster.is_empty() => {
             let global = load_global();
-            hadron_lattice::resolve_team(&repo, &global)
+            hadron_lattice::resolve_team(repo, &global)
         }
-        Some(repo) => repo,
-        None => load_global(),
+        Some(repo) if !repo.quarks.is_empty() => repo.clone(),
+        _ => load_global(),
     };
     let seat = resolved
         .quarks
@@ -352,8 +354,14 @@ fn resolve_seat_for_dispatch(
     (seat, override_disabled)
 }
 
-fn check_quark_dispatch_eligibility(field: &Path, quark: &str) -> Result<(), String> {
-    let (seat, override_disabled) = resolve_seat_for_dispatch(field, quark);
+pub(super) fn check_quark_dispatch_eligibility_with_global(
+    field: &Path,
+    quark: &str,
+    load_global: impl FnOnce() -> hadron_lattice::Team,
+) -> Result<(), String> {
+    let repo_team = hadron_lattice::repo_team_for_field(field).map(|p| hadron_lattice::load_team(&p));
+    let (seat, override_disabled) =
+        resolve_seat_with_global(repo_team.as_ref(), quark, load_global);
     if seat.as_ref().is_some_and(|s| !s.enabled) || (seat.is_none() && override_disabled) {
         return Err(format!("Quark '{quark}' is disabled"));
     }
@@ -390,5 +398,9 @@ fn check_quark_dispatch_eligibility(field: &Path, quark: &str) -> Result<(), Str
     }
 
     Ok(())
+}
+
+fn check_quark_dispatch_eligibility(field: &Path, quark: &str) -> Result<(), String> {
+    check_quark_dispatch_eligibility_with_global(field, quark, || load_global_team(field))
 }
 

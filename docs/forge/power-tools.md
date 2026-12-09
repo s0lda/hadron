@@ -31,24 +31,15 @@ Hadron Forge (`crates/hadron-forge` and `crates/hadron-forge-mcp`) provides a co
 | **Polyglot Diagnostics & Evidence** | `hadron_forge_run_command`, `hadron_forge_evidence_list`, `hadron_forge_parse_diagnostics` | Jailed execution allowlist (`node`, `npm`, `pnpm`, `bun`, `deno`, `python3`, `pytest`, `go`, `cargo`), SSOT `[ev-N]` command evidence recording (`.hadron/evidence/`), and compiler error parsers. |
 | **Blast Radius Analyzer** | `hadron_forge_blast_radius` | Zero-subprocess transitive workspace crate dependency graph (`resolve_affected_workspace_crates`), reverse caller traversal, and fail-closed affected test suite impact calculator. |
 | **Automated Git Bisect** | `hadron_forge_git_bisect` | Autonomous binary regression finder executing test predicates across commit ranges. |
-| **Wiretap Protocol Monitor** | `hadron_forge_wiretap` | Real-time NDJSON and HTTP IPC packet monitor, query filter, and frame assertion validator. |
 | **AST Structural Rewrite** | `hadron_forge_ast_rewrite` | Tree-sitter structural pattern search and cross-file code transformation without regex fragility. |
 | **Secret Vault & Masking** | `hadron_forge_secret_vault` | Ephemeral sandboxed credential vault with automated stdout/stderr secret masking. |
 | **Universal Flamegraph Profiler** | `hadron_forge_flamegraph_profiler` | Non-intrusive CPU & allocation profiler generating interactive SVGs and folded stack hotspot reports. |
-| **Property-Based Fuzz Harness** | `hadron_forge_fuzz_harness` | Randomized fuzz test runner for IPC codecs, serializers, and boundary condition verification. |
 | **Nucleus Knowledge Graph** | `hadron_forge_nucleus_graph` | Graph connectivity, dead link, orphaned note, and invariant coverage analyzer for `.hadron/nucleus/`. |
 | **Binary Bloat & Symbol Inspector** | `hadron_forge_binary_bloat` | ELF/DWARF symbol size analyzer, section breakdown, and binary bloat regression detector. |
 | **Automated Release Sync** | `hadron_forge_release_sync` | Conventional commit analyzer, SemVer bump calculator, and CHANGELOG generator. |
-| **Lattice Time-Travel & Branching** | `hadron_forge_time_travel` | Lattice turn rewind, state snapshot diffing, and session branch exploration. |
-| **Mutation Testing Gate** | `hadron_forge_mutation_gate` | Adversarial AST mutation runner and test harness kill-rate validator. |
 | **Benchmark Regression Guard** | `hadron_forge_benchmark_guard` | Baseline execution timing and CPU flamegraph regression guard. |
 | **Spatial Architecture Topology** | `hadron_forge_topology_graph` | Spatial DAG and crate dependency topology visualizer and exporter. |
 | **Visual Task Scheduler** | `hadron_forge_task_scheduler` | Topological task graph optimizer and parallel Quark dispatch scheduler. |
-| **Preon Dynamic Evolution** | `hadron_forge_preon_evolution` | Recurring failure pattern analyzer and autonomous preon rule synthesizer. |
-| **Swarm Prompt Distiller** | `hadron_forge_prompt_distiller` | Per-model context compressor and token spend optimizer. |
-| **Hybrid Swarm Mesh** | `hadron_forge_swarm_mesh` | Remote ACP worker container offload, status inspector, and execution runner. |
-| **Interactive PTY Pairing** | `hadron_forge_pty_pairing` | Interactive shared PTY pairing broker with live steer and multi-quark observer sessions. |
-| **Tool Execution Breakpoints** | `hadron_forge_tool_breakpoints` | Dynamic pause/resume breakpoints on MCP tool execution and subprocess commands. |
 | **Structured Research Documents** | `hadron_forge_research_write`, `hadron_forge_research_list`, `hadron_forge_research_read` | Architectural investigation documents, topic syntheses in `.hadron/docs/research/`, and task synchronisation. |
 | **Diagnostic & Trace Slicer** | `hadron_forge_trace_slicer` | Semantic compaction and deduplication of backtraces, compiler errors, and log streams. |
 | **Worktree Micro-Checkpointing** | `hadron_forge_tree_checkpoint` | Fast atomic worktree snapshots, diffing, rollback, and pruning for safe speculative editing. |
@@ -193,161 +184,98 @@ Automates binary search bisection to pinpoint the commit that introduced a defec
 - **Fault Commit Isolation**: Returns exact offending commit hash, author, and commit message.
 - **Clean State Teardown**: Guarantees clean working tree restoration to the original branch head upon completion.
 
-## 20. Wiretap IPC & Protocol Monitor
-
-Real-time packet inspection and verification for Quark and daemon communications:
-- **NDJSON Stream Recording**: Captures framing events, payloads, and timestamps across ACP and daemon channels (`hadron_forge_wiretap`).
-- **Protocol Filtering**: Search traffic by event kind, sender, or content matching.
-- **Assertion Validation**: Asserts expected payload structure and message sequencing.
-
-## 21. AST Structural Pattern Rewrite Engine
+## 20. AST Structural Pattern Rewrite Engine
 
 Tree-sitter powered semantic pattern matching and structural code transformation:
 - **Syntax-Aware Rewriting**: Matches AST patterns rather than fragile raw regular expressions (`hadron_forge_ast_rewrite`).
 - **Polyglot Grammar Support**: Structural search and transformation across Rust, TypeScript, JavaScript, Python, and Go.
 - **Safe Multi-File Refactoring**: Preview diffs and execute unified replacements across crate trees.
 
-## 22. Secret Vault & Ephemeral Masking Proxy
+## 21. Secret Vault & Ephemeral Masking Proxy
 
 Sandboxed credential management preventing token leakage:
 - **Ephemeral Key Isolation**: Injects secrets into isolated subprocess environments without persisting plaintext to disk (`hadron_forge_secret_vault`).
 - **Automated Output Masking**: Intercepts stdout and stderr streams to redact sensitive patterns before field persistence.
 - **Zero-Disk Leaks**: Ephemeral memory-only keys destroyed on process exit.
 
-## 23. Universal Flamegraph Profiler
+## 22. Universal Flamegraph Profiler
 
 Non-intrusive CPU and memory allocation profiling:
 - **Universal Sampling**: Gathers execution profiles across native binaries and interpreted scripts (`hadron_forge_flamegraph_profiler`).
 - **Interactive SVG Generation**: Renders responsive SVG flamegraphs with zoomable call stacks.
 - **Folded Stack Aggregations**: Generates top-10 hotspot lists and folded stack summaries for autonomous agent reasoning.
 
-## 24. Property-Based Fuzz Harness
-
-Automated edge-case generator for codecs, serializers, and protocols:
-- **Randomized Mutation**: Generates adversarial payloads, UTF-8 boundary slices, and malformed headers (`hadron_forge_fuzz_harness`).
-- **Crash & Hang Detection**: Traps unexpected panics, infinite loops, and memory blowups with timeout enforcement.
-- **Minimal Failure Reproduction**: Isolates minimal reproducible inputs for rapid debugging.
-
-## 25. Nucleus Knowledge Graph
+## 23. Nucleus Knowledge Graph
 
 Visual and structural graph analysis of the shared swarm memory:
 - **Bidirectional Note Graph**: Traces `[[slug]]` links, orphaned notes, and citation clusters (`hadron_forge_nucleus_graph`).
 - **Invariant Coverage Audit**: Maps invariants to implementation files and active notes.
 - **Cycle & Dead Link Detection**: Detects broken pointer references before budget exhaustion.
 
-## 26. Binary Bloat & ELF Symbol Inspector
+## 24. Binary Bloat & ELF Symbol Inspector
 
 Deep analysis of executable footprint and dependency contribution:
 - **Section & Symbol Breakdown**: Analyzes `.text`, `.rodata`, and symbol table sizes (`hadron_forge_binary_bloat`).
 - **Crate Size Contribution**: Breaks down static binary size by workspace crate and third-party dependency.
 - **Bloat Regression Detection**: Compares builds to detect accidental footprint expansion.
 
-## 27. Automated Release Sync & SemVer Engine
+## 25. Automated Release Sync & SemVer Engine
 
 Semantic versioning sync, changelog generation, and tag auditing:
 - **Conventional Commit Parsing**: Parses commit subjects (`feat:`, `fix:`, `perf:`, `BREAKING CHANGE`) across commit ranges (`hadron_forge_release_sync`).
 - **SemVer Recommendation**: Computes recommended Major/Minor/Patch bump based on conventional specifications.
 - **Changelog Formatting**: Formats Keep-a-Changelog Markdown snippets ready for release audits.
 
-## 28. Lattice Time-Travel & Session Branching
-
-Turn-level rewind, ledger diffing, and speculative branching:
-- **State Rewind**: Rewinds the swarm event ledger to any historical turn ID (`hadron_forge_time_travel`).
-- **Snapshot Diffing**: Computes unified state diffs between arbitrary turn checkpoints.
-- **Branching Exploration**: Creates alternate execution worktrees from historical turn points.
-
-## 29. Mutation Testing Gate
-
-Adversarial AST mutations to verify test suite fault coverage:
-- **AST Operators**: Injects arithmetic, conditional boundary, and boolean inversion mutations (`hadron_forge_mutation_gate`).
-- **Kill-Rate Scoring**: Computes mutation kill rates and flags surviving mutant candidates.
-- **Test Quality Verification**: Guarantees test suites verify behavior rather than superficial execution.
-
-## 30. Benchmark Regression Guard
+## 26. Benchmark Regression Guard
 
 Performance baseline timing and CPU regression gate:
 - **Timing Benchmarking**: Runs micro-benchmarks with statistical variance detection (`hadron_forge_benchmark_guard`).
 - **Flamegraph Profiling Integration**: Compares before/after flamegraph folded stacks.
 - **Threshold Gating**: Rejects branches introducing configurable latency regressions (>5%).
 
-## 31. Spatial Architecture Topology Graph
+## 27. Spatial Architecture Topology Graph
 
 Interactive crate dependency and symbol connection visualizer:
 - **Crate & Symbol DAG**: Constructs complete dependency topologies across multi-crate workspaces (`hadron_forge_topology_graph`).
 - **Export Formats**: Renders Mermaid DAG diagrams, DOT graphs, and JSON trees.
 - **Cycle & Bottleneck Analysis**: Identifies architectural circular dependencies and hot path clusters.
 
-## 32. Visual Task Scheduler & DAG Dispatcher
+## 28. Visual Task Scheduler & DAG Dispatcher
 
 Topological task planning and parallel Quark scheduling:
 - **Dependency Sorting**: Resolves optimal execution ordering for complex task sets (`hadron_forge_task_scheduler`).
 - **Parallel Dispatch Waves**: Groups independent tasks into concurrent dispatch waves for available Quarks.
 - **Cycle Detection**: Validates plan graphs against accidental deadlocks.
 
-## 33. Preon Dynamic Evolution Engine
-
-Automated failure pattern analysis and preon specialization synthesizer:
-- **Failure Cluster Analysis**: Analyzes recurring friction in `.hadron/nucleus/notes/` (`hadron_forge_preon_evolution`).
-- **Rule Synthesis**: Generates targeted `.hadron/preons/` markdown specialization rules.
-- **Continuous Calibration**: Automatically updates swarm operational heuristics based on real gate outcomes.
-
-## 34. Swarm Prompt Distiller & Context Compressor
-
-Token spend optimization and per-model context distillation:
-- **Prompt Compression**: Prunes redundant preamble and dead context tokens (`hadron_forge_prompt_distiller`).
-- **Model-Specific Targeting**: Distills instructions to match small, fast models vs heavy reasoning models.
-- **Spend Reduction**: Minimizes ongoing per-turn token spend across long-running swarms.
-
-## 35. Hybrid Swarm Mesh & Remote Container Offload
-
-Orchestrated compute offload for mixed-infrastructure swarms:
-- **Container Template Generation**: Generates Docker/container definitions for isolated builds (`hadron_forge_swarm_mesh`).
-- **Remote Dispatch**: Offloads heavy cargo builds, test matrices, and sandboxed quarks.
-- **Mesh Status Telemetry**: Monitors health, CPU/memory, and task status across remote worker nodes.
-
-## 36. Interactive Multi-Quark PTY Pairing Broker
-
-Shared pseudo-terminal pairing and real-time AI steering:
-- **Multi-Seat PTY Canvas**: Multiple Quarks and the human co-observe a single live terminal (`hadron_forge_pty_pairing`).
-- **Live Steering**: Injects keystrokes, signals, and interactive commands with collision control.
-- **Terminal Session Capture**: Streams terminal frames and logs to the swarm ledger.
-
-## 37. Dynamic MCP Tool Execution Breakpoints
-
-Human-in-the-loop and automated breakpoint control on tool execution:
-- **Breakpoint Configuration**: Sets execution breakpoints on specific MCP tools or patterns (`hadron_forge_tool_breakpoints`).
-- **Turn Pause & Resume**: Pauses Quark execution prior to tool dispatch for inspection or parameter adjustment.
-- **Safety Interception**: Prevents accidental destructive modifications mid-turn.
-
-## 38. Structured Research Documents
+## 29. Structured Research Documents
 
 Standardized architectural investigations and deep codebase research:
 - **Research Lifecycle**: Writes, lists, and reads structured research papers in `.hadron/docs/research/` (`hadron_forge_research_write`, `hadron_forge_research_list`, `hadron_forge_research_read`).
 - **Standardized Schema**: Frontmatter metadata (`slug`, `title`, `author`, `date`, `target_area`) with structured sections for Executive Summary, Key Findings, Constraints, Trade-Offs, and Recommendations.
 - **Task Integration**: Integrates directly with the `/research` slash command and auto-synchronizes plan task titles.
 
-## 39. Diagnostic & Trace Slicer
+## 30. Diagnostic & Trace Slicer
 
 Semantic compaction and token optimization for errors, panics, and traces:
 - **Backtrace Compaction**: Collapses internal language runtime and standard library frames into concise origin call chains (`hadron_forge_trace_slicer`).
 - **Compiler Error Deduplication**: Groups identical error codes, suppresses cascading noise, and isolates actionable root failures.
 - **Log Stream Slicing**: Distills multi-thousand-line output buffers into compact semantic summaries within agent context budgets.
 
-## 40. Worktree Micro-Checkpointing
+## 31. Worktree Micro-Checkpointing
 
 Fast atomic worktree snapshots for safe speculative editing:
 - **Atomic Snapshots**: Creates instant file tree checkpoints jailed in `.hadron/checkpoints/` (`hadron_forge_tree_checkpoint`).
 - **Diff & Inspection**: Inspects modified, added, and deleted files relative to any checkpoint.
 - **Rollback & Restore**: Restores previous working tree states safely without polluting git branch histories or stashes.
 
-## 41. Deterministic Network & RPC VCR
+## 32. Deterministic Network & RPC VCR
 
 Loopback-bound recording and replay for network and IPC testing:
 - **Cassette Recording**: Record mode forwards each request to a plain-HTTP `target_url` (`http://host[:port][/prefix]`, including bracketed IPv6 `[::1]:port` literals) with `15s` socket I/O timeouts and CRLF injection rejection, saving real exchanges into path-traversal-jailed JSON cassettes under `.hadron/cassettes/` (`hadron_forge_vcr`).
 - **Deterministic Replay**: Serves recorded responses offline with exact `(method, request_path)` matching prioritized before prefix fallback.
 - **Hermetic Isolation**: Eliminates external network dependencies and flakes during integration testing.
 
-## 42. Headless Profiler Runner
+## 33. Headless Profiler Runner
 
 Automated execution profiling and SVG flamegraph generation:
 - **Sampling Execution**: Runs target commands under native sampling profilers (`hadron_forge_profile_runner`).

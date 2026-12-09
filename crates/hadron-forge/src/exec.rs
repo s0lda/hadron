@@ -116,7 +116,7 @@ pub fn arg_is_jailed(arg: &str) -> bool {
         Some((f, v)) => (f, v),
         None => (arg, arg),
     };
-    if REROOTING.contains(&flag) {
+    if REROOTING.contains(&flag) || flag.starts_with("-C") {
         return false;
     }
     // Reject root-relative (`/etc/passwd`, `\Windows\System32`), UNC (`\\server\share`),
@@ -355,6 +355,10 @@ mod tests {
             "src/../../outside",
             r"src\..\..\outside",
             "-C",
+            "-C/etc",
+            "-C../outside",
+            "-C.",
+            "-C=/etc",
             "--git-dir",
             "--git-dir=/home/other/.git",
             "--work-tree=/",

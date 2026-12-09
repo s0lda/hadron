@@ -1,4 +1,4 @@
-//! The **topology** tool: crate dependencies, worktree nodes, and wiretap flows.
+//! The **topology** tool: crate dependencies, worktree nodes, and IPC stream topology.
 
 use super::{ForgeMcpServer, ToolResponse};
 use hadron_forge::topology::WorkspaceTopologyGraph;
