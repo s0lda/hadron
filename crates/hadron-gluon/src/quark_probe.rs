@@ -104,6 +104,7 @@ impl QuarkProbe {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_capture_dump_current_process() {
         let current_pid = std::process::id();
@@ -116,6 +117,24 @@ mod tests {
         let formatted = QuarkProbe::format_dump(&report);
         assert!(formatted.contains("Quark Forensic Crash Dump"));
         assert!(formatted.contains(&current_pid.to_string()));
+    }
+
+    #[test]
+    fn test_format_dump_renders_markdown_summary() {
+        let report = ProcessForensicReport {
+            pid: 4242,
+            wchan: "ep_poll".to_string(),
+            vm_rss_kb: 8192,
+            child_pids: vec![4243],
+            open_fd_count: 12,
+            timestamp: 1_700_000_000,
+        };
+        let formatted = QuarkProbe::format_dump(&report);
+        assert!(formatted.contains("Quark Forensic Crash Dump (PID: 4242)"));
+        assert!(formatted.contains("`ep_poll`"));
+        assert!(formatted.contains("8192 KB"));
+        assert!(formatted.contains("12"));
+        assert!(formatted.contains("[4243]"));
     }
 
     #[test]

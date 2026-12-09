@@ -344,7 +344,7 @@ fn every_catalogued_acp_agent_resolves_to_its_boot_command() {
         // and seating now REFUSES one that is not on disk, so on a machine that has
         // never provisioned the bridge that seat legitimately does not build. Asserting
         // the error rather than skipping it keeps both halves of the rule pinned.
-        if std::path::Path::new(&target.program.replace(USER_HOME_TOKEN, "/x")).is_absolute() {
+        if is_absolute_path_str(&target.program.replace(USER_HOME_TOKEN, "/x")) {
             match built {
                 Ok(k) => assert_eq!(k, QuarkKind::Acp(target)),
                 Err(e) => assert!(
@@ -772,7 +772,16 @@ fn resolved_expands_the_repo_token_across_program_and_args() {
     let r = t.resolved().expect("the test binary lives inside this repo's target/");
     assert!(!r.command_line().contains(REPO_ROOT_TOKEN), "left a token in {:?}", r.command_line());
     assert!(std::path::Path::new(r.program()).is_absolute(), "{:?} is not absolute", r.program());
-    assert!(r.program().ends_with("/scripts/venv/bin/python"));
+    let expected_suffix = if cfg!(windows) {
+        "/scripts/venv/Scripts/python.exe"
+    } else {
+        "/scripts/venv/bin/python"
+    };
+    assert!(
+        r.program().replace('\\', "/").ends_with(expected_suffix),
+        "unexpected resolved program: {:?}",
+        r.program()
+    );
     assert_eq!(r.args()[0], "--flag", "a non-path arg must pass through untouched");
     assert!(std::path::Path::new(&r.args()[1]).is_absolute());
     assert_eq!(r.env(), t.env.as_slice(), "resolution must not disturb the resolved secret env");
@@ -796,7 +805,16 @@ fn resolved_expands_the_hadron_token_across_program_and_args() {
         .expect("{hadron} needs no checkout, so this must resolve even from /");
     assert!(!r.command_line().contains(USER_HOME_TOKEN), "left a token in {:?}", r.command_line());
     assert!(std::path::Path::new(r.program()).is_absolute(), "{:?} is not absolute", r.program());
-    assert!(r.program().ends_with("/bridges/agy/venv/bin/python"));
+    let expected_suffix = if cfg!(windows) {
+        "/bridges/agy/venv/Scripts/python.exe"
+    } else {
+        "/bridges/agy/venv/bin/python"
+    };
+    assert!(
+        r.program().replace('\\', "/").ends_with(expected_suffix),
+        "unexpected resolved program: {:?}",
+        r.program()
+    );
     assert_eq!(r.args()[0], "--flag", "a non-path arg must pass through untouched");
     assert!(std::path::Path::new(&r.args()[1]).is_absolute());
     assert_eq!(r.env(), t.env.as_slice(), "resolution must not disturb the resolved secret env");
@@ -848,7 +866,16 @@ fn a_seat_command_written_relative_is_anchored_to_the_repo_root() {
 
     let r = t.resolved().expect("the test binary lives inside this repo");
     assert!(std::path::Path::new(r.program()).is_absolute(), "{:?} is still relative", r.program());
-    assert!(r.program().ends_with("/crates/hadron-gluon/scripts/venv/bin/python"));
+    let expected_suffix = if cfg!(windows) {
+        "/crates/hadron-gluon/scripts/venv/Scripts/python.exe"
+    } else {
+        "/crates/hadron-gluon/scripts/venv/bin/python"
+    };
+    assert!(
+        r.program().replace('\\', "/").ends_with(expected_suffix),
+        "unexpected resolved program: {:?}",
+        r.program()
+    );
     assert!(std::path::Path::new(&r.args()[0]).exists(), "{:?} does not exist", r.args()[0]);
 }
 
@@ -1017,13 +1044,24 @@ fn an_acp_seat_that_resolves_still_builds() {
 /// token. One skipped seat and one legible line instead.
 #[test]
 fn an_acp_seat_whose_program_is_absolute_and_absent_is_refused_at_seating() {
+    let (absent_program, absent_arg) = if cfg!(windows) {
+        (
+            r"C:\nonexistent\hadron\bridges\agy\venv\Scripts\python.exe",
+            r"C:\nonexistent\agy_acp.py",
+        )
+    } else {
+        (
+            "/nonexistent/hadron/bridges/agy/venv/bin/python",
+            "/nonexistent/agy_acp.py",
+        )
+    };
     let mut s = acp_seat("acp-ghost", "mystery");
     s.command = Some(AcpCommand {
-        program: "/nonexistent/hadron/bridges/agy/venv/bin/python".into(),
-        args: vec!["/nonexistent/agy_acp.py".into()],
+        program: absent_program.into(),
+        args: vec![absent_arg.into()],
     });
     let err = QuarkKind::from_seat(&s).unwrap_err().to_string();
-    assert!(err.contains("/nonexistent/hadron/bridges/agy/venv/bin/python"), "must name it: {err}");
+    assert!(err.contains(absent_program), "must name it: {err}");
     assert!(err.contains("does not exist"), "must say what is wrong: {err}");
 
     // A program with no separator is PATH-resolved by `execve` and must NOT be stat'd.
@@ -1183,9 +1221,14 @@ fn build_seat_resolves_the_cloud_vendor_and_wires_its_secret() {
 
 #[test]
 fn agy_bridge_seat_rejects_nonexistent_custom_program_without_blocking_provision() {
+    let absent_program = if cfg!(windows) {
+        r"C:\nonexistent\hadron-test-python-binary.exe"
+    } else {
+        "/nonexistent/hadron-test-python-binary"
+    };
     let mut s = acp_seat("acp-agy", "agy");
     s.command = Some(AcpCommand {
-        program: "/nonexistent/hadron-test-python-binary".to_string(),
+        program: absent_program.to_string(),
         args: vec![format!("{USER_HOME_TOKEN}/bridges/agy/agy_acp.py")],
     });
     let err = QuarkKind::from_seat(&s)

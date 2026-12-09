@@ -508,7 +508,7 @@ fn zzz_dump_real_index_fixture() {
 /// `description`/`SKILLS` order actually changes — never to silence this test.
 #[test]
 fn index_over_builtins_matches_the_pinned_fixture() {
-    let fixture = include_str!("../../testdata/builtins_index_snapshot.txt");
+    let fixture = include_str!("../../testdata/builtins_index_snapshot.txt").replace("\r\n", "\n");
     assert_eq!(index(&builtins()), fixture, "index(&builtins()) output moved — was that intentional?");
 }
 

@@ -481,7 +481,8 @@ async fn a_dead_agent_fails_the_turn_instead_of_hanging() {
         args: vec![],
         env: Vec::new(),
     };
-    let mut q = AcpQuark::new(QuarkId::new("dead"), Flavor::Worker, "", None, None, target);
+    let mut q = AcpQuark::new(QuarkId::new("dead"), Flavor::Worker, "", None, None, target)
+        .with_sandbox(hadron_gatekeeper::SandboxMode::Off);
 
     for attempt in 1..=2 {
         let err =
