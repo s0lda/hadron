@@ -5,6 +5,18 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.87] - 2026-12-09
+
+### Fixed
+- **100% Green Windows CI Test Portability (`hadron-gluon`)**:
+  - Fixed all 20 remaining Windows CI unit-test portability issues across `hadron-gluon`:
+    - `worktree/sccache_guard.rs`: joined `target`/`quarks` path segments natively and normalized `\` -> `/` in `test_sccache_env_generation_and_target_isolation`.
+    - `worktree.rs`: switched `prepend_cargo_bin_if_missing` test PATH assembly to `std::env::join_paths`, canonicalized `idle.path` before reaping with slash/case normalization in `reap_removes_an_idle_tree_and_the_sweep_then_takes_its_branch`, and added a portable `set_dir_times` helper (`FILE_FLAG_BACKUP_SEMANTICS | FILE_WRITE_ATTRIBUTES` on Windows, dropping the handle before `remove_dir_all`) across all 5 artifact-sweep tests.
+    - `merge.rs`, `snapshot.rs`, and `skills/tests.rs`: normalized Windows git `core.autocrlf` `\r\n` -> `\n` line endings in checkout/restore/fixture assertions.
+    - `engine/tests.rs`: replaced the fixed 500ms sleep race in `a_slow_merge_gate_does_not_block_sibling_quark_dispatch` with permit-storing `Notify::notify_one` + `gate_active` synchronization (bounded 5s timeout).
+    - `adapter/registry/tests.rs` & `adapter/acp/tests.rs`: used `is_absolute_path_str`, Windows `/Scripts/python.exe` suffixes, and `C:\nonexistent\...` test paths for unprovisioned/absent ACP seat validation, and set `SandboxMode::Off` in `a_dead_agent_fails_the_turn_instead_of_hanging` so direct ENOENT boot failure is tested without Windows PowerShell sandbox startup overhead.
+    - `quark_probe.rs`: gated `/proc`-specific `test_capture_dump_current_process` to `#[cfg(target_os = "linux")]` and added cross-platform `test_format_dump_renders_markdown_summary`.
+
 ## [0.33.86] - 2026-12-09
 
 ### Added

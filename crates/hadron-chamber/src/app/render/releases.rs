@@ -23,6 +23,15 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.87",
+        date: Some("2026-12-09"),
+        added: &[],
+        changed: &[],
+        fixed: &[
+            "100% Green Windows CI Test Portability (hadron-gluon): Fixed all 20 Windows CI unit-test portability issues across worktree (sccache_guard native path join, std::env::join_paths, pre-reap 8.3 canonicalization, Windows FILE_FLAG_BACKUP_SEMANTICS | FILE_WRITE_ATTRIBUTES directory aging), merge/snapshot/skills (core.autocrlf CRLF normalization), engine (Notify::notify_one + gate_active non-blocking gate test sync), adapter/{registry,acp} (is_absolute_path_str, Scripts/python.exe, C:\\nonexistent paths, SandboxMode::Off dead-agent boot test), and quark_probe (Linux /proc gating + cross-platform format_dump coverage)",
+        ],
+    },
+    Release {
         version: "0.33.86",
         date: Some("2026-12-09"),
         added: &[
