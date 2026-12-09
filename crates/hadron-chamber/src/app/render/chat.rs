@@ -891,8 +891,8 @@ impl super::Chamber {
             .flex_1()
             .min_h_0()
             .child(match selected {
-                ChatTab::Chat => scroll_container.vertical_scrollbar(&self.chat_list_state),
-                ChatTab::Log => scroll_container.vertical_scrollbar(&self.log_list_state),
+                ChatTab::Chat => scroll_container.vertical_scrollbar(self.list_caches.chat_state()),
+                ChatTab::Log => scroll_container.vertical_scrollbar(self.list_caches.log_state()),
                 ChatTab::Stats => scroll_container.vertical_scrollbar(&self.stats_scroll),
             });
 
@@ -976,7 +976,7 @@ impl super::Chamber {
                     .children(self.overdue_schedule_banners(cx))
                     .when_some(draft_card, |el, card| el.child(card))
                     .when_some(live_card, |el, card| el.child(card))
-                    .when(!self.chat_search_query.is_empty(), |el| {
+                    .when(!self.list_caches.chat_query().is_empty(), |el| {
                         el.child(self.chat_filter_pill(cx))
                     })
                     .child({
@@ -1808,10 +1808,12 @@ impl super::Chamber {
     /// The Chat tab: the conversation only (message events), styled like a chat
     /// with each author's avatar and name.
     pub(super) fn chat_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.chat_message_ixs.is_empty() {
+        if self.list_caches.chat_ixs().is_empty() {
             // An active `/find` that matches nothing is not an empty session: keep the
             // onboarding card for sessions that really have no chat yet.
-            if !self.chat_search_query.is_empty() && self.view.messages.iter().any(|m| m.is_chat()) {
+            if !self.list_caches.chat_query().is_empty()
+                && self.view.messages.iter().any(|m| m.is_chat())
+            {
                 return v_flex()
                     .p_4()
                     .child(empty_hint("No chat messages match your filter."))
@@ -1829,15 +1831,15 @@ impl super::Chamber {
             .size_full()
             .p_4()
             .child(
-                gpui::list(self.chat_list_state.clone(), move |ix, _window, cx| {
+                gpui::list(self.list_caches.chat_state().clone(), move |ix, _window, cx| {
                     if let Some(view) = weak_view.upgrade() {
                         let this = view.read(cx);
-                        if let Some(&real_ix) = this.chat_message_ixs.get(ix) {
+                        if let Some(&real_ix) = this.list_caches.chat_ixs().get(ix) {
                             if let Some(m) = this.view.messages.get(real_ix) {
                                 let mut add_divider = false;
                                 let m_date = m.ts.with_timezone(&local_offset).date_naive();
                                 if ix > 0 {
-                                    if let Some(&prev_real_ix) = this.chat_message_ixs.get(ix - 1) {
+                                    if let Some(&prev_real_ix) = this.list_caches.chat_ixs().get(ix - 1) {
                                         if let Some(prev_m) = this.view.messages.get(prev_real_ix) {
                                             if prev_m.ts.with_timezone(&local_offset).date_naive() != m_date {
                                                 add_divider = true;
@@ -1897,7 +1899,7 @@ impl super::Chamber {
         let today = chrono::Local::now().date_naive();
         let filter_bar = self.log_filter_bar(cx);
 
-        if self.log_message_ixs.is_empty() {
+        if self.list_caches.log_ixs().is_empty() {
             return v_flex()
                 .size_full()
                 .p_3()
@@ -1911,12 +1913,12 @@ impl super::Chamber {
             .p_3()
             .child(filter_bar)
             .child(
-                gpui::list(self.log_list_state.clone(), move |list_ix, _window, cx| {
+                gpui::list(self.list_caches.log_state().clone(), move |list_ix, _window, cx| {
                     if let Some(view) = weak_view.upgrade() {
                         let this = view.read(cx);
                         // `ix` is the row's index in `view.messages` (what `log_expanded`
                         // and the element ids key on); `list_ix` is its filtered position.
-                        let Some(&ix) = this.log_message_ixs.get(list_ix) else {
+                        let Some(&ix) = this.list_caches.log_ixs().get(list_ix) else {
                             return div().into_any_element();
                         };
                         if let Some(m) = this.view.messages.get(ix) {
@@ -1924,7 +1926,8 @@ impl super::Chamber {
                             let m_date = m.ts.with_timezone(&local_offset).date_naive();
                             if list_ix > 0 {
                                 if let Some(prev_m) = this
-                                    .log_message_ixs
+                                    .list_caches
+                                    .log_ixs()
                                     .get(list_ix - 1)
                                     .and_then(|&prev_ix| this.view.messages.get(prev_ix))
                                 {
@@ -2101,11 +2104,10 @@ impl super::Chamber {
     /// The Log tab's search box, kind pills, `N / M` counter and Clear. Pure display:
     /// every handler only edits in-memory filter state (`set_log_filter`).
     fn log_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.log_message_ixs.len();
+        let shown = self.list_caches.log_ixs().len();
         let total = self.view.messages.len();
-        let active = !self.log_search_query.is_empty()
-            || self.log_kind_filter != crate::model::LogKindFilter::All;
-        let selected = self.log_kind_filter;
+        let active = self.list_caches.has_log_filter();
+        let selected = self.list_caches.log_kind();
         v_flex()
             .flex_none()
             .w_full()
@@ -2188,7 +2190,8 @@ impl super::Chamber {
                             })
                             .child(kind.label())
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.set_log_filter(this.log_search_query.clone(), kind, cx);
+                                let query = this.list_caches.log_query().to_string();
+                                this.set_log_filter(query, kind, cx);
                             }))
                     })),
             )
@@ -2196,7 +2199,7 @@ impl super::Chamber {
 
     /// The status pill above the composer while `/find` narrows the chat.
     fn chat_filter_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.chat_message_ixs.len();
+        let shown = self.list_caches.chat_ixs().len();
         let total = self.view.messages.iter().filter(|m| m.is_chat()).count();
         h_flex()
             .id("chat-filter-pill")
@@ -2220,7 +2223,7 @@ impl super::Chamber {
                     .text_color(theme::text_secondary())
                     .child(format!(
                         "Filtering chat: {shown} of {total} messages — \u{201c}{}\u{201d}",
-                        self.chat_search_query
+                        self.list_caches.chat_query()
                     )),
             )
             .child(

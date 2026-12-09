@@ -62,8 +62,7 @@ impl super::Chamber {
             return;
         }
         if *shift {
-            let last = self.chat_message_ixs.len().saturating_sub(1);
-            let chat_state = self.chat_list_state.clone();
+            let (chat_state, last) = self.list_caches.deferred_chat_scroll_end();
             let input = input.clone();
             cx.on_next_frame(window, move |_, window, cx: &mut Context<Self>| {
                 input.update(cx, |state, cx| {
@@ -161,10 +160,7 @@ impl super::Chamber {
         }
 
         // The human just spoke — always snap to their new message.
-        self.chat_list_state
-            .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
-        self.log_list_state
-            .scroll_to_reveal_item(self.log_message_ixs.len().saturating_sub(1));
+        self.list_caches.scroll_both_to_end();
         cx.notify();
     }
 
@@ -177,8 +173,7 @@ impl super::Chamber {
     /// updated first, scrolling the viewport directly to the active cursor.
     pub(super) fn on_input_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.input.clone();
-        let last = self.chat_message_ixs.len().saturating_sub(1);
-        let chat_state = self.chat_list_state.clone();
+        let (chat_state, last) = self.list_caches.deferred_chat_scroll_end();
         cx.on_next_frame(window, move |_, window, cx: &mut Context<Self>| {
             input.update(cx, |state, cx| {
                 let pos = state.cursor_position();

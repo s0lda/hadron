@@ -1027,10 +1027,7 @@ impl super::Chamber {
                 poll_is_fresh,
             ) {
                 self.sync_view(&events);
-                self.chat_list_state
-                    .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
-                self.log_list_state
-                    .scroll_to_reveal_item(self.log_message_ixs.len().saturating_sub(1));
+                self.list_caches.scroll_both_to_end();
                 changed = true;
             } else if team_changed {
                 // The message list is unchanged (same events) but the resolved team is

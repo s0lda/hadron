@@ -147,6 +147,7 @@ use widgets::{
 
 mod actions;
 mod command_helpers;
+mod list_caches;
 mod settings;
 mod render;
 
@@ -454,24 +455,13 @@ struct Chamber {
     pub(super) last_plan_path: Option<String>,
     pub(super) manual_plan_override_at_message_len: Option<usize>,
     pub(super) last_incomplete_task: Option<String>,
-    /// Virtual list state for the Chat tab.
-    chat_list_state: gpui::ListState,
-    log_list_state: gpui::ListState,
+    /// Encapsulated Chat and Event Log virtual list indices, `ListState` handles,
+    /// and in-memory filter parameters so list counts can never drift from index vectors.
+    list_caches: list_caches::FieldListCaches,
     /// Log rows (by message index) the user has clicked to expand to their full body.
     log_expanded: std::collections::HashSet<usize>,
-    /// Maps a virtual list item index to the message's true index in `view.messages`,
-    /// narrowed by `chat_search_query`.
-    chat_message_ixs: Vec<usize>,
-    /// The Log tab's twin of `chat_message_ixs`, narrowed by `log_search_query` +
-    /// `log_kind_filter`. `log_list_state`'s count is this vector's length.
-    log_message_ixs: Vec<usize>,
-    /// Live chat filter, set while the composer holds `/find …` (or `/search …`).
-    /// In memory only — never written to the field.
-    chat_search_query: String,
-    /// The Log tab's search box and its last-seen value.
+    /// The Log tab's search box input entity.
     log_search_input: Entity<InputState>,
-    log_search_query: String,
-    log_kind_filter: model::LogKindFilter,
     /// Scroll position for the Stats tab.
     stats_scroll: ScrollHandle,
     /// Cache of parsed Markdown to HTML, keyed by message index and invalidated
@@ -1219,7 +1209,8 @@ impl Chamber {
             cx.subscribe_in(&log_search_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     let query = input.read(cx).value().to_string();
-                    this.set_log_filter(query, this.log_kind_filter, cx);
+                    let kind = this.list_caches.log_kind();
+                    this.set_log_filter(query, kind, cx);
                 }
             }),
             cx.subscribe_in(&file_tree_op_input, window, |this, _, event: &InputEvent, window, cx| {
@@ -1929,22 +1920,8 @@ impl Chamber {
         })
         .detach();
 
-        // Precompute the message indices for the virtualized chat.
-        let chat_message_ixs = model::chat_message_indices(&view.messages);
-
-        let chat_list_state = gpui::ListState::new(
-            chat_message_ixs.len(),
-            gpui::ListAlignment::Bottom,
-            px(1000.),
-        );
-
-        let log_message_ixs =
-            model::filter_log_message_indices(&view.messages, "", model::LogKindFilter::All);
-        let log_list_state = gpui::ListState::new(
-            log_message_ixs.len(),
-            gpui::ListAlignment::Bottom,
-            px(1000.),
-        );
+        // Precompute virtualized Chat & Log list caches atomically.
+        let list_caches = list_caches::FieldListCaches::new(&view.messages);
 
         // The commit graph reads newest-first, so it anchors at the top — unlike the
         // chat/log lists, which follow the newest message at the bottom.
@@ -2226,15 +2203,9 @@ impl Chamber {
             last_plan_path: None,
             manual_plan_override_at_message_len: None,
             last_incomplete_task: None,
-            chat_list_state,
-            log_list_state,
+            list_caches,
             log_expanded: std::collections::HashSet::new(),
-            chat_message_ixs,
-            log_message_ixs,
-            chat_search_query: String::new(),
             log_search_input,
-            log_search_query: String::new(),
-            log_kind_filter: model::LogKindFilter::All,
             stats_scroll,
             parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
             log_resolved_mentions: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),

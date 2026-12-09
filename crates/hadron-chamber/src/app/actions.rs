@@ -268,10 +268,11 @@ impl Chamber {
     /// with `view.messages.len()`, and after a reproject they agree. It took the next
     /// message to rebuild the index, which is when the whole history appeared at once.
     pub(super) fn resync_lists_to_projection(&mut self) {
-        self.chat_message_ixs = self.filtered_chat_ixs();
-        self.chat_list_state.reset(self.chat_message_ixs.len());
-        self.log_message_ixs = self.filtered_log_ixs();
-        self.log_list_state.reset(self.log_message_ixs.len());
+        self.list_caches.resync(&self.view.messages);
+        self.clear_projection_caches();
+    }
+
+    fn clear_projection_caches(&self) {
         self.parsed_markdown.borrow_mut().clear();
         self.log_resolved_mentions.borrow_mut().clear();
         self.turn_summaries.borrow_mut().clear();
@@ -279,35 +280,13 @@ impl Chamber {
         *self.cached_eval_report.borrow_mut() = None;
     }
 
-    /// `chat_message_ixs` as the current projection + `chat_search_query` define it —
-    /// the one formula every rebuild of that cache goes through.
-    fn filtered_chat_ixs(&self) -> Vec<usize> {
-        crate::model::filter_chat_message_indices(&self.view.messages, &self.chat_search_query)
-    }
-
-    /// `log_message_ixs` as the current projection + Log filters define it.
-    fn filtered_log_ixs(&self) -> Vec<usize> {
-        crate::model::filter_log_message_indices(
-            &self.view.messages,
-            &self.log_search_query,
-            self.log_kind_filter,
-        )
-    }
-
     /// Change the live chat filter (`/find`). In memory only: nothing reaches the
     /// field. A no-op when the query is unchanged, so every composer keystroke can
     /// call it without resetting the list's scroll.
     pub(super) fn set_chat_filter(&mut self, query: &str, cx: &mut Context<Self>) {
-        let query = query.trim();
-        if self.chat_search_query == query {
-            return;
+        if self.list_caches.set_chat_filter(query, &self.view.messages) {
+            cx.notify();
         }
-        self.chat_search_query = query.to_string();
-        self.chat_message_ixs = self.filtered_chat_ixs();
-        self.chat_list_state.reset(self.chat_message_ixs.len());
-        self.chat_list_state
-            .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
-        cx.notify();
     }
 
     /// Change the Log tab's text query and/or kind pill. In memory only.
@@ -317,16 +296,9 @@ impl Chamber {
         kind: crate::model::LogKindFilter,
         cx: &mut Context<Self>,
     ) {
-        if self.log_search_query == query && self.log_kind_filter == kind {
-            return;
+        if self.list_caches.set_log_filter(query, kind, &self.view.messages) {
+            cx.notify();
         }
-        self.log_search_query = query;
-        self.log_kind_filter = kind;
-        self.log_message_ixs = self.filtered_log_ixs();
-        self.log_list_state.reset(self.log_message_ixs.len());
-        self.log_list_state
-            .scroll_to_reveal_item(self.log_message_ixs.len().saturating_sub(1));
-        cx.notify();
     }
 
     /// Clear the Log tab's query (input box included) and kind pill.
@@ -355,7 +327,7 @@ impl Chamber {
                     window.focus(&self.input.focus_handle(cx), cx);
                     cx.notify();
                 } else {
-                    let prefill = format!("/find {}", self.chat_search_query);
+                    let prefill = format!("/find {}", self.list_caches.chat_query());
                     self.prefill_chat_input(&prefill, window, cx);
                 }
             }
@@ -365,14 +337,13 @@ impl Chamber {
     /// Whether a chat search is active — either a non-empty query or a `/find`/`/search`
     /// prefix sitting in the composer (such as right after `Ctrl+F` or backspacing the query).
     pub(super) fn has_active_chat_find(&self, cx: &App) -> bool {
-        !self.chat_search_query.is_empty()
+        !self.list_caches.chat_query().is_empty()
             || crate::text::find_query(&self.input.read(cx).value()).is_some()
     }
 
     /// Whether the Event Log has an active text query, kind pill, or non-empty search box.
     pub(super) fn has_active_log_filter(&self, cx: &App) -> bool {
-        !self.log_search_query.is_empty()
-            || self.log_kind_filter != crate::model::LogKindFilter::All
+        self.list_caches.has_log_filter()
             || !self.log_search_input.read(cx).value().is_empty()
     }
 
@@ -403,85 +374,74 @@ impl Chamber {
     /// for why row count alone cannot tell "grew" from "replaced".
     pub(super) fn sync_view(&mut self, events: &[Event]) {
         let old_first_ts = self.view.messages.first().map(|m| m.ts);
-        let old_chat_count = self.chat_message_ixs.len();
         let old_log_count = self.view.messages.len();
-        let old_log_ix_count = self.log_message_ixs.len();
 
         self.reproject(events);
 
-        if is_pure_append(old_first_ts, old_log_count, &self.view.messages) {
-            // A pure append leaves every old row untouched, so the filtered prefix is
-            // unchanged and only the appended tail can add entries: splice that tail.
-            self.chat_message_ixs = self.filtered_chat_ixs();
-            let new_chat_count = self.chat_message_ixs.len();
-            if new_chat_count > old_chat_count {
-                self.chat_list_state
-                    .splice(old_chat_count..old_chat_count, new_chat_count - old_chat_count);
-            }
-            // Cue on any new chat row, not on filtered growth: an active `/find`
-            // must not silence a quark asking for approval or an error notice
-            // followed by a trailing `status` row.
-            if let Some(last_chat) = newest_new_chat_row(&self.view.messages, old_log_count) {
-                if let Some(alert) = classify_chat_alert(
-                    last_chat,
-                    self.view.pending_permission.is_some(),
-                    &self.view.roster,
-                ) {
-                    match alert {
-                        ChatAlert::Error { title } => {
-                            self.audio_manager
-                                .trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
-                            if self.prefs.desktop_notifications
-                                && (self.prefs.notify_on_blocked
-                                    || self.prefs.notify_on_turn_finish)
-                            {
-                                crate::sys::send_desktop_notification(
-                                    &title,
-                                    &last_chat.body,
-                                    self.prefs.audio.enabled,
-                                );
+        match self
+            .list_caches
+            .splice_or_resync(old_first_ts, old_log_count, &self.view.messages)
+        {
+            super::list_caches::ListSyncMode::SplicedAppend => {
+                // Cue on any new chat row, not on filtered growth: an active `/find`
+                // must not silence a quark asking for approval or an error notice
+                // followed by a trailing `status` row.
+                if let Some(last_chat) = newest_new_chat_row(&self.view.messages, old_log_count) {
+                    if let Some(alert) = classify_chat_alert(
+                        last_chat,
+                        self.view.pending_permission.is_some(),
+                        &self.view.roster,
+                    ) {
+                        match alert {
+                            ChatAlert::Error { title } => {
+                                self.audio_manager
+                                    .trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
+                                if self.prefs.desktop_notifications
+                                    && (self.prefs.notify_on_blocked
+                                        || self.prefs.notify_on_turn_finish)
+                                {
+                                    crate::sys::send_desktop_notification(
+                                        &title,
+                                        &last_chat.body,
+                                        self.prefs.audio.enabled,
+                                    );
+                                }
                             }
-                        }
-                        ChatAlert::Blocked { title } => {
-                            self.audio_manager
-                                .trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
-                            if self.prefs.desktop_notifications && self.prefs.notify_on_blocked {
-                                crate::sys::send_desktop_notification(
-                                    &title,
-                                    &last_chat.body,
-                                    self.prefs.audio.enabled,
-                                );
+                            ChatAlert::Blocked { title } => {
+                                self.audio_manager
+                                    .trigger_cue(crate::app::audio::AudioCue::BlockedOnHuman);
+                                if self.prefs.desktop_notifications && self.prefs.notify_on_blocked {
+                                    crate::sys::send_desktop_notification(
+                                        &title,
+                                        &last_chat.body,
+                                        self.prefs.audio.enabled,
+                                    );
+                                }
                             }
-                        }
-                        ChatAlert::TurnFinish { title } => {
-                            self.audio_manager
-                                .trigger_cue(crate::app::audio::AudioCue::MessageReceived);
-                            self.audio_manager
-                                .trigger_cue(crate::app::audio::AudioCue::TurnFinish);
-                            if self.prefs.desktop_notifications && self.prefs.notify_on_turn_finish {
-                                crate::sys::send_desktop_notification(
-                                    &title,
-                                    &last_chat.body,
-                                    self.prefs.audio.enabled,
-                                );
+                            ChatAlert::TurnFinish { title } => {
+                                self.audio_manager
+                                    .trigger_cue(crate::app::audio::AudioCue::MessageReceived);
+                                self.audio_manager
+                                    .trigger_cue(crate::app::audio::AudioCue::TurnFinish);
+                                if self.prefs.desktop_notifications && self.prefs.notify_on_turn_finish {
+                                    crate::sys::send_desktop_notification(
+                                        &title,
+                                        &last_chat.body,
+                                        self.prefs.audio.enabled,
+                                    );
+                                }
                             }
                         }
                     }
                 }
+                if self.view.messages.len() > old_log_count {
+                    self.cached_stats.borrow_mut().clear();
+                    *self.cached_eval_report.borrow_mut() = None;
+                }
             }
-            let new_log_count = self.view.messages.len();
-            if new_log_count > old_log_count {
-                self.cached_stats.borrow_mut().clear();
-                *self.cached_eval_report.borrow_mut() = None;
+            super::list_caches::ListSyncMode::FullResync => {
+                self.clear_projection_caches();
             }
-            self.log_message_ixs = self.filtered_log_ixs();
-            let new_log_ix_count = self.log_message_ixs.len();
-            if new_log_ix_count > old_log_ix_count {
-                self.log_list_state
-                    .splice(old_log_ix_count..old_log_ix_count, new_log_ix_count - old_log_ix_count);
-            }
-        } else {
-            self.resync_lists_to_projection();
         }
     }
 
@@ -741,10 +701,7 @@ impl Chamber {
 
     fn post_chat_event(&mut self, event: Event, cx: &mut Context<Self>) {
         self.append_and_reload(event, cx);
-        self.chat_list_state
-            .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
-        self.log_list_state
-            .scroll_to_reveal_item(self.log_message_ixs.len().saturating_sub(1));
+        self.list_caches.scroll_both_to_end();
         cx.notify();
     }
 
@@ -4703,10 +4660,7 @@ impl Chamber {
             self.audio_manager.trigger_cue(crate::app::audio::AudioCue::GateApproval);
         }
         self.append_and_reload(hadron_gatekeeper::grant(&pending, approved), cx);
-        self.chat_list_state
-            .scroll_to_reveal_item(self.chat_message_ixs.len().saturating_sub(1));
-        self.log_list_state
-            .scroll_to_reveal_item(self.log_message_ixs.len().saturating_sub(1));
+        self.list_caches.scroll_both_to_end();
     }
 
     /// "Always allow" the pending op: append a *remembering* grant so the
