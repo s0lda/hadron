@@ -441,10 +441,11 @@ pub fn strip_ansi_codes(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pty_session_spawns_writes_reads_and_kills() {
+        use std::time::Duration;
         let temp = tempfile::tempdir().unwrap();
         let root = Root::new(temp.path().to_path_buf());
         let manager = PtyManager::new(root);
@@ -470,6 +471,23 @@ mod tests {
         manager.resize(id, 100, 30).await.unwrap();
 
         let _ = manager.kill(id).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pty_session_rejects_unsupported_windows_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Root::new(temp.path().to_path_buf());
+        let manager = PtyManager::new(root);
+
+        let err = manager
+            .spawn("cargo", &["--version"], Some(80), Some(24), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ForgeError::Rejected("PTY sessions are only supported on Unix platforms".into())
+        );
     }
 
     #[test]

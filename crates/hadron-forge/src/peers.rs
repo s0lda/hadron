@@ -395,22 +395,61 @@ mod tests {
 
     #[test]
     fn wsl_unc_project_root_lists_and_inspects_peer_worktrees() {
-        let (_tmp, main, peer_a) = fixture_multitree_repo();
-        let peer_b = main.join(".hadron").join("trees").join("peer-beta");
-        std::fs::write(peer_a.join("shared.rs"), "pub fn shared_fn() -> i32 { 1 }\n").unwrap();
-        std::fs::write(peer_b.join("shared.rs"), "pub fn shared_fn() -> i32 { 2 }\n").unwrap();
+        // Pure WSL UNC path/command routing uses POSIX Linux paths so Windows CI never
+        // constructs `\\wsl.localhost\Ubuntu\C:\...` or spawns `wsl.exe` without a distro.
+        let synth_unc_peer_a = hadron_lattice::wsl::format_wsl_unc_path(
+            "Ubuntu",
+            Path::new("/home/dev/main-repo/.hadron/trees/peer-alpha"),
+        );
+        assert!(hadron_lattice::wsl::is_wsl_unc_path(&synth_unc_peer_a));
+        assert_eq!(
+            crate::nucleus::derive_shared_hadron_dir(&synth_unc_peer_a),
+            hadron_lattice::wsl::format_wsl_unc_path(
+                "Ubuntu",
+                Path::new("/home/dev/main-repo/.hadron")
+            )
+        );
 
-        let unc_peer_a = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", &peer_a);
-        let root = Root::new(&unc_peer_a);
+        #[cfg(windows)]
+        {
+            let cmd = crate::nucleus::git_in_dir(&synth_unc_peer_a);
+            assert_eq!(cmd.get_program(), "wsl.exe");
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "-d",
+                    "Ubuntu",
+                    "--cd",
+                    "/home/dev/main-repo/.hadron/trees/peer-alpha",
+                    "--exec",
+                    "git",
+                ]
+            );
+        }
 
-        let peer_info = inspect_peer_worktree(&root, "peer-alpha").unwrap();
-        assert_eq!(peer_info.peer_id, "peer-alpha");
-        assert_eq!(peer_info.branch, "quark/peer-alpha/feat1");
-        assert!(peer_info.is_dirty);
+        #[cfg(not(windows))]
+        {
+            let (_tmp, main, peer_a) = fixture_multitree_repo();
+            let peer_b = main.join(".hadron").join("trees").join("peer-beta");
+            std::fs::write(peer_a.join("shared.rs"), "pub fn shared_fn() -> i32 { 1 }\n").unwrap();
+            std::fs::write(peer_b.join("shared.rs"), "pub fn shared_fn() -> i32 { 2 }\n").unwrap();
 
-        let report = detect_cross_worktree_conflicts(&root).unwrap();
-        assert_eq!(report.conflicts_detected, 1);
-        assert_eq!(report.conflicts[0].file_path, "shared.rs");
+            let unc_peer_a = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", &peer_a);
+            let root = Root::new(&unc_peer_a);
+
+            let peer_info = inspect_peer_worktree(&root, "peer-alpha").unwrap();
+            assert_eq!(peer_info.peer_id, "peer-alpha");
+            assert_eq!(peer_info.branch, "quark/peer-alpha/feat1");
+            assert!(peer_info.is_dirty);
+
+            let report = detect_cross_worktree_conflicts(&root).unwrap();
+            assert_eq!(report.conflicts_detected, 1);
+            assert_eq!(report.conflicts[0].file_path, "shared.rs");
+        }
     }
 
     #[test]

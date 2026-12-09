@@ -155,7 +155,10 @@ pub fn parse_git_common_repo_root(project: &Path, git_common_stdout: &str) -> Re
     let repo_root = git_common
         .parent()
         .ok_or_else(|| ForgeError::Io(format!("git common dir has no parent: {}", git_common.display())))?;
-    Ok(repo_root.to_path_buf())
+    // Normalize Windows 8.3 short paths (`RUNNER~1`) and Git forward slashes (`/`)
+    // against canonical host paths when the directory exists on disk.
+    Ok(hadron_lattice::sys::paths::canonicalize(repo_root)
+        .unwrap_or_else(|_| repo_root.to_path_buf()))
 }
 
 /// Resolve the main repository checkout root from any worktree or project path,
@@ -303,10 +306,14 @@ fn search_single_file(
 ) -> Result<String, ForgeError> {
     let content = std::fs::read_to_string(file_path).map_err(|e| ForgeError::Io(e.to_string()))?;
     let query_lower = query.to_lowercase();
+    let canonical_root = hadron_lattice::sys::paths::canonicalize(nucleus_root.path())
+        .unwrap_or_else(|_| nucleus_root.path().to_path_buf());
     let rel_display = file_path
         .strip_prefix(nucleus_root.path())
+        .or_else(|_| file_path.strip_prefix(&canonical_root))
         .unwrap_or(file_path)
-        .to_string_lossy();
+        .to_string_lossy()
+        .replace('\\', "/");
 
     let mut line_matches = Vec::new();
     for (idx, line) in content.lines().enumerate() {
@@ -374,9 +381,11 @@ mod tests {
             .success());
 
         let root = derive_nucleus_root(&project).expect("a git checkout resolves");
+        let expected_project =
+            hadron_lattice::sys::paths::canonicalize(&project).unwrap_or_else(|_| project.clone());
         assert_eq!(
             root.path(),
-            project.join(".hadron").join("nucleus"),
+            expected_project.join(".hadron").join("nucleus"),
             "the nucleus must be the project's own, whatever repo the binary came from"
         );
     }
@@ -407,9 +416,11 @@ mod tests {
         git(&["worktree", "add", "-q", tree.to_str().unwrap()], &main);
 
         let root = derive_nucleus_root(&tree).expect("a linked worktree resolves");
+        let expected_main =
+            hadron_lattice::sys::paths::canonicalize(&main).unwrap_or_else(|_| main.clone());
         assert_eq!(
             root.path(),
-            main.join(".hadron").join("nucleus"),
+            expected_main.join(".hadron").join("nucleus"),
             "a linked worktree must share the MAIN checkout's nucleus"
         );
     }
@@ -470,21 +481,25 @@ mod tests {
         std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
         git(&["worktree", "add", "-q", tree.to_str().unwrap()], &main);
 
-        let unc_tree = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", &tree);
-        let expected_unc_main = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", &main);
+        // Pure WSL UNC parsing & shared `.hadron` resolution use synthetic POSIX paths
+        // so Windows runners never build `\\wsl.localhost\Ubuntu\C:\...` or spawn `wsl.exe`.
+        let linux_main = Path::new("/home/dev/main-checkout");
+        let linux_tree = Path::new("/home/dev/main-checkout/.hadron/trees/cli-agy");
+        let synth_unc_tree = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", linux_tree);
+        let synth_unc_main = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", linux_main);
 
         // Also verify WSL noise stripping in parse_git_common_repo_root
-        let noisy_out = format!(
-            "wsl: Failed to mount Z:\\, see dmesg for more details.\r\n{}/.git\r\n",
-            main.display()
-        );
-        let parsed_root = parse_git_common_repo_root(&unc_tree, &noisy_out).unwrap();
-        assert_eq!(parsed_root, expected_unc_main);
-
-        let root = derive_nucleus_root(&unc_tree).expect("WSL UNC linked worktree resolves");
+        let noisy_out =
+            "wsl: Failed to mount Z:\\, see dmesg for more details.\r\n/home/dev/main-checkout/.git\r\n";
+        let parsed_root = parse_git_common_repo_root(&synth_unc_tree, noisy_out).unwrap();
+        assert_eq!(parsed_root, synth_unc_main);
         assert_eq!(
-            root.path(),
-            expected_unc_main.join(".hadron").join("nucleus")
+            derive_shared_hadron_dir(&synth_unc_tree),
+            hadron_lattice::wsl::format_wsl_unc_path(
+                "Ubuntu",
+                Path::new("/home/dev/main-checkout/.hadron")
+            ),
+            "WSL UNC worktree inside .hadron/trees/<id> resolves shared .hadron"
         );
 
         assert_eq!(
@@ -492,6 +507,19 @@ mod tests {
             main.join(".hadron"),
             "worktree inside .hadron/trees/<id> resolves shared .hadron"
         );
+
+        // Live `derive_nucleus_root` over a WSL UNC path only runs on non-Windows where
+        // `git_in_dir` unwraps the UNC prefix onto the local tempdir without requiring WSL.
+        #[cfg(not(windows))]
+        {
+            let unc_tree = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", &tree);
+            let expected_unc_main = hadron_lattice::wsl::format_wsl_unc_path("Ubuntu", &main);
+            let root = derive_nucleus_root(&unc_tree).expect("WSL UNC linked worktree resolves");
+            assert_eq!(
+                root.path(),
+                expected_unc_main.join(".hadron").join("nucleus")
+            );
+        }
     }
 }
 

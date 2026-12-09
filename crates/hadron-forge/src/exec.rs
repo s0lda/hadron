@@ -119,13 +119,32 @@ pub fn arg_is_jailed(arg: &str) -> bool {
     if REROOTING.contains(&flag) {
         return false;
     }
+    // Reject root-relative (`/etc/passwd`, `\Windows\System32`), UNC (`\\server\share`),
+    // Windows drive-letter prefixes (`C:foo`, `C:\Windows`), and `..` traversal across
+    // ALL OSes (`Path::is_absolute()` is false for `/foo` and `C:foo` on Windows, and
+    // `Component::Prefix` is only parsed on Windows).
+    if value.starts_with('/') || value.starts_with('\\') {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    if value.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
     let path = Path::new(value);
     if path.is_absolute() {
         return false;
     }
-    !path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+    !path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::ParentDir
+        )
+    })
 }
 
 /// Bounded subprocess primitives re-exported from the workspace SSOT in
@@ -311,18 +330,37 @@ mod tests {
 
     #[test]
     fn an_argument_may_not_leave_the_worktree() {
-        for ok in ["status", "--workspace", "src/lib.rs", "--message-format=json", "-p", "test"] {
+        for ok in [
+            "status",
+            "--workspace",
+            "src/lib.rs",
+            "--message-format=json",
+            "-p",
+            "test",
+            "main..HEAD",
+            "main...HEAD",
+        ] {
             assert!(arg_is_jailed(ok), "{ok:?} is ordinary");
         }
         for bad in [
             "/etc/passwd",
+            r"\Windows\System32",
+            "C:foo",
+            r"C:\Windows",
+            "C:/Windows",
+            r"\\server\share",
+            "//server/share",
             "../outside",
+            r"..\outside",
             "src/../../outside",
+            r"src\..\..\outside",
             "-C",
             "--git-dir",
             "--git-dir=/home/other/.git",
             "--work-tree=/",
+            r"--work-tree=C:\Windows",
             "--manifest-path=../../other/Cargo.toml",
+            "--path=C:foo",
         ] {
             assert!(!arg_is_jailed(bad), "{bad:?} must be refused");
         }

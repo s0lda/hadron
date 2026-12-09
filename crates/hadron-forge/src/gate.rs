@@ -117,7 +117,7 @@ pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
                             hadron_lattice::json_store::write_bytes_atomic(&path, &bytes)
                                 .map_err(ForgeError::Io)?;
                             if let Ok(rel) = path.strip_prefix(root_path) {
-                                touched.push(rel.to_string_lossy().to_string());
+                                touched.push(rel.to_string_lossy().replace('\\', "/"));
                             }
                         }
                     }
