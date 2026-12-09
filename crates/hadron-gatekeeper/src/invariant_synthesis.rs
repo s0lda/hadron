@@ -158,7 +158,10 @@ error[E0277]: the trait bound `PopupMenuItem: From<&str>` is not satisfied
         let temp = tempdir().unwrap();
         let path = write_synthesized_invariant(temp.path(), &inv).unwrap();
         assert!(path.exists());
-        assert!(path.to_string_lossy().contains("compiler/fix-error-e0277.md"));
+        assert!(path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("compiler/fix-error-e0277.md"));
     }
 
     #[test]

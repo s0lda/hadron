@@ -32,24 +32,15 @@ pub mod security_audit;
 pub mod watchdog;
 pub mod blast_radius;
 pub mod git_bisect;
-pub mod wiretap;
 pub mod ast_rewrite;
 pub mod secret_vault;
 pub mod flamegraph;
-pub mod fuzz_harness;
 pub mod nucleus_graph;
 pub mod binary_bloat;
 pub mod release_sync;
-pub mod time_travel;
-pub mod mutation;
 pub mod benchmark_guard;
 pub mod topology;
 pub mod task_scheduler;
-pub mod preon_evolution;
-pub mod prompt_distiller;
-pub mod mesh;
-pub mod pty_pairing;
-pub mod breakpoints;
 pub mod research;
 pub mod trace_slicer;
 pub mod tree_checkpoint;
@@ -208,18 +199,6 @@ impl ForgeMcpServer {
                 + Self::screenshot_router()
                 + Self::preview_router()
                 + Self::e2e_router();
-        }
-        if filter.categories.contains(&pruning::ToolCategory::Experimental) {
-            tool_router = tool_router
-                + Self::pty_pairing_router()
-                + Self::breakpoints_router()
-                + Self::mesh_router()
-                + Self::time_travel_router()
-                + Self::mutation_router()
-                + Self::preon_evolution_router()
-                + Self::prompt_distiller_router()
-                + Self::fuzz_harness_router()
-                + Self::wiretap_router();
         }
 
         Self {

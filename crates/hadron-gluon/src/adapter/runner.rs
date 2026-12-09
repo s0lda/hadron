@@ -1045,8 +1045,11 @@ mod tests {
 
     #[test]
     fn test_cli_invocation_wsl_wrapping() {
+        // Use a binary name guaranteed not to exist on a Windows CI host so
+        // `should_run_in_wsl` consistently routes through `wsl.exe` on both
+        // Linux and Windows runners (where `cargo.exe` exists on the host).
         let inv = CliInvocation {
-            program: "cargo".to_string(),
+            program: "hadron-wsl-only-bin".to_string(),
             args: vec!["check".to_string(), "--workspace".to_string()],
             stdin: String::new(),
             cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu-22.04\home\user\project"),
@@ -1062,7 +1065,7 @@ mod tests {
             "--cd",
             "/home/user/project",
             "--exec",
-            "cargo",
+            "hadron-wsl-only-bin",
             "check",
             "--workspace",
         ]);
@@ -1072,10 +1075,23 @@ mod tests {
         let low = CliInvocation { env: RedactedEnv::default(), ..inv.clone() };
         assert!(low.low_priority());
         let (_, low_args) = low.resolve_execution_command();
+        #[cfg(not(windows))]
         assert_eq!(
             &low_args[4..],
-            ["--exec", "nice", "-n", "10", "ionice", "-c3", "cargo", "check", "--workspace"]
+            ["--exec", "nice", "-n", "10", "ionice", "-c3", "hadron-wsl-only-bin", "check", "--workspace"]
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(&low_args[0..5], ["-d", "Ubuntu-22.04", "--cd", "/home/user/project", "--exec"]);
+            assert!(
+                low_args.ends_with(&[
+                    "hadron-wsl-only-bin".to_string(),
+                    "check".to_string(),
+                    "--workspace".to_string()
+                ]),
+                "unexpected WSL low-priority args: {low_args:?}"
+            );
+        }
 
         // With WorktreeOnly (the default when sandbox_mode is omitted in team.json),
         // WSL execution must use Linux bwrap (or direct WSL fallback) and NEVER powershell.exe.

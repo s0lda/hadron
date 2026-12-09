@@ -382,13 +382,24 @@ pub fn ensure_with_base_and_carry(
 pub fn list(repo_root: &Path) -> anyhow::Result<Vec<Worktree>> {
     let out = git(repo_root, &["worktree", "list", "--porcelain"])?;
     let trees = trees_dir(repo_root);
+    let canon_trees = hadron_lattice::sys::paths::canonicalize(&trees).ok();
     let wsl_distro = hadron_lattice::wsl::parse_wsl_unc_path(repo_root).map(|(d, _)| d);
     let mut found = Vec::new();
     let mut path: Option<PathBuf> = None;
     let mut branch = String::new();
     let flush = |path: &mut Option<PathBuf>, branch: &mut String, found: &mut Vec<Worktree>| {
         if let Some(p) = path.take() {
-            if p.parent() == Some(trees.as_path()) {
+            let in_trees = p.parent().is_some_and(|parent| {
+                parent == trees.as_path()
+                    || canon_trees.as_deref().is_some_and(|ct| {
+                        parent == ct
+                            || hadron_lattice::sys::paths::canonicalize(parent)
+                                .ok()
+                                .as_deref()
+                                == Some(ct)
+                    })
+            });
+            if in_trees {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     found.push(Worktree {
                         quark: QuarkId::new(name),
@@ -1787,10 +1798,18 @@ pub(crate) mod tests {
 
         let target = env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR").expect("target dir is set");
         // The main root is what git reports, so compare against the canonicalized
-        // repo dir — `git_repo` lives under a temp dir that is a symlink on some boxes.
-        let expected = std::fs::canonicalize(repo.path()).unwrap().join("target");
+        // repo dir (stripping Windows `\\?\` verbatim prefixes and expanding 8.3 short names).
+        let expected = hadron_lattice::sys::paths::canonicalize(repo.path())
+            .unwrap()
+            .join("target");
+        let got_path = PathBuf::from(&target.1);
+        let got_normalized = got_path
+            .parent()
+            .and_then(|p| hadron_lattice::sys::paths::canonicalize(p).ok())
+            .map(|p| p.join(got_path.file_name().unwrap_or_default()))
+            .unwrap_or(got_path);
         assert_eq!(
-            PathBuf::from(&target.1),
+            got_normalized,
             expected,
             "the worktree must build into the main checkout's target, not {:?}",
             wt.path.join("target"),
@@ -2653,6 +2672,7 @@ pub(crate) mod tests {
         assert!(!repo.path().join(".hadron/trees/acp-agy/target").exists());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn wsl_unc_repo_root_sweeps_stale_artifacts_and_honors_cargo_lock() {
         let repo = tempfile::tempdir().unwrap();

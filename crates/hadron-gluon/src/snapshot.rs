@@ -464,10 +464,20 @@ mod tests {
     #[test]
     fn a_command_that_outlives_its_deadline_is_killed_and_reported() {
         let started = std::time::Instant::now();
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        #[cfg(windows)]
+        let (cmd, argv): (Command, &[&str]) = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "31", "127.0.0.1"]);
+            (c, &["ping", "-n", "31", "127.0.0.1"])
+        };
+        #[cfg(not(windows))]
+        let (cmd, argv): (Command, &[&str]) = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            (c, &["sleep", "30"])
+        };
 
-        let err = run_bounded(cmd, std::time::Duration::from_millis(300), &["sleep", "30"])
+        let err = run_bounded(cmd, std::time::Duration::from_millis(300), argv)
             .expect_err("a 30s sleep under a 300ms deadline must not succeed");
 
         assert!(

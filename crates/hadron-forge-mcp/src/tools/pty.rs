@@ -205,9 +205,11 @@ impl ForgeMcpServer {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::Duration;
     use tempfile::tempdir;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pty_router_tools_lifecycle() {
         let temp = tempdir().unwrap();
@@ -253,5 +255,33 @@ pub mod tests {
             .pty_kill(Parameters(PtyKillArgs { pty_id: 1 }))
             .await;
         assert!(kill_res.0.ok);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pty_router_start_rejects_unsupported_windows_platform() {
+        let temp = tempdir().unwrap();
+        let server = ForgeMcpServer::new(temp.path().to_path_buf());
+
+        let start_res = server
+            .pty_start(Parameters(PtyStartArgs {
+                program: "cargo".into(),
+                args: vec!["--version".into()],
+                cols: Some(80),
+                rows: Some(24),
+                env: None,
+            }))
+            .await;
+        assert!(!start_res.0.ok);
+        assert!(
+            start_res
+                .0
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("only supported on Unix platforms"),
+            "unexpected reason: {:?}",
+            start_res.0.reason
+        );
     }
 }

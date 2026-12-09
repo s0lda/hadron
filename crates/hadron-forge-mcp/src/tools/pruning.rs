@@ -9,7 +9,6 @@ pub enum ToolCategory {
     Nucleus,
     Profiling,
     Web,
-    Experimental,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,8 +17,7 @@ pub struct ToolFilter {
 }
 
 impl ToolFilter {
-    /// Standard tool surface covering all 7 production categories while omitting
-    /// stateless/experimental stub routers.
+    /// Standard tool surface covering all 7 production categories.
     pub fn default_profile() -> Self {
         let mut categories = HashSet::new();
         categories.insert(ToolCategory::Core);
@@ -30,13 +28,6 @@ impl ToolFilter {
         categories.insert(ToolCategory::Profiling);
         categories.insert(ToolCategory::Web);
         Self { categories }
-    }
-
-    /// Full tool surface including [`ToolCategory::Experimental`] for explicit opt-in.
-    pub fn all() -> Self {
-        let mut filter = Self::default_profile();
-        filter.categories.insert(ToolCategory::Experimental);
-        filter
     }
 
     pub fn from_skill(skill: &str) -> Self {
@@ -70,7 +61,7 @@ mod tests {
     use super::*;
     use crate::tools::ForgeMcpServer;
 
-    const EXPERIMENTAL_TOOLS: &[&str] = &[
+    const REMOVED_EXPERIMENTAL_TOOLS: &[&str] = &[
         "hadron_forge_pty_pairing",
         "hadron_forge_tool_breakpoints",
         "hadron_forge_swarm_mesh",
@@ -121,7 +112,7 @@ mod tests {
     ];
 
     #[test]
-    fn default_profile_excludes_experimental_and_keeps_standard_tools() {
+    fn default_profile_keeps_standard_tools_and_omits_removed_stubs() {
         let dir = tempfile::tempdir().unwrap();
         let new_server = ForgeMcpServer::new(dir.path());
         let default_server = ForgeMcpServer::with_filter(
@@ -131,10 +122,10 @@ mod tests {
         );
 
         for server in [&new_server, &default_server] {
-            for tool in EXPERIMENTAL_TOOLS {
+            for tool in REMOVED_EXPERIMENTAL_TOOLS {
                 assert!(
                     !server.tool_router.has_route(tool),
-                    "default_profile must exclude experimental stub `{tool}`"
+                    "removed stub `{tool}` must not be registered"
                 );
             }
             for tool in STANDARD_SAMPLE_TOOLS {
@@ -147,30 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn all_profile_includes_experimental_and_standard_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = ForgeMcpServer::with_filter(
-            dir.path(),
-            dir.path().join(".hadron/nucleus"),
-            ToolFilter::all(),
-        );
-
-        for tool in EXPERIMENTAL_TOOLS {
-            assert!(
-                server.tool_router.has_route(tool),
-                "ToolFilter::all() must include experimental tool `{tool}`"
-            );
-        }
-        for tool in STANDARD_SAMPLE_TOOLS {
-            assert!(
-                server.tool_router.has_route(tool),
-                "ToolFilter::all() must include standard tool `{tool}`"
-            );
-        }
-    }
-
-    #[test]
-    fn from_skill_gates_categories_and_excludes_experimental() {
+    fn from_skill_gates_categories_without_removed_stubs() {
         let dir = tempfile::tempdir().unwrap();
         let nucleus = dir.path().join(".hadron/nucleus");
 
@@ -188,7 +156,7 @@ mod tests {
         assert!(!plan_server.tool_router.has_route("hadron_forge_flamegraph"));
         assert!(!plan_server.tool_router.has_route("hadron_forge_spec_compile"));
         assert!(!plan_server.tool_router.has_route("hadron_forge_browser_navigate"));
-        for tool in EXPERIMENTAL_TOOLS {
+        for tool in REMOVED_EXPERIMENTAL_TOOLS {
             assert!(!plan_server.tool_router.has_route(tool));
         }
 
@@ -220,7 +188,7 @@ mod tests {
         assert!(!perf_server.tool_router.has_route("hadron_forge_vcr"));
         assert!(!perf_server.tool_router.has_route("hadron_forge_spec_compile"));
         assert!(!perf_server.tool_router.has_route("hadron_forge_query_nucleus"));
-        for tool in EXPERIMENTAL_TOOLS {
+        for tool in REMOVED_EXPERIMENTAL_TOOLS {
             assert!(!perf_server.tool_router.has_route(tool));
         }
 
@@ -228,7 +196,7 @@ mod tests {
         for tool in STANDARD_SAMPLE_TOOLS {
             assert!(fallback_server.tool_router.has_route(tool));
         }
-        for tool in EXPERIMENTAL_TOOLS {
+        for tool in REMOVED_EXPERIMENTAL_TOOLS {
             assert!(!fallback_server.tool_router.has_route(tool));
         }
     }

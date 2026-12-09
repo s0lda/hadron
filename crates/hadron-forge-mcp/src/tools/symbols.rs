@@ -756,13 +756,14 @@ while True:
         )
         .unwrap();
 
+        let python_bin = if cfg!(windows) { "python" } else { "python3" };
         let daemon = hadron_forge::lsp_daemon::LspDaemon::spawn(
-            "python3",
+            python_bin,
             &["-c", FAKE_LSP_PY],
             &Root::new(dir.path()),
         )
         .await
-        .expect("fake python3 LSP server should spawn");
+        .expect("fake python LSP server should spawn");
 
         let server = ForgeMcpServer::new(dir.path());
         server.lsp_daemon.set(Some(daemon)).ok().unwrap();

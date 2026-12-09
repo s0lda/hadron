@@ -683,7 +683,11 @@ fn collect_code_files(base: &Path, current: &Path, acc: &mut Vec<String>) -> Res
             }
             collect_code_files(base, &p, acc)?;
         } else if p.is_file() {
-            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().to_string();
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
             if lang_for_path(&rel) != Lang::Opaque {
                 acc.push(rel);
             }
@@ -717,7 +721,7 @@ fn walk_dir_callers(
                 .strip_prefix(base_root)
                 .unwrap_or(&path)
                 .to_string_lossy()
-                .to_string();
+                .replace('\\', "/");
             let lang = lang_for_path(&rel);
             if lang != Lang::Opaque {
                 if let Ok(content) = fs::read_to_string(&path) {

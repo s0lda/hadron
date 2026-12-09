@@ -59,9 +59,10 @@ mod tests {
     fn sccache_env_configures_isolated_target_with_shared_compiler_cache() {
         let env = configure_sccache_worktree_env(Path::new("/tmp/worktree-1"));
         assert_eq!(env.get("RUSTC_WRAPPER").map(|s| s.as_str()), Some("sccache"));
+        let expected_target = Path::new("/tmp/worktree-1").join("target");
         assert_eq!(
             env.get("CARGO_TARGET_DIR").map(|s| s.as_str()),
-            Some("/tmp/worktree-1/target")
+            Some(expected_target.to_string_lossy().as_ref())
         );
         assert!(env.contains_key("SCCACHE_DIR"));
         assert_eq!(env.get("CARGO_INCREMENTAL").map(|s| s.as_str()), Some("0"));

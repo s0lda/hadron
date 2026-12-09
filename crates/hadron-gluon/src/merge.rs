@@ -1819,12 +1819,15 @@ mod tests {
         let repo = git_repo();
         let wt = worktree::ensure(repo.path(), &q("opus"), "01AAA").unwrap();
 
+        #[cfg(windows)]
+        let (passed, out) = run_tests_with(&wt, "cmd", &["/C", "cd"]).await.unwrap();
+        #[cfg(not(windows))]
         let (passed, out) = run_tests_with(&wt, "pwd", &[]).await.unwrap();
         assert!(passed);
         let ran_in = std::path::PathBuf::from(out.trim());
         assert_eq!(
-            ran_in.canonicalize().unwrap(),
-            wt.path.canonicalize().unwrap(),
+            hadron_lattice::sys::paths::canonicalize(&ran_in).unwrap(),
+            hadron_lattice::sys::paths::canonicalize(&wt.path).unwrap(),
             "the gate must test the quark's branch, in the quark's tree"
         );
     }
@@ -1843,6 +1846,11 @@ mod tests {
         // Both sides get canonicalized, so the dir has to exist to be resolved.
         std::fs::create_dir_all(repo.path().join("target")).unwrap();
 
+        #[cfg(windows)]
+        let (passed, out) = run_tests_with(&wt, "cmd", &["/C", "echo %CARGO_TARGET_DIR%"])
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
         let (passed, out) = run_tests_with(&wt, "sh", &["-c", "echo $CARGO_TARGET_DIR"])
             .await
             .unwrap();
@@ -1850,8 +1858,8 @@ mod tests {
 
         let got = std::path::PathBuf::from(out.trim());
         assert_eq!(
-            got.canonicalize().unwrap(),
-            repo.path().join("target").canonicalize().unwrap(),
+            hadron_lattice::sys::paths::canonicalize(&got).unwrap(),
+            hadron_lattice::sys::paths::canonicalize(&repo.path().join("target")).unwrap(),
             "the gate must build into the main checkout's target, not the worktree's"
         );
         // And emphatically NOT the worktree's own (cold, duplicated) target dir.
@@ -1868,6 +1876,7 @@ mod tests {
     /// up, and it kills the whole process TREE. `cargo test` is a launcher — killing
     /// only the launcher orphans the test binary, which is the process that was still
     /// burning CPU long after the daemon stopped waiting for it.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_suite_is_cut_at_the_deadline_and_its_whole_tree_killed() {
         let repo = git_repo();
@@ -1905,15 +1914,49 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_hung_suite_is_cut_at_the_deadline_on_windows() {
+        let repo = git_repo();
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01AAA").unwrap();
+
+        let (passed, out) = run_tests_within(
+            &wt,
+            "ping",
+            &["-n", "31", "127.0.0.1"],
+            std::time::Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+
+        assert!(!passed, "a suite that never finishes is red, not green");
+        assert!(
+            out.contains("did not finish within"),
+            "the human is told what happened: {out}"
+        );
+    }
+
     #[test]
     fn gate_command_wraps_wsl_trees_in_nice_ionice_only_when_low_priority() {
         let wsl = Path::new(r"\\wsl.localhost\Ubuntu\home\u\repo");
         let (prog, low) = gate_command(wsl, "/bin/cargo", &["test", "--workspace"], true);
         assert_eq!(prog, "wsl.exe");
+        assert_eq!(&low[0..5], ["-d", "Ubuntu", "--cd", "/home/u/repo", "--exec"]);
         // Off-Windows `resolve_wsl_program_path` echoes its input, so both tools "resolve".
+        // On Windows without an `Ubuntu` distro, probes return `None` and pass through directly.
+        #[cfg(not(windows))]
         assert_eq!(
             &low[4..],
             ["--exec", "nice", "-n", "10", "ionice", "-c3", "/bin/cargo", "test", "--workspace"]
+        );
+        #[cfg(windows)]
+        assert!(
+            low.ends_with(&[
+                "/bin/cargo".to_string(),
+                "test".to_string(),
+                "--workspace".to_string()
+            ]),
+            "unexpected WSL command args: {low:?}"
         );
 
         let (_, plain) = gate_command(wsl, "/bin/cargo", &["test", "--workspace"], false);
@@ -1924,6 +1967,7 @@ mod tests {
         assert_eq!((prog.as_str(), args), ("cargo", vec!["test".to_string()]));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_tests_within_streaming_delivers_live_lines_and_enforces_timeout() {
         let repo = git_repo();
@@ -2004,11 +2048,65 @@ mod tests {
         assert_eq!(first, second, "grandchild must be killed on streaming timeout");
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_tests_within_streaming_delivers_live_lines_and_enforces_timeout_on_windows() {
+        let repo = git_repo();
+        let wt = worktree::ensure(repo.path(), &q("opus"), "01STR").unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let captured_sink = std::sync::Arc::clone(&captured);
+        let sink: GateLineSink = std::sync::Arc::new(move |stream, line| {
+            captured_sink
+                .lock()
+                .unwrap()
+                .push((stream.to_string(), line.to_string()));
+        });
+
+        let (passed, tail) = run_tests_within_streaming(
+            &wt,
+            "cmd",
+            &[
+                "/C",
+                "echo test alpha ... ok& echo warn stderr 1>&2& echo test beta ... ok",
+            ],
+            std::time::Duration::from_secs(5),
+            Some(sink),
+        )
+        .await
+        .unwrap();
+
+        assert!(passed);
+        assert!(tail.contains("test alpha ... ok"), "{tail}");
+        assert!(tail.contains("warn stderr"), "{tail}");
+        let lines = captured.lock().unwrap().clone();
+        assert!(lines.iter().any(|(s, l)| s == "stdout" && l.contains("test alpha ... ok")));
+        assert!(lines.iter().any(|(s, l)| s == "stdout" && l.contains("test beta ... ok")));
+        assert!(lines.iter().any(|(s, l)| s == "stderr" && l.contains("warn stderr")));
+
+        let (hung_passed, hung_out) = run_tests_within_streaming(
+            &wt,
+            "ping",
+            &["-n", "31", "127.0.0.1"],
+            std::time::Duration::from_millis(400),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!hung_passed);
+        assert!(hung_out.contains("did not finish within"), "{hung_out}");
+    }
+
     #[tokio::test]
     async fn red_tests_are_reported_as_failure_with_their_output() {
         let repo = git_repo();
         let wt = worktree::ensure(repo.path(), &q("opus"), "01AAA").unwrap();
 
+        #[cfg(windows)]
+        let (passed, out) = run_tests_with(&wt, "cmd", &["/C", "echo boom 1>&2 & exit /b 1"])
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
         let (passed, out) = run_tests_with(&wt, "sh", &["-c", "echo boom >&2; exit 1"])
             .await
             .unwrap();

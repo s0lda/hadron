@@ -669,7 +669,12 @@ mod tests {
         let scrubbed = sandbox.scrub_environment();
         assert!(scrubbed.contains_key("PATH"));
 
-        // Execute a quick command (echo / sh)
+        // Execute a quick command (`cmd /C echo` on Windows, `echo` on Unix)
+        #[cfg(windows)]
+        let report = sandbox
+            .run_command("cmd", &["/C", "echo", "isolated sandbox active"])
+            .unwrap();
+        #[cfg(not(windows))]
         let report = sandbox.run_command("echo", &["isolated sandbox active"]).unwrap();
         assert!(report.success);
         assert!(!report.timed_out);
