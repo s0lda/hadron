@@ -29,3 +29,5 @@ pub mod rpc_client;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub mod headless_runner;
 pub mod launcher;
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub mod workspace_io;

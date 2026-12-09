@@ -2622,86 +2622,11 @@ impl super::Chamber {
     }
 }
 
-/// Load `schedules.json`, write `TASK.md`, and upsert a scheduled job atomically.
-/// Refuses to proceed if `schedules.json` exists and cannot be loaded/parsed.
-fn upsert_schedule_job(
-    root: &std::path::Path,
-    id: &str,
-    cron: &str,
-    target: String,
-    missed_policy: hadron_lattice::MissedPolicy,
-    prompt_body: &str,
-) -> Result<String, String> {
-    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
-        .map_err(|e| format!("Failed to load schedules.json: {e}"))?;
-    hadron_lattice::ScheduleRegistry::save_task_markdown(root, id, prompt_body)
-        .map_err(|e| format!("Failed to write TASK.md: {e}"))?;
-    let mut job = hadron_lattice::ScheduledJob::new(id, id, id, cron);
-    job.target = target;
-    job.missed_policy = missed_policy;
-    reg.upsert_job(job);
-    reg.save(root)
-        .map_err(|e| format!("Failed to save schedules.json: {e}"))?;
-    Ok(format!("Saved scheduled task '{id}' ({cron})."))
-}
-
-/// Toggle `enabled` on scheduled job `id` and persist atomically, surfacing any load/save failure.
-pub(in crate::app) fn toggle_schedule_enabled(root: &std::path::Path, id: &str) -> Result<bool, String> {
-    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
-        .map_err(|e| format!("Failed to load schedules: {e}"))?;
-    let job = reg
-        .get_mut(id)
-        .ok_or_else(|| format!("Scheduled task '{id}' not found."))?;
-    job.enabled = !job.enabled;
-    let enabled = job.enabled;
-    reg.save(root)
-        .map_err(|e| format!("Failed to save schedule change: {e}"))?;
-    Ok(enabled)
-}
-
-/// Ensure the markdown prompt file for `task` exists on disk before opening it in the editor.
-fn ensure_schedule_task_markdown(
-    root: &std::path::Path,
-    task: &str,
-) -> Result<std::path::PathBuf, String> {
-    let path = hadron_lattice::ScheduleRegistry::task_markdown_path(root, task)
-        .map_err(|e| format!("Invalid schedule task path '{task}': {e}"))?;
-    if !path.is_file() {
-        hadron_lattice::ScheduleRegistry::save_task_markdown(
-            root,
-            task,
-            &format!("# Scheduled Task: {task}\n\nDescribe the recurring instructions here.\n"),
-        )
-        .map_err(|e| format!("Failed to create task prompt file: {e}"))?;
-    }
-    Ok(path)
-}
-
-/// Remove scheduled job `id` and persist atomically, returning a confirmation message only on save success.
-fn remove_schedule_job(root: &std::path::Path, id: &str) -> Result<String, String> {
-    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
-        .map_err(|e| format!("Failed to load schedules: {e}"))?;
-    if reg.remove_job(id).is_none() {
-        return Err(format!("Scheduled task '{id}' not found."));
-    }
-    reg.save(root)
-        .map_err(|e| format!("Failed to save schedule removal: {e}"))?;
-    Ok(format!("Removed scheduled task '{id}'."))
-}
-
-/// Cycle `missed_policy` on scheduled job `id` and persist atomically, surfacing any load/save failure.
-fn cycle_schedule_missed_policy(root: &std::path::Path, id: &str) -> Result<&'static str, String> {
-    let mut reg = hadron_lattice::ScheduleRegistry::load(root)
-        .map_err(|e| format!("Failed to load schedules: {e}"))?;
-    let job = reg
-        .get_mut(id)
-        .ok_or_else(|| format!("Scheduled task '{id}' not found."))?;
-    job.missed_policy = job.missed_policy.next();
-    let label = job.missed_policy.label();
-    reg.save(root)
-        .map_err(|e| format!("Failed to save missed-schedule policy: {e}"))?;
-    Ok(label)
-}
+pub(in crate::app) use crate::workspace_io::toggle_schedule_enabled;
+use crate::workspace_io::{
+    cycle_schedule_missed_policy, ensure_schedule_task_markdown, remove_schedule_job,
+    upsert_schedule_job,
+};
 
 /// Splits roster quarks into `(active_ids, catalogue_ids)` where active seats are
 /// `adopted && enabled`, sorting each bucket case-insensitively by resolved display

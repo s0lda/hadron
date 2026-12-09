@@ -146,12 +146,15 @@ fn is_hadron_workspace_path(path: &str) -> bool {
         || path.ends_with("/.hadron")
 }
 
-fn is_chamber_ui_path(path: &str) -> bool {
+fn is_chamber_strict_ui_path(path: &str) -> bool {
     path.ends_with(".rs")
         && (path.contains("crates/hadron-chamber/src/app/render/")
             || path.contains("crates/hadron-chamber/src/app/settings/")
-            || path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
-            || path.ends_with("crates/hadron-chamber/src/app/mod.rs"))
+            || path.ends_with("crates/hadron-chamber/src/app/widgets.rs"))
+}
+
+fn is_chamber_ui_path(path: &str) -> bool {
+    is_chamber_strict_ui_path(path) || path.ends_with("crates/hadron-chamber/src/app/mod.rs")
 }
 
 fn is_chamber_render_path(path: &str) -> bool {
@@ -270,12 +273,13 @@ fn is_backend_subprocess_guarded_path(path: &str) -> bool {
     ];
     // Non-UI Chamber backend modules must also route subprocesses through `run_bounded`,
     // while `crates/hadron-chamber/src/sys.rs` stays excluded for interactive OS file dialogs.
-    const CHAMBER_BACKEND_FILES: [&str; 5] = [
+    const CHAMBER_BACKEND_FILES: [&str; 6] = [
         "crates/hadron-chamber/src/headless_runner.rs",
         "crates/hadron-chamber/src/launcher.rs",
         "crates/hadron-chamber/src/vcs.rs",
         "crates/hadron-chamber/src/rpc_client.rs",
         "crates/hadron-chamber/src/app/update.rs",
+        "crates/hadron-chamber/src/app/command_helpers.rs",
     ];
     BACKEND_SRC_PREFIXES
         .iter()
@@ -947,6 +951,45 @@ impl Default for InvariantLinter {
     }
 }
 
+#[derive(Default)]
+struct ClosureBraceScope {
+    pending: bool,
+    depth: usize,
+}
+
+impl ClosureBraceScope {
+    fn reset(&mut self) {
+        self.pending = false;
+        self.depth = 0;
+    }
+
+    fn is_active(&self, opened_on_line: bool) -> bool {
+        self.depth > 0 || self.pending || opened_on_line
+    }
+
+    fn mark_opened(&mut self) {
+        if self.depth == 0 {
+            self.pending = true;
+        }
+    }
+
+    fn advance_line(&mut self, trimmed: &str, brace_scan_text: &str) {
+        if self.pending || self.depth > 0 {
+            let (opens, closes) = count_code_braces(brace_scan_text);
+            if self.pending {
+                if opens > 0 {
+                    self.pending = false;
+                    self.depth = opens.saturating_sub(closes);
+                } else if trimmed.ends_with(';') {
+                    self.pending = false;
+                }
+            } else {
+                self.depth = self.depth.saturating_add(opens).saturating_sub(closes);
+            }
+        }
+    }
+}
+
 impl InvariantLinter {
     pub fn new() -> Self {
         Self {
@@ -1013,9 +1056,8 @@ impl InvariantLinter {
         let mut cfg_test = CfgTestTracker::new();
         let mut file_cfg_mask: Vec<bool> = Vec::new();
         let mut in_ui_render_fn = false;
-        let mut in_background_exec = false;
-        let mut event_handler_pending = false;
-        let mut event_handler_depth: usize = 0;
+        let mut bg_exec = ClosureBraceScope::default();
+        let mut event_handler = ClosureBraceScope::default();
         let mut seen_tmp_path_in_fn = false;
         let mut in_absolute_chain = false;
 
@@ -1026,9 +1068,8 @@ impl InvariantLinter {
                 cfg_test.reset();
                 file_cfg_mask = load_repo_rs_cfg_test_mask(repo_root, &current_file);
                 in_ui_render_fn = false;
-                in_background_exec = false;
-                event_handler_pending = false;
-                event_handler_depth = 0;
+                bg_exec.reset();
+                event_handler.reset();
                 seen_tmp_path_in_fn = false;
                 in_absolute_chain = false;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
@@ -1051,9 +1092,11 @@ impl InvariantLinter {
                 let ctx = hunk_context_after_at(line);
                 cfg_test.enter_hunk_context(ctx);
                 in_ui_render_fn = is_ui_render_signature(ctx);
-                in_background_exec = is_background_offload_marker(ctx);
-                event_handler_pending = false;
-                event_handler_depth = 0;
+                bg_exec.reset();
+                if is_background_offload_marker(ctx) {
+                    bg_exec.depth = 1;
+                }
+                event_handler.reset();
                 seen_tmp_path_in_fn = false;
                 in_absolute_chain = false;
                 continue;
@@ -1078,36 +1121,35 @@ impl InvariantLinter {
             // Track UI render function vs background offload, event-handler closure,
             // and per-function ad-hoc `.tmp` path construction context.
             let mut opened_event_handler_on_line = false;
+            let mut opened_bg_exec_on_line = false;
             if !is_comment_or_string_line(trimmed) {
                 if is_ui_render_signature(trimmed) {
                     in_ui_render_fn = true;
-                    in_background_exec = false;
-                    event_handler_pending = false;
-                    event_handler_depth = 0;
+                    bg_exec.reset();
+                    event_handler.reset();
                     seen_tmp_path_in_fn = false;
                     in_absolute_chain = false;
                 } else if is_fn_boundary(trimmed) {
                     in_ui_render_fn = false;
-                    in_background_exec = false;
-                    event_handler_pending = false;
-                    event_handler_depth = 0;
+                    bg_exec.reset();
+                    event_handler.reset();
                     seen_tmp_path_in_fn = false;
                     in_absolute_chain = false;
                 }
                 if is_background_offload_marker(trimmed) {
-                    in_background_exec = true;
+                    opened_bg_exec_on_line = true;
+                    bg_exec.mark_opened();
                 }
                 if has_event_handler_opener(trimmed) {
                     opened_event_handler_on_line = true;
-                    if event_handler_depth == 0 {
-                        event_handler_pending = true;
-                    }
+                    event_handler.mark_opened();
                 }
             }
             if !is_comment_line(trimmed) && has_adhoc_tmp_marker(trimmed) {
                 seen_tmp_path_in_fn = true;
             }
-            let in_event_handler = event_handler_depth > 0 || opened_event_handler_on_line;
+            let in_background_exec = bg_exec.is_active(opened_bg_exec_on_line);
+            let in_event_handler = event_handler.is_active(opened_event_handler_on_line);
             let file_mask_in_cfg_test = current_line > 0
                 && file_cfg_mask
                     .get(current_line - 1)
@@ -1173,21 +1215,25 @@ impl InvariantLinter {
 
                 // 4. UI Render-Thread I/O Guard (`always.md`): Chamber UI paths (`app/render/`,
                 // `app/settings/`, `app/widgets.rs`, `app/mod.rs`) must never spawn subprocesses
-                // or call `available_parallelism()`, and must not perform synchronous `std::fs::` /
-                // aliased `fs::` I/O inside UI methods (also enforced on UI-thread methods in
-                // `app/reload.rs` & `app/actions.rs`).
+                // or call `available_parallelism()`, and must never perform synchronous `std::fs::` /
+                // aliased `fs::` or path-stat I/O anywhere in `app/render/`, `app/settings/`, or
+                // `app/widgets.rs` outside background-executor closures (and inside UI methods in
+                // `app/mod.rs`, `app/reload.rs`, `app/actions.rs`).
+                let is_strict_ui_sync_io = is_chamber_strict_ui_path(&current_file)
+                    && !in_background_exec
+                    && (has_sync_fs_io(trimmed) || has_sync_path_stat(trimmed));
+                let is_ui_path_process_or_parallelism = is_chamber_ui_path(&current_file)
+                    && (has_ui_subprocess_call(trimmed) || has_available_parallelism(trimmed));
+                let is_ui_method_io = in_ui_render_fn
+                    && !in_background_exec
+                    && (has_sync_fs_io(trimmed)
+                        || has_sync_path_stat(trimmed)
+                        || has_ui_subprocess_call(trimmed)
+                        || has_available_parallelism(trimmed));
                 if is_prod_rs
                     && is_chamber_ui_method_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
-                    && ((is_chamber_ui_path(&current_file)
-                        && (has_ui_subprocess_call(trimmed)
-                            || has_available_parallelism(trimmed)))
-                        || (in_ui_render_fn
-                            && !in_background_exec
-                            && (has_sync_fs_io(trimmed)
-                                || has_sync_path_stat(trimmed)
-                                || has_ui_subprocess_call(trimmed)
-                                || has_available_parallelism(trimmed))))
+                    && (is_strict_ui_sync_io || is_ui_path_process_or_parallelism || is_ui_method_io)
                 {
                     violations.push(InvariantViolation {
                         rule_name: "UI Render-Thread I/O Guard".to_string(),
@@ -1403,20 +1449,9 @@ impl InvariantLinter {
                 }
             }
 
-            if !is_comment_or_string_line(trimmed) && (event_handler_pending || event_handler_depth > 0) {
-                let (opens, closes) = count_code_braces(brace_scan_text);
-                if event_handler_pending {
-                    if opens > 0 {
-                        event_handler_pending = false;
-                        event_handler_depth = opens.saturating_sub(closes);
-                    } else if trimmed.ends_with(';') {
-                        event_handler_pending = false;
-                    }
-                } else {
-                    event_handler_depth = event_handler_depth
-                        .saturating_add(opens)
-                        .saturating_sub(closes);
-                }
+            if !is_comment_or_string_line(trimmed) {
+                event_handler.advance_line(trimmed, brace_scan_text);
+                bg_exec.advance_line(trimmed, brace_scan_text);
             }
 
             cfg_test.finish_line(brace_scan_text);
@@ -1696,29 +1731,44 @@ deleted file mode 100644
         let diff = format!(
             "\ndiff --git a/crates/hadron-chamber/src/app/settings/identity.rs b/crates/hadron-chamber/src/app/settings/identity.rs\n\
              +++ b/crates/hadron-chamber/src/app/settings/identity.rs\n\
-             @@ -10,1 +10,6 @@ fn render_skills(&mut self, window: &mut Window, cx: &mut Context<Self>)\n\
+             @@ -10,1 +10,8 @@ fn render_skills(&mut self, window: &mut Window, cx: &mut Context<Self>)\n\
              +    let _ = std::fs::read_dir(\"skills\");\n\
              +    cx.background_executor().spawn(async move {{\n\
              +        let _ = std::fs::read_dir(\"ok_bg\");\n\
              +    }});\n\
-             +fn pure_bg_helper() {{\n\
-             +    let _ = std::fs::read_to_string(\"ok_non_render\");\n\
+             +    let _ = std::fs::read_to_string(\"bad_after_bg_close\");\n\
+             +fn non_render_helper() {{\n\
+             +    let _ = std::fs::read_to_string(\"bad_non_render_in_settings\");\n\
              +}}\n\
+             diff --git a/crates/hadron-chamber/src/app/render/visualizer.rs b/crates/hadron-chamber/src/app/render/visualizer.rs\n\
+             +++ b/crates/hadron-chamber/src/app/render/visualizer.rs\n\
+             @@ -10,1 +10,3 @@ fn helper()\n\
+             +    let _ = std::path::Path::new(\"x\").is_dir();\n\
+             diff --git a/crates/hadron-chamber/src/workspace_io.rs b/crates/hadron-chamber/src/workspace_io.rs\n\
+             +++ b/crates/hadron-chamber/src/workspace_io.rs\n\
+             @@ -1,1 +1,3 @@ pub fn pure_bg_helper()\n\
+             +    let _ = std::fs::read_to_string(\"ok_in_workspace_io\");\n\
              diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs\n\
              +++ b/crates/hadron-chamber/src/app/widgets.rs\n\
              @@ -20,1 +20,2 @@ fn helper()\n\
              +    let _ = {cmd_new};\n\
              diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs\n\
              +++ b/crates/hadron-chamber/src/app/mod.rs\n\
-             @@ -30,1 +30,2 @@ fn render(&mut self, window: &mut Window, cx: &mut Context<Self>)\n\
-             +    let _ = std::fs::write(\"bad\", b\"x\");\n"
+             @@ -30,1 +30,5 @@ fn render(&mut self, window: &mut Window, cx: &mut Context<Self>)\n\
+             +    let _ = std::fs::write(\"bad\", b\"x\");\n\
+             +pub fn run() {{\n\
+             +    let _ = std::fs::read_to_string(\"ok_pre_window_run\");\n\
+             +}}\n"
         );
         let violations = linter.lint_diff(&diff);
-        assert_eq!(violations.len(), 3, "expected 3 UI I/O violations, got: {violations:?}");
+        assert_eq!(violations.len(), 6, "expected 6 UI I/O violations, got: {violations:?}");
         assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
-        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/widgets.rs");
-        assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/mod.rs");
+        assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
+        assert_eq!(violations[2].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
+        assert_eq!(violations[3].file_path, "crates/hadron-chamber/src/app/render/visualizer.rs");
+        assert_eq!(violations[4].file_path, "crates/hadron-chamber/src/app/widgets.rs");
+        assert_eq!(violations[5].file_path, "crates/hadron-chamber/src/app/mod.rs");
     }
 
     #[test]
@@ -2699,6 +2749,10 @@ diff --git a/crates/hadron-chamber/src/app/update.rs b/crates/hadron-chamber/src
 +++ b/crates/hadron-chamber/src/app/update.rs
 @@ -10,1 +10,2 @@ fn install()
 +    let _ = cmd.status();
+diff --git a/crates/hadron-chamber/src/app/command_helpers.rs b/crates/hadron-chamber/src/app/command_helpers.rs
++++ b/crates/hadron-chamber/src/app/command_helpers.rs
+@@ -10,1 +10,2 @@ fn run_baseline_tests()
++    let _ = child.wait_with_output();
 diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
 +++ b/crates/hadron-chamber/src/sys.rs
 @@ -10,1 +10,3 @@ fn pick_file_dialog()
@@ -2722,6 +2776,7 @@ diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
                 "crates/hadron-chamber/src/vcs.rs",
                 "crates/hadron-chamber/src/rpc_client.rs",
                 "crates/hadron-chamber/src/app/update.rs",
+                "crates/hadron-chamber/src/app/command_helpers.rs",
             ],
             "expected Chamber backend modules blocked and sys.rs/tests/getters allowed, got: {violations:?}"
         );

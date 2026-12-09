@@ -754,18 +754,34 @@ impl super::Chamber {
                             let file_path = node.full_path.clone();
                             let repo = repo_root.clone();
                             let on_dbl_click = cx.listener(
-                                move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                move |_this, event: &gpui::MouseDownEvent, _window, cx| {
                                     if event.button == gpui::MouseButton::Left
                                         && event.click_count == 2
                                     {
-                                        if let Some(content) =
-                                            crate::sys::read_workspace_file(&repo, &file_name)
-                                        {
-                                            this.parsed_markdown.borrow_mut().remove(&usize::MAX);
-                                            this.file_tree_open =
-                                                Some((file_name.clone(), content));
-                                            cx.notify();
-                                        }
+                                        let repo_bg = repo.clone();
+                                        let file_bg = file_name.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let loaded = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    crate::sys::read_workspace_file(
+                                                        &repo_bg, &file_bg,
+                                                    )
+                                                    .map(|content| (file_bg, content))
+                                                })
+                                                .await;
+                                            if let Some((loaded_name, content)) = loaded {
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.parsed_markdown
+                                                        .borrow_mut()
+                                                        .remove(&usize::MAX);
+                                                    this.file_tree_open =
+                                                        Some((loaded_name, content));
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
                                     }
                                 },
                             );

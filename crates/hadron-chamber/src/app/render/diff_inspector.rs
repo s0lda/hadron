@@ -256,7 +256,7 @@ impl Chamber {
                                         crate::vcs::show_file_at_ref(&repo_bg, &base_bg, file_path)
                                             .unwrap_or_default();
                                     let ours_content =
-                                        std::fs::read_to_string(repo_bg.join(file_path))
+                                        crate::sys::read_workspace_file(&repo_bg, file_path)
                                             .unwrap_or_default();
                                     let theirs_content =
                                         crate::vcs::show_file_at_ref(&repo_bg, &theirs_bg, file_path)
