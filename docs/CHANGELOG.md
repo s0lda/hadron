@@ -5,6 +5,29 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.85] - 2026-12-09
+
+### Added
+- **Unified `hadron mcp` CLI Forwarding & Fail-Closed RPC Seat Eligibility (`hadron-chamber`, `hadron-gluon`, `docs/`)**:
+  - Wired `hadron mcp [<field.jsonl> | --field <path>]` (plus `-h`/`--help`) through `crates/hadron-chamber/src/{headless_runner,launcher}.rs` directly to `hadron_gluon::mcp_bridge::run_stdio`, updating CLI help parity, `README.md`, and `docs/architecture/engineering-deep-dive.md`.
+  - Added `check_quark_dispatch_eligibility` / `resolve_seat_with_global` in `crates/hadron-gluon/src/rpc_server/dispatcher.rs` so `swarm/turn/dispatch` rejects disabled seats, active `quota::load_cooldowns` benches, and depleted model-family quota buckets (`quota::depleted_bucket_for_model`) with JSON-RPC `-32000` errors before waking or appending (falling back to the global catalogue when a repo `.hadron/team.json` has empty `roster` and `quarks`).
+- **Type-Safe `PreGateOutcome::AuditRejected` Gate Receipts & `eval.rs` Classification (`hadron-gluon`, `hadron-chamber`)**:
+  - Split `AuditRejectionKind` (`RedTeam`, `InvariantLint`, `ProjectRule`, `Unavailable`) and `PreGateOutcome::AuditRejected { kind, reason }` from `PreGateOutcome::Conflicted` (`crates/hadron-gluon/src/engine/{merge,turn,run}.rs`), stamping distinct `rejected (red-team|invariant|rule|audit)` verdicts tinted with `theme::error()` in Chamber chat (`crates/hadron-chamber/src/app/render/chat.rs`).
+  - Updated `crates/hadron-gluon/src/eval.rs` to classify new `rejected (*)` receipts accurately and upgrade legacy `gate: conflicted` receipts paired with RedTeam/Invariant/ProjectRule handbacks.
+
+### Changed
+- **Dead Experimental Stub Pruning & Update `curl` SSOT (`hadron-forge`, `hadron-forge-mcp`, `hadron-lattice`, `hadron-chamber`, `docs/`)**:
+  - Pruned all 18 zero-production-caller `ToolCategory::Experimental` stub modules and routers (`pty_pairing`, `breakpoints`, `mesh`, `time_travel`, `mutation`, `preon_evolution`, `prompt_distiller`, `fuzz_harness`, `wiretap`) and `ToolFilter::all()` from `hadron-forge`, `hadron-forge-mcp`, and `docs/forge/power-tools.md`, plus zero-production-caller `read_artifact` from `crates/hadron-lattice/src/artifacts.rs`.
+  - Consolidated `base_curl_command`, `build_curl_head_probe_command`, and `probe_url_head_ready` (`run_bounded`-capped) into SSOT `crates/hadron-chamber/src/headless_runner.rs` and removed duplicate `Command::new("curl")` and `hide_console_window` wrappers from `crates/hadron-chamber/src/app/update.rs`.
+  - Added `Swatinem/rust-cache@v2` and `--no-fail-fast` to both Ubuntu and Windows jobs in `.github/workflows/ci.yml`.
+
+### Fixed
+- **Windows Path-Jail Bypass, Attached `-C<path>` Rerooting & Cross-Crate Windows CI Portability (`hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Hardened `hadron_forge::exec::arg_is_jailed` (`crates/hadron-forge/src/exec.rs`) to reject root-relative (`/etc/passwd`, `\Windows\System32`), UNC (`\\server\share`), Windows drive-letter (`C:foo`, `C:\Windows`), backslash `..` traversal, and attached `-C<path>` rerooting arguments across all OSes.
+  - Normalized relative paths to forward slashes (`/`) in `gate::touch_crate_entrypoints`, `nucleus::search_single_file`, and `ast_symbols` (`collect_code_files`/`walk_dir_callers`), canonicalized Windows 8.3 short paths (`RUNNER~1`) in `nucleus::parse_git_common_repo_root` and `worktree::list`, and fixed Windows portability across `hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, and `hadron-gluon` test suites (`pty.rs`, `nucleus.rs`, `peers.rs`, `symbols.rs`, `invariant_synthesis.rs`, `sandbox.rs`, `sccache.rs`, `snapshot.rs`, `worktree.rs`, `merge.rs`, `runner.rs`).
+- **Defensive Git Ref, Diff Separator & Schedule Append Guards (`hadron-gluon`, `hadron-chamber`)**:
+  - Guarded `worktree::archive_and_prune_branch` and `detach_at_base` with `is_safe_git_ref`, added `--` separators to `git diff HEAD` in `crates/hadron-gluon/src/adapter/cli.rs` and `crates/hadron-chamber/src/vcs.rs`, and gated `job.last_run_at` advancement in `crates/hadron-gluon/src/schedules.rs` on `engine.append(...)` success.
+
 ## [0.33.84] - 2026-12-08
 
 ### Added

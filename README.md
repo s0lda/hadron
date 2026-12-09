@@ -121,7 +121,7 @@ Copy-paste MCP client configurations and CI examples are in [Engineering Deep-Di
 
 ```bash
 hadron eval --recent 5           # compute gate pass rates and reliability stats from field.jsonl (or `hadron-gluon eval`)
-hadron-gluon --mcp               # expose swarm status and dispatch over stdio MCP
+hadron mcp                       # expose swarm status and dispatch over stdio MCP (or `hadron-gluon --mcp`)
 ```
 
 ---

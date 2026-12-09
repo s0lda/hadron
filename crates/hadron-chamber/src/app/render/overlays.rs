@@ -20,6 +20,21 @@ struct Release {
 /// the version this binary was built at.
 const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.85",
+        date: Some("2026-12-09"),
+        added: &[
+            "Unified hadron mcp CLI Forwarding & Fail-Closed RPC Seat Eligibility (hadron-chamber, hadron-gluon, docs/): Wired hadron mcp [<field.jsonl> | --field <path>] to hadron_gluon::mcp_bridge::run_stdio, and enforced disabled-seat, cooldown, and model-family quota checks (with global-catalogue fallback) in swarm/turn/dispatch",
+            "Type-Safe PreGateOutcome::AuditRejected Gate Receipts & eval.rs Classification (hadron-gluon, hadron-chamber): Split AuditRejectionKind (RedTeam/InvariantLint/ProjectRule/Unavailable) from Conflicted with distinct rejected (*) error-tinted receipt badges and accurate eval.rs classification (including legacy conflicted handback upgrades)",
+        ],
+        changed: &[
+            "Dead Experimental Stub Pruning, Update curl SSOT & CI Caching (hadron-forge, hadron-forge-mcp, hadron-lattice, hadron-chamber, CI): Pruned all 18 zero-caller ToolCategory::Experimental stub files/routers and unused read_artifact, consolidated bounded curl HEAD probes in headless_runner.rs, and added Swatinem/rust-cache@v2 + --no-fail-fast to .github/workflows/ci.yml",
+        ],
+        fixed: &[
+            "Windows Path-Jail Bypass, Attached -C<path> Guard & Windows CI Portability (hadron-forge, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon): Hardened exec::arg_is_jailed against root-relative, UNC, drive-letter, backslash traversal, and attached -C<path> args on all OSes, normalized '/' paths and 8.3 short paths, and fixed Windows CI test portability across all 5 backend crates",
+            "Defensive Git Ref, Diff Separator & Schedule Append Guards (hadron-gluon, hadron-chamber): Added is_safe_git_ref to archive_and_prune_branch/detach_at_base, '--' to git diff HEAD in adapter/cli.rs and vcs.rs, and gated schedules.rs last_run_at advancement on engine.append success",
+        ],
+    },
+    Release {
         version: "0.33.84",
         date: Some("2026-12-08"),
         added: &[

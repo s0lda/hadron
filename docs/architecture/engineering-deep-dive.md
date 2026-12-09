@@ -4,7 +4,7 @@ This document describes three self-contained mechanisms in Hadron, citing the ex
 
 1. Content-addressed AST editing via `blake3` and `tree-sitter` (`hadron-forge`).
 2. Git worktree isolation, native OS process sandboxing, and the fail-closed merge gate (`hadron-gluon` and `hadron-gatekeeper`).
-3. How to adopt `hadron-forge-mcp` and `hadron audit-diff` / `hadron rules` / `hadron eval` (also exposed on `hadron-gluon`) inside existing editors, git hooks, or CI without switching desktop workspaces.
+3. How to adopt `hadron-forge-mcp` and `hadron audit-diff` / `hadron rules` / `hadron eval` / `hadron mcp` (also exposed on `hadron-gluon`) inside existing editors, git hooks, or CI without switching desktop workspaces.
 
 ---
 
@@ -118,9 +118,9 @@ Or register via Claude Code CLI:
 claude mcp add hadron-forge -- hadron-forge-mcp "$(pwd)"
 ```
 
-### Wedge B: `hadron audit-diff` / `hadron rules` / `hadron eval` (and `hadron-gluon`) in Git Hooks and CI
+### Wedge B: `hadron audit-diff` / `hadron rules` / `hadron eval` / `hadron mcp` (and `hadron-gluon`) in Git Hooks and CI
 
-`hadron` (`crates/hadron-chamber/src/launcher.rs`) forwards `audit-diff`, `rules`, and `eval` directly to `hadron_gluon::cli::{run_audit_diff_cli, run_rules_cli, run_eval_cli}` (`crates/hadron-gluon/src/cli.rs`), so both `hadron` and `hadron-gluon` execute the exact same parser, `RedTeamAuditor` + `InvariantLinter` + `.hadron/rules.json` engine (`hadron_gatekeeper::audit_diff_report_for_repo`), and exit codes:
+`hadron` (`crates/hadron-chamber/src/launcher.rs`) forwards `audit-diff`, `rules`, `eval`, and `mcp` directly to `hadron_gluon::cli::{run_audit_diff_cli, run_rules_cli, run_eval_cli}` and `hadron_gluon::mcp_bridge::run_stdio` (`crates/hadron-gluon/src/{cli,mcp_bridge}.rs`), so both `hadron` and `hadron-gluon` execute the exact same parser, `RedTeamAuditor` + `InvariantLinter` + `.hadron/rules.json` engine (`hadron_gatekeeper::audit_diff_report_for_repo`), stdio MCP bridge, and exit codes:
 
 ```text
 usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree | --commit <rev>]
