@@ -1931,9 +1931,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&cargo_bin).unwrap();
 
         // Present on disk and absent from PATH -> prepended first.
+        let existing_path = std::env::join_paths(["/usr/local/bin", "/usr/bin"]).unwrap();
         let updated = prepend_cargo_bin_if_missing(
             Some(home.path()),
-            Some(std::ffi::OsStr::new("/usr/local/bin:/usr/bin")),
+            Some(existing_path.as_os_str()),
         )
         .expect("should prepend cargo bin");
         let parsed: Vec<PathBuf> = std::env::split_paths(&updated).collect();
@@ -2009,18 +2010,32 @@ pub(crate) mod tests {
         let root = repo.path();
         let live = ensure(root, &q("opus"), "01LIVE").unwrap();
         let idle = ensure(root, &q("codex"), "01IDLE").unwrap();
+        // Canonicalize before reaping (while the directory exists) so Windows 8.3
+        // short paths (`RUNNER~1`) and macOS `/var` symlinks match `git worktree list`.
+        let expected_idle_path = hadron_lattice::sys::paths::canonicalize(&idle.path).unwrap();
 
         let reaped = reap_idle_worktrees(root, &[q("opus")], "main").unwrap();
 
-        assert_eq!(
-            reaped,
-            vec![Reap::Removed {
-                quark: q("codex"),
-                path: idle.path.clone(),
-                preserved: Vec::new(),
-            }],
-            "a tree holding only tracked, landed work needs nothing rescued",
-        );
+        assert_eq!(reaped.len(), 1, "expected exactly one reaped tree, got {reaped:?}");
+        match &reaped[0] {
+            Reap::Removed { quark, path, preserved } => {
+                assert_eq!(quark, &q("codex"));
+                assert!(
+                    preserved.is_empty(),
+                    "a tree holding only tracked, landed work needs nothing rescued"
+                );
+                let got = path.to_string_lossy().replace('\\', "/");
+                let want = expected_idle_path.to_string_lossy().replace('\\', "/");
+                #[cfg(windows)]
+                assert!(
+                    got.eq_ignore_ascii_case(&want),
+                    "reaped path mismatch: left={got:?} right={want:?}"
+                );
+                #[cfg(not(windows))]
+                assert_eq!(got, want, "reaped path mismatch");
+            }
+            other => panic!("expected Reap::Removed, got {other:?}"),
+        }
         assert!(!idle.path.exists(), "the idle tree is gone from disk");
         assert!(live.path.is_dir(), "a quark still taking turns keeps its tree");
 
@@ -2380,6 +2395,27 @@ pub(crate) mod tests {
         f.set_times(FileTimes::new().set_accessed(when).set_modified(when)).unwrap();
     }
 
+    /// Update a directory's access and modified timestamps portably, closing the
+    /// directory handle before returning so Windows `remove_dir_all` can delete it.
+    fn set_dir_times(dir: &Path, when: SystemTime) {
+        #[cfg(windows)]
+        let dir_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let dir_handle = File::open(dir).unwrap();
+        dir_handle
+            .set_times(FileTimes::new().set_accessed(when).set_modified(when))
+            .unwrap();
+    }
+
     #[test]
     fn a_missing_target_dir_is_nothing_to_sweep() {
         let repo = tempfile::tempdir().unwrap();
@@ -2419,8 +2455,7 @@ pub(crate) mod tests {
         write_aged(&fp.join("lib-hadron_gluon.json"), b"12345", Duration::from_secs(10 * 86400));
         write_aged(&fp.join("invoked.timestamp"), b"12", Duration::from_secs(10 * 86400));
         let old = SystemTime::now() - Duration::from_secs(10 * 86400);
-        let dir_handle = File::open(&fp).unwrap();
-        dir_handle.set_times(FileTimes::new().set_accessed(old).set_modified(old)).unwrap();
+        set_dir_times(&fp, old);
 
         let reap = reap_build_artifacts(repo.path(), Duration::from_secs(7 * 86400)).unwrap().unwrap();
         assert_eq!(reap, ArtifactReap { files_removed: 1, bytes_removed: 7 });
@@ -2454,10 +2489,7 @@ pub(crate) mod tests {
         write_aged(&unit.join("query-cache.bin"), b"stale", Duration::from_secs(10 * 86400));
         // The directory itself looks brand new — exactly what a `read_dir`/`ls` leaves behind.
         let now = SystemTime::now();
-        File::open(&unit)
-            .unwrap()
-            .set_times(FileTimes::new().set_accessed(now).set_modified(now))
-            .unwrap();
+        set_dir_times(&unit, now);
 
         let reap = reap_build_artifacts(repo.path(), Duration::from_secs(3 * 86400))
             .unwrap()
@@ -2478,8 +2510,7 @@ pub(crate) mod tests {
         write_aged(&fp.join("lib-hadron_lattice.json"), b"stale", Duration::from_secs(10 * 86400));
         // The directory itself is stale...
         let old = SystemTime::now() - Duration::from_secs(10 * 86400);
-        let dir_handle = File::open(&fp).unwrap();
-        dir_handle.set_times(FileTimes::new().set_accessed(old).set_modified(old)).unwrap();
+        set_dir_times(&fp, old);
         // ...but one file inside was read moments ago, matching a real cache hit.
         write_aged(&fp.join("lib-hadron_lattice"), b"fresh", Duration::ZERO);
 
@@ -2535,9 +2566,8 @@ pub(crate) mod tests {
         write_aged(&debug.join("build").join("a-hash").join("f"), b"1", old);
         for sub in [".fingerprint", "incremental", "build"] {
             let d = debug.join(sub).join("a-hash");
-            let h = File::open(&d).unwrap();
             let t = SystemTime::now() - old;
-            h.set_times(FileTimes::new().set_accessed(t).set_modified(t)).unwrap();
+            set_dir_times(&d, t);
         }
 
         let reap = reap_build_artifacts(repo.path(), Duration::from_secs(7 * 86400)).unwrap().unwrap();
@@ -2572,8 +2602,7 @@ pub(crate) mod tests {
         write_aged(&debug.join("deps").join("a.rlib"), b"12345", Duration::from_secs(10 * 86400));
         write_aged(&debug.join("incremental").join("a-hash").join("f"), b"1234567", Duration::from_secs(10 * 86400));
         let old = SystemTime::now() - Duration::from_secs(10 * 86400);
-        let dir_handle = File::open(&debug.join("incremental").join("a-hash")).unwrap();
-        dir_handle.set_times(FileTimes::new().set_accessed(old).set_modified(old)).unwrap();
+        set_dir_times(&debug.join("incremental").join("a-hash"), old);
 
         let dry = reap_build_artifacts_maybe_dry(repo.path(), Duration::from_secs(7 * 86400), true)
             .unwrap()

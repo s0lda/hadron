@@ -6658,17 +6658,25 @@ fn should_rotate_session_triggers_at_seventy_percent_context() {
 
 #[tokio::test]
 async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     struct SignallingSlowGateRunner {
+        gate_active: Arc<AtomicBool>,
         gate_entered: Arc<tokio::sync::Notify>,
-        gate_duration: Duration,
+        release_gate: Arc<tokio::sync::Notify>,
+        gate_timeout: Duration,
         gate_finished_at: Arc<Mutex<Option<std::time::Instant>>>,
     }
 
     #[async_trait::async_trait]
     impl crate::merge::MergeRunner for SignallingSlowGateRunner {
         async fn tests(&self, _wt: &crate::worktree::Worktree) -> anyhow::Result<(bool, String)> {
-            self.gate_entered.notify_waiters();
-            tokio::time::sleep(self.gate_duration).await;
+            self.gate_active.store(true, Ordering::SeqCst);
+            self.gate_entered.notify_one();
+            // Stay in the slow gate until sibling quark `b` finishes (bounded so a
+            // blocking regression still terminates and fails the assertion below).
+            let _ = tokio::time::timeout(self.gate_timeout, self.release_gate.notified()).await;
+            self.gate_active.store(false, Ordering::SeqCst);
             *self.gate_finished_at.lock().unwrap() = Some(std::time::Instant::now());
             Ok((true, String::new()))
         }
@@ -6684,6 +6692,9 @@ async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
 
     struct TimestampQuark {
         id: QuarkId,
+        gate_active: Arc<AtomicBool>,
+        saw_gate_active: Arc<AtomicBool>,
+        release_gate: Arc<tokio::sync::Notify>,
         completed_at: Arc<Mutex<Option<std::time::Instant>>>,
     }
 
@@ -6699,7 +6710,10 @@ async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
             EnergyState::Available
         }
         async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
+            self.saw_gate_active
+                .store(self.gate_active.load(Ordering::SeqCst), Ordering::SeqCst);
             *self.completed_at.lock().unwrap() = Some(std::time::Instant::now());
+            self.release_gate.notify_one();
             Ok(TurnOutcome {
                 message: Some("sibling finished".to_string()),
                 ..Default::default()
@@ -6719,7 +6733,10 @@ async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
     )
     .unwrap();
 
+    let gate_active = Arc::new(AtomicBool::new(false));
+    let b_saw_gate_active = Arc::new(AtomicBool::new(false));
     let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
     let gate_finished_at = Arc::new(Mutex::new(None));
     let b_completed_at = Arc::new(Mutex::new(None));
 
@@ -6733,6 +6750,9 @@ async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
             }),
             Box::new(TimestampQuark {
                 id: QuarkId::new("b"),
+                gate_active: gate_active.clone(),
+                saw_gate_active: b_saw_gate_active.clone(),
+                release_gate: release_gate.clone(),
                 completed_at: b_completed_at.clone(),
             }),
         ],
@@ -6740,8 +6760,10 @@ async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
     )
     .with_git(root.clone())
     .with_merge_gate(Arc::new(SignallingSlowGateRunner {
+        gate_active: gate_active.clone(),
         gate_entered: gate_entered.clone(),
-        gate_duration: Duration::from_millis(500),
+        release_gate: release_gate.clone(),
+        gate_timeout: Duration::from_secs(5),
         gate_finished_at: gate_finished_at.clone(),
     }));
 
@@ -6771,8 +6793,12 @@ async fn a_slow_merge_gate_does_not_block_sibling_quark_dispatch() {
         .unwrap()
         .expect("quark w's merge gate must have finished");
     assert!(
-        b_time < gate_time,
+        b_saw_gate_active.load(Ordering::SeqCst),
         "sibling quark b must dispatch and finish while quark w's slow merge gate is still running"
+    );
+    assert!(
+        b_time <= gate_time,
+        "sibling quark b must finish before quark w's slow merge gate completes"
     );
 }
 

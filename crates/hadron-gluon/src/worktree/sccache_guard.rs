@@ -15,7 +15,7 @@ impl SccacheGuard {
     pub fn build_env_for_quark(&self, quark_id: &str) -> HashMap<String, String> {
         let mut map = HashMap::new();
         map.insert("RUSTC_WRAPPER".to_string(), "sccache".to_string());
-        let target_dir = self.base_dir.join("target/quarks").join(quark_id);
+        let target_dir = self.base_dir.join("target").join("quarks").join(quark_id);
         map.insert("CARGO_TARGET_DIR".to_string(), target_dir.to_string_lossy().to_string());
         map
     }
@@ -34,6 +34,6 @@ mod tests {
 
         assert_eq!(env_vars.get("RUSTC_WRAPPER"), Some(&"sccache".to_string()));
         let target_dir = env_vars.get("CARGO_TARGET_DIR").expect("must set target dir");
-        assert!(target_dir.contains("quarks/http-ollama"));
+        assert!(target_dir.replace('\\', "/").contains("quarks/http-ollama"));
     }
 }

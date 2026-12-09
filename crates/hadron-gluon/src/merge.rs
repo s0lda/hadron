@@ -2256,7 +2256,9 @@ mod tests {
 
         assert_eq!(land(repo.path(), &wt, "main").unwrap(), Landed::FastForward);
         assert_eq!(
-            std::fs::read_to_string(repo.path().join("Cargo.lock")).unwrap(),
+            std::fs::read_to_string(repo.path().join("Cargo.lock"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "lock v2 by opus\n"
         );
     }
