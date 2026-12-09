@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.86",
+        date: Some("2026-12-09"),
+        added: &[
+            "Type-Safe FieldListCaches Encapsulation (hadron-chamber): Encapsulated Chat/Log virtual-list index vectors, ListState counts, and filter queries inside private-field FieldListCaches (app/list_caches.rs) so ListState counts can never diverge from index vectors across appends, swaps, shrinks, or filters",
+            "Hardened InvariantLinter Subprocess & Strict UI I/O Guards (hadron-gatekeeper): Promoted sync .wait_with_output( and app/command_helpers.rs into Backend Unbounded Subprocess Guard (exempting .wait_with_output().await), and tightened UI Render-Thread I/O Guard unconditionally across app/render/, app/settings/, and app/widgets.rs with brace-depth ClosureBraceScope tracking",
+        ],
+        changed: &[
+            "Chamber Modularization & Non-UI workspace_io.rs Relocation (hadron-chamber, docs/): Relocated remaining UI-module sync disk I/O into crate::workspace_io, split static RELEASES into app/render/releases.rs (halving overlays.rs), extracted standalone command helpers into app/command_helpers.rs, and updated docs/forge/power-tools.md for ToolFilter --skill honesty",
+        ],
+        fixed: &[
+            "Bounded Subprocess Waits & Offloaded/Jailed Chamber Reads (hadron-gluon, hadron-chamber): Bounded statusline::chain_to (5s process-group kill), sys::open_path_or_url_blocking (10s wait_child_bounded), and /baseline (run_bounded); offloaded terminal.rs file-tree double-click reads to background_executor() and switched diff_inspector.rs to jailed sys::read_workspace_file",
+        ],
+    },
+    Release {
         version: "0.33.85",
         date: Some("2026-12-09"),
         added: &[

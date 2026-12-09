@@ -37,9 +37,13 @@ pub fn nucleus_health_badge_state(orphans_count: usize, dead_links_count: usize)
 }
 
 pub use crate::workspace_io::{
+    run_nucleus_remediation, CachedNucleusGraph, ForceDirectedGraph, ForceEdge,
+    NucleusRemediationOp,
+};
+#[cfg(test)]
+use crate::workspace_io::{
     create_stub_note, delete_orphan_note, index_orphan_note, remove_dead_link_from_markdown,
-    remove_dead_link_from_note, run_nucleus_remediation, CachedNucleusGraph, ForceDirectedGraph,
-    ForceEdge, NucleusRemediationOp,
+    remove_dead_link_from_note,
 };
 
 /// Sequence counter guarding background Nucleus remediation/health-check tasks so

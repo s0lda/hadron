@@ -5,6 +5,27 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.86] - 2026-12-09
+
+### Added
+- **Type-Safe `FieldListCaches` Encapsulation (`hadron-chamber`)**:
+  - Encapsulated `Chamber`'s 4 coupled virtual-list caches (`chat_ixs`, `log_ixs`, `chat_state`, `log_state`) and filter state (`chat_query`, `log_query`, `log_kind`) inside private-field `FieldListCaches` (`crates/hadron-chamber/src/app/list_caches.rs`) with atomic `resync`, `splice_or_resync`, filter, and scroll operations so `ListState` counts can never diverge from index vectors, migrating all sites across `app/{mod,actions,reload,input}.rs` and `app/render/chat.rs` with regression tests.
+- **Hardened `InvariantLinter` Subprocess & Strict UI I/O Guards (`hadron-gatekeeper`)**:
+  - Promoted synchronous `.wait_with_output(` detection into `Backend Unbounded Subprocess Guard` (`has_sync_wait_with_output`, safely exempting async `.wait_with_output().await` and `sys/process.rs`) and added `crates/hadron-chamber/src/app/command_helpers.rs` to `CHAMBER_BACKEND_FILES` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Tightened `UI Render-Thread I/O Guard` to enforce `has_sync_fs_io` and `has_sync_path_stat` unconditionally on non-background production lines across `is_chamber_strict_ui_path` (`app/render/`, `app/settings/`, `app/widgets.rs`), tracking `background_executor` closure lifetimes via brace-depth `ClosureBraceScope`.
+
+### Changed
+- **Chamber Modularization & Non-UI `workspace_io.rs` Relocation (`hadron-chamber`, `docs/`)**:
+  - Relocated all remaining UI-module synchronous disk I/O helpers (`compute_*_fingerprint`, `VisualizerGraphsDiskCache`, `CachedCrateGraph` dropping a dead `crates_dir` walk, `CachedNucleusGraph`, Nucleus remediation, schedule CRUD, and custom skill CRUD) out of `app/render/` and `app/settings/` into crate-level non-UI `crates/hadron-chamber/src/workspace_io.rs`.
+  - Extracted static `struct Release` + `const RELEASES` (`1,969` LOC) out of `app/render/overlays.rs` into `crates/hadron-chamber/src/app/render/releases.rs` (halving `overlays.rs` to `1,768` LOC) and updated `crates/hadron-gluon/invariants/skills/release.md`.
+  - Extracted standalone pure/background slash-command helpers and `slash_command_audit_tests` (`1,693` LOC) out of `app/actions.rs` into `crates/hadron-chamber/src/app/command_helpers.rs` (trimming `actions.rs` from `9,394` to `7,753` LOC).
+  - Updated `docs/forge/power-tools.md` to accurately document `ToolFilter` / `hadron-forge-mcp --skill <name>` as a standalone CLI profile flag rather than per-turn ACP pruning.
+
+### Fixed
+- **Bounded Subprocess Waits & Offloaded/Jailed Chamber File Reads (`hadron-gluon`, `hadron-chamber`)**:
+  - Bounded `statusline::chain_to` (`chain_to_with_timeout`, 5s process-group deadline with piped stdin/stdout worker threads and timeout kill) in `crates/hadron-gluon/src/statusline.rs`, bounded `open_path_or_url_blocking` via `wait_child_bounded` (10s) in `crates/hadron-chamber/src/sys.rs`, and replaced bare `.wait_with_output()` in `/baseline` (`run_baseline_command_bounded` in `crates/hadron-chamber/src/app/command_helpers.rs`) with SSOT `hadron_lattice::sys::process::run_bounded`.
+  - Offloaded file-tree double-click reads in `crates/hadron-chamber/src/app/render/terminal.rs` to `cx.background_executor()`, and switched `git_diff_inspector_section` in `crates/hadron-chamber/src/app/render/diff_inspector.rs` from raw `std::fs::read_to_string` to jailed `sys::read_workspace_file`.
+
 ## [0.33.85] - 2026-12-09
 
 ### Added

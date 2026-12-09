@@ -5,9 +5,9 @@
 //! schedule, and baseline operations without holding `&mut Chamber`.
 
 use super::*;
-use super::actions::{
-    block_on_shared_tokio, parse_schedule_add_args, SaveLane, RULES_SAVE_COORDINATOR,
-};
+use super::actions::{block_on_shared_tokio, parse_schedule_add_args, SaveLane};
+#[cfg(test)]
+use super::actions::RULES_SAVE_COORDINATOR;
 use std::io::Write;
 
 /// Append one line to a nucleus file, creating it if it doesn't exist yet. `/learn`

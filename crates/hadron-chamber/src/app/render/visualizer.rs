@@ -1507,9 +1507,10 @@ impl super::Chamber {
 }
 
 pub use crate::workspace_io::{
-    compute_crate_graph_fingerprint, compute_nucleus_graph_fingerprint, CachedCrateGraph,
-    VisualizerGraphsDiskCache, VISUALIZER_GRAPHS_CACHE_VERSION,
+    compute_nucleus_graph_fingerprint, CachedCrateGraph, VisualizerGraphsDiskCache,
 };
+#[cfg(test)]
+use crate::workspace_io::{compute_crate_graph_fingerprint, VISUALIZER_GRAPHS_CACHE_VERSION};
 
 /// Computes normalized viewport coordinates `(u, v)` in `[0.16, 0.84]` for each crate position
 /// so that both the Bezier dependency canvas and the positioned crate node cards share the exact
