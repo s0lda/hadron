@@ -146,6 +146,7 @@ use widgets::{
 };
 
 mod actions;
+mod command_helpers;
 mod settings;
 mod render;
 

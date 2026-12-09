@@ -14,6 +14,7 @@ mod terminal;
 mod git;
 mod stats;
 mod overlays;
+mod releases;
 pub mod visualizer;
 mod breadcrumb;
 mod repl_overlay;
