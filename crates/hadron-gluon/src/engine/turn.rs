@@ -851,6 +851,7 @@ pub(super) fn build_worker_verification_receipt(
         Some(super::merge::PreGateOutcome::Ready { passed: true, .. }) => "passed",
         Some(super::merge::PreGateOutcome::Ready { passed: false, .. }) => "FAILED",
         Some(super::merge::PreGateOutcome::Conflicted(_)) => "conflicted",
+        Some(super::merge::PreGateOutcome::AuditRejected { kind, .. }) => kind.receipt_verdict(),
         Some(super::merge::PreGateOutcome::NoCommits) => "no commits",
         Some(super::merge::PreGateOutcome::Emptied) => "already on base",
         None => {
@@ -906,5 +907,29 @@ mod receipt_tests {
         assert!(capped.contains("files (11):"));
         assert!(capped.contains("(+3 more)"));
         assert!(capped.contains("gate: `FAILED`"));
+    }
+
+    #[test]
+    fn audit_rejection_kinds_stamp_distinct_receipt_verdicts() {
+        use crate::engine::merge::AuditRejectionKind;
+        assert_eq!(
+            AuditRejectionKind::from_reason("Merge gate rejected by RedTeamAuditor: 1 high")
+                .receipt_verdict(),
+            "rejected (red-team)"
+        );
+        assert_eq!(
+            AuditRejectionKind::from_reason("Merge gate rejected by InvariantLinter: X")
+                .receipt_verdict(),
+            "rejected (invariant)"
+        );
+        assert_eq!(
+            AuditRejectionKind::from_reason("Merge gate rejected by ProjectRules: rule")
+                .receipt_verdict(),
+            "rejected (rule)"
+        );
+        assert_eq!(
+            AuditRejectionKind::from_reason("Merge gate rejected: unavailable").receipt_verdict(),
+            "rejected (audit)"
+        );
     }
 }

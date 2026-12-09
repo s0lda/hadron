@@ -23,7 +23,8 @@ fn test_artifact_bus_lifecycle() {
     assert_eq!(list.len(), 2);
 
     // 4. Read specific artifact
-    let read_back = read_artifact(root, "swarm-api-spec").unwrap();
+    let (meta, read_back) = read_artifact_full(root, "swarm-api-spec").unwrap();
+    assert_eq!(meta.id, "swarm-api-spec");
     match read_back {
         ArtifactPayload::OpenApiJson(v) => {
             assert_eq!(v["info"]["title"], "Hadron Swarm API");

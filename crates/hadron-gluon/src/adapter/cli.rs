@@ -1270,7 +1270,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                 turn.clone()
             };
             if attempt > 0 && !turn.cwd.as_os_str().is_empty() && turn.cwd.join(".git").exists() {
-                if let Ok(Some(live_diff)) = crate::snapshot::git_ok(&turn.cwd, &["diff", "HEAD"]) {
+                if let Ok(Some(live_diff)) = crate::snapshot::git_ok(&turn.cwd, &["diff", "HEAD", "--"]) {
                     if !live_diff.trim().is_empty() {
                         prepared_turn.git_diff = live_diff;
                     }

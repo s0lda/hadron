@@ -75,7 +75,7 @@ fn run_git_ok_bounded(repo_root: &Path, args: &[&str]) -> bool {
 /// A repository with no commits yet has no HEAD to diff against, so it has no changes
 /// to show rather than an error to report.
 pub fn working_diff(repo_root: &Path) -> Option<Vec<FileDiff>> {
-    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", "HEAD"])?;
+    let raw = run_git_raw_stdout_bounded(repo_root, &["diff", "HEAD", "--"])?;
     Some(parse_diff(&raw))
 }
 

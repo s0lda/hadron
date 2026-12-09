@@ -55,12 +55,52 @@ pub enum DiagnosticErrorKind {
     Unknown,
 }
 
-/// Outcome of the asynchronous pre-landing gate stages (`sync` + `tests`),
+/// Classification of static diff-audit rejections at the pre-landing gate.
+///
+/// Separate from [`PreGateOutcome::Conflicted`] (rebase merge conflicts) so
+/// engine receipts, telemetry, and `hadron-gluon eval` never conflate security/
+/// invariant/project-rule blocks with git rebase conflicts (Standard Model Rule 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuditRejectionKind {
+    RedTeam,
+    InvariantLint,
+    ProjectRule,
+    Audit,
+}
+
+impl AuditRejectionKind {
+    pub(super) fn from_reason(reason: &str) -> Self {
+        if reason.contains("Merge gate rejected by RedTeamAuditor") {
+            Self::RedTeam
+        } else if reason.contains("Merge gate rejected by InvariantLinter") {
+            Self::InvariantLint
+        } else if reason.contains("Merge gate rejected by ProjectRules") {
+            Self::ProjectRule
+        } else {
+            Self::Audit
+        }
+    }
+
+    pub(super) fn receipt_verdict(self) -> &'static str {
+        match self {
+            Self::RedTeam => "rejected (red-team)",
+            Self::InvariantLint => "rejected (invariant)",
+            Self::ProjectRule => "rejected (rule)",
+            Self::Audit => "rejected (audit)",
+        }
+    }
+}
+
+/// Outcome of the asynchronous pre-landing gate stages (`sync` + `audit` + `tests`),
 /// executed off the main dispatch loop so sibling quarks and `@orchestrator`
 /// remain responsive while a quark's test suite runs.
 pub(super) enum PreGateOutcome {
     NoCommits,
     Conflicted(String),
+    AuditRejected {
+        kind: AuditRejectionKind,
+        reason: String,
+    },
     Emptied,
     Ready {
         state: hadron_gatekeeper::BranchState,
@@ -890,7 +930,8 @@ impl super::Engine {
             crate::merge::DiffAudit::CleanWithWarnings(warnings) => warnings,
             other => {
                 if let Some(reason) = other.rejection() {
-                    return Ok(PreGateOutcome::Conflicted(reason));
+                    let kind = AuditRejectionKind::from_reason(&reason);
+                    return Ok(PreGateOutcome::AuditRejected { kind, reason });
                 }
                 Vec::new()
             }
@@ -992,6 +1033,26 @@ impl super::Engine {
         let (state, tests_passed, tail, tally, rule_warnings, _gate_permit) = match outcome {
             // Nothing to land (a pure-conversation turn): quiesce normally, silently.
             PreGateOutcome::NoCommits => return Ok(false),
+            PreGateOutcome::AuditRejected { reason, .. } => {
+                record_quark_turn_outcome(
+                    self,
+                    &hadron_dir,
+                    target,
+                    crate::worktree::head(&t.wt.path).as_deref(),
+                    Some(&t.wt.branch),
+                    hadron_lattice::quark_state::TurnVerdict::Blocked,
+                    &reason,
+                )
+                .await;
+                self.hand_back_to_quark(
+                    target,
+                    t.assignment,
+                    &crate::merge::Landed::Conflicted(reason).describe(&t.wt.branch, &t.base),
+                    None,
+                )
+                .await?;
+                return Ok(true);
+            }
             PreGateOutcome::Conflicted(err) => {
                 // A conflict a machine must not resolve *unattended* — but the quark
                 // whose branch it is may absolutely resolve it, in its own tree, with
@@ -2319,10 +2380,11 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             .await
             .unwrap();
         match out {
-            PreGateOutcome::Conflicted(reason) => {
+            PreGateOutcome::AuditRejected { kind, reason } => {
+                assert_eq!(kind, AuditRejectionKind::RedTeam);
                 assert!(reason.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {reason}")
             }
-            _ => panic!("an audit violation must reject at the pre-gate"),
+            _ => panic!("an audit violation must reject at the pre-gate as AuditRejected"),
         }
         assert_eq!(
             runner.calls.load(std::sync::atomic::Ordering::SeqCst),

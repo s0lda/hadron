@@ -1184,9 +1184,15 @@ pub fn sweep_merged_branches(repo_root: &Path, base: &str) -> anyhow::Result<Vec
 
 /// Archive an abandoned or unmerged branch with a permanent tag (`archive/<slug>`) before safe deletion.
 pub fn archive_and_prune_branch(repo_root: &Path, branch: &str) -> anyhow::Result<String> {
+    if !hadron_gatekeeper::is_safe_git_ref(branch) {
+        anyhow::bail!("refusing unsafe git ref for archive_and_prune_branch: {branch:?}");
+    }
     let sha = git(repo_root, &["rev-parse", "--verify", branch])?.trim().to_string();
     let slug = branch.trim_start_matches("refs/heads/").replace('/', "-");
     let tag_name = format!("archive/{}", slug);
+    if !hadron_gatekeeper::is_safe_git_ref(&tag_name) {
+        anyhow::bail!("refusing unsafe archive tag name: {tag_name:?}");
+    }
 
     git(repo_root, &["tag", "-f", &tag_name, &sha])?;
     git(repo_root, &["branch", "-D", branch])?;
@@ -1202,6 +1208,9 @@ pub fn archive_and_prune_branch(repo_root: &Path, branch: &str) -> anyhow::Resul
 /// Refuses to detach if `wt` has uncommitted changes (`is_dirty`) so uncommitted work
 /// is never disturbed.
 pub fn detach_at_base(wt: &Worktree, base: &str) -> anyhow::Result<()> {
+    if !hadron_gatekeeper::is_safe_git_ref(base) {
+        anyhow::bail!("refusing unsafe git ref for detach_at_base: {base:?}");
+    }
     if is_dirty(&wt.path)? {
         bail!(
             "refusing to detach dirty worktree {} at {base}",
@@ -2844,6 +2853,8 @@ pub(crate) mod tests {
         assert!(branch_diff(&wt, &unsafe_ref).is_err());
         assert!(commits_ahead(&wt, &unsafe_ref).is_err());
         assert!(changed_files(&wt.path, &unsafe_ref).is_err());
+        assert!(archive_and_prune_branch(repo.path(), &unsafe_ref).is_err());
+        assert!(detach_at_base(&wt, &unsafe_ref).is_err());
         assert!(!marker.exists(), "unsafe git ref must never invoke git diff");
     }
 }

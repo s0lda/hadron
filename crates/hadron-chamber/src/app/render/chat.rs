@@ -3029,6 +3029,7 @@ fn receipt_gate_tint(receipt: &str) -> gpui::Rgba {
     match receipt_gate_verdict(receipt).map(str::to_ascii_lowercase).as_deref() {
         Some("passed" | "pass" | "landed") => crate::theme::success(),
         Some("failed" | "fail" | "conflicted" | "blocked") => crate::theme::error(),
+        Some(v) if v.starts_with("rejected") => crate::theme::error(),
         _ => crate::theme::text_muted(),
     }
 }
@@ -3100,6 +3101,8 @@ mod receipt_badge_tests {
         assert_eq!(receipt_gate_tint(PASSED), crate::theme::success());
         assert_eq!(receipt_gate_tint("gate: `FAILED`"), crate::theme::error());
         assert_eq!(receipt_gate_tint("gate: `conflicted`"), crate::theme::error());
+        assert_eq!(receipt_gate_tint("gate: `rejected (red-team)`"), crate::theme::error());
+        assert_eq!(receipt_gate_tint("gate: `rejected (invariant)`"), crate::theme::error());
         assert_eq!(receipt_gate_tint("gate: `pending`"), crate::theme::text_muted());
         assert_eq!(receipt_gate_tint("branch: `b`"), crate::theme::text_muted());
     }

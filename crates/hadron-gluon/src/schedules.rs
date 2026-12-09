@@ -36,8 +36,6 @@ pub async fn check_schedules(
         match status {
             DueStatus::MissingTask { task_id: _, path } => {
                 if !job.missing_task_warned {
-                    job.missing_task_warned = true;
-                    modified = true;
                     // Passive warning with NO line-leading @mention so no quark wakes
                     let warning_body = format!(
                         "⚠️ Scheduled job '{}' could not run: missing task file '{}'. \
@@ -47,12 +45,27 @@ pub async fn check_schedules(
                         job.id,
                     );
                     term::warn(Source::Gluon, &warning_body);
-                    let _ = engine
+                    match engine
                         .append(
                             Event::new(Actor::Gluon, None, Kind::Message { body: warning_body })
                                 .with_severity(hadron_lattice::Severity::Warning),
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(_) => {
+                            job.missing_task_warned = true;
+                            modified = true;
+                        }
+                        Err(e) => {
+                            term::warn(
+                                Source::Gluon,
+                                &format!(
+                                    "failed to append missing-task warning for job '{}': {e:#}",
+                                    job.id
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             DueStatus::OverdueAsk { due_at } => {
@@ -64,9 +77,6 @@ pub async fn check_schedules(
                 // If policy is Ask, emit a passive notice once for this overdue slot
                 let already_warned = job.overdue_warned_at.map_or(false, |t| t >= due_at);
                 if !already_warned {
-                    job.overdue_warned_at = Some(now);
-                    modified = true;
-
                     let notice_body = format!(
                         "⚠️ Scheduled task '{}' (`{}`) is overdue (due {} UTC). \
                          Run `/schedule run {}` (or click [Run Now]) to proceed, or `/schedule skip {}` to skip.",
@@ -77,12 +87,27 @@ pub async fn check_schedules(
                         job.id,
                     );
                     term::info(Source::Gluon, &notice_body);
-                    let _ = engine
+                    match engine
                         .append(
                             Event::new(Actor::Gluon, None, Kind::Message { body: notice_body })
                                 .with_severity(hadron_lattice::Severity::Info),
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(_) => {
+                            job.overdue_warned_at = Some(now);
+                            modified = true;
+                        }
+                        Err(e) => {
+                            term::warn(
+                                Source::Gluon,
+                                &format!(
+                                    "failed to append overdue notice for job '{}': {e:#}",
+                                    job.id
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             DueStatus::Due { slot: _ } => {
@@ -125,20 +150,32 @@ pub async fn check_schedules(
                     prompt.trim()
                 );
 
-                job.last_run_at = Some(now);
-                job.overdue_warned_at = None;
-                modified = true;
-
                 term::info(
                     Source::Gluon,
                     &format!("dispatching scheduled task '{}' ({})", job.id, job.cron),
                 );
-                let _ = engine
+                match engine
                     .append(
                         Event::new(Actor::Gluon, None, Kind::Message { body })
                             .with_severity(hadron_lattice::Severity::Info),
                     )
-                    .await;
+                    .await
+                {
+                    Ok(_) => {
+                        job.last_run_at = Some(now);
+                        job.overdue_warned_at = None;
+                        modified = true;
+                    }
+                    Err(e) => {
+                        term::warn(
+                            Source::Gluon,
+                            &format!(
+                                "failed to dispatch scheduled task '{}' into field (not advancing last_run_at): {e:#}",
+                                job.id
+                            ),
+                        );
+                    }
+                }
             }
             DueStatus::NotDue => {
                 if job.missing_task_warned {

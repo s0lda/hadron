@@ -208,10 +208,6 @@ pub fn read_artifact_full(repo_root: &Path, id: &str) -> Result<(ArtifactMeta, A
     Ok((stored.meta, stored.payload))
 }
 
-pub fn read_artifact(repo_root: &Path, id: &str) -> Result<ArtifactPayload> {
-    read_artifact_full(repo_root, id).map(|(_, payload)| payload)
-}
-
 pub fn delete_artifact(repo_root: &Path, id: &str) -> Result<bool> {
     validate_artifact_id(id)?;
     let target_path = artifacts_dir(repo_root).join(format!("{id}.json"));
@@ -241,9 +237,6 @@ mod tests {
         assert_eq!(list[0].id, "architecture-diag");
         assert_eq!(list[0].kind, "mermaid");
         assert_eq!(list[0].author, "@orchestrator");
-
-        let read = read_artifact(root, "architecture-diag").unwrap();
-        assert_eq!(read, payload);
 
         let (meta, full_payload) = read_artifact_full(root, "architecture-diag").unwrap();
         assert_eq!(meta.id, "architecture-diag");
@@ -277,7 +270,6 @@ mod tests {
             let dir = tempdir().unwrap();
             assert!(validate_artifact_id(bad).is_err(), "expected id {bad:?} to be rejected");
             assert!(publish_artifact(dir.path(), bad, "@agy", ArtifactPayload::Markdown("hi".into())).is_err());
-            assert!(read_artifact(dir.path(), bad).is_err());
             assert!(read_artifact_full(dir.path(), bad).is_err());
             assert!(delete_artifact(dir.path(), bad).is_err());
         }
@@ -334,7 +326,7 @@ mod tests {
 
         let exact = "a".repeat(MAX_ARTIFACT_BYTES);
         publish_artifact(root, "exact-2mib", "@agy", ArtifactPayload::Markdown(exact)).unwrap();
-        assert!(read_artifact(root, "exact-2mib").is_ok());
+        assert!(read_artifact_full(root, "exact-2mib").is_ok());
 
         let oversized = "a".repeat(MAX_ARTIFACT_BYTES + 1);
         assert!(publish_artifact(root, "too-big", "@agy", ArtifactPayload::Markdown(oversized)).is_err());
@@ -358,6 +350,6 @@ mod tests {
         // Delete removes existing artifact and returns false when absent
         assert!(delete_artifact(root, "exact-2mib").unwrap());
         assert!(!delete_artifact(root, "exact-2mib").unwrap());
-        assert!(read_artifact(root, "exact-2mib").is_err());
+        assert!(read_artifact_full(root, "exact-2mib").is_err());
     }
 }

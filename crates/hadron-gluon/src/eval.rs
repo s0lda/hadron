@@ -1258,14 +1258,23 @@ fn classify_receipt_block_reason(receipt: &str) -> Option<GateBlockReasonKind> {
     match verdict.trim().to_ascii_lowercase().as_str() {
         "failed" | "fail" => Some(GateBlockReasonKind::TestFailure),
         "conflicted" => Some(GateBlockReasonKind::RebaseConflict),
+        "rejected (red-team)" => Some(GateBlockReasonKind::RedTeam),
+        "rejected (invariant)" | "rejected (rule)" => Some(GateBlockReasonKind::InvariantLint),
         _ => None,
     }
+}
+
+fn receipt_verdict_is_legacy_conflicted(receipt: &str) -> bool {
+    parse_receipt_field(receipt, "gate")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("conflicted"))
 }
 
 fn classify_prose_block_reason(body: &str) -> Option<GateBlockReasonKind> {
     if body.contains("Merge gate rejected by RedTeamAuditor") {
         Some(GateBlockReasonKind::RedTeam)
-    } else if body.contains("Merge gate rejected by InvariantLinter") {
+    } else if body.contains("Merge gate rejected by InvariantLinter")
+        || body.contains("Merge gate rejected by ProjectRules")
+    {
         Some(GateBlockReasonKind::InvariantLint)
     } else if (body.contains("rebasing onto ") && body.contains(" conflicts"))
         || body.contains("AST block conflict detected")
@@ -1305,6 +1314,7 @@ fn classify_receipt_gate_outcome(receipt: &str) -> Option<GateOutcomeKind> {
     match verdict.trim().to_ascii_lowercase().as_str() {
         "passed" | "pass" | "landed" | "already on base" => Some(GateOutcomeKind::Passed),
         "failed" | "fail" | "conflicted" | "blocked" => Some(GateOutcomeKind::Blocked),
+        v if v.starts_with("rejected") => Some(GateOutcomeKind::Blocked),
         _ => None,
     }
 }
@@ -1362,8 +1372,10 @@ fn extract_prose_gate_branch(body: &str) -> Option<&str> {
 
 fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
     let mut summary = GateSummary::default();
-    let mut pending_gluon_ack: HashMap<(String, GateOutcomeKind), Vec<Option<GateBlockReasonKind>>> =
-        HashMap::new();
+    let mut pending_gluon_ack: HashMap<
+        (String, GateOutcomeKind),
+        Vec<(Option<GateBlockReasonKind>, bool)>,
+    > = HashMap::new();
 
     for e in events {
         if let Some(receipt) = e.receipt.as_deref() {
@@ -1381,10 +1393,11 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
                     }
                 };
                 if let Some(branch) = parse_receipt_field(receipt, "branch") {
+                    let from_legacy_conflicted = receipt_verdict_is_legacy_conflicted(receipt);
                     pending_gluon_ack
                         .entry((branch.to_string(), outcome))
                         .or_default()
-                        .push(reason);
+                        .push((reason, from_legacy_conflicted));
                 }
             }
             continue;
@@ -1401,9 +1414,25 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
         if let Some(branch) = extract_prose_gate_branch(body) {
             if let Some(pending) = pending_gluon_ack.get_mut(&(branch.to_string(), outcome)) {
                 if !pending.is_empty() {
-                    let prior_reason = pending.remove(0);
-                    if outcome == GateOutcomeKind::Blocked && prior_reason.is_none() {
-                        record_block_reason(&mut summary, classify_prose_block_reason(body));
+                    let (prior_reason, from_legacy_conflicted) = pending.remove(0);
+                    if outcome == GateOutcomeKind::Blocked {
+                        if prior_reason.is_none() {
+                            record_block_reason(&mut summary, classify_prose_block_reason(body));
+                        } else if from_legacy_conflicted
+                            && prior_reason == Some(GateBlockReasonKind::RebaseConflict)
+                        {
+                            // Legacy pre-split transcripts stamped `gate: conflicted` for static
+                            // audit rejections too; refine from the matching Gluon handback prose.
+                            if let Some(
+                                prose_reason @ (GateBlockReasonKind::RedTeam
+                                | GateBlockReasonKind::InvariantLint),
+                            ) = classify_prose_block_reason(body)
+                            {
+                                summary.rebase_conflicts =
+                                    summary.rebase_conflicts.saturating_sub(1);
+                                record_block_reason(&mut summary, Some(prose_reason));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -2416,5 +2445,81 @@ mod tests {
         );
         assert!(clean_report.skill_misfires.is_empty(), "{:?}", clean_report.skill_misfires);
         assert!(clean_report.skill_histogram.is_empty(), "{:?}", clean_report.skill_histogram);
+    }
+
+    #[test]
+    fn evaluate_gate_outcomes_classifies_audit_rejected_receipts_and_upgrades_legacy_conflicted() {
+        let roster = test_roster();
+        let skills = builtins();
+        let events = vec![
+            // 1. New typed RedTeam receipt (plus matching Gluon handback — counted once as red_team_blocks).
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message { body: "@orchestrator secret attempt".to_string() },
+            )
+            .with_receipt("branch: `quark/opus/01RT1` | head: `11111111` | files (1): `k.rs` | gate: `rejected (red-team)`".to_string()),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `quark/opus/01RT1` → `main`:\n\nMerge gate rejected by RedTeamAuditor: 1 high"
+                    ),
+                },
+            ),
+            // 2. New typed InvariantLinter & ProjectRules receipts.
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message { body: "@orchestrator lint attempt".to_string() },
+            )
+            .with_receipt("branch: `quark/opus/01INV1` | head: `22222222` | files (1): `a.rs` | gate: `rejected (invariant)`".to_string()),
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message { body: "@orchestrator rule attempt".to_string() },
+            )
+            .with_receipt("branch: `quark/opus/01RULE1` | head: `33333333` | files (1): `b.rs` | gate: `rejected (rule)`".to_string()),
+            // 3. Legacy pre-split receipt (`gate: conflicted`) paired with RedTeamAuditor handback.
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message { body: "@orchestrator legacy redteam".to_string() },
+            )
+            .with_receipt("branch: `quark/opus/01LEG1` | head: `44444444` | files (1): `c.rs` | gate: `conflicted`".to_string()),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `quark/opus/01LEG1` → `main`:\n\nMerge gate rejected by RedTeamAuditor: 0 critical, 1 high"
+                    ),
+                },
+            ),
+            // 4. Genuine rebase conflict remains counted as rebase_conflicts.
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message { body: "@orchestrator genuine conflict".to_string() },
+            )
+            .with_receipt("branch: `quark/opus/01CONF1` | head: `55555555` | files (1): `d.rs` | gate: `conflicted`".to_string()),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `quark/opus/01CONF1` → `main`:\n\nrebasing onto `main` conflicts in `d.rs`"
+                    ),
+                },
+            ),
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.gate.blocked, 5);
+        assert_eq!(report.gate.red_team_blocks, 2);
+        assert_eq!(report.gate.invariant_lint_blocks, 2);
+        assert_eq!(report.gate.rebase_conflicts, 1);
+        assert_eq!(report.gate.test_failures, 0);
     }
 }

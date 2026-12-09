@@ -1998,6 +1998,9 @@ impl super::Engine {
                             Ok(super::merge::PreGateOutcome::Conflicted(err)) => {
                                 Some(format!("merge gate conflicted: {err}"))
                             }
+                            Ok(super::merge::PreGateOutcome::AuditRejected { reason, .. }) => {
+                                Some(format!("merge gate audit rejected: {reason}"))
+                            }
                             Err(err) => Some(format!("merge gate error: {err:#}")),
                             _ => None,
                         };
@@ -2033,6 +2036,11 @@ impl super::Engine {
                                         super::merge::PreGateOutcome::Conflicted(err) => {
                                             if let Some(asgn) = assignment {
                                                 let _ = sched.fail_gate_barrier(&asgn.to_string(), err);
+                                            }
+                                        }
+                                        super::merge::PreGateOutcome::AuditRejected { reason, .. } => {
+                                            if let Some(asgn) = assignment {
+                                                let _ = sched.fail_gate_barrier(&asgn.to_string(), reason);
                                             }
                                         }
                                         super::merge::PreGateOutcome::Ready { passed: false, .. } => {
