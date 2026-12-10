@@ -24,7 +24,7 @@ pub(crate) const HOOK_USAGE: &str = "usage: hadron-gluon hook [install [--pre-co
 const HOOK_HELP: &str = "Manage Git audit hooks that run `hadron audit-diff` on commit or push.\n\
   install              install or update marker-delimited hook blocks (default: pre-commit)\n\
     --pre-commit       target the `pre-commit` hook (`hadron audit-diff --staged`)\n\
-    --pre-push         target the `pre-push` hook (`hadron audit-diff`)\n\
+    --pre-push         target the `pre-push` hook (`hadron audit-diff --base @{upstream}`)\n\
     --all              target both `pre-commit` and `pre-push`\n\
     --strict           add `--strict` so warnings also abort the hook\n\
     --force            replace incompatible non-shell or malformed hooks\n\
@@ -55,23 +55,17 @@ impl GitHookKind {
         }
     }
 
-    fn audit_command(self, strict: bool) -> (&'static str, &'static str) {
-        match (self, strict) {
-            (Self::PreCommit, false) => (
-                "hadron audit-diff --staged",
-                "hadron-gluon audit-diff --staged",
-            ),
-            (Self::PreCommit, true) => (
-                "hadron audit-diff --staged --strict",
-                "hadron-gluon audit-diff --staged --strict",
-            ),
-            (Self::PrePush, false) => ("hadron audit-diff", "hadron-gluon audit-diff"),
-            (Self::PrePush, true) => (
-                "hadron audit-diff --strict",
-                "hadron-gluon audit-diff --strict",
-            ),
-        }
-    }
+}
+
+/// Install state of one Git hook file, as reported by `hadron hook status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookInstallState {
+    Installed,
+    InstalledNotExecutable,
+    UnmanagedHookPresent,
+    Malformed,
+    NotInstalled,
 }
 
 /// Parsed action for `hadron hook`.
@@ -106,7 +100,7 @@ pub struct SingleHookStatus {
     pub strict: bool,
     pub executable: bool,
     pub has_user_hook: bool,
-    pub state: &'static str,
+    pub state: HookInstallState,
 }
 
 /// Full status report returned by `hadron hook status --json`.
@@ -430,7 +424,7 @@ pub fn execute_hook_cli(parsed: &HookArgs, cwd: &Path) -> (i32, String) {
                 )];
                 for st in statuses {
                     let detail = match st.state {
-                        "installed" => {
+                        HookInstallState::Installed => {
                             let mode = if st.strict { "strict" } else { "standard" };
                             let user = if st.has_user_hook {
                                 ", preserves user hook"
@@ -439,18 +433,18 @@ pub fn execute_hook_cli(parsed: &HookArgs, cwd: &Path) -> (i32, String) {
                             };
                             format!("installed ({mode}, executable{user})")
                         }
-                        "installed_not_executable" => {
+                        HookInstallState::InstalledNotExecutable => {
                             let mode = if st.strict { "strict" } else { "standard" };
                             format!("installed ({mode}, NOT executable — run `hadron hook install` to fix)")
                         }
-                        "unmanaged_hook_present" => {
+                        HookInstallState::UnmanagedHookPresent => {
                             "not installed (existing user hook present)".to_string()
                         }
-                        "malformed" => {
+                        HookInstallState::Malformed => {
                             "malformed hadron-audit-hook markers (run `hadron hook install --force`)"
                                 .to_string()
                         }
-                        _ => "not installed".to_string(),
+                        HookInstallState::NotInstalled => "not installed".to_string(),
                     };
                     lines.push(format!("- {}: {detail}", st.hook.filename()));
                 }
@@ -756,20 +750,41 @@ fn find_managed_block(content: &str) -> Result<Option<ManagedBlockSpan>, String>
     }
 }
 
+/// Shell function shared by every managed block: runs `audit-diff` via `hadron`, else
+/// `hadron-gluon`, failing closed when neither is on `PATH`.
+const HOOK_AUDIT_FN: &str = r#"hadron_audit() {
+    if command -v hadron >/dev/null 2>&1; then
+        hadron audit-diff "$@"
+    elif command -v hadron-gluon >/dev/null 2>&1; then
+        hadron-gluon audit-diff "$@"
+    else
+        echo "error: hadron binary not found on PATH (run 'hadron hook uninstall' to remove)" >&2
+        return 1
+    fi
+}
+"#;
+
+/// Resolves the pushed range's base WITHOUT consuming stdin (the user's hook may read
+/// it): `@{upstream}`, else `refs/remotes/<remote>/<branch>` from git's `$1` remote arg.
+/// Empty falls back to `audit-diff`'s default-branch base. `|| var=` keeps `sh -e` safe.
+const PRE_PUSH_BASE_RESOLUTION: &str = r#"hadron_base_ref=$(git rev-parse --verify -q '@{upstream}' 2>/dev/null) || hadron_base_ref=
+if [ -z "$hadron_base_ref" ] && [ -n "${1:-}" ]; then
+    hadron_branch=$(git symbolic-ref -q --short HEAD 2>/dev/null) || hadron_branch=
+    if [ -n "$hadron_branch" ]; then
+        hadron_base_ref=$(git rev-parse --verify -q "refs/remotes/$1/$hadron_branch" 2>/dev/null) || hadron_base_ref=
+    fi
+fi
+"#;
+
 fn render_managed_block(kind: GitHookKind, strict: bool) -> String {
-    let (hadron_cmd, gluon_cmd) = kind.audit_command(strict);
-    format!(
-        "{HOOK_BLOCK_START}\n\
-         if command -v hadron >/dev/null 2>&1; then\n\
-         \x20   {hadron_cmd} || exit $?\n\
-         elif command -v hadron-gluon >/dev/null 2>&1; then\n\
-         \x20   {gluon_cmd} || exit $?\n\
-         else\n\
-         \x20   echo \"error: hadron binary not found on PATH (run 'hadron hook uninstall' to remove)\" >&2\n\
-         \x20   exit 1\n\
-         fi\n\
-         {HOOK_BLOCK_END}"
-    )
+    let strict_flag = if strict { " --strict" } else { "" };
+    let invocation = match kind {
+        GitHookKind::PreCommit => format!("hadron_audit --staged{strict_flag} || exit $?"),
+        GitHookKind::PrePush => format!(
+            "{PRE_PUSH_BASE_RESOLUTION}hadron_audit ${{hadron_base_ref:+--base \"$hadron_base_ref\"}}{strict_flag} || exit $?"
+        ),
+    };
+    format!("{HOOK_BLOCK_START}\n{HOOK_AUDIT_FN}{invocation}\n{HOOK_BLOCK_END}")
 }
 
 fn apply_install_to_content(
@@ -816,14 +831,12 @@ fn apply_install_to_content(
             Ok(joined)
         }
         Ok(None) => {
-            let mut out_lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
-            while out_lines.last().is_some_and(|l| l.is_empty()) {
-                out_lines.pop();
-            }
-            out_lines.push(String::new());
-            for l in block.lines() {
-                out_lines.push(l.to_string());
-            }
+            // Insert right after the shebang (or first, without one) so a user hook that
+            // ends in `exit 0` cannot skip the audit.
+            let split = usize::from(lines.first().is_some_and(|l| l.starts_with("#!")));
+            let mut out_lines: Vec<&str> = lines[..split].to_vec();
+            out_lines.extend(block.lines());
+            out_lines.extend_from_slice(&lines[split..]);
             let mut joined = out_lines.join("\n");
             joined.push('\n');
             Ok(joined)
@@ -849,22 +862,15 @@ fn strip_managed_block(content: &str) -> Result<UninstallContentResult, String> 
         return Ok(UninstallContentResult::NotInstalled);
     };
     let lines: Vec<&str> = content.lines().map(|l| l.trim_end_matches('\r')).collect();
-    let mut before: Vec<&str> = lines[..span.start_line].to_vec();
-    let mut after: Vec<&str> = lines[span.end_line + 1..].to_vec();
-
-    while before.last().is_some_and(|l| l.trim().is_empty()) {
-        before.pop();
+    let mut remaining: Vec<&str> = lines[..span.start_line].to_vec();
+    let after = &lines[span.end_line + 1..];
+    if after.is_empty() {
+        // EOF block (fresh hook or legacy append): drop the separator blank lines.
+        while remaining.last().is_some_and(|l| l.trim().is_empty()) {
+            remaining.pop();
+        }
     }
-    while after.first().is_some_and(|l| l.trim().is_empty()) {
-        after.remove(0);
-    }
-
-    let mut remaining: Vec<&str> = Vec::with_capacity(before.len() + after.len() + 1);
-    remaining.extend(before.iter().copied());
-    if !before.is_empty() && !after.is_empty() {
-        remaining.push("");
-    }
-    remaining.extend(after.iter().copied());
+    remaining.extend_from_slice(after);
 
     let non_empty: Vec<&str> = remaining
         .iter()
@@ -896,16 +902,19 @@ fn is_executable_meta(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn ensure_executable_0755(hook_path: &Path) -> Result<(), String> {
+/// Makes the hook executable: `0o755` for a new hook, else the existing mode plus
+/// execute bits (never widening a user's read/write permissions).
+fn ensure_executable(hook_path: &Path, existing: Option<&std::fs::Metadata>) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("failed to chmod 0755 {}: {e}", hook_path.display()))?;
+        let mode = existing.map_or(0o755, |m| (m.permissions().mode() & 0o777) | 0o111);
+        std::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("failed to chmod {mode:o} {}: {e}", hook_path.display()))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = hook_path;
+        let _ = (hook_path, existing);
     }
     Ok(())
 }
@@ -918,7 +927,7 @@ fn install_single_hook(
 ) -> Result<String, String> {
     let hook_path = loc.hooks_dir.join(kind.filename());
     let existing_meta = validate_hook_file_target(&hook_path)?;
-    let existing_content = match existing_meta {
+    let existing_content = match &existing_meta {
         Some(_) => Some(
             std::fs::read_to_string(&hook_path)
                 .map_err(|e| format!("failed to read {}: {e}", hook_path.display()))?,
@@ -937,7 +946,7 @@ fn install_single_hook(
     if !unchanged {
         hadron_lattice::json_store::write_text_atomic(&hook_path, &updated)?;
     }
-    ensure_executable_0755(&hook_path)?;
+    ensure_executable(&hook_path, existing_meta.as_ref())?;
 
     let mode = if strict { "--strict" } else { "standard" };
     let verb = if unchanged {
@@ -1014,7 +1023,7 @@ fn inspect_single_hook(
             strict: false,
             executable: false,
             has_user_hook: false,
-            state: "not_installed",
+            state: HookInstallState::NotInstalled,
         });
     };
     let executable = is_executable_meta(&meta);
@@ -1036,9 +1045,9 @@ fn inspect_single_hook(
                 executable,
                 has_user_hook,
                 state: if executable {
-                    "installed"
+                    HookInstallState::Installed
                 } else {
-                    "installed_not_executable"
+                    HookInstallState::InstalledNotExecutable
                 },
             })
         }
@@ -1052,9 +1061,9 @@ fn inspect_single_hook(
                 executable,
                 has_user_hook,
                 state: if has_user_hook {
-                    "unmanaged_hook_present"
+                    HookInstallState::UnmanagedHookPresent
                 } else {
-                    "not_installed"
+                    HookInstallState::NotInstalled
                 },
             })
         }
@@ -1065,7 +1074,7 @@ fn inspect_single_hook(
             strict: false,
             executable,
             has_user_hook: true,
-            state: "malformed",
+            state: HookInstallState::Malformed,
         }),
     }
 }
@@ -1216,7 +1225,7 @@ mod tests {
         let body = std::fs::read_to_string(&pre_commit).unwrap();
         assert!(body.starts_with("#!/usr/bin/env sh\n"), "{body}");
         assert!(body.contains(HOOK_BLOCK_START), "{body}");
-        assert!(body.contains("hadron audit-diff --staged"), "{body}");
+        assert!(body.contains("hadron_audit --staged || exit $?"), "{body}");
         assert!(!body.contains("--strict"), "{body}");
         assert!(body.contains(HOOK_BLOCK_END), "{body}");
         #[cfg(unix)]
@@ -1243,12 +1252,12 @@ mod tests {
         assert!(out.contains("updated"), "{out}");
 
         let body_strict = std::fs::read_to_string(&pre_commit).unwrap();
-        assert!(body_strict.contains("hadron audit-diff --staged --strict"), "{body_strict}");
+        assert!(body_strict.contains("hadron_audit --staged --strict"), "{body_strict}");
         assert_eq!(body_strict.matches(HOOK_BLOCK_START).count(), 1);
 
         let pre_push = dir.path().join(".git/hooks/pre-push");
         let push_body = std::fs::read_to_string(&pre_push).unwrap();
-        assert!(push_body.contains("hadron audit-diff --strict"), "{push_body}");
+        assert!(push_body.contains("\"$hadron_base_ref\"} --strict"), "{push_body}");
         assert!(!push_body.contains("--staged"), "{push_body}");
 
         // Status --json reports both installed + strict + executable.
@@ -1316,7 +1325,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&pre_commit).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o755);
+            assert_eq!(mode, 0o751, "user's 0o750 is kept, plus execute bits");
         }
     }
 
@@ -1517,6 +1526,234 @@ mod tests {
 
         let recorded = std::fs::read_to_string(&log_file).unwrap();
         assert!(recorded.contains("audit-diff --staged"), "{recorded}");
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(dir);
+        let out = hadron_lattice::sys::process::run_bounded(cmd, Duration::from_secs(30), "git")
+            .unwrap();
+        assert!(
+            out.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(dir);
+        let out = hadron_lattice::sys::process::run_bounded(cmd, Duration::from_secs(30), "git")
+            .unwrap();
+        assert!(out.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Re-entry point for [`installed_pre_push_hook_audits_outgoing_commits_from_main`]:
+    /// the hook's stub `hadron` re-executes this test binary filtered to this test, so the
+    /// hook drives the REAL `audit-diff` CLI end-to-end. A no-op in normal test runs.
+    #[test]
+    fn audit_diff_hook_shim() {
+        let Ok(args) = std::env::var("HADRON_HOOK_SHIM_ARGS") else {
+            return;
+        };
+        let argv = std::iter::once("audit-diff".to_string())
+            .chain(args.split_whitespace().map(str::to_string));
+        std::process::exit(crate::cli::run_audit_diff_cli(argv));
+    }
+
+    #[test]
+    fn install_inserts_block_after_shebang_and_uninstall_restores_exactly() {
+        let user = "#!/bin/sh\necho user-check\nexit 0\n";
+        let installed =
+            apply_install_to_content(Some(user), GitHookKind::PreCommit, false, false).unwrap();
+        let lines: Vec<&str> = installed.lines().collect();
+        assert_eq!(lines[0], "#!/bin/sh", "{installed}");
+        assert_eq!(lines[1], HOOK_BLOCK_START, "{installed}");
+        assert!(installed.ends_with("echo user-check\nexit 0\n"), "{installed}");
+        match strip_managed_block(&installed).unwrap() {
+            UninstallContentResult::Rewrite(restored) => assert_eq!(restored, user),
+            _ => panic!("user hook must be preserved"),
+        }
+
+        // No shebang: block goes first, content untouched after it.
+        let bare = "echo no-shebang\n";
+        let installed =
+            apply_install_to_content(Some(bare), GitHookKind::PrePush, true, false).unwrap();
+        assert!(installed.starts_with(HOOK_BLOCK_START), "{installed}");
+        match strip_managed_block(&installed).unwrap() {
+            UninstallContentResult::Rewrite(restored) => assert_eq!(restored, bare),
+            _ => panic!("user hook must be preserved"),
+        }
+
+        // Legacy EOF-appended block still strips cleanly and updates in place.
+        let legacy = format!("#!/bin/sh\necho legacy\n\n{}\n", render_managed_block(GitHookKind::PreCommit, false));
+        match strip_managed_block(&legacy).unwrap() {
+            UninstallContentResult::Rewrite(restored) => assert_eq!(restored, "#!/bin/sh\necho legacy\n"),
+            _ => panic!("legacy user hook must be preserved"),
+        }
+        let updated =
+            apply_install_to_content(Some(&legacy), GitHookKind::PreCommit, true, false).unwrap();
+        assert_eq!(updated.matches(HOOK_BLOCK_START).count(), 1, "{updated}");
+        assert!(updated.contains("hadron_audit --staged --strict"), "{updated}");
+    }
+
+    #[test]
+    fn hook_install_state_serializes_to_stable_snake_case_strings() {
+        for (state, expected) in [
+            (HookInstallState::Installed, "installed"),
+            (HookInstallState::InstalledNotExecutable, "installed_not_executable"),
+            (HookInstallState::UnmanagedHookPresent, "unmanaged_hook_present"),
+            (HookInstallState::Malformed, "malformed"),
+            (HookInstallState::NotInstalled, "not_installed"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_recording_stub(bin_dir: &Path, log_file: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin_dir).unwrap();
+        let stub = bin_dir.join("hadron");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit \"${{STUB_CODE:-0}}\"\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_hook_ending_in_exit_0_still_runs_audit_and_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        init_git_repo(dir.path());
+        let pre_commit = dir.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(pre_commit.parent().unwrap()).unwrap();
+        std::fs::write(&pre_commit, "#!/bin/sh\necho user-check\nexit 0\n").unwrap();
+        std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (code, out) =
+            execute_hook_cli(&parse_hook_args(argv(&["hook", "install"])).unwrap(), dir.path());
+        assert_eq!(code, 0, "{out}");
+        let mode = std::fs::metadata(&pre_commit).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o711, "existing mode must be preserved plus execute bits");
+
+        let bin_dir = dir.path().join(".mock-bin");
+        let log_file = dir.path().join("hook-args.log");
+        write_recording_stub(&bin_dir, &log_file);
+        let test_path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+
+        std::fs::write(dir.path().join("hello.txt"), "hello\n").unwrap();
+        git_ok(dir.path(), &["add", "hello.txt"]);
+        let mut commit = std::process::Command::new("git");
+        commit
+            .args(["commit", "-m", "blocked"])
+            .current_dir(dir.path())
+            .env("PATH", &test_path)
+            .env("STUB_CODE", "1");
+        let out = hadron_lattice::sys::process::run_bounded(commit, Duration::from_secs(30), "git commit")
+            .unwrap();
+        assert!(
+            !out.success(),
+            "audit must run (and block) even though the user hook ends in `exit 0`"
+        );
+        let recorded = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(recorded.contains("audit-diff --staged"), "{recorded:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_pre_push_hook_audits_outgoing_commits_from_main() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(dir.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        init_git_repo(&repo);
+        git_ok(&repo, &["checkout", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        git_ok(&repo, &["add", "README.md"]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+        git_ok(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        // No `-u`: the first push exercises the `refs/remotes/$1/<branch>` fallback.
+        git_ok(&repo, &["push", "-q", "origin", "main"]);
+        let pushed = git_stdout(&repo, &["rev-parse", "refs/remotes/origin/main"]);
+
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install", "--pre-push"])).unwrap(),
+            &repo,
+        );
+        assert_eq!(code, 0, "{out}");
+
+        let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            format!("pub fn key() -> &'static str {{ \"{fake_secret}\" }}\n"),
+        )
+        .unwrap();
+        git_ok(&repo, &["add", "src/lib.rs"]);
+        git_ok(&repo, &["commit", "-q", "-m", "leak"]);
+
+        // Stub `hadron` logs its args, then runs the real audit-diff via the shim test.
+        let bin_dir = dir.path().join(".mock-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log_file = dir.path().join("push-args.log");
+        let exe = std::env::current_exe().unwrap();
+        let stub = bin_dir.join("hadron");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" >> \"{log}\"\n[ \"$1\" = audit-diff ] && shift\nHADRON_HOOK_SHIM_ARGS=\"$*\" \"{exe}\" hooks::tests::audit_diff_hook_shim --exact --test-threads=1 --nocapture\nrc=$?\necho \"rc=$rc\" >> \"{log}\"\nexit $rc\n",
+                log = log_file.display(),
+                exe = exe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let test_path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+
+        let push = |label: &str| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(["push", "origin", "main"])
+                .current_dir(&repo)
+                .env("PATH", &test_path)
+                .env_remove("HADRON_HOOK_SHIM_ARGS");
+            let out = hadron_lattice::sys::process::run_bounded(cmd, Duration::from_secs(60), "git push")
+                .unwrap();
+            assert!(
+                !out.success(),
+                "{label}: pre-push audit must reject the outgoing secret commit\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                git_stdout(&remote, &["rev-parse", "refs/heads/main"]),
+                pushed,
+                "{label}: remote main must not advance"
+            );
+        };
+
+        push("remote-tracking fallback");
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        assert!(recorded.contains(&format!("audit-diff --base {pushed}")), "{recorded}");
+        // Exit 1 = real audit rejection (not 3 = un-auditable, nor a shim/harness failure).
+        assert!(recorded.contains("rc=1"), "{recorded}");
+
+        git_ok(&repo, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        push("@{upstream}");
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(recorded.matches(&format!("audit-diff --base {pushed}")).count(), 2, "{recorded}");
+        assert_eq!(recorded.matches("rc=1").count(), 2, "{recorded}");
     }
 
     #[test]
