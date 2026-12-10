@@ -1118,16 +1118,29 @@ impl super::Chamber {
         let field_path = self.path.clone();
 
         cx.spawn(async move |this, cx| {
-            let report = cx
+            let (report, baseline_delta) = cx
                 .background_executor()
                 .spawn(async move {
                     let recent = scope.recent_archives();
                     if recent == 0 {
                         let skills = super::actions::resolve_skill_corpus_for_field(&field_path);
                         let roster = super::actions::roster_cards_from_team(&resolved_team);
-                        hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills)
+                        let report =
+                            hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
+                        let baseline_delta = if report.total_turns > 0 {
+                            hadron_gluon::eval::evaluate_field_with_recent(
+                                &field_path,
+                                None,
+                                super::EvalScope::Recent5.recent_archives(),
+                            )
+                            .ok()
+                            .and_then(|baseline| eval_current_vs_baseline_delta(&baseline, &report))
+                        } else {
+                            None
+                        };
+                        (report, baseline_delta)
                     } else {
-                        match hadron_gluon::eval::evaluate_field_with_recent(
+                        let report = match hadron_gluon::eval::evaluate_field_with_recent(
                             &field_path,
                             None,
                             recent,
@@ -1142,7 +1155,8 @@ impl super::Chamber {
                                     &events, &roster, &skills,
                                 )
                             }
-                        }
+                        };
+                        (report, None)
                     }
                 })
                 .await;
@@ -1155,6 +1169,7 @@ impl super::Chamber {
                         events_fingerprint: events_fp,
                         roster_fingerprint: roster_fp,
                         report,
+                        baseline_delta,
                     });
                 }
                 cx.notify();
@@ -1167,12 +1182,14 @@ impl super::Chamber {
     /// in-memory `cached_eval_report` and `cached_dream_summary`.
     fn swarm_eval_health_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let scope = self.eval_scope;
-        let eval_report = self
+        let cached_eval = self
             .cached_eval_report
             .borrow()
             .as_ref()
             .filter(|c| c.scope == scope)
-            .map(|c| c.report.clone());
+            .map(|c| (c.report.clone(), c.baseline_delta.clone()));
+        let eval_report = cached_eval.as_ref().map(|(r, _)| r.clone());
+        let eval_baseline_delta = cached_eval.and_then(|(_, d)| d);
         let dream_summary = self.cached_dream_summary.as_ref();
         let (badge_text, badge_level) = eval_health_badge(eval_report.as_ref(), dream_summary);
         let badge_color = eval_health_level_color(badge_level);
@@ -1280,7 +1297,45 @@ impl super::Chamber {
                             Some(&reliability_note),
                             Some("Runtime reliability errors, retries, quota skips, and gate advisories."),
                         )),
-                )
+                );
+
+            if scope == super::EvalScope::Current {
+                if let Some(ref delta) = eval_baseline_delta {
+                    let trend_pills = eval_trend_pills(delta);
+                    if !trend_pills.is_empty() {
+                        let mut trend_row = h_flex()
+                            .w_full()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("vs Last 5:"),
+                            );
+                        for pill in trend_pills {
+                            let color = eval_trend_tone_color(pill.tone);
+                            trend_row = trend_row.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(color.opacity(0.14))
+                                    .border_1()
+                                    .border_color(color.opacity(0.45))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(color)
+                                    .child(pill.label),
+                            );
+                        }
+                        card = card.child(trend_row);
+                    }
+                }
+            }
+
+            card = card
                 .child(
                     div()
                         .text_xs()
@@ -1392,6 +1447,144 @@ fn eval_health_level_color(level: EvalHealthLevel) -> gpui::Rgba {
         EvalHealthLevel::Warning => theme::warning(),
         EvalHealthLevel::Alert => theme::error(),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalTrendTone {
+    Neutral,
+    Improved,
+    Warning,
+    Regressed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EvalTrendPill {
+    label: String,
+    tone: EvalTrendTone,
+}
+
+fn eval_trend_tone_color(tone: EvalTrendTone) -> gpui::Rgba {
+    match tone {
+        EvalTrendTone::Neutral => theme::text_muted(),
+        EvalTrendTone::Improved => theme::success(),
+        EvalTrendTone::Warning => theme::warning(),
+        EvalTrendTone::Regressed => theme::error(),
+    }
+}
+
+/// Compute `Current` vs. `Last 5` baseline delta only when the current session has
+/// recorded turns and archived sessions actually contributed events beyond `current`.
+fn eval_current_vs_baseline_delta(
+    baseline: &hadron_gluon::eval::TrajectoryEvalReport,
+    current: &hadron_gluon::eval::TrajectoryEvalReport,
+) -> Option<hadron_gluon::eval::EvalDelta> {
+    if current.total_turns == 0 || baseline.total_events <= current.total_events {
+        return None;
+    }
+    Some(hadron_gluon::eval::EvalDelta::diff(baseline, current))
+}
+
+fn eval_reliability_delta(delta: &hadron_gluon::eval::EvalDelta) -> isize {
+    delta.turn_errors_delta
+        + delta.stream_error_retries_delta
+        + delta.quota_depleted_skips_delta
+        + delta.worktree_errors_delta
+        + delta.liveness_advisories_delta
+        + delta.evidence_claim_advisories_delta
+}
+
+fn format_rate_trend_pill(metric: &str, ratio_delta: f64) -> Option<EvalTrendPill> {
+    if !ratio_delta.is_finite() {
+        return None;
+    }
+    let pp = ratio_delta * 100.0;
+    if pp.abs() < 0.05 {
+        return Some(EvalTrendPill {
+            label: format!("{metric} 0.0 pp"),
+            tone: EvalTrendTone::Neutral,
+        });
+    }
+    if pp > 0.0 {
+        Some(EvalTrendPill {
+            label: format!("{metric} +{pp:.1} pp"),
+            tone: EvalTrendTone::Improved,
+        })
+    } else if pp <= -10.0 {
+        Some(EvalTrendPill {
+            label: format!("{metric} {pp:.1} pp"),
+            tone: EvalTrendTone::Regressed,
+        })
+    } else {
+        Some(EvalTrendPill {
+            label: format!("{metric} {pp:.1} pp"),
+            tone: EvalTrendTone::Warning,
+        })
+    }
+}
+
+/// Build compact display-only trend delta pills for `ChatTab::Stats` from an `EvalDelta`.
+fn eval_trend_pills(delta: &hadron_gluon::eval::EvalDelta) -> Vec<EvalTrendPill> {
+    let mut pills = Vec::with_capacity(4);
+
+    if let Some(gate_delta) = delta.gate_pass_rate_delta {
+        if let Some(pill) = format_rate_trend_pill("Gate", gate_delta) {
+            pills.push(pill);
+        }
+    }
+
+    if let Some(cache_delta) = delta.cache_hit_ratio_delta {
+        if let Some(pill) = format_rate_trend_pill("Cache", cache_delta) {
+            pills.push(pill);
+        }
+    }
+
+    let misfire_pill = match delta.skill_misfires_delta.cmp(&0) {
+        std::cmp::Ordering::Equal => EvalTrendPill {
+            label: "Misfires 0".to_string(),
+            tone: EvalTrendTone::Neutral,
+        },
+        std::cmp::Ordering::Less => EvalTrendPill {
+            label: format!("Misfires {}", delta.skill_misfires_delta),
+            tone: EvalTrendTone::Improved,
+        },
+        std::cmp::Ordering::Greater => EvalTrendPill {
+            label: format!("Misfires +{}", delta.skill_misfires_delta),
+            tone: EvalTrendTone::Warning,
+        },
+    };
+    pills.push(misfire_pill);
+
+    let rel_delta = eval_reliability_delta(delta);
+    let severe_increase = delta.turn_errors_delta > 0 || delta.worktree_errors_delta > 0;
+    let rel_pill = match rel_delta.cmp(&0) {
+        std::cmp::Ordering::Equal => EvalTrendPill {
+            label: "Reliability 0".to_string(),
+            tone: if severe_increase {
+                EvalTrendTone::Regressed
+            } else {
+                EvalTrendTone::Neutral
+            },
+        },
+        std::cmp::Ordering::Less => EvalTrendPill {
+            label: format!("Reliability {rel_delta}"),
+            tone: if severe_increase {
+                EvalTrendTone::Warning
+            } else {
+                EvalTrendTone::Improved
+            },
+        },
+        std::cmp::Ordering::Greater => EvalTrendPill {
+            label: format!("Reliability +{rel_delta}"),
+            tone: if severe_increase {
+                EvalTrendTone::Regressed
+            } else {
+                EvalTrendTone::Warning
+            },
+        },
+    };
+    pills.push(rel_pill);
+
+    pills
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2278,11 +2471,211 @@ mod tests {
                 gate: GateSummary::default(),
                 reliability: RuntimeReliabilitySummary::default(),
             },
+            baseline_delta: None,
         };
         assert!(cached.matches(EvalScope::Recent5, fp_r5_one, roster_fp));
         assert!(!cached.matches(EvalScope::Current, fp_r5_one, roster_fp));
         assert!(!cached.matches(EvalScope::Recent10, fp_r5_one, roster_fp));
         assert!(!cached.matches(EvalScope::Recent5, fp_r5_two, roster_fp));
         assert!(!cached.matches(EvalScope::Recent5, fp_r5_one, roster_fp.wrapping_add(1)));
+    }
+
+    #[test]
+    fn eval_trend_pills_formatting_polarity_and_tokens() {
+        use super::{
+            eval_current_vs_baseline_delta, eval_trend_pills, eval_trend_tone_color,
+            EvalTrendPill, EvalTrendTone,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::{
+            EvalDelta, GateSummary, RuntimeReliabilitySummary, SkillMisfire, SpendTotals,
+            TrajectoryEvalReport, EVAL_SCHEMA_VERSION,
+        };
+        use hadron_lattice::{Actor, Event, Kind, QuarkId};
+
+        let make_report = |events: usize,
+                           turns: usize,
+                           gate_rate: Option<f64>,
+                           cache_rate: Option<f64>,
+                           misfires: usize,
+                           reliability: RuntimeReliabilitySummary| {
+            let misfire_vec = (0..misfires)
+                .map(|i| SkillMisfire {
+                    actor: QuarkId::new("acp-agy"),
+                    event_id: Event::new(Actor::Human, None, Kind::Message { body: format!("m{i}") })
+                        .id,
+                    skill_id: "brainstorming".into(),
+                    reason: "misfire".into(),
+                })
+                .collect();
+            TrajectoryEvalReport {
+                schema_version: EVAL_SCHEMA_VERSION,
+                total_events: events,
+                total_turns: turns,
+                human_messages: 1,
+                broadcast_count: 0,
+                double_wake_incidents: vec![],
+                skill_histogram: std::collections::BTreeMap::new(),
+                turns_without_skill: 0,
+                skill_misfires: misfire_vec,
+                selector_version_drift: vec![],
+                legacy_misfires_prevented: 0,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: cache_rate,
+                gate: GateSummary {
+                    passed: 0,
+                    blocked: 0,
+                    pass_rate: gate_rate,
+                    ..Default::default()
+                },
+                reliability,
+            }
+        };
+
+        // Empty current turns or no archive history -> None (no misleading delta pills).
+        let empty_cur = make_report(0, 0, None, None, 0, RuntimeReliabilitySummary::default());
+        let hist = make_report(
+            50,
+            10,
+            Some(0.80),
+            Some(0.70),
+            2,
+            RuntimeReliabilitySummary {
+                liveness_advisories: 3,
+                ..Default::default()
+            },
+        );
+        assert!(eval_current_vs_baseline_delta(&hist, &empty_cur).is_none());
+        let same_events = make_report(50, 5, Some(1.0), Some(0.9), 0, RuntimeReliabilitySummary::default());
+        assert!(eval_current_vs_baseline_delta(&hist, &same_events).is_none());
+
+        // Improved current vs baseline: higher rates + fewer misfires & reliability issues.
+        let improved_cur = make_report(
+            20,
+            5,
+            Some(0.95),
+            Some(0.825),
+            0,
+            RuntimeReliabilitySummary {
+                liveness_advisories: 1,
+                ..Default::default()
+            },
+        );
+        let improved_delta = eval_current_vs_baseline_delta(&hist, &improved_cur)
+            .expect("archived history must yield baseline delta");
+        assert_eq!(
+            eval_trend_pills(&improved_delta),
+            vec![
+                EvalTrendPill {
+                    label: "Gate +15.0 pp".into(),
+                    tone: EvalTrendTone::Improved,
+                },
+                EvalTrendPill {
+                    label: "Cache +12.5 pp".into(),
+                    tone: EvalTrendTone::Improved,
+                },
+                EvalTrendPill {
+                    label: "Misfires -2".into(),
+                    tone: EvalTrendTone::Improved,
+                },
+                EvalTrendPill {
+                    label: "Reliability -2".into(),
+                    tone: EvalTrendTone::Improved,
+                },
+            ]
+        );
+
+        // Regressions: severe gate drop (-15 pp -> Regressed), mild cache drop (-4 pp -> Warning),
+        // higher misfires (+1 -> Warning), and severe turn error increase (+1 -> Regressed).
+        let regressed_cur = make_report(
+            15,
+            4,
+            Some(0.65),
+            Some(0.66),
+            3,
+            RuntimeReliabilitySummary {
+                turn_errors: 1,
+                liveness_advisories: 3,
+                ..Default::default()
+            },
+        );
+        let regressed_delta = EvalDelta::diff(&hist, &regressed_cur);
+        assert_eq!(
+            eval_trend_pills(&regressed_delta),
+            vec![
+                EvalTrendPill {
+                    label: "Gate -15.0 pp".into(),
+                    tone: EvalTrendTone::Regressed,
+                },
+                EvalTrendPill {
+                    label: "Cache -4.0 pp".into(),
+                    tone: EvalTrendTone::Warning,
+                },
+                EvalTrendPill {
+                    label: "Misfires +1".into(),
+                    tone: EvalTrendTone::Warning,
+                },
+                EvalTrendPill {
+                    label: "Reliability +1".into(),
+                    tone: EvalTrendTone::Regressed,
+                },
+            ]
+        );
+
+        // Deadband near-zero rates normalize to Neutral 0.0 pp without "-0.0 pp", non-finite rates
+        // are skipped, and severe turn error rise is never masked when net reliability delta is 0.
+        let mut edge_delta = EvalDelta::diff(&hist, &hist);
+        edge_delta.gate_pass_rate_delta = Some(-0.0001);
+        edge_delta.cache_hit_ratio_delta = Some(f64::NAN);
+        edge_delta.turn_errors_delta = 1;
+        edge_delta.liveness_advisories_delta = -1;
+        assert_eq!(
+            eval_trend_pills(&edge_delta),
+            vec![
+                EvalTrendPill {
+                    label: "Gate 0.0 pp".into(),
+                    tone: EvalTrendTone::Neutral,
+                },
+                EvalTrendPill {
+                    label: "Misfires 0".into(),
+                    tone: EvalTrendTone::Neutral,
+                },
+                EvalTrendPill {
+                    label: "Reliability 0".into(),
+                    tone: EvalTrendTone::Regressed,
+                },
+            ]
+        );
+
+        // Soft reliability increase (advisories only) maps to Warning, not Regressed.
+        let mut soft_delta = EvalDelta::diff(&hist, &hist);
+        soft_delta.gate_pass_rate_delta = None;
+        soft_delta.cache_hit_ratio_delta = None;
+        soft_delta.liveness_advisories_delta = 2;
+        assert_eq!(
+            eval_trend_pills(&soft_delta),
+            vec![
+                EvalTrendPill {
+                    label: "Misfires 0".into(),
+                    tone: EvalTrendTone::Neutral,
+                },
+                EvalTrendPill {
+                    label: "Reliability +2".into(),
+                    tone: EvalTrendTone::Warning,
+                },
+            ]
+        );
+
+        // Color tokens must match theme::success / warning / error / text_muted (never danger).
+        let _guard = theme::lock_obsidian_theme();
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Neutral), theme::text_muted());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Improved), theme::success());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Warning), theme::warning());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Regressed), theme::error());
+        assert_ne!(
+            eval_trend_tone_color(EvalTrendTone::Regressed),
+            theme::danger(),
+            "Eval trend regression pills must use theme::error(), never theme::danger()"
+        );
     }
 }

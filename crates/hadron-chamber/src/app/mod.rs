@@ -90,6 +90,7 @@ pub struct CachedEvalReport {
     pub events_fingerprint: u64,
     pub roster_fingerprint: u64,
     pub report: hadron_gluon::eval::TrajectoryEvalReport,
+    pub baseline_delta: Option<hadron_gluon::eval::EvalDelta>,
 }
 
 impl CachedEvalReport {

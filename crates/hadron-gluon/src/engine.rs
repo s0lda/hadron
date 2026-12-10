@@ -19,8 +19,6 @@ use crate::quark::Quark;
 // `Engine::nucleus_index_budget_bytes`.
 pub mod nucleus;
 pub use nucleus::*;
-pub mod review;
-pub mod cross_exam;
 pub mod dag;
 pub mod dag_auto;
 pub mod speculative_gate;
