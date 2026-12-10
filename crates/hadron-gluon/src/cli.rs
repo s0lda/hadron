@@ -521,11 +521,13 @@ pub(crate) fn is_rules_invocation<I: IntoIterator<Item = String>>(args: I) -> bo
     args.into_iter().next().as_deref() == Some("rules")
 }
 
-const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--liveness] [--strict]";
+const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [[--base <ref>] [--head <ref>] | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--liveness] [--strict]";
 
 const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter + .hadron/rules.json)\n\
-over a branch diff (`<base>...HEAD`), staged changes (`--staged`), working tree (`--working-tree`), or a single commit (`--commit <rev>`).\n\
+over a branch diff (`<base>...HEAD`, or `<base>...<head>` with `--head`), staged changes (`--staged`),\n\
+working tree (`--working-tree`), or a single commit (`--commit <rev>`).\n\
   --base <ref>                 base ref to diff against (default: repository default branch)\n\
+  --head <ref>                 audit `<base>...<ref>` instead of `<base>...HEAD` (e.g. a pushed ref)\n\
   --staged, --cached           audit index-staged changes (`git diff --cached --`)\n\
   --working-tree               audit uncommitted tracked changes (`git diff HEAD --`) and untracked non-ignored files\n\
   --commit <rev>               audit a single commit (`git show --format= --patch --first-parent <rev> --`)\n\
@@ -550,6 +552,7 @@ pub(crate) enum AuditDiffFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditDiffArgs {
     base: Option<String>,
+    head: Option<String>,
     commit: Option<String>,
     repo: Option<PathBuf>,
     staged: bool,
@@ -567,6 +570,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     let _subcmd = it.next();
     let mut parsed = AuditDiffArgs {
         base: None,
+        head: None,
         commit: None,
         repo: None,
         staged: false,
@@ -647,24 +651,23 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                 explicit_format = Some(fmt);
                 parsed.format = fmt;
             }
-            "--base" | "--commit" | "--repo" => {
+            "--base" | "--head" | "--commit" | "--repo" => {
                 let value = inline
                     .or_else(|| it.next())
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| format!("{flag} requires a value"))?;
-                if flag == "--base" {
-                    // Usage error (exit 2) up front; `audit_branch_diff` refuses it too (Rule 4).
-                    if !hadron_gatekeeper::is_safe_git_ref(&value) {
-                        return Err(format!("--base {value:?} is not a safe git ref"));
-                    }
-                    parsed.base = Some(value);
-                } else if flag == "--commit" {
-                    if !hadron_gatekeeper::is_safe_git_ref(&value) {
-                        return Err(format!("--commit {value:?} is not a safe git ref"));
-                    }
-                    parsed.commit = Some(value);
-                } else {
+                if flag == "--repo" {
                     parsed.repo = Some(PathBuf::from(value));
+                    continue;
+                }
+                // Usage error (exit 2) up front; the forge diff collector refuses it too (Rule 4).
+                if !hadron_gatekeeper::is_safe_git_ref(&value) {
+                    return Err(format!("{flag} {value:?} is not a safe git ref"));
+                }
+                match flag.as_str() {
+                    "--base" => parsed.base = Some(value),
+                    "--head" => parsed.head = Some(value),
+                    _ => parsed.commit = Some(value),
                 }
             }
             other => return Err(format!("unexpected argument for audit-diff: {other}")),
@@ -693,6 +696,15 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
     if parsed.commit.is_some() && parsed.working_tree {
         return Err("--commit cannot be combined with --working-tree".to_string());
     }
+    if parsed.head.is_some() && parsed.staged {
+        return Err("--head cannot be combined with --staged/--cached".to_string());
+    }
+    if parsed.head.is_some() && parsed.working_tree {
+        return Err("--head cannot be combined with --working-tree".to_string());
+    }
+    if parsed.head.is_some() && parsed.commit.is_some() {
+        return Err("--head cannot be combined with --commit".to_string());
+    }
 
     Ok(parsed)
 }
@@ -710,8 +722,10 @@ fn resolve_audit_diff_scope(parsed: &AuditDiffArgs, repo: &Path) -> crate::merge
     } else if parsed.working_tree {
         crate::merge::DiffScope::WorkingTree
     } else {
-        crate::merge::DiffScope::Branch {
-            base: resolve_audit_diff_base(parsed.base.as_deref(), repo),
+        let base = resolve_audit_diff_base(parsed.base.as_deref(), repo);
+        match &parsed.head {
+            Some(head) => crate::merge::DiffScope::Range { base, head: head.clone() },
+            None => crate::merge::DiffScope::Branch { base },
         }
     }
 }
@@ -2394,6 +2408,7 @@ mod tests {
             d,
             AuditDiffArgs {
                 base: None,
+                head: None,
                 commit: None,
                 repo: None,
                 staged: false,
@@ -2420,6 +2435,7 @@ mod tests {
             p,
             AuditDiffArgs {
                 base: Some("dev".into()),
+                head: None,
                 commit: None,
                 repo: Some(PathBuf::from("/tmp/r")),
                 staged: false,
@@ -2474,6 +2490,28 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--base", "main"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--staged"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--commit", "HEAD", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "--output=/tmp/x"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head=a..b"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "x", "--staged"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "x", "--working-tree"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--head", "x", "--commit", "HEAD"])).is_err());
+
+        let ranged = parse_audit_diff_args(argv(&["audit-diff", "--base=dev", "--head", "feature"])).unwrap();
+        assert_eq!(
+            resolve_audit_diff_scope(&ranged, master_repo.path()),
+            crate::merge::DiffScope::Range { base: "dev".into(), head: "feature".into() }
+        );
+        let head_only = parse_audit_diff_args(argv(&["audit-diff", "--head=feature"])).unwrap();
+        assert_eq!(
+            resolve_audit_diff_scope(&head_only, master_repo.path()),
+            crate::merge::DiffScope::Range { base: "master".into(), head: "feature".into() },
+            "omitted --base resolves the default branch"
+        );
+        assert_eq!(
+            resolve_audit_diff_scope(&d, master_repo.path()),
+            crate::merge::DiffScope::Branch { base: "master".into() }
+        );
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "xml"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "github", "--json"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "sarif", "--json"])).is_err());

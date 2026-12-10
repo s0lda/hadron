@@ -22,7 +22,7 @@ pub(crate) const HOOK_USAGE: &str = "usage: hadron-gluon hook [install [--pre-co
 const HOOK_HELP: &str = "Manage Git audit hooks that run `hadron audit-diff` on commit or push.\n\
   install              install or update marker-delimited hook blocks (default: pre-commit)\n\
     --pre-commit       target the `pre-commit` hook (`hadron audit-diff --staged`)\n\
-    --pre-push         target the `pre-push` hook (`hadron audit-diff --base @{upstream}`)\n\
+    --pre-push         target the `pre-push` hook (each pushed ref: `audit-diff --base <remote> --head <local>`)\n\
     --all              target both `pre-commit` and `pre-push`\n\
     --strict           add `--strict` so warnings also abort the hook\n\
     --force            replace incompatible non-shell or malformed hooks\n\
@@ -722,25 +722,44 @@ const HOOK_AUDIT_FN: &str = r#"hadron_audit() {
 }
 "#;
 
-/// Resolves the pushed range's base WITHOUT consuming stdin (the user's hook may read
-/// it): `@{upstream}`, else `refs/remotes/<remote>/<branch>` from git's `$1` remote arg.
-/// Empty falls back to `audit-diff`'s default-branch base. `|| var=` keeps `sh -e` safe.
-const PRE_PUSH_BASE_RESOLUTION: &str = r#"hadron_base_ref=$(git rev-parse --verify -q '@{upstream}' 2>/dev/null) || hadron_base_ref=
-if [ -z "$hadron_base_ref" ] && [ -n "${1:-}" ]; then
-    hadron_branch=$(git symbolic-ref -q --short HEAD 2>/dev/null) || hadron_branch=
-    if [ -n "$hadron_branch" ]; then
-        hadron_base_ref=$(git rev-parse --verify -q "refs/remotes/$1/$hadron_branch" 2>/dev/null) || hadron_base_ref=
+/// Audits every pushed ref git lists on stdin (`<local_ref> <local_oid> <remote_ref>
+/// <remote_oid>`), not `HEAD`: `git push origin other` must audit `other`. Deletes (all-zero
+/// `local_oid`) are skipped. Base: `remote_oid` when present locally, else the local ref's
+/// upstream, else `refs/remotes/$1/<branch>`, else (new branch) `audit-diff`'s default
+/// branch. Stdin is buffered in a variable and re-attached via a here-doc so a user hook
+/// below the block still reads git's exact lines — no temp file, so nothing can leak. The
+/// audit runs with `</dev/null` so it cannot consume the remaining ref lines.
+/// `|| var=` and `if` (not trailing `&&`) keep `sh -e` safe. `@@STRICT@@` is substituted.
+const PRE_PUSH_AUDIT: &str = r#"hadron_refs=$(cat)
+while read -r hadron_lref hadron_loid hadron_rref hadron_roid; do
+    case $hadron_loid in *[!0]*) ;; *) continue ;; esac
+    hadron_base=
+    case $hadron_roid in *[!0]*)
+        if git cat-file -e "$hadron_roid^{commit}" 2>/dev/null; then hadron_base=$hadron_roid; fi ;;
+    esac
+    if [ -z "$hadron_base" ]; then
+        hadron_base=$(git rev-parse --verify -q "${hadron_lref#refs/heads/}@{upstream}^{commit}" 2>/dev/null) || hadron_base=
     fi
-fi
-"#;
+    if [ -z "$hadron_base" ] && [ -n "${1:-}" ]; then
+        hadron_base=$(git rev-parse --verify -q "refs/remotes/$1/${hadron_rref#refs/heads/}^{commit}" 2>/dev/null) || hadron_base=
+    fi
+    hadron_audit ${hadron_base:+--base "$hadron_base"} --head "$hadron_loid"@@STRICT@@ </dev/null || exit $?
+done <<HADRON_PRE_PUSH_REFS || exit $?
+$hadron_refs
+HADRON_PRE_PUSH_REFS
+if [ -n "$hadron_refs" ]; then
+    exec <<HADRON_PRE_PUSH_STDIN
+$hadron_refs
+HADRON_PRE_PUSH_STDIN
+else
+    exec </dev/null
+fi"#;
 
 fn render_managed_block(kind: GitHookKind, strict: bool) -> String {
     let strict_flag = if strict { " --strict" } else { "" };
     let invocation = match kind {
         GitHookKind::PreCommit => format!("hadron_audit --staged{strict_flag} || exit $?"),
-        GitHookKind::PrePush => format!(
-            "{PRE_PUSH_BASE_RESOLUTION}hadron_audit ${{hadron_base_ref:+--base \"$hadron_base_ref\"}}{strict_flag} || exit $?"
-        ),
+        GitHookKind::PrePush => PRE_PUSH_AUDIT.replace("@@STRICT@@", strict_flag),
     };
     format!("{HOOK_BLOCK_START}\n{HOOK_AUDIT_FN}{invocation}\n{HOOK_BLOCK_END}")
 }
@@ -1216,7 +1235,7 @@ mod tests {
 
         let pre_push = dir.path().join(".git/hooks/pre-push");
         let push_body = std::fs::read_to_string(&pre_push).unwrap();
-        assert!(push_body.contains("\"$hadron_base_ref\"} --strict"), "{push_body}");
+        assert!(push_body.contains("--head \"$hadron_loid\" --strict"), "{push_body}");
         assert!(!push_body.contains("--staged"), "{push_body}");
 
         // Status --json reports both installed + strict + executable.
@@ -1627,32 +1646,25 @@ mod tests {
         assert!(recorded.contains("audit-diff --staged"), "{recorded:?}");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn installed_pre_push_hook_audits_outgoing_commits_from_main() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempdir().unwrap();
-        let remote = dir.path().join("remote.git");
-        let repo = dir.path().join("repo");
+    /// Bare `remote.git` + `repo` with one commit on `main` pushed (no upstream set).
+    /// Returns `(remote, repo, pushed_main_oid)`.
+    fn init_repo_with_pushed_main(root: &Path) -> (PathBuf, PathBuf, String) {
+        let remote = root.join("remote.git");
+        let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        git_ok(dir.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git_ok(root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
         init_git_repo(&repo);
         git_ok(&repo, &["checkout", "-q", "-b", "main"]);
         std::fs::write(repo.join("README.md"), "init\n").unwrap();
         git_ok(&repo, &["add", "README.md"]);
         git_ok(&repo, &["commit", "-q", "-m", "init"]);
         git_ok(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
-        // No `-u`: the first push exercises the `refs/remotes/$1/<branch>` fallback.
         git_ok(&repo, &["push", "-q", "origin", "main"]);
         let pushed = git_stdout(&repo, &["rev-parse", "refs/remotes/origin/main"]);
+        (remote, repo, pushed)
+    }
 
-        let (code, out) = execute_hook_cli(
-            &parse_hook_args(argv(&["hook", "install", "--pre-push"])).unwrap(),
-            &repo,
-        );
-        assert_eq!(code, 0, "{out}");
-
+    fn commit_fake_secret(repo: &Path) {
         let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(
@@ -1660,13 +1672,16 @@ mod tests {
             format!("pub fn key() -> &'static str {{ \"{fake_secret}\" }}\n"),
         )
         .unwrap();
-        git_ok(&repo, &["add", "src/lib.rs"]);
-        git_ok(&repo, &["commit", "-q", "-m", "leak"]);
+        git_ok(repo, &["add", "src/lib.rs"]);
+        git_ok(repo, &["commit", "-q", "-m", "leak"]);
+    }
 
-        // Stub `hadron` logs its args, then runs the real audit-diff via the shim test.
-        let bin_dir = dir.path().join(".mock-bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let log_file = dir.path().join("push-args.log");
+    /// Stub `hadron` that logs its args, then runs the REAL audit-diff via the shim test.
+    /// Returns the `PATH` to run git under.
+    #[cfg(unix)]
+    fn write_real_audit_stub(bin_dir: &Path, log_file: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin_dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         let stub = bin_dir.join("hadron");
         std::fs::write(
@@ -1679,16 +1694,38 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let test_path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default())
+    }
+
+    fn run_git_push(repo: &Path, path_env: &str, args: &[&str]) -> hadron_lattice::sys::process::BoundedOutput {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("push")
+            .args(args)
+            .current_dir(repo)
+            .env("PATH", path_env)
+            .env_remove("HADRON_HOOK_SHIM_ARGS");
+        hadron_lattice::sys::process::run_bounded(cmd, Duration::from_secs(60), "git push").unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_pre_push_hook_audits_outgoing_commits_from_main() {
+        let dir = tempdir().unwrap();
+        // No `-u`: the first push exercises the `remote_oid` base.
+        let (remote, repo, pushed) = init_repo_with_pushed_main(dir.path());
+
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install", "--pre-push"])).unwrap(),
+            &repo,
+        );
+        assert_eq!(code, 0, "{out}");
+        commit_fake_secret(&repo);
+
+        let log_file = dir.path().join("push-args.log");
+        let test_path = write_real_audit_stub(&dir.path().join(".mock-bin"), &log_file);
 
         let push = |label: &str| {
-            let mut cmd = std::process::Command::new("git");
-            cmd.args(["push", "origin", "main"])
-                .current_dir(&repo)
-                .env("PATH", &test_path)
-                .env_remove("HADRON_HOOK_SHIM_ARGS");
-            let out = hadron_lattice::sys::process::run_bounded(cmd, Duration::from_secs(60), "git push")
-                .unwrap();
+            let out = run_git_push(&repo, &test_path, &["origin", "main"]);
             assert!(
                 !out.success(),
                 "{label}: pre-push audit must reject the outgoing secret commit\nstdout: {}\nstderr: {}",
@@ -1702,7 +1739,7 @@ mod tests {
             );
         };
 
-        push("remote-tracking fallback");
+        push("remote_oid base");
         let recorded = std::fs::read_to_string(&log_file).unwrap();
         assert!(recorded.contains(&format!("audit-diff --base {pushed}")), "{recorded}");
         // Exit 1 = real audit rejection (not 3 = un-auditable, nor a shim/harness failure).
@@ -1713,6 +1750,102 @@ mod tests {
         let recorded = std::fs::read_to_string(&log_file).unwrap();
         assert_eq!(recorded.matches(&format!("audit-diff --base {pushed}")).count(), 2, "{recorded}");
         assert_eq!(recorded.matches("rc=1").count(), 2, "{recorded}");
+    }
+
+    /// `git push origin other` audits `other`, not the (clean) checked-out `main`.
+    #[cfg(unix)]
+    #[test]
+    fn pre_push_audits_the_pushed_ref_not_head() {
+        let dir = tempdir().unwrap();
+        let (remote, repo, _pushed) = init_repo_with_pushed_main(dir.path());
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install", "--pre-push"])).unwrap(),
+            &repo,
+        );
+        assert_eq!(code, 0, "{out}");
+
+        git_ok(&repo, &["checkout", "-q", "-b", "other-branch"]);
+        commit_fake_secret(&repo);
+        let other = git_stdout(&repo, &["rev-parse", "other-branch"]);
+        git_ok(&repo, &["checkout", "-q", "main"]);
+
+        let log_file = dir.path().join("push-args.log");
+        let test_path = write_real_audit_stub(&dir.path().join(".mock-bin"), &log_file);
+        let out = run_git_push(&repo, &test_path, &["origin", "other-branch"]);
+        let recorded = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            !out.success(),
+            "secret on other-branch must block its push\nlog: {recorded}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // New remote branch: no remote_oid/upstream/tracking ref -> default-branch base.
+        assert!(recorded.contains(&format!("audit-diff --head {other}")), "{recorded}");
+        assert!(recorded.contains("rc=1"), "real rejection, not un-auditable: {recorded}");
+        let mut ls = std::process::Command::new("git");
+        ls.args(["rev-parse", "--verify", "-q", "refs/heads/other-branch"]).current_dir(&remote);
+        let ls = hadron_lattice::sys::process::run_bounded(ls, Duration::from_secs(30), "git").unwrap();
+        assert!(!ls.success(), "remote must not receive other-branch");
+    }
+
+    /// A user `pre-push` hook (under `sh -e`) below the managed block still reads git's
+    /// exact stdin ref lines, and every non-delete ref is audited with `--head`.
+    #[cfg(unix)]
+    #[test]
+    fn pre_push_preserves_stdin_for_user_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let (_remote, repo, pushed) = init_repo_with_pushed_main(dir.path());
+        git_ok(&repo, &["branch", "-q", "doomed"]);
+        git_ok(&repo, &["push", "-q", "origin", "doomed"]);
+
+        let captured = dir.path().join("user-stdin.txt");
+        let user_hook = repo.join(".git/hooks/pre-push");
+        std::fs::create_dir_all(user_hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_hook,
+            format!("#!/bin/sh -e\ncat > \"{}\"\n", captured.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&user_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install", "--pre-push", "--strict"])).unwrap(),
+            &repo,
+        );
+        assert_eq!(code, 0, "{out}");
+
+        std::fs::write(repo.join("clean.txt"), "clean\n").unwrap();
+        git_ok(&repo, &["add", "clean.txt"]);
+        git_ok(&repo, &["commit", "-q", "-m", "clean"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+        let bin_dir = dir.path().join(".mock-bin");
+        let log_file = dir.path().join("push-args.log");
+        write_recording_stub(&bin_dir, &log_file);
+        let test_path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let out = run_git_push(&repo, &test_path, &["origin", "main", ":doomed"]);
+        assert!(out.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+        let zero = "0".repeat(pushed.len());
+        let mut expected = [
+            format!("refs/heads/main {head} refs/heads/main {pushed}\n"),
+            format!("(delete) {zero} refs/heads/doomed {pushed}\n"),
+        ];
+        let mut got: Vec<String> = std::fs::read_to_string(&captured)
+            .unwrap()
+            .split_inclusive('\n')
+            .map(str::to_string)
+            .collect();
+        expected.sort();
+        got.sort();
+        assert_eq!(got, expected, "user hook must receive git's exact ref lines");
+
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            recorded,
+            format!("audit-diff --base {pushed} --head {head} --strict\n"),
+            "one audit for main; the delete is skipped"
+        );
     }
 
     #[test]
