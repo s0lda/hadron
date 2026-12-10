@@ -883,42 +883,6 @@ pub(crate) fn audit_diff_cli_outcome(
     }
 }
 
-fn resolve_git_toplevel(repo_path: &Path) -> PathBuf {
-    let clean_repo = hadron_lattice::sys::paths::simplified(repo_path);
-    let mut cmd = hadron_lattice::wsl::git_command(&clean_repo);
-    if hadron_lattice::wsl::parse_wsl_unc_path(&clean_repo).is_none() {
-        cmd.arg("-C").arg(&clean_repo);
-    }
-    cmd.args(["rev-parse", "--show-toplevel"]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-
-    let Ok(out) = hadron_lattice::sys::process::run_bounded(
-        cmd,
-        Duration::from_secs(10),
-        "git rev-parse --show-toplevel",
-    ) else {
-        return repo_path.to_path_buf();
-    };
-    if out.timed_out || !out.success() {
-        return repo_path.to_path_buf();
-    }
-    let stdout = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
-    let Some(raw) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
-        return repo_path.to_path_buf();
-    };
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(&clean_repo) {
-        if raw.starts_with('/') {
-            return hadron_lattice::wsl::format_wsl_unc_path(&distro, Path::new(raw));
-        }
-    }
-    let resolved = PathBuf::from(raw);
-    if resolved.is_absolute() {
-        hadron_lattice::sys::paths::simplified(&resolved).to_path_buf()
-    } else {
-        repo_path.join(resolved)
-    }
-}
-
 /// Runs the fail-closed static diff audit (`audit-diff` subcommand), returning exit code `0`/`1`/`2`/`3`.
 ///
 /// Expects `args` to start with the subcommand name (e.g. `["audit-diff", "--staged"]`,
@@ -940,7 +904,7 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
         .repo
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let repo = resolve_git_toplevel(&repo_arg);
+    let repo = crate::snapshot::git_toplevel(&repo_arg).unwrap_or(repo_arg);
     let scope = resolve_audit_diff_scope(&parsed, &repo);
     let scope_label = scope_description(&scope);
     let (code, report) = audit_diff_cli_outcome(
@@ -2879,13 +2843,13 @@ mod tests {
             other => panic!("expected Report, got {other:?}"),
         }
 
-        // `resolve_git_toplevel` maps `subdir` back to the worktree root and falls back on non-git dirs.
+        // `snapshot::git_toplevel` maps `subdir` back to the worktree root and returns `None` on non-git dirs.
         assert_eq!(
-            std::fs::canonicalize(resolve_git_toplevel(&subdir)).unwrap(),
+            std::fs::canonicalize(crate::snapshot::git_toplevel(&subdir).unwrap()).unwrap(),
             std::fs::canonicalize(&wt.path).unwrap()
         );
         let non_git = tempfile::tempdir().unwrap();
-        assert_eq!(resolve_git_toplevel(non_git.path()), non_git.path());
+        assert_eq!(crate::snapshot::git_toplevel(non_git.path()), None);
 
         // `run_audit_diff_cli` invoked from `subdir` resolves toplevel, finds `crates/b` caller, and exits 0.
         let cli_exit = run_audit_diff_cli(argv(&[

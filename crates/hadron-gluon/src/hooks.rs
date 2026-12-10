@@ -5,7 +5,6 @@
 //! automatically without clobbering existing user-authored hook scripts.
 
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use hadron_lattice::term::{self, Source};
 use serde::Serialize;
@@ -17,7 +16,6 @@ pub const HOOK_BLOCK_START: &str = "# >>> hadron-audit-hook";
 pub const HOOK_BLOCK_END: &str = "# <<< hadron-audit-hook";
 
 const DEFAULT_HOOK_SHEBANG: &str = "#!/usr/bin/env sh";
-const HOOK_GIT_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) const HOOK_USAGE: &str = "usage: hadron-gluon hook [install [--pre-commit | --pre-push | --all] [--strict] [--force] | uninstall [--pre-commit | --pre-push | --all] | status [--json]] [--repo <path>]";
 
@@ -460,52 +458,6 @@ struct ResolvedHooksLocation {
     hooks_dir: PathBuf,
 }
 
-fn run_git_rev_parse(repo: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let clean_repo = hadron_lattice::sys::paths::simplified(repo);
-    let mut cmd = hadron_lattice::wsl::git_command(&clean_repo);
-    if hadron_lattice::wsl::parse_wsl_unc_path(&clean_repo).is_none() {
-        cmd.arg("-C").arg(&clean_repo);
-    }
-    cmd.args(args);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-
-    let out = hadron_lattice::sys::process::run_bounded(cmd, HOOK_GIT_DEADLINE, "git rev-parse")
-        .map_err(|e| format!("failed to execute git rev-parse: {e}"))?;
-    if out.timed_out {
-        return Err("git rev-parse timed out".to_string());
-    }
-    let stdout = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
-    let stderr = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stderr));
-    if !out.success() {
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            "not a git repository".to_string()
-        } else {
-            format!("not a git repository ({msg})")
-        });
-    }
-    Ok(stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
-}
-
-fn resolve_git_output_path(repo: &Path, raw: &str, base_if_relative: &Path) -> PathBuf {
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo) {
-        if raw.starts_with('/') {
-            return hadron_lattice::wsl::format_wsl_unc_path(&distro, Path::new(raw));
-        }
-    }
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        hadron_lattice::sys::paths::simplified(&p).to_path_buf()
-    } else {
-        base_if_relative.join(p)
-    }
-}
-
 fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -566,7 +518,7 @@ fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> 
         ));
     }
 
-    let lines = run_git_rev_parse(
+    let stdout = crate::snapshot::git(
         repo,
         &[
             "rev-parse",
@@ -576,15 +528,21 @@ fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> 
             "--show-toplevel",
             "--git-common-dir",
         ],
-    )?;
+    )
+    .map_err(|e| format!("not a git repository ({e})"))?;
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     if lines.len() < 3 {
         return Err("git rev-parse returned incomplete repository metadata".to_string());
     }
 
     let clean_repo = hadron_lattice::sys::paths::simplified(repo);
-    let toplevel = resolve_git_output_path(repo, &lines[1], &clean_repo);
-    let common_dir = resolve_git_output_path(repo, &lines[2], &toplevel);
-    let hooks_dir = resolve_git_output_path(repo, &lines[0], &clean_repo);
+    let toplevel = crate::snapshot::resolve_git_output_path(repo, lines[1], &clean_repo);
+    let common_dir = crate::snapshot::resolve_git_output_path(repo, lines[2], &toplevel);
+    let hooks_dir = crate::snapshot::resolve_git_output_path(repo, lines[0], &clean_repo);
 
     let canon_toplevel = hadron_lattice::sys::paths::canonicalize(&toplevel)
         .map_err(|e| format!("cannot canonicalize repo root {}: {e}", toplevel.display()))?;
@@ -1082,6 +1040,7 @@ fn inspect_single_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     fn argv(parts: &[&str]) -> Vec<String> {

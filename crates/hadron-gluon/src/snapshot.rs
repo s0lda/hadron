@@ -193,6 +193,40 @@ fn head_commit(repo_root: &Path) -> Option<String> {
     git(repo_root, &["rev-parse", "--verify", "HEAD"]).ok()
 }
 
+/// Convert a path string emitted by `git` (e.g. `rev-parse --show-toplevel`,
+/// `--absolute-git-dir`, `--git-common-dir`, or `--git-path`) back into a host
+/// [`std::path::PathBuf`]. Translates Linux absolute paths emitted inside WSL back
+/// to `\\wsl.localhost\<distro>\...` when `repo` is a WSL UNC path, simplifies
+/// verbatim prefixes on absolute paths, and joins relative paths onto `base_if_relative`.
+pub(crate) fn resolve_git_output_path(
+    repo: &Path,
+    raw: &str,
+    base_if_relative: &Path,
+) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo) {
+        if trimmed.starts_with('/') {
+            return hadron_lattice::wsl::format_wsl_unc_path(&distro, Path::new(trimmed));
+        }
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    if p.is_absolute() {
+        hadron_lattice::sys::paths::simplified(&p).to_path_buf()
+    } else {
+        base_if_relative.join(p)
+    }
+}
+
+/// Resolve the enclosing git working-tree root (`git rev-parse --show-toplevel`)
+/// from `dir`, returning `None` when `dir` is not inside a git repository or git
+/// cannot be queried.
+pub(crate) fn git_toplevel(dir: &Path) -> Option<std::path::PathBuf> {
+    let stdout = git_ok(dir, &["rev-parse", "--show-toplevel"]).ok()??;
+    let raw = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let clean_dir = hadron_lattice::sys::paths::simplified(dir);
+    Some(resolve_git_output_path(&clean_dir, raw, &clean_dir))
+}
+
 /// The directory git actually keeps this checkout's private state in — its index,
 /// its in-progress rebase, its refs.
 ///
@@ -205,12 +239,7 @@ fn head_commit(repo_root: &Path) -> Option<String> {
 /// per-worktree, so two concurrent snapshots cannot collide on one index file.
 pub(crate) fn git_dir(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     let raw = git(path, &["rev-parse", "--absolute-git-dir"])?;
-    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(path) {
-        if raw.starts_with('/') {
-            return Ok(hadron_lattice::wsl::format_wsl_unc_path(&distro, Path::new(&raw)));
-        }
-    }
-    Ok(std::path::PathBuf::from(raw))
+    Ok(resolve_git_output_path(path, &raw, path))
 }
 
 /// The **main** checkout's root, asked from anywhere — including a linked worktree.
@@ -240,15 +269,7 @@ pub(crate) fn main_repo_root(path: &Path) -> anyhow::Result<std::path::PathBuf> 
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    let common = if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(path) {
-        if raw.starts_with('/') {
-            hadron_lattice::wsl::format_wsl_unc_path(&distro, Path::new(&raw))
-        } else {
-            std::path::PathBuf::from(raw)
-        }
-    } else {
-        std::path::PathBuf::from(raw)
-    };
+    let common = resolve_git_output_path(path, &raw, path);
     let root = common
         .parent()
         .map(Path::to_path_buf)
@@ -607,5 +628,38 @@ mod tests {
         assert!(validate_push_args(&["push", "origin", "archive/cli-agy-01M5"]).is_err());
         assert!(validate_push_args(&["push", "origin", "refs/tags/archive/cli-agy-01M5"]).is_err());
         assert!(validate_push_args(&["push", "origin", "refs/tags/some-scratch-tag"]).is_err());
+    }
+
+    #[test]
+    fn git_toplevel_resolves_root_subdir_and_non_git_dir() {
+        let dir = repo_with_file("a.txt", "one\n");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let subdir = dir.path().join("nested").join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        assert_eq!(
+            std::fs::canonicalize(git_toplevel(dir.path()).expect("root must resolve")).unwrap(),
+            root
+        );
+        assert_eq!(
+            std::fs::canonicalize(git_toplevel(&subdir).expect("subdir must resolve")).unwrap(),
+            root
+        );
+
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(git_toplevel(non_git.path()), None);
+    }
+
+    #[test]
+    fn resolve_git_output_path_handles_relative_and_absolute_paths() {
+        let base = std::path::Path::new("/tmp/hadron-test-repo");
+        assert_eq!(
+            resolve_git_output_path(base, ".git/hooks\n", base),
+            base.join(".git/hooks")
+        );
+        assert_eq!(
+            resolve_git_output_path(base, "/tmp/hadron-test-repo/.git/hooks", base),
+            std::path::PathBuf::from("/tmp/hadron-test-repo/.git/hooks")
+        );
     }
 }

@@ -502,17 +502,16 @@ pub fn evaluate_field_with_recent(
 ///
 /// Returns `Ok(None)` when `recent_archives == 0` or no archived session files exist.
 /// When archives exist, returns `Ok(Some((archived_session_count, report)))` where
-/// `archived_session_count >= 1` is the number of archived sessions aggregated.
+/// `archived_session_count` is guaranteed non-zero by [`std::num::NonZeroUsize`].
 pub fn evaluate_recent_archives_only(
     field_path: &Path,
     explicit_team: Option<&Path>,
     recent_archives: usize,
-) -> anyhow::Result<Option<(usize, TrajectoryEvalReport)>> {
+) -> anyhow::Result<Option<(std::num::NonZeroUsize, TrajectoryEvalReport)>> {
     let paths = collect_recent_archive_paths(field_path, recent_archives);
-    if paths.is_empty() {
+    let Some(count) = std::num::NonZeroUsize::new(paths.len()) else {
         return Ok(None);
-    }
-    let count = paths.len();
+    };
     let report = evaluate_field_files(&paths, field_path, explicit_team)?;
     Ok(Some((count, report)))
 }
@@ -2478,7 +2477,7 @@ mod tests {
         let (count_2, rep_2) = evaluate_recent_archives_only(&active_field, None, 2)
             .unwrap()
             .expect("2 newest archives expected");
-        assert_eq!(count_2, 2);
+        assert_eq!(count_2.get(), 2);
         assert_eq!(rep_2.human_messages, 2);
         assert_eq!(
             rep_2.reliability.turn_errors, 2,
@@ -2488,7 +2487,7 @@ mod tests {
         let (count_5, rep_5) = evaluate_recent_archives_only(&active_field, None, 5)
             .unwrap()
             .expect("all 3 archives expected");
-        assert_eq!(count_5, 3);
+        assert_eq!(count_5.get(), 3);
         assert_eq!(rep_5.human_messages, 3);
         assert_eq!(
             rep_5.reliability.turn_errors, 7,

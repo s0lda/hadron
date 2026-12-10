@@ -1487,11 +1487,10 @@ fn eval_trend_tone_color(tone: EvalTrendTone) -> gpui::Rgba {
 /// Compute `Current` vs. strictly-archived baseline comparison only when the current
 /// session has recorded turns and at least one non-empty archived session exists.
 fn eval_current_vs_archive_baseline(
-    archived_sessions: usize,
+    archived_sessions: std::num::NonZeroUsize,
     archives_report: &hadron_gluon::eval::TrajectoryEvalReport,
     current: &hadron_gluon::eval::TrajectoryEvalReport,
 ) -> Option<super::EvalBaselineComparison> {
-    let archived_sessions = std::num::NonZeroUsize::new(archived_sessions)?;
     if current.total_turns == 0 || archives_report.total_events == 0 {
         return None;
     }
@@ -2599,9 +2598,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(eval_current_vs_archive_baseline(1, &hist_1, &empty_cur).is_none());
-        assert!(eval_current_vs_archive_baseline(0, &hist_1, &hist_1).is_none());
-        assert!(eval_current_vs_archive_baseline(2, &empty_hist, &hist_1).is_none());
+        let nz = |n| std::num::NonZeroUsize::new(n).unwrap();
+        assert!(eval_current_vs_archive_baseline(nz(1), &hist_1, &empty_cur).is_none());
+        assert!(eval_current_vs_archive_baseline(nz(2), &empty_hist, &hist_1).is_none());
 
         // Improved current vs 1 archived session: higher rates + fewer misfires & reliability issues.
         let improved_cur = make_report(
@@ -2615,7 +2614,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let improved_delta = eval_current_vs_archive_baseline(1, &hist_1, &improved_cur)
+        let improved_delta = eval_current_vs_archive_baseline(nz(1), &hist_1, &improved_cur)
             .expect("archived history must yield baseline comparison");
         assert_eq!(
             eval_trend_pills(&improved_delta),
@@ -2667,7 +2666,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let regressed_delta = eval_current_vs_archive_baseline(5, &hist_5, &regressed_cur)
+        let regressed_delta = eval_current_vs_archive_baseline(nz(5), &hist_5, &regressed_cur)
             .expect("5 archived sessions must yield per-session comparison");
         assert_eq!(
             eval_trend_pills(&regressed_delta),
@@ -2715,7 +2714,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let frac_delta = eval_current_vs_archive_baseline(5, &hist_5_frac, &cur_frac).unwrap();
+        let frac_delta = eval_current_vs_archive_baseline(nz(5), &hist_5_frac, &cur_frac).unwrap();
         assert_eq!(
             eval_trend_pills(&frac_delta),
             vec![
@@ -2736,7 +2735,7 @@ mod tests {
 
         // Deadband near-zero rates normalize to Neutral 0.0 pp without "-0.0 pp", non-finite rates
         // are skipped, and severe turn error rise is never masked when net reliability delta is 0.
-        let mut edge_delta = eval_current_vs_archive_baseline(1, &hist_1, &hist_1).unwrap();
+        let mut edge_delta = eval_current_vs_archive_baseline(nz(1), &hist_1, &hist_1).unwrap();
         edge_delta.rate_delta.gate_pass_rate_delta = Some(-0.0001);
         edge_delta.rate_delta.cache_hit_ratio_delta = Some(f64::NAN);
         edge_delta.turn_errors_per_session_delta = 1.0;
@@ -2760,7 +2759,7 @@ mod tests {
         );
 
         // Soft reliability increase (advisories only) maps to Warning, not Regressed.
-        let mut soft_delta = eval_current_vs_archive_baseline(1, &hist_1, &hist_1).unwrap();
+        let mut soft_delta = eval_current_vs_archive_baseline(nz(1), &hist_1, &hist_1).unwrap();
         soft_delta.rate_delta.gate_pass_rate_delta = None;
         soft_delta.rate_delta.cache_hit_ratio_delta = None;
         soft_delta.reliability_per_session_delta = 2.0;
@@ -2871,7 +2870,7 @@ mod tests {
         let (archived_count, archives) = evaluate_recent_archives_only(&active_field, None, 5)
             .unwrap()
             .expect("5 archived sessions must be discovered");
-        assert_eq!(archived_count, 5);
+        assert_eq!(archived_count.get(), 5);
         assert_eq!(archives.gate.pass_rate, Some(1.0));
         assert_eq!(archives.reliability.turn_errors, 5);
 
