@@ -56,6 +56,9 @@ pub enum Landed {
     /// The rebase hit conflicts a machine must not resolve. Nothing was landed and
     /// nothing was lost: the branch is exactly where the quark left it.
     Conflicted(String),
+    /// Static diff audit (`RedTeamAuditor`, `InvariantLinter`, `ProjectRules`, or
+    /// fail-closed diff computation) rejected the branch before landing.
+    AuditRejected(String),
 }
 
 impl Landed {
@@ -71,15 +74,12 @@ impl Landed {
             ),
             Landed::SquashAndMerge => format!("merged `{branch}` → `{base}` (squash commit)."),
             Landed::GitHubPrOpened(detail) => format!("mirrored `{branch}` → origin ({detail})."),
-            Landed::Conflicted(err) => {
-                if err.starts_with("Merge gate rejected") {
-                    format!("could not merge `{branch}` → `{base}`:\n\n{err}")
-                } else {
-                    format!(
-                        "could not merge `{branch}` → `{base}`: rebasing onto `{base}` conflicts, and \
-                         a machine must not guess at a resolution. The branch is untouched.\n\n{err}"
-                    )
-                }
+            Landed::Conflicted(err) => format!(
+                "could not merge `{branch}` → `{base}`: rebasing onto `{base}` conflicts, and \
+                 a machine must not guess at a resolution. The branch is untouched.\n\n{err}"
+            ),
+            Landed::AuditRejected(reason) => {
+                format!("could not merge `{branch}` → `{base}`:\n\n{reason}")
             }
         }
     }
@@ -1009,8 +1009,8 @@ pub enum DiffAudit {
 
 impl DiffAudit {
     /// The gate's rejection reason, or `None` when clean. Every reason opens with
-    /// `Merge gate rejected` so [`Landed::describe`] reports it as a rejection,
-    /// never as a rebase conflict.
+    /// `Merge gate rejected` and is routed to [`Landed::AuditRejected`] or
+    /// [`PreGateOutcome::AuditRejected`], never as a rebase conflict.
     pub fn rejection(self) -> Option<String> {
         match self {
             DiffAudit::Clean | DiffAudit::CleanWithWarnings(_) => None,
@@ -1073,19 +1073,51 @@ pub enum StructuredDiffAudit {
     Unavailable(String),
 }
 
-fn audit_diff_text_for_repo_structured(repo: &Path, diff: &str) -> StructuredDiffAudit {
+/// Rule 1 [`hadron_gatekeeper::ReferenceFinder`] backed by Tree-sitter call sites,
+/// so a symbol named only in a string or comment does not pass as wired.
+pub(crate) fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
+    hadron_forge::ast_symbols::find_callers_in_source(
+        hadron_forge::lang::Lang::Rust,
+        "",
+        source,
+        symbol,
+    )
+    .into_iter()
+    .map(|site| site.line)
+    .collect()
+}
+
+fn audit_diff_text_for_repo_structured(
+    repo: &Path,
+    diff: &str,
+    include_liveness: bool,
+) -> StructuredDiffAudit {
     match hadron_gatekeeper::audit_diff_report_for_repo(repo, diff, "Merge gate") {
-        Ok(report) => StructuredDiffAudit::Report(report),
+        Ok(mut report) => {
+            if include_liveness {
+                report.liveness = Some(hadron_gatekeeper::audit_diff_liveness(
+                    repo,
+                    diff,
+                    Some(&ast_reference_lines),
+                ));
+            }
+            StructuredDiffAudit::Report(report)
+        }
         Err(reason) => StructuredDiffAudit::RuleError(reason),
     }
 }
 
-fn audit_branch_report(repo: &Path, base: &str, head: &str) -> StructuredDiffAudit {
+fn audit_branch_report(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    include_liveness: bool,
+) -> StructuredDiffAudit {
     if let Some(bad) = [base, head].into_iter().find(|r| !hadron_gatekeeper::is_safe_git_ref(r)) {
         return StructuredDiffAudit::Unavailable(format!("refusing to diff unsafe git ref {bad:?}"));
     }
     match git(repo, &["diff", &format!("{base}...{head}"), "--"]) {
-        Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff),
+        Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff, include_liveness),
         Err(e) => StructuredDiffAudit::Unavailable(format!("git diff {base}...{head} failed: {e:#}")),
     }
 }
@@ -1100,10 +1132,20 @@ fn synthesize_untracked_working_tree_diff(repo: &Path) -> Result<String, String>
 /// [`hadron_gatekeeper::audit_diff_report_for_repo`], enforcing built-in guards and
 /// `.hadron/rules.json` and failing closed when the diff cannot be computed.
 pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAudit {
+    audit_diff_with_scope_with_liveness(repo, scope, false)
+}
+
+/// Run [`audit_diff_with_scope`] with optional opt-in Rule 1 liveness analysis
+/// (`hadron_gatekeeper::audit_diff_liveness` using Tree-sitter caller detection).
+pub fn audit_diff_with_scope_with_liveness(
+    repo: &Path,
+    scope: &DiffScope,
+    include_liveness: bool,
+) -> StructuredDiffAudit {
     match scope {
-        DiffScope::Branch { base } => audit_branch_report(repo, base, "HEAD"),
+        DiffScope::Branch { base } => audit_branch_report(repo, base, "HEAD", include_liveness),
         DiffScope::Staged => match git(repo, &["diff", "--cached", "--"]) {
-            Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff),
+            Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff, include_liveness),
             Err(e) => StructuredDiffAudit::Unavailable(format!("git diff --cached failed: {e:#}")),
         },
         DiffScope::WorkingTree => {
@@ -1138,7 +1180,7 @@ pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAu
                 }
                 diff.push_str(&untracked);
             }
-            audit_diff_text_for_repo_structured(repo, &diff)
+            audit_diff_text_for_repo_structured(repo, &diff, include_liveness)
         }
         DiffScope::Commit { rev } => {
             if let Err(err) = validate_git_refs("audit_commit_diff", &[rev.as_str()]) {
@@ -1148,7 +1190,7 @@ pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAu
                 repo,
                 &["show", "--format=", "--patch", "--first-parent", rev, "--"],
             ) {
-                Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff),
+                Ok(diff) => audit_diff_text_for_repo_structured(repo, &diff, include_liveness),
                 Err(e) => {
                     StructuredDiffAudit::Unavailable(format!("git show {rev} failed: {e:#}"))
                 }
@@ -1165,7 +1207,7 @@ pub fn audit_diff_with_scope(repo: &Path, scope: &DiffScope) -> StructuredDiffAu
 /// [`hadron_gatekeeper::is_safe_git_ref`] (`--output=<path>` would make `git diff` write a
 /// file instead of auditing anything).
 pub fn audit_branch_diff(repo: &Path, base: &str, head: &str) -> DiffAudit {
-    match audit_branch_report(repo, base, head) {
+    match audit_branch_report(repo, base, head, false) {
         StructuredDiffAudit::Report(report) => {
             if let Some(reason) = report.rejection("Merge gate") {
                 DiffAudit::Rejected(reason)
@@ -1280,7 +1322,7 @@ pub fn land(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Lande
     }
 
     if let Some(reason) = audit_pre_land_diff(wt, base) {
-        return Ok(Landed::Conflicted(reason));
+        return Ok(Landed::AuditRejected(reason));
     }
 
     if let Ok(()) = ff_only(repo_root, &wt.branch) {
@@ -1321,7 +1363,7 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
         return Ok(Landed::AlreadyLanded);
     }
     if let Some(reason) = audit_pre_land_diff(wt, base) {
-        return Ok(Landed::Conflicted(reason));
+        return Ok(Landed::AuditRejected(reason));
     }
     if let Err(e) = git(&wt.path, &["rebase", base]) {
         if !matches!(ast_healer::heal_rebase_conflicts(&wt.path), Ok(true)) {
@@ -1338,7 +1380,7 @@ fn land_squash(repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<La
 fn land_github_pr(_repo_root: &Path, wt: &Worktree, base: &str) -> anyhow::Result<Landed> {
     validate_git_refs("land_github_pr", &[&wt.branch, base])?;
     if let Some(reason) = audit_pre_land_diff(wt, base) {
-        return Ok(Landed::Conflicted(reason));
+        return Ok(Landed::AuditRejected(reason));
     }
     if !has_remote(&wt.path) {
         return Ok(Landed::GitHubPrOpened(format!("No remote origin configured for branch {}", wt.branch)));
@@ -2496,9 +2538,19 @@ mod tests {
         assert!(matches!(audit, DiffAudit::Unavailable(_)), "got {audit:?}");
         let reason = audit.rejection().expect("an un-auditable diff must reject");
         assert!(reason.starts_with("Merge gate rejected"), "got: {reason}");
+        let audit_desc = Landed::AuditRejected(reason.clone()).describe("b", "main");
         assert!(
-            Landed::Conflicted(reason).describe("b", "main").contains("could not be computed"),
-            "must read as a rejection, not a rebase conflict"
+            audit_desc.contains("could not be computed"),
+            "must read as a rejection, not a rebase conflict: {audit_desc}"
+        );
+        assert!(
+            !audit_desc.contains("rebasing onto"),
+            "AuditRejected must never claim a rebase conflict: {audit_desc}"
+        );
+        let conflict_desc = Landed::Conflicted(reason).describe("b", "main");
+        assert!(
+            conflict_desc.contains("rebasing onto `main` conflicts"),
+            "Conflicted must remain strictly git/merge conflict state: {conflict_desc}"
         );
 
         let wt = worktree::ensure(repo.path(), &q("opus"), "01FAILCLOSED").unwrap();
@@ -2552,7 +2604,7 @@ mod tests {
 
             let landed = land_with_strategy(repo.path(), &wt, "main", strategy).unwrap();
             match landed {
-                Landed::Conflicted(msg) => {
+                Landed::AuditRejected(msg) => {
                     assert!(msg.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {msg}");
                     assert!(msg.contains("src/lib.rs:1"), "expected file:line in {msg}");
                     assert!(msg.contains("SecretLeak"), "expected category in {msg}");
@@ -2577,7 +2629,7 @@ mod tests {
 
             let landed2 = land_with_strategy(repo.path(), &wt2, "main", strategy).unwrap();
             match landed2 {
-                Landed::Conflicted(msg) => {
+                Landed::AuditRejected(msg) => {
                     assert!(msg.starts_with("Merge gate rejected by InvariantLinter"), "got: {msg}");
                     assert!(msg.contains("One Font Family"), "got: {msg}");
                 }

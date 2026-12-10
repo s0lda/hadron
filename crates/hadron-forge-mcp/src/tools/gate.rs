@@ -52,6 +52,9 @@ pub struct AuditDiffArgs {
     /// Treat non-blocking warnings as audit failure (`ok: false`) while preserving `warnings` in JSON output (defaults to false).
     #[serde(default)]
     pub strict: Option<bool>,
+    /// Run opt-in Rule 1 liveness analysis (`audit_diff_liveness`) against the workspace root to flag newly added `pub` items with no detected production caller as non-blocking warnings (or failure when `strict: true`, defaults to false).
+    #[serde(default)]
+    pub include_liveness: Option<bool>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -71,6 +74,8 @@ struct AuditDiffReport {
     include_working_tree: bool,
     staged: bool,
     strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness: Option<hadron_gatekeeper::LivenessReport>,
     diff_bytes: usize,
     summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,12 +125,25 @@ fn append_diff_segment(buf: &mut String, segment: &str) {
     buf.push_str(segment);
 }
 
+fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
+    hadron_forge::ast_symbols::find_callers_in_source(
+        hadron_forge::lang::Lang::Rust,
+        "",
+        source,
+        symbol,
+    )
+    .into_iter()
+    .map(|site| site.line)
+    .collect()
+}
+
 fn run_audit_diff(
     root: &hadron_forge::file::Root,
     args: &AuditDiffArgs,
 ) -> Result<AuditDiffReport, String> {
     let staged = args.staged.unwrap_or(false);
     let strict = args.strict.unwrap_or(false);
+    let include_liveness = args.include_liveness.unwrap_or(false);
     let commit_rev = args.commit.as_deref().map(str::trim);
     if let Some(rev) = commit_rev {
         if args.base.is_some() {
@@ -227,7 +245,14 @@ fn run_audit_diff(
 
     let diff_bytes = diff.len();
     match hadron_gatekeeper::audit_diff_report_for_repo(&cwd, &diff, "Audit diff") {
-        Ok(report) => {
+        Ok(mut report) => {
+            if include_liveness {
+                report.liveness = Some(hadron_gatekeeper::liveness::audit_diff_liveness(
+                    &cwd,
+                    &diff,
+                    Some(&ast_reference_lines),
+                ));
+            }
             let warnings: Vec<AuditDiffWarning> = report
                 .warnings
                 .iter()
@@ -238,14 +263,14 @@ fn run_audit_diff(
                     snippet: w.snippet.clone(),
                 })
                 .collect();
-            let total_warnings = warnings.len() + report.red_team.findings.len();
+            let liveness_lines = report.format_liveness_warnings();
+            let total_warnings = report.total_warning_count();
             if let Some(findings) = report.rejection("Audit diff") {
-                let summary = if warnings.is_empty() {
+                let summary = if total_warnings == 0 {
                     "Diff audit FAILED: blocking findings detected".to_string()
                 } else {
                     format!(
-                        "Diff audit FAILED: blocking findings detected ({} warning(s))",
-                        warnings.len()
+                        "Diff audit FAILED: blocking findings detected ({total_warnings} warning(s))"
                     )
                 };
                 Ok(AuditDiffReport {
@@ -255,6 +280,7 @@ fn run_audit_diff(
                     include_working_tree,
                     staged,
                     strict,
+                    liveness: report.liveness,
                     diff_bytes,
                     summary,
                     findings: Some(findings),
@@ -274,6 +300,12 @@ fn run_audit_diff(
                         .collect();
                     strict_notes.push(format!("ProjectRule warnings:\n{}", lines.join("\n")));
                 }
+                if !liveness_lines.is_empty() {
+                    strict_notes.push(format!(
+                        "Rule 1 Liveness warnings:\n{}",
+                        liveness_lines.join("\n")
+                    ));
+                }
                 if !report.red_team.findings.is_empty() {
                     strict_notes.push(report.red_team.to_markdown().trim().to_string());
                 }
@@ -284,6 +316,7 @@ fn run_audit_diff(
                     include_working_tree,
                     staged,
                     strict,
+                    liveness: report.liveness,
                     diff_bytes,
                     summary: format!(
                         "Diff audit FAILED under strict mode: {total_warnings} warning(s) present"
@@ -306,6 +339,7 @@ fn run_audit_diff(
                     include_working_tree,
                     staged,
                     strict,
+                    liveness: report.liveness,
                     diff_bytes,
                     summary,
                     findings: None,
@@ -320,6 +354,7 @@ fn run_audit_diff(
             include_working_tree,
             staged,
             strict,
+            liveness: None,
             diff_bytes,
             summary: "Diff audit FAILED: blocking findings detected".to_string(),
             findings: Some(findings),
@@ -444,7 +479,7 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_audit_diff",
-        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files), `--staged` (`git diff --cached`), or a single `commit` (`git show`), with optional `strict` warning enforcement"
+        description = "Run fast zero-cargo RedTeamAuditor, InvariantLinter, and .hadron/rules.json diff audit over `<base>...HEAD` + working-tree (including untracked non-ignored files), `--staged` (`git diff --cached`), or a single `commit` (`git show`), with optional `include_liveness` Rule 1 check and `strict` warning enforcement"
     )]
     pub async fn audit_diff(&self, Parameters(args): Parameters<AuditDiffArgs>) -> Json<ToolResponse> {
         let root = self.root.clone();
@@ -1055,6 +1090,83 @@ mod tests {
             }))
             .await;
         assert!(!missing_res.0.ok, "unknown commit must fail closed");
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_supports_opt_in_include_liveness_and_strict() {
+        let dir = fixture_repo();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        std::fs::write(
+            dir.path().join("src/feature.rs"),
+            "pub fn unwired_mcp() {}\npub fn wired_mcp() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            "fn main() { let _ = \"unwired_mcp\"; crate::feature::wired_mcp(); }\n",
+        )
+        .unwrap();
+        run(&["add", "src/feature.rs", "src/main.rs"]);
+
+        let server = ForgeMcpServer::new(dir.path());
+
+        // Default-off omits `liveness`.
+        let default_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(default_res.0.ok);
+        let default_json: serde_json::Value =
+            serde_json::from_str(default_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert!(default_json.get("liveness").is_none(), "{default_json}");
+
+        // Opt-in `include_liveness: true` warns cleanly without blocking.
+        let liv_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                include_liveness: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(liv_res.0.ok, "liveness warning should pass non-strict: {:?}", liv_res.0);
+        let liv_json: serde_json::Value =
+            serde_json::from_str(liv_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(liv_json["liveness"]["checked_symbols"], 2);
+        assert_eq!(liv_json["liveness"]["unwired"][0]["symbol"], "unwired_mcp");
+        assert!(
+            liv_json["summary"].as_str().unwrap_or("").contains("1 warning(s)"),
+            "{liv_json}"
+        );
+
+        // `include_liveness: true` + `strict: true` rejects with `ok: false`.
+        let strict_res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                staged: Some(true),
+                include_liveness: Some(true),
+                strict: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!strict_res.0.ok, "strict mode must reject unwired liveness warning");
+        let strict_json: serde_json::Value =
+            serde_json::from_str(strict_res.0.blocks.as_deref().unwrap()).unwrap();
+        assert!(
+            strict_json["findings"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unwired_mcp"),
+            "{strict_json}"
+        );
     }
 }
 

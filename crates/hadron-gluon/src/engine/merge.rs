@@ -1047,7 +1047,7 @@ impl super::Engine {
                 self.hand_back_to_quark(
                     target,
                     t.assignment,
-                    &crate::merge::Landed::Conflicted(reason).describe(&t.wt.branch, &t.base),
+                    &crate::merge::Landed::AuditRejected(reason).describe(&t.wt.branch, &t.base),
                     None,
                 )
                 .await?;
@@ -1243,7 +1243,7 @@ impl super::Engine {
                         hadron_gatekeeper::audit_diff_liveness(
                             &wt_path,
                             &diff_str,
-                            Some(&ast_reference_lines),
+                            Some(&crate::merge::ast_reference_lines),
                         )
                     })
             })
@@ -1423,7 +1423,15 @@ impl super::Engine {
                     }
                 };
 
-                if matches!(landed, crate::merge::Landed::Conflicted(_)) {
+                if let Some(verdict) = match &landed {
+                    crate::merge::Landed::Conflicted(_) => {
+                        Some(hadron_lattice::quark_state::TurnVerdict::Conflicted)
+                    }
+                    crate::merge::Landed::AuditRejected(_) => {
+                        Some(hadron_lattice::quark_state::TurnVerdict::Blocked)
+                    }
+                    _ => None,
+                } {
                     let desc = landed.describe(&t.wt.branch, &t.base);
                     record_quark_turn_outcome(
                         self,
@@ -1431,7 +1439,7 @@ impl super::Engine {
                         target,
                         crate::worktree::head(&t.wt.path).as_deref(),
                         Some(&t.wt.branch),
-                        hadron_lattice::quark_state::TurnVerdict::Conflicted,
+                        verdict,
                         &desc,
                     )
                     .await;
@@ -1845,15 +1853,6 @@ pub struct BlockConflict {
     pub base_hash: String,
 }
 
-/// The merge gate's Rule 1 [`hadron_gatekeeper::ReferenceFinder`]: Tree-sitter call sites,
-/// so a symbol named only in a string or comment does not pass as wired.
-fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
-    hadron_forge::ast_symbols::find_callers_in_source(hadron_forge::lang::Lang::Rust, "", source, symbol)
-        .into_iter()
-        .map(|site| site.line)
-        .collect()
-}
-
 fn collect_code_files(dir: &std::path::Path, rel: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
     let current = if rel.as_os_str().is_empty() {
         dir.to_path_buf()
@@ -1974,7 +1973,7 @@ mod tests {
         let text = hadron_gatekeeper::audit_diff_liveness(root, &diff, None);
         assert!(text.unwired.is_empty(), "word matching is fooled by the string: {text:?}");
 
-        let ast = hadron_gatekeeper::audit_diff_liveness(root, &diff, Some(&ast_reference_lines));
+        let ast = hadron_gatekeeper::audit_diff_liveness(root, &diff, Some(&crate::merge::ast_reference_lines));
         let names: Vec<&str> = ast.unwired.iter().map(|u| u.symbol.as_str()).collect();
         assert_eq!(names, vec!["quoted_only"], "{ast:?}");
         assert_eq!(ast.checked_symbols, 2);
@@ -2501,6 +2500,76 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             calls_before,
             "Block rule must reject before running tests"
         );
+        let after_events = hadron_lattice::io::read_events(&field_path).unwrap();
+        let handback_msg = after_events
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.kind {
+                Kind::Message { body } if body.contains(GATE_HANDBACK_MARKER) => Some(body.as_str()),
+                _ => None,
+            })
+            .expect("Block rule must emit a quark hand-back message");
+        assert!(handback_msg.contains("No todo!"), "{handback_msg}");
+        assert!(
+            !handback_msg.contains("rebasing onto"),
+            "AuditRejected hand-back must not read as a rebase conflict: {handback_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn land_audit_rejected_records_blocked_outcome_and_formats_without_rebase_conflict() {
+        struct AuditRejectingLandRunner;
+
+        #[async_trait::async_trait]
+        impl crate::merge::MergeRunner for AuditRejectingLandRunner {
+            async fn tests(&self, _wt: &crate::worktree::Worktree) -> anyhow::Result<(bool, String)> {
+                Ok((true, "ok".into()))
+            }
+            fn land(
+                &self,
+                _repo_root: &std::path::Path,
+                _wt: &crate::worktree::Worktree,
+                _base: &str,
+            ) -> anyhow::Result<crate::merge::Landed> {
+                Ok(crate::merge::Landed::AuditRejected(
+                    "Merge gate rejected by InvariantLinter:\n- Invariant `Test` violated".into(),
+                ))
+            }
+        }
+
+        let repo = crate::worktree::tests::git_repo();
+        let field_path = repo.path().join(".hadron").join("field.jsonl");
+        std::fs::create_dir_all(field_path.parent().unwrap()).unwrap();
+        let q = QuarkId::new("opus");
+        hadron_lattice::io::append_event(
+            &field_path,
+            &Event::new(
+                Actor::Human,
+                Some(q.clone()),
+                Kind::ModeSet { mode: hadron_gatekeeper::Mode::Bypass },
+            ),
+        )
+        .unwrap();
+        let wt = crate::worktree::ensure(repo.path(), &q, "01LANDAUD").unwrap();
+        std::fs::write(wt.path.join("clean.txt"), "ok\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: clean").unwrap();
+
+        let tree = TurnTree { wt: wt.clone(), base: "main".into(), head_before: None, assignment: ulid::Ulid::new() };
+        let engine = Engine::new(field_path.clone(), vec![], 5)
+            .with_git(repo.path().to_path_buf())
+            .with_merge_gate(Arc::new(AuditRejectingLandRunner));
+
+        let parked = engine.merge_gate(&q, &tree).await.unwrap();
+        assert!(parked);
+        let outcome = hadron_lattice::quark_state::load_turn_outcome(
+            &hadron_lattice::hadron_dir_of(&field_path),
+            q.as_str(),
+        )
+        .unwrap()
+        .expect("outcome recorded");
+        assert_eq!(outcome.verdict, hadron_lattice::quark_state::TurnVerdict::Blocked);
+        assert!(!outcome.summary.contains("rebasing onto"), "{}", outcome.summary);
+        assert!(outcome.summary.contains("Merge gate rejected by InvariantLinter"), "{}", outcome.summary);
     }
 
     /// Streams a multi-crate run line by line, then (like the real runner) returns

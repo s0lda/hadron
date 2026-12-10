@@ -521,7 +521,7 @@ pub(crate) fn is_rules_invocation<I: IntoIterator<Item = String>>(args: I) -> bo
     args.into_iter().next().as_deref() == Some("rules")
 }
 
-const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--strict]";
+const AUDIT_DIFF_USAGE: &str = "usage: hadron-gluon audit-diff [--base <ref> | --staged | --working-tree | --commit <rev>] [--repo <path>] [--format <markdown|json|github|sarif> | --json] [--liveness] [--strict]";
 
 const AUDIT_DIFF_HELP: &str = "Run the merge gate's static diff audit (RedTeamAuditor + InvariantLinter + .hadron/rules.json)\n\
 over a branch diff (`<base>...HEAD`), staged changes (`--staged`), working tree (`--working-tree`), or a single commit (`--commit <rev>`).\n\
@@ -533,6 +533,7 @@ over a branch diff (`<base>...HEAD`), staged changes (`--staged`), working tree 
   --format <markdown|json|github|sarif>\n\
                                output format (default: markdown)\n\
   --json                       shorthand for `--format json`\n\
+  --liveness                   run Rule 1 liveness check for newly added unwired `pub` items (non-blocking warning; fails with --strict)\n\
   --strict                     treat non-blocking warnings as exit status 1\n\
 Exit status: 0 clean, 1 rejected (or warnings with --strict), 2 usage error,\n\
 3 the diff could not be computed (fail-closed: an un-auditable diff is never reported clean).";
@@ -554,6 +555,7 @@ pub(crate) struct AuditDiffArgs {
     staged: bool,
     working_tree: bool,
     format: AuditDiffFormat,
+    liveness: bool,
     strict: bool,
     help: bool,
 }
@@ -570,6 +572,7 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
         staged: false,
         working_tree: false,
         format: AuditDiffFormat::Markdown,
+        liveness: false,
         strict: false,
         help: false,
     };
@@ -593,6 +596,12 @@ pub(crate) fn parse_audit_diff_args<I: IntoIterator<Item = String>>(
                     return Err("--working-tree does not take a value".to_string());
                 }
                 parsed.working_tree = true;
+            }
+            "--liveness" => {
+                if inline.is_some() {
+                    return Err("--liveness does not take a value".to_string());
+                }
+                parsed.liveness = true;
             }
             "--strict" => {
                 if inline.is_some() {
@@ -765,7 +774,8 @@ pub(crate) fn audit_diff_cli_outcome(
     use crate::merge::StructuredDiffAudit;
     match audit {
         StructuredDiffAudit::Report(report) => {
-            let has_warnings = !report.warnings.is_empty() || !report.red_team.findings.is_empty();
+            let total_warnings = report.total_warning_count();
+            let has_warnings = total_warnings > 0;
             let strict_failed = report.passed && strict && has_warnings;
             let overall_passed = report.passed && !strict_failed;
             let exit_code = if overall_passed { 0 } else { 1 };
@@ -793,10 +803,13 @@ pub(crate) fn audit_diff_cli_outcome(
                             .join("\n"),
                         );
                     }
+                    let liveness_lines = report.format_liveness_warnings();
+                    if !liveness_lines.is_empty() {
+                        sections.push(liveness_lines.join("\n"));
+                    }
                     if !report.red_team.findings.is_empty() {
                         sections.push(report.red_team.to_markdown().trim().to_string());
                     }
-                    let total_warnings = report.warnings.len() + report.red_team.findings.len();
                     let header = if strict_failed {
                         format!(
                             "audit-diff: rejected under --strict ({total_warnings} warning(s)) in {scope_label}:"
@@ -894,7 +907,7 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let scope = resolve_audit_diff_scope(&parsed, &repo);
     let scope_label = scope_description(&scope);
     let (code, report) = audit_diff_cli_outcome(
-        crate::merge::audit_diff_with_scope(&repo, &scope),
+        crate::merge::audit_diff_with_scope_with_liveness(&repo, &scope, parsed.liveness),
         &scope_label,
         parsed.format,
         parsed.strict,
@@ -2390,6 +2403,7 @@ mod tests {
                 staged: false,
                 working_tree: false,
                 format: AuditDiffFormat::Markdown,
+                liveness: false,
                 strict: false,
                 help: false,
             }
@@ -2402,6 +2416,7 @@ mod tests {
             "--repo=/tmp/r",
             "--format",
             "github",
+            "--liveness",
             "--strict",
         ]))
         .unwrap();
@@ -2414,6 +2429,7 @@ mod tests {
                 staged: false,
                 working_tree: false,
                 format: AuditDiffFormat::Github,
+                liveness: true,
                 strict: true,
                 help: false,
             }
@@ -2465,10 +2481,12 @@ mod tests {
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "xml"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "github", "--json"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--format", "sarif", "--json"])).is_err());
+        assert!(parse_audit_diff_args(argv(&["audit-diff", "--liveness=1"])).is_err());
         assert!(parse_audit_diff_args(argv(&["audit-diff", "--strict=1"])).is_err());
         assert!(AUDIT_DIFF_HELP.contains("Exit status"));
         assert!(AUDIT_DIFF_HELP.contains("untracked non-ignored files"));
         assert!(AUDIT_DIFF_HELP.contains("--commit <rev>"));
+        assert!(AUDIT_DIFF_HELP.contains("--liveness"));
         assert!(AUDIT_DIFF_HELP.contains("sarif"));
     }
 
@@ -2688,6 +2706,102 @@ mod tests {
             unavail_json["runs"][0]["results"][0]["ruleId"],
             "hadron/audit/unavailable"
         );
+    }
+
+    #[test]
+    fn audit_diff_liveness_is_opt_in_and_surfaces_across_all_formats_and_strict() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLILIVE").unwrap();
+        std::fs::create_dir_all(wt.path.join("src")).unwrap();
+        std::fs::write(
+            wt.path.join("src/lib.rs"),
+            "pub fn unwired_symbol() {}\npub fn wired_symbol() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.path.join("src/main.rs"),
+            "fn main() { let _ = \"unwired_symbol\"; crate::lib::wired_symbol(); }\n",
+        )
+        .unwrap();
+        crate::worktree::commit_turn(&wt, "opus: add pub symbols").unwrap();
+        let scope = crate::merge::DiffScope::Branch { base: "main".into() };
+
+        // Default-off fast path skips liveness and omits `liveness` from JSON.
+        let (default_code, default_json_raw) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, false),
+            "`main...HEAD`",
+            AuditDiffFormat::Json,
+            false,
+        );
+        assert_eq!(default_code, 0, "{default_json_raw}");
+        let default_json: serde_json::Value = serde_json::from_str(&default_json_raw).unwrap();
+        assert!(default_json["report"].get("liveness").is_none(), "{default_json}");
+
+        // Opt-in `--liveness` warns (exit 0) in Markdown, JSON, GitHub, and SARIF.
+        let (md_code, md_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Markdown,
+            false,
+        );
+        assert_eq!(md_code, 0, "{md_out}");
+        assert!(md_out.contains("non-blocking warning(s)"), "{md_out}");
+        assert!(md_out.contains("`unwired_symbol`"), "{md_out}");
+        assert!(!md_out.contains("`wired_symbol`"), "{md_out}");
+
+        let (json_code, json_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Json,
+            false,
+        );
+        assert_eq!(json_code, 0, "{json_out}");
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed_json["passed"], true);
+        assert_eq!(parsed_json["report"]["liveness"]["checked_symbols"], 2);
+        assert_eq!(
+            parsed_json["report"]["liveness"]["unwired"][0]["symbol"],
+            "unwired_symbol"
+        );
+
+        let (gh_code, gh_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Github,
+            false,
+        );
+        assert_eq!(gh_code, 0, "{gh_out}");
+        assert!(
+            gh_out.contains("::warning file=src/lib.rs,line=1::Rule 1 Liveness (fn unwired_symbol):"),
+            "{gh_out}"
+        );
+
+        let (sarif_code, sarif_out) = audit_diff_cli_outcome(
+            crate::merge::audit_diff_with_scope_with_liveness(&wt.path, &scope, true),
+            "`main...HEAD`",
+            AuditDiffFormat::Sarif,
+            false,
+        );
+        assert_eq!(sarif_code, 0, "{sarif_out}");
+        let sarif_json: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
+        assert_eq!(
+            sarif_json["runs"][0]["results"][0]["ruleId"],
+            "hadron/liveness/unwired-symbol"
+        );
+        assert_eq!(sarif_json["runs"][0]["results"][0]["level"], "warning");
+
+        // `--strict` converts liveness warnings to exit 1 across CLI execution.
+        let strict_exit = run_audit_diff_cli(argv(&[
+            "audit-diff",
+            "--base",
+            "main",
+            "--repo",
+            wt.path.to_str().unwrap(),
+            "--liveness",
+            "--strict",
+            "--json",
+        ]));
+        assert_eq!(strict_exit, 1);
     }
 
     #[test]

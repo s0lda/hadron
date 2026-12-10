@@ -134,6 +134,8 @@ pub struct DiffAuditReport {
     pub red_team: crate::RedTeamReport,
     pub invariant_blocks: Vec<crate::invariant_linter::InvariantViolation>,
     pub warnings: Vec<crate::invariant_linter::InvariantViolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<crate::liveness::LivenessReport>,
 }
 
 fn format_invariant_block_lines(blocks: &[crate::invariant_linter::InvariantViolation]) -> String {
@@ -160,6 +162,33 @@ fn format_warning_lines(warnings: &[crate::invariant_linter::InvariantViolation]
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn liveness_detail(u: &crate::liveness::UnwiredSymbol) -> String {
+    if u.reexport_only {
+        format!(
+            "{} `{}` is re-exported only with no detected production caller",
+            u.kind, u.symbol
+        )
+    } else {
+        format!("{} `{}` has no detected production caller", u.kind, u.symbol)
+    }
+}
+
+/// Format [`crate::liveness::LivenessReport`] findings into concise warning bullet lines.
+fn format_liveness_warning_lines(liveness: &crate::liveness::LivenessReport) -> Vec<String> {
+    liveness
+        .unwired
+        .iter()
+        .map(|u| {
+            format!(
+                "- Rule `Rule 1 Liveness` in `{}:{}`: {}",
+                u.file_path,
+                u.line_number,
+                liveness_detail(u)
+            )
+        })
+        .collect()
 }
 
 fn escape_github_data(s: &str) -> String {
@@ -317,6 +346,22 @@ pub fn sarif_error_document(tool_version: &str, rule_id: &str, message: &str) ->
 }
 
 impl DiffAuditReport {
+    /// Total count of non-blocking findings across project rules, medium/low RedTeam
+    /// findings, and opt-in Rule 1 liveness warnings.
+    pub fn total_warning_count(&self) -> usize {
+        self.warnings.len()
+            + self.red_team.findings.len()
+            + self.liveness.as_ref().map_or(0, |l| l.unwired.len())
+    }
+
+    /// Format any Rule 1 liveness findings attached to this report into concise warning lines.
+    pub fn format_liveness_warnings(&self) -> Vec<String> {
+        self.liveness
+            .as_ref()
+            .map(format_liveness_warning_lines)
+            .unwrap_or_default()
+    }
+
     /// Human-readable rejection reason preserving `{gate_label} rejected by ...`
     /// prefixes and appending non-blocking warnings when both exist.
     pub fn rejection(&self, gate_label: &str) -> Option<String> {
@@ -347,9 +392,17 @@ impl DiffAuditReport {
             format!("{gate_label} rejected.")
         };
 
-        if !self.warnings.is_empty() {
-            out.push_str("\n\nWarnings (non-blocking):\n");
-            out.push_str(&format_warning_lines(&self.warnings));
+        let liveness_lines = self.format_liveness_warnings();
+        if !self.warnings.is_empty() || !liveness_lines.is_empty() {
+            out.push_str("\n\nWarnings (non-blocking):");
+            if !self.warnings.is_empty() {
+                out.push('\n');
+                out.push_str(&format_warning_lines(&self.warnings));
+            }
+            if !liveness_lines.is_empty() {
+                out.push('\n');
+                out.push_str(&liveness_lines.join("\n"));
+            }
         }
         Some(out)
     }
@@ -392,11 +445,30 @@ impl DiffAuditReport {
             ));
             lines.push(format!("::warning {loc}::{msg}"));
         }
+        if let Some(liv) = &self.liveness {
+            for u in &liv.unwired {
+                let loc = format_github_location(
+                    &u.file_path,
+                    (u.line_number > 0).then_some(u.line_number),
+                );
+                let msg = escape_github_data(&format!(
+                    "Rule 1 Liveness ({} {}): {}",
+                    u.kind,
+                    u.symbol,
+                    if u.reexport_only {
+                        "re-exported only; no detected production caller"
+                    } else {
+                        "no detected production caller"
+                    }
+                ));
+                lines.push(format!("::warning {loc}::{msg}"));
+            }
+        }
         lines.join("\n")
     }
 
-    /// Format findings, blocking invariants, and project rule warnings as SARIF 2.1.0 JSON.
-    /// Never emits raw secret values (uses redacted descriptions/remediation for RedTeam findings).
+    /// Format findings, blocking invariants, project rule warnings, and opt-in Rule 1
+    /// liveness findings as SARIF 2.1.0 JSON. Never emits raw secret values.
     pub fn to_sarif(&self, tool_version: &str) -> String {
         let mut rules: Vec<SarifRule> = Vec::new();
         let mut results: Vec<SarifResult> = Vec::new();
@@ -448,6 +520,32 @@ impl DiffAuditReport {
                 uri: (!w.file_path.is_empty()).then(|| w.file_path.replace('\\', "/")),
                 start_line: (w.line_number > 0).then_some(w.line_number),
             });
+        }
+
+        if let Some(liv) = &self.liveness {
+            for u in &liv.unwired {
+                let (rule_id, rule_name, short_desc) = if u.reexport_only {
+                    (
+                        "hadron/liveness/reexport-only",
+                        "Rule 1 Liveness (re-exported only)",
+                        "Newly added public Rust item is re-exported only with no detected production caller.",
+                    )
+                } else {
+                    (
+                        "hadron/liveness/unwired-symbol",
+                        "Rule 1 Liveness (unwired symbol)",
+                        "Newly added public Rust item has no detected production caller.",
+                    )
+                };
+                push_sarif_rule(&mut rules, rule_id, rule_name, short_desc, "warning");
+                results.push(SarifResult {
+                    rule_id: rule_id.to_string(),
+                    level: "warning",
+                    message: format!("Rule 1 Liveness: {}", liveness_detail(u)),
+                    uri: (!u.file_path.is_empty()).then(|| u.file_path.replace('\\', "/")),
+                    start_line: (u.line_number > 0).then_some(u.line_number),
+                });
+            }
         }
 
         render_sarif_document(tool_version, &rules, &results)
@@ -502,6 +600,7 @@ fn audit_diff_report_with_rules_in_repo(
             red_team: crate::RedTeamAuditor::new().audit_diff_in_repo("", repo_root),
             invariant_blocks: Vec::new(),
             warnings: Vec::new(),
+            liveness: None,
         });
     }
     let red_team = crate::RedTeamAuditor::new().audit_diff_in_repo(diff, repo_root);
@@ -511,6 +610,7 @@ fn audit_diff_report_with_rules_in_repo(
         red_team,
         invariant_blocks: eval.blocks,
         warnings: eval.warnings,
+        liveness: None,
     })
 }
 
@@ -1096,6 +1196,7 @@ mod tests {
                 line_number: 0,
                 snippet: "50%\r\nnext".to_string(),
             }],
+            liveness: None,
         };
         let escaped = synthetic.to_github_annotations();
         assert_eq!(
@@ -1224,6 +1325,7 @@ mod tests {
             },
             invariant_blocks: Vec::new(),
             warnings: Vec::new(),
+            liveness: None,
         };
         let synth_sarif = synthetic.to_sarif("0.33.82");
         assert!(synth_sarif.contains("\"level\": \"warning\""), "{synth_sarif}");
@@ -1235,5 +1337,62 @@ mod tests {
         assert!(err_sarif.contains("\"version\": \"2.1.0\""), "{err_sarif}");
         assert!(err_sarif.contains("\"ruleId\": \"hadron/audit/unavailable\""), "{err_sarif}");
         assert!(err_sarif.contains("git \\\"failed\\\"\\nline2"), "{err_sarif}");
+    }
+
+    #[test]
+    fn diff_audit_report_surfaces_liveness_across_rejection_github_and_sarif() {
+        let report = DiffAuditReport {
+            passed: false,
+            red_team: crate::RedTeamReport {
+                passed: true,
+                verdict: crate::AuditVerdict::Approved,
+                findings: Vec::new(),
+                files_audited: 1,
+                lines_audited: 1,
+            },
+            invariant_blocks: vec![crate::invariant_linter::InvariantViolation {
+                rule_name: "BlockRule".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                line_number: 2,
+                snippet: "bad()".to_string(),
+            }],
+            warnings: Vec::new(),
+            liveness: Some(crate::liveness::LivenessReport {
+                checked_symbols: 2,
+                unwired: vec![
+                    crate::liveness::UnwiredSymbol {
+                        symbol: "orphan_fn".to_string(),
+                        kind: "fn".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        line_number: 5,
+                        reexport_only: false,
+                    },
+                    crate::liveness::UnwiredSymbol {
+                        symbol: "ReexportedType".to_string(),
+                        kind: "struct".to_string(),
+                        file_path: r"src\mod.rs".to_string(),
+                        line_number: 9,
+                        reexport_only: true,
+                    },
+                ],
+            }),
+        };
+
+        assert_eq!(report.total_warning_count(), 2);
+        let rej = report.rejection("Audit diff").unwrap();
+        assert!(rej.contains("Warnings (non-blocking):"), "{rej}");
+        assert!(rej.contains("`Rule 1 Liveness` in `src/lib.rs:5`"), "{rej}");
+        assert!(rej.contains("re-exported only"), "{rej}");
+
+        let gh = report.to_github_annotations();
+        assert!(gh.contains("::warning file=src/lib.rs,line=5::Rule 1 Liveness (fn orphan_fn): no detected production caller"), "{gh}");
+        assert!(gh.contains("::warning file=src\\mod.rs,line=9::Rule 1 Liveness (struct ReexportedType): re-exported only; no detected production caller"), "{gh}");
+
+        let sarif = report.to_sarif("0.33.87");
+        assert!(sarif.contains("\"ruleId\": \"hadron/liveness/unwired-symbol\""), "{sarif}");
+        assert!(sarif.contains("\"ruleId\": \"hadron/liveness/reexport-only\""), "{sarif}");
+        assert!(sarif.contains("\"uri\": \"src/mod.rs\""), "{sarif}");
+        assert!(sarif.contains("\"startLine\": 5"), "{sarif}");
+        assert!(sarif.contains("\"startLine\": 9"), "{sarif}");
     }
 }
