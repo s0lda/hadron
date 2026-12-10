@@ -16,6 +16,7 @@ pub enum CliAction {
     Batch(HeadlessCommand),
     AuditDiff(Vec<String>),
     Rules(Vec<String>),
+    Hook(Vec<String>),
     Eval(Vec<String>),
     Mcp(Vec<String>),
     LaunchChamber,
@@ -55,6 +56,7 @@ pub fn parse_cli_action(args: &[String]) -> CliAction {
         }
         "audit-diff" => CliAction::AuditDiff(args[2..].to_vec()),
         "rules" => CliAction::Rules(args[2..].to_vec()),
+        "hook" => CliAction::Hook(args[2..].to_vec()),
         "eval" => CliAction::Eval(args[2..].to_vec()),
         "mcp" => CliAction::Mcp(args[2..].to_vec()),
         _ => CliAction::LaunchChamber,
@@ -80,6 +82,7 @@ pub fn format_help() -> String {
          \x20   ci [FLAGS] <plan>           Run autonomous headless CI plan (`--plan <path>`, `--wait`, `--timeout <secs>`, `--repo <path>`, `--json`)\n\
          \x20   audit-diff [FLAGS]          Run fail-closed static diff audit (`--base <ref>`, `--staged`, `--working-tree`, `--commit <rev>`, `--format <markdown|json|github|sarif>`, `--strict`, `--repo <path>`)\n\
          \x20   rules [ACTION] [FLAGS]      Manage and test `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `test`, `--strict`, `--repo <path>`, `--json`)\n\
+         \x20   hook <ACTION> [FLAGS]       Manage Git audit hooks (`install`, `uninstall`, `status`, `--pre-commit`, `--pre-push`, `--all`, `--strict`, `--force`, `--repo <path>`, `--json`)\n\
          \x20   eval [FIELD] [FLAGS]        Evaluate trajectory metrics from `field.jsonl` (`--recent <N>`, `--baseline <path>`, `--team <path>`, `--json`)\n\
          \x20   mcp [FIELD] [FLAGS]         Run stdio MCP bridge to the running gluon daemon (`--field <path>`)\n\
          \x20   update [--version <v>]      Self-update to latest or specific release version\n"
@@ -1749,6 +1752,16 @@ mod tests {
         assert_eq!(
             parse_cli_action(&[
                 "hadron".into(),
+                "hook".into(),
+                "install".into(),
+                "--all".into(),
+                "--strict".into(),
+            ]),
+            CliAction::Hook(vec!["install".into(), "--all".into(), "--strict".into()])
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
                 "eval".into(),
                 "--recent".into(),
                 "5".into(),
@@ -1782,9 +1795,12 @@ mod tests {
     #[test]
     fn test_print_help_parity_with_subcommands() {
         let help = format_help();
-        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "eval", "mcp ", "update"] {
+        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "hook ", "eval", "mcp ", "update"] {
             assert!(help.contains(sub), "help output missing `{sub}`:\n{help}");
         }
+        assert!(help.contains("--pre-commit"));
+        assert!(help.contains("--pre-push"));
+        assert!(help.contains("--all"));
         assert!(help.contains("--staged"));
         assert!(help.contains("--working-tree"));
         assert!(help.contains("--commit"));

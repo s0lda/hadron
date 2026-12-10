@@ -52,4 +52,5 @@ pub mod schedules;
 pub use schedules::*;
 pub mod eval;
 pub use eval::*;
+pub mod hooks;
 pub use hadron_lattice::live;

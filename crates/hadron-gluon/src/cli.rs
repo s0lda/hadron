@@ -51,12 +51,16 @@ pub(crate) fn format_top_level_usage() -> String {
          \x20      {}\n\
          \x20      {}\n\
          \x20      {}\n\
+         \x20      {}\n\
          Team resolution: --team, else a team.json next to the field\n\
          (e.g. .hadron/team.json), else ~/.hadron/team.json.\n\
          With none, the daemon refuses to start — there are no stand-in quarks.",
         EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE),
         AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE),
         RULES_USAGE.strip_prefix("usage: ").unwrap_or(RULES_USAGE),
+        crate::hooks::HOOK_USAGE
+            .strip_prefix("usage: ")
+            .unwrap_or(crate::hooks::HOOK_USAGE),
     )
 }
 
@@ -510,6 +514,8 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
 pub(crate) fn is_audit_diff_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
     args.into_iter().next().as_deref() == Some("audit-diff")
 }
+
+pub use crate::hooks::run_hook_cli;
 
 pub(crate) fn is_rules_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
     args.into_iter().next().as_deref() == Some("rules")
@@ -1704,6 +1710,14 @@ pub async fn run() {
 
     if is_rules_invocation(std::env::args().skip(1)) {
         let code = run_rules_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if crate::hooks::is_hook_invocation(std::env::args().skip(1)) {
+        let code = run_hook_cli(std::env::args().skip(1));
         if code != 0 {
             std::process::exit(code);
         }
@@ -3104,6 +3118,7 @@ mod tests {
         assert!(usage.contains("hadron-gluon --help | -h"), "{usage}");
         assert!(usage.contains("audit-diff"), "{usage}");
         assert!(usage.contains("rules"), "{usage}");
+        assert!(usage.contains("hook"), "{usage}");
         assert!(usage.contains("eval"), "{usage}");
 
         assert_eq!(

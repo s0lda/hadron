@@ -12,6 +12,7 @@ use crate::sys::read_lock_pid;
 enum GluonSubcommand {
     AuditDiff,
     Rules,
+    Hook,
     Eval,
     Mcp,
 }
@@ -21,6 +22,7 @@ impl GluonSubcommand {
         match self {
             Self::AuditDiff => "audit-diff",
             Self::Rules => "rules",
+            Self::Hook => "hook",
             Self::Eval => "eval",
             Self::Mcp => "mcp",
         }
@@ -136,6 +138,7 @@ fn dispatch_gluon_subcommand(sub: GluonSubcommand, args: Vec<String>) -> i32 {
     match sub {
         GluonSubcommand::AuditDiff => hadron_gluon::cli::run_audit_diff_cli(forwarded),
         GluonSubcommand::Rules => hadron_gluon::cli::run_rules_cli(forwarded),
+        GluonSubcommand::Hook => hadron_gluon::cli::run_hook_cli(forwarded),
         GluonSubcommand::Eval => match hadron_gluon::cli::run_eval_cli(forwarded) {
             Ok(code) => code,
             Err(e) => {
@@ -198,6 +201,9 @@ pub fn run_cli() {
         }
         crate::headless_runner::CliAction::Rules(sub_args) => {
             std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Rules, sub_args));
+        }
+        crate::headless_runner::CliAction::Hook(sub_args) => {
+            std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Hook, sub_args));
         }
         crate::headless_runner::CliAction::Eval(sub_args) => {
             std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Eval, sub_args));
@@ -1174,6 +1180,14 @@ mod tests {
         );
         assert_eq!(
             dispatch_gluon_subcommand(GluonSubcommand::Rules, vec!["init".into()]),
+            2
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Hook, vec!["--help".into()]),
+            0
+        );
+        assert_eq!(
+            dispatch_gluon_subcommand(GluonSubcommand::Hook, vec!["--bogus".into()]),
             2
         );
         assert_eq!(
