@@ -118,14 +118,14 @@ Or register via Claude Code CLI:
 claude mcp add hadron-forge -- hadron-forge-mcp "$(pwd)"
 ```
 
-### Wedge B: `hadron audit-diff` / `hadron rules` / `hadron eval` / `hadron mcp` (and `hadron-gluon`) in Git Hooks and CI
+### Wedge B: `hadron hook` / `hadron audit-diff` / `hadron rules` / `hadron eval` / `hadron mcp` (and `hadron-gluon`) in Git Hooks and CI
 
-`hadron` (`crates/hadron-chamber/src/launcher.rs`) forwards `audit-diff`, `rules`, `eval`, and `mcp` directly to `hadron_gluon::cli::{run_audit_diff_cli, run_rules_cli, run_eval_cli}` and `hadron_gluon::mcp_bridge::run_stdio` (`crates/hadron-gluon/src/{cli,mcp_bridge}.rs`), so both `hadron` and `hadron-gluon` execute the exact same parser, `RedTeamAuditor` + `InvariantLinter` + `.hadron/rules.json` engine (`hadron_gatekeeper::audit_diff_report_for_repo`), stdio MCP bridge, and exit codes:
+`hadron` (`crates/hadron-chamber/src/launcher.rs`) forwards `hook`, `audit-diff`, `rules`, `eval`, and `mcp` directly to `hadron_gluon::cli::{run_hook_cli, run_audit_diff_cli, run_rules_cli, run_eval_cli}` and `hadron_gluon::mcp_bridge::run_stdio` (`crates/hadron-gluon/src/{cli,hooks,mcp_bridge}.rs`), so both `hadron` and `hadron-gluon` execute the exact same parser, `RedTeamAuditor` + `InvariantLinter` + `.hadron/rules.json` + optional Rule 1 `liveness` engine (`hadron_gatekeeper::audit_diff_report_for_repo`), managed git hook installer, stdio MCP bridge, and exit codes:
 
 ```text
 usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree | --commit <rev>]
                          [--format <markdown|json|github|sarif>] [--json] [--strict]
-                         [--repo <path>]
+                         [--liveness] [--repo <path>]
 # (equivalently: `hadron-gluon audit-diff ...`)
 ```
 
@@ -134,7 +134,8 @@ usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree | 
 * `--working-tree`: audit uncommitted tracked changes (`git diff HEAD --`, or `git diff --` on an unborn `HEAD`) and untracked non-ignored files (`git ls-files --others --exclude-standard -z`, skipping symlinks, binaries, and oversized files).
 * `--commit <rev>`: audit a single commit (`git show --format= --patch --first-parent <rev> --`). Must satisfy `is_safe_git_ref` and is mutually exclusive with `--base`, `--staged`/`--cached`, and `--working-tree`.
 * `--format <markdown|json|github|sarif>` (and `--json` shorthand): emit human-readable Markdown (default), structured JSON (`DiffAuditReport`), GitHub Actions `::error`/`::warning` workflow annotations, or SARIF 2.1.0 JSON (`hadron` driver, `error`/`warning` levels, redacted finding descriptions).
-* `--strict`: fail with exit code `1` when non-blocking `warn` rules trigger.
+* `--strict`: fail with exit code `1` when non-blocking `warn` rules or `--liveness` advisories trigger.
+* `--liveness`: opt-in Rule 1 liveness scan (`hadron_gatekeeper::liveness::audit_diff_liveness`, mirrored by `include_liveness: true` in `hadron_forge_audit_diff`), resolving git `--show-toplevel` to detect newly added unwired or re-export-only symbols across the whole repository.
 * `--repo <path>`: repository or worktree path (defaults to current directory).
 * **Exit codes**:
   * `0` — clean, or clean with non-blocking `warn` advisories when `--strict` is not set.
@@ -154,20 +155,13 @@ hadron eval --recent 5                                  # evaluate field.jsonl t
 # Also available as `hadron-gluon rules ...` and `hadron-gluon eval ...`
 ```
 
-**Local `.git/hooks/pre-commit` (block secrets and invariants before they enter git history):**
+**Managed git hooks (`crates/hadron-gluon/src/hooks.rs` — preserves existing user hooks via marker-delimited post-shebang blocks):**
 
 ```bash
-#!/usr/bin/env sh
-set -eu
-hadron audit-diff --staged
-```
-
-**Local `.git/hooks/pre-push`:**
-
-```bash
-#!/usr/bin/env sh
-set -eu
-hadron audit-diff --base main
+hadron hook install --all --strict   # install managed pre-commit & pre-push audit hooks (--force for non-shell hooks)
+hadron hook status --json            # inspect installed hook state, mode, and path
+hadron hook uninstall --all          # strip Hadron's managed block and restore user hooks byte-for-byte
+# Also available as `hadron-gluon hook ...`
 ```
 
 **GitHub Actions step with inline PR annotations or SARIF 2.1.0 upload (requires full history or `fetch-depth: 0` so `<base>...HEAD` resolves):**

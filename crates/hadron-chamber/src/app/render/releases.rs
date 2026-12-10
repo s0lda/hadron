@@ -23,6 +23,21 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.88",
+        date: Some("2026-12-10"),
+        added: &[
+            "Managed Git Audit Hooks CLI (hadron hook install|uninstall|status): Added bounded marker-managed pre-commit and pre-push hook management (post-shebang insertion surviving exit-0 hooks, @{upstream}/remote-tracking push range resolution, mode preservation, symlink/traversal guards, and typed HookInstallState JSON status)",
+            "Opt-In Pre-Commit Rule 1 Liveness (--liveness) & Typed Landed::AuditRejected: Wired --liveness in hadron audit-diff (resolving git toplevel for repo-wide caller scans) and include_liveness in hadron_forge_audit_diff across Markdown/JSON/GitHub/SARIF with --strict gating, SSOT ast_reference_lines, and exhaustive Landed::AuditRejected handling",
+            "Swarm Eval Archived-Baseline Trend Pills (hadron-gluon, hadron-chamber): Added evaluate_recent_archives_only and off-thread EvalBaselineComparison trend pills in ChatTab::Stats comparing Gate/Cache rates and per-session averaged Misfires/Reliability strictly against archived sessions without self-cancellation",
+        ],
+        changed: &[
+            "Dead Unwired Engine Module Pruning (hadron-gluon): Removed zero-caller engine/{review,cross_exam}.rs modules and exports from crates/hadron-gluon/src/engine.rs",
+        ],
+        fixed: &[
+            "Offloaded Sequence-Guarded OpenFile & Hardened InvariantLinter Guards (hadron-chamber, hadron-gatekeeper): Unified ContextMenuAction::OpenFile and File Tree double-click into background open_workspace_file_in_background guarded by file_tree_open_seq (including delete/rename bumps) and repo_root, and extended InvariantLinter to block UI read_workspace_file( and bare backend sync .wait()",
+        ],
+    },
+    Release {
         version: "0.33.87",
         date: Some("2026-12-09"),
         added: &[],
