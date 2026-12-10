@@ -5,6 +5,29 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.89] - 2026-12-10
+
+### Added
+- **Per-Ref `pre-push` Auditing, `audit-diff --head <ref>`, & Stdin Preservation (`hadron-gluon`)**:
+  - Added `--head <ref>` to `hadron audit-diff` (`crates/hadron-gluon/src/cli.rs`), mapping to `DiffScope::Range { base, head }` (resolving the repository default branch when `--base` is omitted, enforcing `is_safe_git_ref`, and rejecting combinations with `--staged`, `--working-tree`, or `--commit`).
+  - Upgraded the managed `pre-push` hook block in `crates/hadron-gluon/src/hooks.rs` to audit every non-delete ref received on git's stdin (`--base <remote_oid|upstream|tracking> --head <local_oid>`) rather than `HEAD`, buffering and re-attaching stdin via POSIX here-doc (zero temp files, `sh -e`-safe, `</dev/null` on audit subprocesses) so downstream user `pre-push` hooks receive git's exact ref lines.
+- **Git Audit Hooks Management UI in `Settings > Gate Rules` (`hadron-chamber`)**:
+  - Added a **Git Audit Hooks** (`pre-commit` / `pre-push`) card in `Settings > Gate Rules` (`crates/hadron-chamber/src/app/{mod.rs,actions.rs,settings/mod.rs,settings/overlay.rs}`) backed off-thread by `hadron_gluon::hooks::execute_hook_cli` and guarded by monotonic `git_hooks_refresh_seq` + `repo_root` (`should_apply_git_hooks_refresh`).
+  - Displays typed `HookInstallState` badges (`Installed`, `Not Executable`, `Unmanaged`, `Malformed`, `Not Installed`), `Strict` and `User Hook` pills, and one-click `Install`, `Install (Strict)`, `Uninstall`, and `Refresh` actions with toast feedback.
+- **`/audit-diff` & `/hook` Chamber Chat Commands (`hadron-chamber`, `docs/`)**:
+  - Registered `/audit-diff` and `/hook` in SSOT `COMMANDS` (`crates/hadron-chamber/src/text.rs`), documented both in `docs/commands.md`, and wired off-thread execution in `crates/hadron-chamber/src/app/input.rs` via `spawn_background_command_notice` reusing `hadron_gluon::merge::audit_diff_with_scope_with_liveness` and `hadron_gluon::hooks::{parse_hook_args, execute_hook_cli}`.
+
+### Changed
+- **SSOT `DiffScope` & Scoped Diff Collection in `hadron-forge` (`hadron-forge`, `hadron-gluon`, `hadron-forge-mcp`)**:
+  - Consolidated `DiffScope` (`Branch`, `Range`, `Staged`, `WorkingTree`, `Commit`), `collect_scoped_diff`, `collect_branch_with_working_tree_diff`, and `repo_has_head` into SSOT `crates/hadron-forge/src/git.rs` with bounded `run_bounded`, `wsl::git_command`, WSL noise stripping, and fail-closed `is_safe_git_ref` guards; migrated `hadron-gluon/src/merge.rs` and `hadron-forge-mcp/src/tools/gate.rs` to consume it while preserving non-netting two-segment branch+working-tree audits.
+- **SSOT `snapshot::git_toplevel` & Type-Safe `NonZeroUsize` Eval Archive Count (`hadron-gluon`, `hadron-chamber`)**:
+  - Added SSOT `snapshot::git_toplevel` and `snapshot::resolve_git_output_path` in `crates/hadron-gluon/src/snapshot.rs` and removed duplicate git rev-parse wrappers from `hooks.rs` and `cli.rs`.
+  - Changed `evaluate_recent_archives_only` (`crates/hadron-gluon/src/eval.rs`) to return `Option<(NonZeroUsize, TrajectoryEvalReport)>`, eliminating the redundant runtime `NonZeroUsize::new` check in `crates/hadron-chamber/src/app/render/stats.rs`.
+
+### Fixed
+- **Chamber Async Race Conditions & Stale-Overwrite Guards (`hadron-chamber`)**:
+  - Added monotonic sequence + `repo_root` guards (`should_apply_file_tree_rename`, `should_apply_github_refresh`, `should_apply_mission_plan_refresh`) across `FileTreePendingOp::Rename`, `refresh_remote_and_github`, and `refresh_mission_plan` in `crates/hadron-chamber/src/app/{mod.rs,actions.rs,reload.rs}` so stale background completions cannot overwrite newer UI state, and preserved cached GitHub PRs/Actions/Security Alerts on transient `gh` errors.
+
 ## [0.33.88] - 2026-12-10
 
 ### Added

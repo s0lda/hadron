@@ -123,13 +123,14 @@ claude mcp add hadron-forge -- hadron-forge-mcp "$(pwd)"
 `hadron` (`crates/hadron-chamber/src/launcher.rs`) forwards `hook`, `audit-diff`, `rules`, `eval`, and `mcp` directly to `hadron_gluon::cli::{run_hook_cli, run_audit_diff_cli, run_rules_cli, run_eval_cli}` and `hadron_gluon::mcp_bridge::run_stdio` (`crates/hadron-gluon/src/{cli,hooks,mcp_bridge}.rs`), so both `hadron` and `hadron-gluon` execute the exact same parser, `RedTeamAuditor` + `InvariantLinter` + `.hadron/rules.json` + optional Rule 1 `liveness` engine (`hadron_gatekeeper::audit_diff_report_for_repo`), managed git hook installer, stdio MCP bridge, and exit codes:
 
 ```text
-usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree | --commit <rev>]
+usage: hadron audit-diff [[--base <ref>] [--head <ref>] | --staged | --cached | --working-tree | --commit <rev>]
                          [--format <markdown|json|github|sarif>] [--json] [--strict]
                          [--liveness] [--repo <path>]
 # (equivalently: `hadron-gluon audit-diff ...`)
 ```
 
-* `--base <ref>`: base ref to diff against via `<base>...HEAD` (defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters). Mutually exclusive with `--staged`/`--cached`, `--working-tree`, and `--commit`.
+* `--base <ref>`: base ref to diff against via `<base>...HEAD` (or `<base>...<head>` when `--head <ref>` is supplied; defaults to the repository default branch via `default_branch`). Must satisfy `is_safe_git_ref` (no leading `-`/`/`/`\`, no `..`, no `:`, no whitespace or control characters). Mutually exclusive with `--staged`/`--cached`, `--working-tree`, and `--commit`.
+* `--head <ref>`: audit `<base>...<ref>` (`DiffScope::Range`) instead of `<base>...HEAD` (used by managed `pre-push` hooks to audit each pushed ref without relying on `HEAD`). Must satisfy `is_safe_git_ref` and is mutually exclusive with `--staged`/`--cached`, `--working-tree`, and `--commit`.
 * `--staged` / `--cached`: audit only staged changes (`git diff --cached --`) for `pre-commit` hooks.
 * `--working-tree`: audit uncommitted tracked changes (`git diff HEAD --`, or `git diff --` on an unborn `HEAD`) and untracked non-ignored files (`git ls-files --others --exclude-standard -z`, skipping symlinks, binaries, and oversized files).
 * `--commit <rev>`: audit a single commit (`git show --format= --patch --first-parent <rev> --`). Must satisfy `is_safe_git_ref` and is mutually exclusive with `--base`, `--staged`/`--cached`, and `--working-tree`.
@@ -140,7 +141,7 @@ usage: hadron audit-diff [--base <ref> | --staged | --cached | --working-tree | 
 * **Exit codes**:
   * `0` — clean, or clean with non-blocking `warn` advisories when `--strict` is not set.
   * `1` — rejected by `RedTeamAuditor`, `InvariantLinter`, a blocking `.hadron/rules.json` rule, or warnings under `--strict`.
-  * `2` — CLI usage error, conflicting scope flags, or unsafe `--base`/`--commit` ref.
+  * `2` — CLI usage error, conflicting scope flags, or unsafe `--base`/`--head`/`--commit` ref.
   * `3` — diff could not be computed (fail-closed).
 
 **Manage and dry-run `.hadron/rules.json` and trajectory evaluation from the CLI (`crates/hadron-lattice/src/gate_rules.rs`, `crates/hadron-gluon/src/eval.rs`):**
@@ -155,7 +156,7 @@ hadron eval --recent 5                                  # evaluate field.jsonl t
 # Also available as `hadron-gluon rules ...` and `hadron-gluon eval ...`
 ```
 
-**Managed git hooks (`crates/hadron-gluon/src/hooks.rs` — preserves existing user hooks via marker-delimited post-shebang blocks):**
+**Managed git hooks (`crates/hadron-gluon/src/hooks.rs` — preserves existing user hooks via marker-delimited post-shebang blocks; `pre-push` audits every non-delete stdin ref and restores stdin via POSIX here-doc for downstream hooks; also manageable from Chamber `Settings > Gate Rules` or `/hook`):**
 
 ```bash
 hadron hook install --all --strict   # install managed pre-commit & pre-push audit hooks (--force for non-shell hooks)

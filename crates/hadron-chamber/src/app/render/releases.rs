@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.89",
+        date: Some("2026-12-10"),
+        added: &[
+            "Per-Ref pre-push Auditing, audit-diff --head <ref>, & Stdin Preservation (hadron-gluon): Added --head <ref> (DiffScope::Range) to hadron audit-diff and upgraded managed pre-push hooks to audit every non-delete pushed ref while restoring git's exact stdin via POSIX here-doc for downstream user hooks",
+            "Git Audit Hooks Management UI in Settings > Gate Rules (hadron-chamber): Added off-thread Git Audit Hooks card (pre-commit / pre-push) with HookInstallState badges, Strict/User Hook pills, and Install, Install (Strict), Uninstall, and Refresh actions guarded by git_hooks_refresh_seq + repo_root",
+            "/audit-diff & /hook Chamber Chat Commands (hadron-chamber, docs/): Registered /audit-diff and /hook in text::COMMANDS and docs/commands.md, routed off-thread via spawn_background_command_notice",
+        ],
+        changed: &[
+            "SSOT DiffScope & Scoped Diff Collection (hadron-forge, hadron-gluon, hadron-forge-mcp): Consolidated DiffScope and bounded WSL-aware collect_scoped_diff into hadron_forge::git, migrating hadron-gluon/src/merge.rs and hadron_forge_audit_diff while preserving non-netting branch+working-tree audits",
+            "SSOT snapshot::git_toplevel & NonZeroUsize Eval Archive Count (hadron-gluon, hadron-chamber): Deduplicated git_toplevel/resolve_git_output_path into snapshot.rs and changed evaluate_recent_archives_only to return Option<(NonZeroUsize, TrajectoryEvalReport)>",
+        ],
+        fixed: &[
+            "Chamber Async Sequence Guards & Transient GitHub Cache Preservation (hadron-chamber): Guarded FileTreePendingOp::Rename, refresh_remote_and_github, and refresh_mission_plan with monotonic sequence + repo_root checks and preserved cached GitHub data on transient gh errors",
+        ],
+    },
+    Release {
         version: "0.33.88",
         date: Some("2026-12-10"),
         added: &[
