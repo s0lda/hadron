@@ -717,12 +717,7 @@ fn resolve_audit_diff_scope(parsed: &AuditDiffArgs, repo: &Path) -> crate::merge
 }
 
 fn scope_description(scope: &crate::merge::DiffScope) -> String {
-    match scope {
-        crate::merge::DiffScope::Branch { base } => format!("`{base}...HEAD`"),
-        crate::merge::DiffScope::Staged => "staged changes (`--cached`)".to_string(),
-        crate::merge::DiffScope::WorkingTree => "working tree changes".to_string(),
-        crate::merge::DiffScope::Commit { rev } => format!("commit `{rev}`"),
-    }
+    scope.describe()
 }
 
 fn github_escape_data(s: &str) -> String {

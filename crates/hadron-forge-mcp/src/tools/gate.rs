@@ -84,47 +84,6 @@ struct AuditDiffReport {
     warnings: Vec<AuditDiffWarning>,
 }
 
-const AUDIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn run_git_diff(cwd: &std::path::Path, args: &[&str], label: &str) -> Result<String, String> {
-    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, "git");
-    cmd.args(args);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    let out = hadron_forge::exec::run_bounded(cmd, AUDIT_DIFF_TIMEOUT, label)
-        .map_err(|e| format!("failed to execute `{label}`: {e}"))?;
-    if out.code != Some(0) || out.timed_out {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{label} failed: {}", stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn git_has_head(cwd: &std::path::Path) -> Result<bool, String> {
-    let mut cmd = hadron_lattice::wsl::wsl_aware_command(cwd, "git");
-    cmd.args(["rev-parse", "--verify", "HEAD"]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    let out = hadron_forge::exec::run_bounded(cmd, AUDIT_DIFF_TIMEOUT, "git rev-parse --verify HEAD")
-        .map_err(|e| format!("failed to execute `git rev-parse --verify HEAD`: {e}"))?;
-    if out.timed_out {
-        return Err("git rev-parse --verify HEAD timed out".to_string());
-    }
-    if out.code == Some(0) {
-        return Ok(true);
-    }
-    run_git_diff(cwd, &["rev-parse", "--git-dir"], "git rev-parse --git-dir")?;
-    Ok(false)
-}
-
-fn append_diff_segment(buf: &mut String, segment: &str) {
-    if segment.trim().is_empty() {
-        return;
-    }
-    if !buf.is_empty() && !buf.ends_with('\n') {
-        buf.push('\n');
-    }
-    buf.push_str(segment);
-}
-
 fn run_audit_diff(
     root: &hadron_forge::file::Root,
     args: &AuditDiffArgs,
@@ -166,16 +125,13 @@ fn run_audit_diff(
     let cwd = hadron_lattice::sys::paths::canonicalize(root.path())
         .map_err(|e| format!("failed to resolve worktree root: {e}"))?;
 
+    use hadron_forge::git::{collect_branch_with_working_tree_diff, collect_scoped_diff, DiffScope};
+    let scoped = |scope: DiffScope| collect_scoped_diff(&cwd, &scope).map_err(|e| e.to_string());
+
     let (base_branch, diff) = if let Some(rev) = commit_rev {
-        let commit_diff = run_git_diff(
-            &cwd,
-            &["show", "--format=", "--patch", "--first-parent", rev, "--"],
-            &format!("git show {rev}"),
-        )?;
-        (rev.to_string(), commit_diff)
+        (rev.to_string(), scoped(DiffScope::Commit { rev: rev.to_string() })?)
     } else if staged {
-        let staged_diff = run_git_diff(&cwd, &["diff", "--cached", "--"], "git diff --cached")?;
-        ("--cached".to_string(), staged_diff)
+        ("--cached".to_string(), scoped(DiffScope::Staged)?)
     } else {
         if let Some(raw_base) = args.base.as_deref() {
             let trimmed = raw_base.trim();
@@ -187,7 +143,7 @@ fn run_audit_diff(
             }
         }
 
-        let has_head = git_has_head(&cwd)?;
+        let has_head = hadron_forge::git::repo_has_head(&cwd).map_err(|e| e.to_string())?;
         let base_branch = match args.base.as_deref() {
             Some(b) => b.trim().to_string(),
             None => hadron_forge::peers::detect_default_branch(&cwd),
@@ -199,35 +155,20 @@ fn run_audit_diff(
             return Err(format!("base {base_branch:?} is not a safe git ref"));
         }
 
-        let mut diff = if has_head {
-            run_git_diff(&cwd, &["diff", &range, "--"], &format!("git diff {range}"))?
-        } else if args.base.is_some() || !include_working_tree {
-            return Err(
-                "repository has an unborn HEAD; omit `base` with `include_working_tree: true` or use `staged: true`"
-                    .to_string(),
-            );
-        } else {
-            String::new()
+        // Branch + working tree stays two audited segments: netting them into one
+        // merge-base diff would hide a committed secret that was later deleted uncommitted.
+        let diff = match (has_head, include_working_tree) {
+            (true, true) => collect_branch_with_working_tree_diff(&cwd, &base_branch)
+                .map_err(|e| e.to_string())?,
+            (true, false) => scoped(DiffScope::Branch { base: base_branch.clone() })?,
+            (false, true) if args.base.is_none() => scoped(DiffScope::WorkingTree)?,
+            (false, _) => {
+                return Err(
+                    "repository has an unborn HEAD; omit `base` with `include_working_tree: true` or use `staged: true`"
+                        .to_string(),
+                );
+            }
         };
-
-        if include_working_tree {
-            let wt_diff = if has_head {
-                run_git_diff(&cwd, &["diff", "HEAD", "--"], "git diff HEAD")?
-            } else {
-                run_git_diff(&cwd, &["diff", "--"], "git diff")?
-            };
-            append_diff_segment(&mut diff, &wt_diff);
-
-            let raw_untracked = run_git_diff(
-                &cwd,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-                "git ls-files --others --exclude-standard -z",
-            )?;
-            let untracked_diff =
-                hadron_gatekeeper::synthesize_untracked_files_diff(&cwd, &raw_untracked);
-            append_diff_segment(&mut diff, &untracked_diff);
-        }
-
         (base_branch, diff)
     };
 
@@ -1155,6 +1096,54 @@ mod tests {
                 .contains("unwired_mcp"),
             "{strict_json}"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_branch_scope_uses_forge_ssot_and_keeps_committed_violations() {
+        let dir = fixture_repo();
+        let git = |args: &[&str]| {
+            let status = Command::new("git").args(args).current_dir(dir.path()).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn bad(m: &std::sync::Mutex<i32>) -> i32 { *m.lock().unwrap() }\n",
+        )
+        .unwrap();
+        git(&["commit", "-q", "-am", "commit a violation"]);
+        // Deleting it uncommitted does not remove it from the pushed history.
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+
+        let server = ForgeMcpServer::new(dir.path());
+        let res = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!res.0.ok, "committed violation must still block: {:?}", res.0);
+        let json: serde_json::Value = serde_json::from_str(res.0.blocks.as_deref().unwrap()).unwrap();
+        let expected = hadron_forge::git::collect_branch_with_working_tree_diff(dir.path(), "main").unwrap();
+        assert_eq!(json["diff_bytes"], expected.len(), "MCP diff must come from the forge SSOT");
+
+        let committed_only = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                base: Some("main".to_string()),
+                include_working_tree: Some(false),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!committed_only.0.ok, "{:?}", committed_only.0);
+        let json: serde_json::Value =
+            serde_json::from_str(committed_only.0.blocks.as_deref().unwrap()).unwrap();
+        let branch = hadron_forge::git::collect_scoped_diff(
+            dir.path(),
+            &hadron_forge::git::DiffScope::Branch { base: "main".into() },
+        )
+        .unwrap();
+        assert_eq!(json["diff_bytes"], branch.len());
     }
 }
 
