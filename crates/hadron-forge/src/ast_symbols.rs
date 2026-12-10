@@ -426,6 +426,19 @@ pub fn find_callers_in_source(
     call_sites
 }
 
+/// Return 1-based line numbers where `symbol` is referenced as a Rust AST call site
+/// (ignoring comments, string literals, and declaration names).
+///
+/// Matches `hadron_gatekeeper::liveness::ReferenceFinder`'s `fn(&str, &str) -> Vec<usize>`
+/// signature so `hadron-gatekeeper` stays free of Tree-sitter dependencies while callers
+/// share one SSOT AST-backed liveness finder.
+pub fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
+    find_callers_in_source(Lang::Rust, "", source, symbol)
+        .into_iter()
+        .map(|site| site.line)
+        .collect()
+}
+
 fn extract_c_declarator_name<'a>(node: Node<'a>, source: &'a str) -> Option<&'a str> {
     let mut cur = node.child_by_field_name("declarator")?;
     for _ in 0..8 {
@@ -1071,5 +1084,18 @@ function handle($svc) {
         let php_lines: Vec<usize> = php_sites.iter().map(|c| c.line).collect();
         assert_eq!(php_lines, vec![4, 5, 6], "PHP member/nullsafe/scoped calls: {php_sites:?}");
         assert_eq!(php_sites[0].caller_symbol.as_deref(), Some("handle"));
+    }
+
+    #[test]
+    fn ast_reference_lines_ignores_declarations_comments_and_strings() {
+        let src = "\
+// target_fn in comment
+pub fn target_fn() {}
+pub fn caller() {
+    let _ = \"target_fn\";
+    target_fn();
+}
+";
+        assert_eq!(ast_reference_lines(src, "target_fn"), vec![5]);
     }
 }

@@ -1243,7 +1243,7 @@ impl super::Engine {
                         hadron_gatekeeper::audit_diff_liveness(
                             &wt_path,
                             &diff_str,
-                            Some(&crate::merge::ast_reference_lines),
+                            Some(&hadron_forge::ast_symbols::ast_reference_lines),
                         )
                     })
             })
@@ -1430,7 +1430,11 @@ impl super::Engine {
                     crate::merge::Landed::AuditRejected(_) => {
                         Some(hadron_lattice::quark_state::TurnVerdict::Blocked)
                     }
-                    _ => None,
+                    crate::merge::Landed::AlreadyLanded
+                    | crate::merge::Landed::FastForward
+                    | crate::merge::Landed::RebasedThenFastForward
+                    | crate::merge::Landed::SquashAndMerge
+                    | crate::merge::Landed::GitHubPrOpened(_) => None,
                 } {
                     let desc = landed.describe(&t.wt.branch, &t.base);
                     record_quark_turn_outcome(
@@ -1973,7 +1977,11 @@ mod tests {
         let text = hadron_gatekeeper::audit_diff_liveness(root, &diff, None);
         assert!(text.unwired.is_empty(), "word matching is fooled by the string: {text:?}");
 
-        let ast = hadron_gatekeeper::audit_diff_liveness(root, &diff, Some(&crate::merge::ast_reference_lines));
+        let ast = hadron_gatekeeper::audit_diff_liveness(
+            root,
+            &diff,
+            Some(&hadron_forge::ast_symbols::ast_reference_lines),
+        );
         let names: Vec<&str> = ast.unwired.iter().map(|u| u.symbol.as_str()).collect();
         assert_eq!(names, vec!["quoted_only"], "{ast:?}");
         assert_eq!(ast.checked_symbols, 2);

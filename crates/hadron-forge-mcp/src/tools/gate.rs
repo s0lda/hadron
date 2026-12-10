@@ -125,18 +125,6 @@ fn append_diff_segment(buf: &mut String, segment: &str) {
     buf.push_str(segment);
 }
 
-fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
-    hadron_forge::ast_symbols::find_callers_in_source(
-        hadron_forge::lang::Lang::Rust,
-        "",
-        source,
-        symbol,
-    )
-    .into_iter()
-    .map(|site| site.line)
-    .collect()
-}
-
 fn run_audit_diff(
     root: &hadron_forge::file::Root,
     args: &AuditDiffArgs,
@@ -250,7 +238,7 @@ fn run_audit_diff(
                 report.liveness = Some(hadron_gatekeeper::liveness::audit_diff_liveness(
                     &cwd,
                     &diff,
-                    Some(&ast_reference_lines),
+                    Some(&hadron_forge::ast_symbols::ast_reference_lines),
                 ));
             }
             let warnings: Vec<AuditDiffWarning> = report

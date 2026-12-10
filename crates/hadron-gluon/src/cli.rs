@@ -883,6 +883,42 @@ pub(crate) fn audit_diff_cli_outcome(
     }
 }
 
+fn resolve_git_toplevel(repo_path: &Path) -> PathBuf {
+    let clean_repo = hadron_lattice::sys::paths::simplified(repo_path);
+    let mut cmd = hadron_lattice::wsl::git_command(&clean_repo);
+    if hadron_lattice::wsl::parse_wsl_unc_path(&clean_repo).is_none() {
+        cmd.arg("-C").arg(&clean_repo);
+    }
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+
+    let Ok(out) = hadron_lattice::sys::process::run_bounded(
+        cmd,
+        Duration::from_secs(10),
+        "git rev-parse --show-toplevel",
+    ) else {
+        return repo_path.to_path_buf();
+    };
+    if out.timed_out || !out.success() {
+        return repo_path.to_path_buf();
+    }
+    let stdout = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stdout));
+    let Some(raw) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return repo_path.to_path_buf();
+    };
+    if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(&clean_repo) {
+        if raw.starts_with('/') {
+            return hadron_lattice::wsl::format_wsl_unc_path(&distro, Path::new(raw));
+        }
+    }
+    let resolved = PathBuf::from(raw);
+    if resolved.is_absolute() {
+        hadron_lattice::sys::paths::simplified(&resolved).to_path_buf()
+    } else {
+        repo_path.join(resolved)
+    }
+}
+
 /// Runs the fail-closed static diff audit (`audit-diff` subcommand), returning exit code `0`/`1`/`2`/`3`.
 ///
 /// Expects `args` to start with the subcommand name (e.g. `["audit-diff", "--staged"]`,
@@ -900,10 +936,11 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
         println!("{AUDIT_DIFF_USAGE}\n{AUDIT_DIFF_HELP}");
         return 0;
     }
-    let repo = parsed
+    let repo_arg = parsed
         .repo
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let repo = resolve_git_toplevel(&repo_arg);
     let scope = resolve_audit_diff_scope(&parsed, &repo);
     let scope_label = scope_description(&scope);
     let (code, report) = audit_diff_cli_outcome(
@@ -2802,6 +2839,66 @@ mod tests {
             "--json",
         ]));
         assert_eq!(strict_exit, 1);
+    }
+
+    #[test]
+    fn audit_diff_liveness_from_subdirectory_scans_whole_repo_without_false_positives() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLISUB").unwrap();
+        let crate_a_src = wt.path.join("crates/a/src");
+        let crate_b_src = wt.path.join("crates/b/src");
+        std::fs::create_dir_all(&crate_a_src).unwrap();
+        std::fs::create_dir_all(&crate_b_src).unwrap();
+        std::fs::write(crate_a_src.join("lib.rs"), "pub fn cross_crate_helper() {}\n").unwrap();
+        std::fs::write(
+            crate_b_src.join("main.rs"),
+            "fn main() { crate_a::cross_crate_helper(); }\n",
+        )
+        .unwrap();
+        crate::worktree::commit_turn(&wt, "opus: add cross-crate helper and caller").unwrap();
+
+        let subdir = wt.path.join("crates/a");
+        // Without `--show-toplevel` resolution, scanning only `subdir` misses the caller in `crates/b`.
+        let scoped_without_toplevel = crate::merge::audit_diff_with_scope_with_liveness(
+            &subdir,
+            &crate::merge::DiffScope::Branch { base: "main".into() },
+            true,
+        );
+        match scoped_without_toplevel {
+            crate::merge::StructuredDiffAudit::Report(report) => {
+                let unwired: Vec<&str> = report
+                    .liveness
+                    .as_ref()
+                    .unwrap()
+                    .unwired
+                    .iter()
+                    .map(|u| u.symbol.as_str())
+                    .collect();
+                assert_eq!(unwired, vec!["cross_crate_helper"]);
+            }
+            other => panic!("expected Report, got {other:?}"),
+        }
+
+        // `resolve_git_toplevel` maps `subdir` back to the worktree root and falls back on non-git dirs.
+        assert_eq!(
+            std::fs::canonicalize(resolve_git_toplevel(&subdir)).unwrap(),
+            std::fs::canonicalize(&wt.path).unwrap()
+        );
+        let non_git = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_git_toplevel(non_git.path()), non_git.path());
+
+        // `run_audit_diff_cli` invoked from `subdir` resolves toplevel, finds `crates/b` caller, and exits 0.
+        let cli_exit = run_audit_diff_cli(argv(&[
+            "audit-diff",
+            "--base",
+            "main",
+            "--repo",
+            subdir.to_str().unwrap(),
+            "--liveness",
+            "--strict",
+            "--json",
+        ]));
+        assert_eq!(cli_exit, 0);
     }
 
     #[test]

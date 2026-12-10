@@ -1073,20 +1073,6 @@ pub enum StructuredDiffAudit {
     Unavailable(String),
 }
 
-/// Rule 1 [`hadron_gatekeeper::ReferenceFinder`] backed by Tree-sitter call sites,
-/// so a symbol named only in a string or comment does not pass as wired.
-pub(crate) fn ast_reference_lines(source: &str, symbol: &str) -> Vec<usize> {
-    hadron_forge::ast_symbols::find_callers_in_source(
-        hadron_forge::lang::Lang::Rust,
-        "",
-        source,
-        symbol,
-    )
-    .into_iter()
-    .map(|site| site.line)
-    .collect()
-}
-
 fn audit_diff_text_for_repo_structured(
     repo: &Path,
     diff: &str,
@@ -1098,7 +1084,7 @@ fn audit_diff_text_for_repo_structured(
                 report.liveness = Some(hadron_gatekeeper::audit_diff_liveness(
                     repo,
                     diff,
-                    Some(&ast_reference_lines),
+                    Some(&hadron_forge::ast_symbols::ast_reference_lines),
                 ));
             }
             StructuredDiffAudit::Report(report)
