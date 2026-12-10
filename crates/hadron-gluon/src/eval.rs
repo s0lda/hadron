@@ -497,44 +497,74 @@ pub fn evaluate_field_with_recent(
     evaluate_field_files(&paths, field_path, explicit_team)
 }
 
+/// Evaluate up to `recent_archives` newest archived `.hadron/sessions/*/field.jsonl`
+/// files strictly excluding the active `field_path`.
+///
+/// Returns `Ok(None)` when `recent_archives == 0` or no archived session files exist.
+/// When archives exist, returns `Ok(Some((archived_session_count, report)))` where
+/// `archived_session_count >= 1` is the number of archived sessions aggregated.
+pub fn evaluate_recent_archives_only(
+    field_path: &Path,
+    explicit_team: Option<&Path>,
+    recent_archives: usize,
+) -> anyhow::Result<Option<(usize, TrajectoryEvalReport)>> {
+    let paths = collect_recent_archive_paths(field_path, recent_archives);
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let count = paths.len();
+    let report = evaluate_field_files(&paths, field_path, explicit_team)?;
+    Ok(Some((count, report)))
+}
+
+/// Discover up to `recent_archives` newest `.hadron/sessions/*/field.jsonl` files
+/// (ordered oldest-to-newest), strictly excluding `field_path` itself.
+pub(crate) fn collect_recent_archive_paths(
+    field_path: &Path,
+    recent_archives: usize,
+) -> Vec<PathBuf> {
+    if recent_archives == 0 {
+        return Vec::new();
+    }
+    let active_canon = std::fs::canonicalize(field_path).ok();
+    let hadron_dir = hadron_lattice::hadron_dir_of(field_path);
+    let sessions_dir = hadron_dir.join("sessions");
+    let mut archived: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let archived_field = dir.join("field.jsonl");
+            if !archived_field.is_file() {
+                continue;
+            }
+            let is_active = archived_field == field_path
+                || (active_canon.is_some()
+                    && std::fs::canonicalize(&archived_field).ok() == active_canon);
+            if is_active {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            archived.push((name, archived_field));
+        }
+    }
+    archived.sort_by(|a, b| b.0.cmp(&a.0));
+    archived.truncate(recent_archives);
+    archived.reverse();
+    archived.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Discover up to `recent_archives` newest `.hadron/sessions/*/field.jsonl` files
 /// (ordered oldest-to-newest) followed by `field_path` itself if present.
 pub(crate) fn collect_recent_field_paths(
     field_path: &Path,
     recent_archives: usize,
 ) -> Vec<PathBuf> {
-    let mut archived: Vec<(String, PathBuf)> = Vec::new();
-    if recent_archives > 0 {
-        let hadron_dir = hadron_lattice::hadron_dir_of(field_path);
-        let sessions_dir = hadron_dir.join("sessions");
-        if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                if !dir.is_dir() {
-                    continue;
-                }
-                let archived_field = dir.join("field.jsonl");
-                if archived_field.is_file() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    archived.push((name, archived_field));
-                }
-            }
-        }
-        archived.sort_by(|a, b| b.0.cmp(&a.0));
-        archived.truncate(recent_archives);
-        archived.reverse();
-    }
-
-    let mut paths: Vec<PathBuf> = archived.into_iter().map(|(_, p)| p).collect();
+    let mut paths = collect_recent_archive_paths(field_path, recent_archives);
     if field_path.is_file() {
-        let active_canon = std::fs::canonicalize(field_path).ok();
-        let already_included = paths.iter().any(|p| {
-            p == field_path
-                || (active_canon.is_some() && std::fs::canonicalize(p).ok() == active_canon)
-        });
-        if !already_included {
-            paths.push(field_path.to_path_buf());
-        }
+        paths.push(field_path.to_path_buf());
     }
     paths
 }
@@ -2384,6 +2414,86 @@ mod tests {
         let zero_recent = evaluate_field_with_recent(&active_field, None, 0).unwrap();
         assert_eq!(zero_recent.human_messages, 1);
         assert_eq!(zero_recent.total_events, 1);
+    }
+
+    #[test]
+    fn evaluate_recent_archives_only_excludes_active_field_and_returns_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let sessions_dir = hadron_dir.join("sessions");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+
+        let write_session = |path: &Path, msg: &str, turn_errors: usize| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let ev = Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: msg.to_string(),
+                },
+            );
+            hadron_lattice::io::append_event(path, &ev).unwrap();
+            for _ in 0..turn_errors {
+                let st = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    None,
+                    Kind::Status {
+                        state: QuarkState::Error,
+                    },
+                );
+                hadron_lattice::io::append_event(path, &st).unwrap();
+            }
+        };
+
+        let active_field = hadron_dir.join("field.jsonl");
+        // Active session has 4 turn errors — must NEVER leak into the archived baseline.
+        write_session(&active_field, "@opus active regression", 4);
+
+        // No sessions directory yet -> Ok(None).
+        assert!(evaluate_recent_archives_only(&active_field, None, 5)
+            .unwrap()
+            .is_none());
+
+        // Add 3 archives (oldest has 5 errors, 2 newest have 1 error each).
+        write_session(
+            &sessions_dir.join("20261130_100000").join("field.jsonl"),
+            "@opus oldest",
+            5,
+        );
+        write_session(
+            &sessions_dir.join("20261201_100000").join("field.jsonl"),
+            "@opus recent one",
+            1,
+        );
+        write_session(
+            &sessions_dir.join("20261202_100000").join("field.jsonl"),
+            "@opus recent two",
+            1,
+        );
+
+        assert!(evaluate_recent_archives_only(&active_field, None, 0)
+            .unwrap()
+            .is_none());
+
+        let (count_2, rep_2) = evaluate_recent_archives_only(&active_field, None, 2)
+            .unwrap()
+            .expect("2 newest archives expected");
+        assert_eq!(count_2, 2);
+        assert_eq!(rep_2.human_messages, 2);
+        assert_eq!(
+            rep_2.reliability.turn_errors, 2,
+            "active session's 4 turn errors and oldest archive's 5 errors must be excluded"
+        );
+
+        let (count_5, rep_5) = evaluate_recent_archives_only(&active_field, None, 5)
+            .unwrap()
+            .expect("all 3 archives expected");
+        assert_eq!(count_5, 3);
+        assert_eq!(rep_5.human_messages, 3);
+        assert_eq!(
+            rep_5.reliability.turn_errors, 7,
+            "sum across 3 archives only (5 + 1 + 1), strictly excluding active session"
+        );
     }
 
     #[test]

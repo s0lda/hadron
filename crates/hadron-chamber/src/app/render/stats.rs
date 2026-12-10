@@ -1128,13 +1128,20 @@ impl super::Chamber {
                         let report =
                             hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
                         let baseline_delta = if report.total_turns > 0 {
-                            hadron_gluon::eval::evaluate_field_with_recent(
+                            hadron_gluon::eval::evaluate_recent_archives_only(
                                 &field_path,
                                 None,
                                 super::EvalScope::Recent5.recent_archives(),
                             )
                             .ok()
-                            .and_then(|baseline| eval_current_vs_baseline_delta(&baseline, &report))
+                            .flatten()
+                            .and_then(|(archived_sessions, archives_report)| {
+                                eval_current_vs_archive_baseline(
+                                    archived_sessions,
+                                    &archives_report,
+                                    &report,
+                                )
+                            })
                         } else {
                             None
                         };
@@ -1300,9 +1307,14 @@ impl super::Chamber {
                 );
 
             if scope == super::EvalScope::Current {
-                if let Some(ref delta) = eval_baseline_delta {
-                    let trend_pills = eval_trend_pills(delta);
+                if let Some(ref baseline) = eval_baseline_delta {
+                    let trend_pills = eval_trend_pills(baseline);
                     if !trend_pills.is_empty() {
+                        let baseline_label = if baseline.archived_sessions.get() == 1 {
+                            "vs 1 archived:".to_string()
+                        } else {
+                            format!("vs {} archived avg:", baseline.archived_sessions.get())
+                        };
                         let mut trend_row = h_flex()
                             .w_full()
                             .items_center()
@@ -1312,7 +1324,7 @@ impl super::Chamber {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("vs Last 5:"),
+                                    .child(baseline_label),
                             );
                         for pill in trend_pills {
                             let color = eval_trend_tone_color(pill.tone);
@@ -1472,25 +1484,56 @@ fn eval_trend_tone_color(tone: EvalTrendTone) -> gpui::Rgba {
     }
 }
 
-/// Compute `Current` vs. `Last 5` baseline delta only when the current session has
-/// recorded turns and archived sessions actually contributed events beyond `current`.
-fn eval_current_vs_baseline_delta(
-    baseline: &hadron_gluon::eval::TrajectoryEvalReport,
+/// Compute `Current` vs. strictly-archived baseline comparison only when the current
+/// session has recorded turns and at least one non-empty archived session exists.
+fn eval_current_vs_archive_baseline(
+    archived_sessions: usize,
+    archives_report: &hadron_gluon::eval::TrajectoryEvalReport,
     current: &hadron_gluon::eval::TrajectoryEvalReport,
-) -> Option<hadron_gluon::eval::EvalDelta> {
-    if current.total_turns == 0 || baseline.total_events <= current.total_events {
+) -> Option<super::EvalBaselineComparison> {
+    let archived_sessions = std::num::NonZeroUsize::new(archived_sessions)?;
+    if current.total_turns == 0 || archives_report.total_events == 0 {
         return None;
     }
-    Some(hadron_gluon::eval::EvalDelta::diff(baseline, current))
+    let n = archived_sessions.get() as f64;
+    let rate_delta = hadron_gluon::eval::EvalDelta::diff(archives_report, current);
+    let misfires_per_session_delta =
+        current.skill_misfires.len() as f64 - (archives_report.skill_misfires.len() as f64 / n);
+    let reliability_per_session_delta = reliability_issue_count(&current.reliability) as f64
+        - (reliability_issue_count(&archives_report.reliability) as f64 / n);
+    let turn_errors_per_session_delta = current.reliability.turn_errors as f64
+        - (archives_report.reliability.turn_errors as f64 / n);
+    let worktree_errors_per_session_delta = current.reliability.worktree_errors as f64
+        - (archives_report.reliability.worktree_errors as f64 / n);
+    Some(super::EvalBaselineComparison {
+        archived_sessions,
+        rate_delta,
+        misfires_per_session_delta,
+        reliability_per_session_delta,
+        turn_errors_per_session_delta,
+        worktree_errors_per_session_delta,
+    })
 }
 
-fn eval_reliability_delta(delta: &hadron_gluon::eval::EvalDelta) -> isize {
-    delta.turn_errors_delta
-        + delta.stream_error_retries_delta
-        + delta.quota_depleted_skips_delta
-        + delta.worktree_errors_delta
-        + delta.liveness_advisories_delta
-        + delta.evidence_claim_advisories_delta
+const COUNT_DELTA_DEADBAND: f64 = 0.05;
+
+fn format_signed_count_delta(delta: f64) -> String {
+    if !delta.is_finite() || delta.abs() < COUNT_DELTA_DEADBAND {
+        return "0".to_string();
+    }
+    let rounded = delta.round();
+    if (delta - rounded).abs() < COUNT_DELTA_DEADBAND {
+        let i = rounded as isize;
+        if i > 0 {
+            format!("+{i}")
+        } else {
+            format!("{i}")
+        }
+    } else if delta > 0.0 {
+        format!("+{delta:.1}")
+    } else {
+        format!("{delta:.1}")
+    }
 }
 
 fn format_rate_trend_pill(metric: &str, ratio_delta: f64) -> Option<EvalTrendPill> {
@@ -1522,65 +1565,75 @@ fn format_rate_trend_pill(metric: &str, ratio_delta: f64) -> Option<EvalTrendPil
     }
 }
 
-/// Build compact display-only trend delta pills for `ChatTab::Stats` from an `EvalDelta`.
-fn eval_trend_pills(delta: &hadron_gluon::eval::EvalDelta) -> Vec<EvalTrendPill> {
+/// Build compact display-only trend delta pills for `ChatTab::Stats` from an uncontaminated
+/// archived-session baseline comparison (`EvalDelta` for rates + per-session count averages).
+fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPill> {
     let mut pills = Vec::with_capacity(4);
 
-    if let Some(gate_delta) = delta.gate_pass_rate_delta {
+    if let Some(gate_delta) = baseline.rate_delta.gate_pass_rate_delta {
         if let Some(pill) = format_rate_trend_pill("Gate", gate_delta) {
             pills.push(pill);
         }
     }
 
-    if let Some(cache_delta) = delta.cache_hit_ratio_delta {
+    if let Some(cache_delta) = baseline.rate_delta.cache_hit_ratio_delta {
         if let Some(pill) = format_rate_trend_pill("Cache", cache_delta) {
             pills.push(pill);
         }
     }
 
-    let misfire_pill = match delta.skill_misfires_delta.cmp(&0) {
-        std::cmp::Ordering::Equal => EvalTrendPill {
+    let misfires_delta = baseline.misfires_per_session_delta;
+    let misfires_str = format_signed_count_delta(misfires_delta);
+    let misfire_pill = if !misfires_delta.is_finite() || misfires_delta.abs() < COUNT_DELTA_DEADBAND
+    {
+        EvalTrendPill {
             label: "Misfires 0".to_string(),
             tone: EvalTrendTone::Neutral,
-        },
-        std::cmp::Ordering::Less => EvalTrendPill {
-            label: format!("Misfires {}", delta.skill_misfires_delta),
+        }
+    } else if misfires_delta < 0.0 {
+        EvalTrendPill {
+            label: format!("Misfires {misfires_str}"),
             tone: EvalTrendTone::Improved,
-        },
-        std::cmp::Ordering::Greater => EvalTrendPill {
-            label: format!("Misfires +{}", delta.skill_misfires_delta),
+        }
+    } else {
+        EvalTrendPill {
+            label: format!("Misfires {misfires_str}"),
             tone: EvalTrendTone::Warning,
-        },
+        }
     };
     pills.push(misfire_pill);
 
-    let rel_delta = eval_reliability_delta(delta);
-    let severe_increase = delta.turn_errors_delta > 0 || delta.worktree_errors_delta > 0;
-    let rel_pill = match rel_delta.cmp(&0) {
-        std::cmp::Ordering::Equal => EvalTrendPill {
+    let rel_delta = baseline.reliability_per_session_delta;
+    let rel_str = format_signed_count_delta(rel_delta);
+    let severe_increase = baseline.turn_errors_per_session_delta >= COUNT_DELTA_DEADBAND
+        || baseline.worktree_errors_per_session_delta >= COUNT_DELTA_DEADBAND;
+    let rel_pill = if !rel_delta.is_finite() || rel_delta.abs() < COUNT_DELTA_DEADBAND {
+        EvalTrendPill {
             label: "Reliability 0".to_string(),
             tone: if severe_increase {
                 EvalTrendTone::Regressed
             } else {
                 EvalTrendTone::Neutral
             },
-        },
-        std::cmp::Ordering::Less => EvalTrendPill {
-            label: format!("Reliability {rel_delta}"),
+        }
+    } else if rel_delta < 0.0 {
+        EvalTrendPill {
+            label: format!("Reliability {rel_str}"),
             tone: if severe_increase {
                 EvalTrendTone::Warning
             } else {
                 EvalTrendTone::Improved
             },
-        },
-        std::cmp::Ordering::Greater => EvalTrendPill {
-            label: format!("Reliability +{rel_delta}"),
+        }
+    } else {
+        EvalTrendPill {
+            label: format!("Reliability {rel_str}"),
             tone: if severe_increase {
                 EvalTrendTone::Regressed
             } else {
                 EvalTrendTone::Warning
             },
-        },
+        }
     };
     pills.push(rel_pill);
 
@@ -2483,12 +2536,12 @@ mod tests {
     #[test]
     fn eval_trend_pills_formatting_polarity_and_tokens() {
         use super::{
-            eval_current_vs_baseline_delta, eval_trend_pills, eval_trend_tone_color,
+            eval_current_vs_archive_baseline, eval_trend_pills, eval_trend_tone_color,
             EvalTrendPill, EvalTrendTone,
         };
         use crate::theme;
         use hadron_gluon::eval::{
-            EvalDelta, GateSummary, RuntimeReliabilitySummary, SkillMisfire, SpendTotals,
+            GateSummary, RuntimeReliabilitySummary, SkillMisfire, SpendTotals,
             TrajectoryEvalReport, EVAL_SCHEMA_VERSION,
         };
         use hadron_lattice::{Actor, Event, Kind, QuarkId};
@@ -2532,9 +2585,10 @@ mod tests {
             }
         };
 
-        // Empty current turns or no archive history -> None (no misleading delta pills).
+        // Empty current turns, zero archived sessions, or empty archives -> None.
         let empty_cur = make_report(0, 0, None, None, 0, RuntimeReliabilitySummary::default());
-        let hist = make_report(
+        let empty_hist = make_report(0, 0, None, None, 0, RuntimeReliabilitySummary::default());
+        let hist_1 = make_report(
             50,
             10,
             Some(0.80),
@@ -2545,11 +2599,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(eval_current_vs_baseline_delta(&hist, &empty_cur).is_none());
-        let same_events = make_report(50, 5, Some(1.0), Some(0.9), 0, RuntimeReliabilitySummary::default());
-        assert!(eval_current_vs_baseline_delta(&hist, &same_events).is_none());
+        assert!(eval_current_vs_archive_baseline(1, &hist_1, &empty_cur).is_none());
+        assert!(eval_current_vs_archive_baseline(0, &hist_1, &hist_1).is_none());
+        assert!(eval_current_vs_archive_baseline(2, &empty_hist, &hist_1).is_none());
 
-        // Improved current vs baseline: higher rates + fewer misfires & reliability issues.
+        // Improved current vs 1 archived session: higher rates + fewer misfires & reliability issues.
         let improved_cur = make_report(
             20,
             5,
@@ -2561,8 +2615,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let improved_delta = eval_current_vs_baseline_delta(&hist, &improved_cur)
-            .expect("archived history must yield baseline delta");
+        let improved_delta = eval_current_vs_archive_baseline(1, &hist_1, &improved_cur)
+            .expect("archived history must yield baseline comparison");
         assert_eq!(
             eval_trend_pills(&improved_delta),
             vec![
@@ -2585,8 +2639,22 @@ mod tests {
             ]
         );
 
-        // Regressions: severe gate drop (-15 pp -> Regressed), mild cache drop (-4 pp -> Warning),
-        // higher misfires (+1 -> Warning), and severe turn error increase (+1 -> Regressed).
+        // Apples-to-apples multi-session archive average:
+        // 5 archived sessions with 10 misfires total (2.0/session) and 5 turn errors (1.0/session),
+        // compared against 1 current session with 3 misfires (+1 vs avg) and 2 turn errors (+1 vs avg).
+        // Comparing against the raw 5-session sum would falsely show Misfires -7 / Reliability -3!
+        let hist_5 = make_report(
+            250,
+            50,
+            Some(0.80),
+            Some(0.70),
+            10,
+            RuntimeReliabilitySummary {
+                turn_errors: 5,
+                liveness_advisories: 15,
+                ..Default::default()
+            },
+        );
         let regressed_cur = make_report(
             15,
             4,
@@ -2594,12 +2662,13 @@ mod tests {
             Some(0.66),
             3,
             RuntimeReliabilitySummary {
-                turn_errors: 1,
+                turn_errors: 2,
                 liveness_advisories: 3,
                 ..Default::default()
             },
         );
-        let regressed_delta = EvalDelta::diff(&hist, &regressed_cur);
+        let regressed_delta = eval_current_vs_archive_baseline(5, &hist_5, &regressed_cur)
+            .expect("5 archived sessions must yield per-session comparison");
         assert_eq!(
             eval_trend_pills(&regressed_delta),
             vec![
@@ -2622,13 +2691,56 @@ mod tests {
             ]
         );
 
+        // Fractional per-session average: 5 archives with 2 total misfires (0.4/session) and
+        // 2 total turn errors (0.4/session) vs current with 1 misfire (+0.6) and 1 turn error (+0.6).
+        let hist_5_frac = make_report(
+            100,
+            25,
+            Some(1.0),
+            None,
+            2,
+            RuntimeReliabilitySummary {
+                turn_errors: 2,
+                ..Default::default()
+            },
+        );
+        let cur_frac = make_report(
+            20,
+            5,
+            Some(1.0),
+            None,
+            1,
+            RuntimeReliabilitySummary {
+                turn_errors: 1,
+                ..Default::default()
+            },
+        );
+        let frac_delta = eval_current_vs_archive_baseline(5, &hist_5_frac, &cur_frac).unwrap();
+        assert_eq!(
+            eval_trend_pills(&frac_delta),
+            vec![
+                EvalTrendPill {
+                    label: "Gate 0.0 pp".into(),
+                    tone: EvalTrendTone::Neutral,
+                },
+                EvalTrendPill {
+                    label: "Misfires +0.6".into(),
+                    tone: EvalTrendTone::Warning,
+                },
+                EvalTrendPill {
+                    label: "Reliability +0.6".into(),
+                    tone: EvalTrendTone::Regressed,
+                },
+            ]
+        );
+
         // Deadband near-zero rates normalize to Neutral 0.0 pp without "-0.0 pp", non-finite rates
         // are skipped, and severe turn error rise is never masked when net reliability delta is 0.
-        let mut edge_delta = EvalDelta::diff(&hist, &hist);
-        edge_delta.gate_pass_rate_delta = Some(-0.0001);
-        edge_delta.cache_hit_ratio_delta = Some(f64::NAN);
-        edge_delta.turn_errors_delta = 1;
-        edge_delta.liveness_advisories_delta = -1;
+        let mut edge_delta = eval_current_vs_archive_baseline(1, &hist_1, &hist_1).unwrap();
+        edge_delta.rate_delta.gate_pass_rate_delta = Some(-0.0001);
+        edge_delta.rate_delta.cache_hit_ratio_delta = Some(f64::NAN);
+        edge_delta.turn_errors_per_session_delta = 1.0;
+        edge_delta.reliability_per_session_delta = 0.0;
         assert_eq!(
             eval_trend_pills(&edge_delta),
             vec![
@@ -2648,10 +2760,10 @@ mod tests {
         );
 
         // Soft reliability increase (advisories only) maps to Warning, not Regressed.
-        let mut soft_delta = EvalDelta::diff(&hist, &hist);
-        soft_delta.gate_pass_rate_delta = None;
-        soft_delta.cache_hit_ratio_delta = None;
-        soft_delta.liveness_advisories_delta = 2;
+        let mut soft_delta = eval_current_vs_archive_baseline(1, &hist_1, &hist_1).unwrap();
+        soft_delta.rate_delta.gate_pass_rate_delta = None;
+        soft_delta.rate_delta.cache_hit_ratio_delta = None;
+        soft_delta.reliability_per_session_delta = 2.0;
         assert_eq!(
             eval_trend_pills(&soft_delta),
             vec![
@@ -2676,6 +2788,112 @@ mod tests {
             eval_trend_tone_color(EvalTrendTone::Regressed),
             theme::danger(),
             "Eval trend regression pills must use theme::error(), never theme::danger()"
+        );
+    }
+
+    #[test]
+    fn eval_current_vs_archive_baseline_temp_repo_never_self_cancels_or_dilutes() {
+        use super::{
+            eval_current_vs_archive_baseline, eval_trend_pills, EvalTrendPill, EvalTrendTone,
+        };
+        use hadron_gluon::eval::{evaluate_field_file, evaluate_recent_archives_only};
+        use hadron_lattice::{Actor, Event, Kind, QuarkId, QuarkState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let sessions_dir = hadron_dir.join("sessions");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+
+        let write_session = |path: &std::path::Path, passed_gates: usize, blocked_gates: usize, turn_errors: usize| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let ask = Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@opus run task".into(),
+                },
+            );
+            hadron_lattice::io::append_event(path, &ask).unwrap();
+            for i in 0..passed_gates {
+                let reply = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    Some(QuarkId::new("orch")),
+                    Kind::Message {
+                        body: format!("@orchestrator ok {i}"),
+                    },
+                )
+                .with_answers(ask.id)
+                .with_receipt(format!(
+                    "branch: `quark/opus/01PASS{i}` | head: `1111111{i}` | files (1): `a.rs` | gate: `passed`"
+                ));
+                hadron_lattice::io::append_event(path, &reply).unwrap();
+            }
+            for i in 0..blocked_gates {
+                let reply = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    Some(QuarkId::new("orch")),
+                    Kind::Message {
+                        body: format!("@orchestrator fail {i}"),
+                    },
+                )
+                .with_answers(ask.id)
+                .with_receipt(format!(
+                    "branch: `quark/opus/01FAIL{i}` | head: `2222222{i}` | files (1): `b.rs` | gate: `failed`"
+                ));
+                hadron_lattice::io::append_event(path, &reply).unwrap();
+            }
+            for _ in 0..turn_errors {
+                let err = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    None,
+                    Kind::Status {
+                        state: QuarkState::Error,
+                    },
+                );
+                hadron_lattice::io::append_event(path, &err).unwrap();
+            }
+        };
+
+        // 5 archived sessions: each had 100% gate pass rate (2 passed, 0 blocked) and 1 turn error (avg 1.0/session).
+        for idx in 1..=5 {
+            let arch = sessions_dir
+                .join(format!("2026120{idx}_100000"))
+                .join("field.jsonl");
+            write_session(&arch, 2, 0, 1);
+        }
+
+        // Active session regresses: 50% gate pass rate (1 passed, 1 blocked) and 3 turn errors (+2 vs archive avg).
+        let active_field = hadron_dir.join("field.jsonl");
+        write_session(&active_field, 1, 1, 3);
+
+        let current = evaluate_field_file(&active_field, None).unwrap();
+        assert_eq!(current.gate.pass_rate, Some(0.5));
+        let (archived_count, archives) = evaluate_recent_archives_only(&active_field, None, 5)
+            .unwrap()
+            .expect("5 archived sessions must be discovered");
+        assert_eq!(archived_count, 5);
+        assert_eq!(archives.gate.pass_rate, Some(1.0));
+        assert_eq!(archives.reliability.turn_errors, 5);
+
+        let baseline = eval_current_vs_archive_baseline(archived_count, &archives, &current)
+            .expect("regression against 5 archived sessions must yield comparison");
+        assert_eq!(
+            eval_trend_pills(&baseline),
+            vec![
+                EvalTrendPill {
+                    label: "Gate -50.0 pp".into(),
+                    tone: EvalTrendTone::Regressed,
+                },
+                EvalTrendPill {
+                    label: "Misfires 0".into(),
+                    tone: EvalTrendTone::Neutral,
+                },
+                EvalTrendPill {
+                    label: "Reliability +2".into(),
+                    tone: EvalTrendTone::Regressed,
+                },
+            ],
+            "Gate rate must not be diluted by active session, and Reliability must compare 3 against 5/5=1.0 (+2 Regressed), never 3-(5+3)=-5"
         );
     }
 }

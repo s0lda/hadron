@@ -4543,6 +4543,7 @@ impl Chamber {
                 };
                 if dst_rel != clean_target {
                     let seq = self.next_file_tree_refresh_seq();
+                    let _ = self.next_file_tree_open_seq();
                     let mut expanded = self.file_tree_expanded.clone();
                     if expanded.remove(&clean_target) {
                         expanded.insert(dst_rel.clone());
@@ -4564,11 +4565,13 @@ impl Chamber {
                                 Ok((paths, statuses)) => {
                                     if let Some((open_p, content)) = chamber.file_tree_open.take() {
                                         if open_p == clean_target {
+                                            let _ = chamber.next_file_tree_open_seq();
                                             chamber.file_tree_open =
                                                 Some((dst_rel.clone(), content));
                                         } else if let Some(rest) =
                                             open_p.strip_prefix(&format!("{clean_target}/"))
                                         {
+                                            let _ = chamber.next_file_tree_open_seq();
                                             chamber.file_tree_open =
                                                 Some((format!("{dst_rel}/{rest}"), content));
                                         } else {

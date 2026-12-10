@@ -84,13 +84,29 @@ impl EvalScope {
     }
 }
 
+/// Uncontaminated archived-session baseline comparison for `EvalScope::Current`.
+///
+/// Uses `EvalDelta::diff(&archives_report, &current)` for scale-invariant Gate/Cache
+/// rate deltas while normalizing Misfires and Reliability counts by `archived_sessions`
+/// (`>= 1`) so 1 current session is compared apples-to-apples against the per-session
+/// archive average instead of a multi-session sum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalBaselineComparison {
+    pub archived_sessions: std::num::NonZeroUsize,
+    pub rate_delta: hadron_gluon::eval::EvalDelta,
+    pub misfires_per_session_delta: f64,
+    pub reliability_per_session_delta: f64,
+    pub turn_errors_per_session_delta: f64,
+    pub worktree_errors_per_session_delta: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CachedEvalReport {
     pub scope: EvalScope,
     pub events_fingerprint: u64,
     pub roster_fingerprint: u64,
     pub report: hadron_gluon::eval::TrajectoryEvalReport,
-    pub baseline_delta: Option<hadron_gluon::eval::EvalDelta>,
+    pub baseline_delta: Option<EvalBaselineComparison>,
 }
 
 impl CachedEvalReport {
