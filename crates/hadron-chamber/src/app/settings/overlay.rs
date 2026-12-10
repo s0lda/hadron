@@ -2223,6 +2223,294 @@ impl super::Chamber {
             configured_content,
         );
 
+        // 2b. Git Audit Hooks card (pre-commit / pre-push, backed off-thread by `hadron_gluon::hooks`)
+        let hooks_loading = self.git_hooks_loading;
+        let hooks_error = self.cached_git_hooks_error.clone();
+        let hooks_report = self.cached_git_hooks_status.clone();
+
+        let mut hooks_content = v_flex().gap_3().w_full();
+        let hooks_dir_caption = hooks_report
+            .as_ref()
+            .filter(|r| !r.hooks_dir.trim().is_empty())
+            .map(|r| format!("Hooks dir: {}", r.hooks_dir));
+        hooks_content = hooks_content.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Run `hadron audit-diff` automatically on Git commit or push without overwriting existing user hooks."),
+                        )
+                        .when_some(hooks_dir_caption, |col, caption| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(caption),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("git-hooks-refresh-btn")
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::bg_surface_raised())
+                        .hover(|s| s.border_color(theme::accent()).bg(theme::glass_card()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(if hooks_loading { "Refreshing…" } else { "Refresh" })
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.refresh_git_hooks_in_background(cx);
+                        })),
+                ),
+        );
+
+        if let Some(err) = hooks_error {
+            hooks_content = hooks_content.child(
+                div()
+                    .w_full()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::error())
+                    .text_xs()
+                    .text_color(theme::error())
+                    .child(format!("Failed to inspect Git hooks: {err}")),
+            );
+        } else if let Some(report) = hooks_report {
+            for (idx, st) in report.hooks.iter().enumerate() {
+                let hook_kind = st.hook;
+                let (state_label, state_tone) = hook_state_badge(st.state);
+                let state_color = hook_badge_color(state_tone);
+                let indicators = format_hook_indicators(st);
+                let can_uninstall = st.installed
+                    || st.state == hadron_gluon::hooks::HookInstallState::Malformed;
+
+                let mut left_meta = h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(st.hook.filename()),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(state_color)
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(state_color)
+                            .child(state_label),
+                    );
+
+                for indicator in indicators {
+                    let ind_color = if indicator == "Strict" {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    };
+                    let ind_border = if indicator == "Strict" {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    };
+                    left_meta = left_meta.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(ind_border)
+                            .bg(theme::bg_base())
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(ind_color)
+                            .child(indicator),
+                    );
+                }
+
+                let action_buttons = h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id(("git-hook-install-btn", idx))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg_base())
+                            .hover(|s| s.border_color(theme::accent()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme::text())
+                            .child("Install")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.run_git_hook_action_in_background(
+                                    hook_kind,
+                                    super::super::actions::GitHookUiAction::Install {
+                                        strict: false,
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("git-hook-install-strict-btn", idx))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::accent())
+                            .bg(theme::bg_base())
+                            .hover(|s| s.bg(theme::glass_card()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::accent())
+                            .child("Install (Strict)")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.run_git_hook_action_in_background(
+                                    hook_kind,
+                                    super::super::actions::GitHookUiAction::Install {
+                                        strict: true,
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("git-hook-uninstall-btn", idx))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg_base())
+                            .hover(move |s| {
+                                if can_uninstall {
+                                    s.border_color(theme::error())
+                                } else {
+                                    s.border_color(theme::border())
+                                }
+                            })
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if can_uninstall {
+                                theme::error()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child("Uninstall")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.run_git_hook_action_in_background(
+                                    hook_kind,
+                                    super::super::actions::GitHookUiAction::Uninstall,
+                                    cx,
+                                );
+                            })),
+                    );
+
+                hooks_content = hooks_content.child(
+                    v_flex()
+                        .w_full()
+                        .p_2p5()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(theme::bg_surface_raised())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(left_meta)
+                                .child(action_buttons),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(hook_kind_description(st.hook)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .truncate()
+                                        .child(st.path.clone()),
+                                ),
+                        ),
+                );
+            }
+        } else {
+            hooks_content = hooks_content.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if hooks_loading {
+                        "Inspecting repository Git hooks…"
+                    } else {
+                        "Click Refresh to inspect repository Git hooks."
+                    }),
+            );
+        }
+
+        let hooks_section = settings_card_section(
+            "Git Audit Hooks",
+            Some(IconName::CircleCheck),
+            hooks_content,
+        );
+
         // 3. Add Custom Rule form
         let selected_sev = self.settings_rule_severity;
         let skip_tests = self.settings_rule_skip_tests;
@@ -2617,9 +2905,60 @@ impl super::Chamber {
         v_flex()
             .gap_4()
             .child(configured_section)
+            .child(hooks_section)
             .child(create_section)
             .child(tester_section)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HookBadgeTone {
+    Success,
+    Warning,
+    Error,
+    Muted,
+}
+
+pub(super) fn hook_state_badge(
+    state: hadron_gluon::hooks::HookInstallState,
+) -> (&'static str, HookBadgeTone) {
+    use hadron_gluon::hooks::HookInstallState;
+    match state {
+        HookInstallState::Installed => ("Installed", HookBadgeTone::Success),
+        HookInstallState::InstalledNotExecutable => ("Not Executable", HookBadgeTone::Warning),
+        HookInstallState::UnmanagedHookPresent => ("Unmanaged", HookBadgeTone::Warning),
+        HookInstallState::Malformed => ("Malformed", HookBadgeTone::Error),
+        HookInstallState::NotInstalled => ("Not Installed", HookBadgeTone::Muted),
+    }
+}
+
+pub(super) fn hook_badge_color(tone: HookBadgeTone) -> gpui::Rgba {
+    match tone {
+        HookBadgeTone::Success => theme::success(),
+        HookBadgeTone::Warning => theme::warning(),
+        HookBadgeTone::Error => theme::error(),
+        HookBadgeTone::Muted => theme::text_muted(),
+    }
+}
+
+pub(super) fn hook_kind_description(kind: hadron_gluon::hooks::GitHookKind) -> &'static str {
+    match kind {
+        hadron_gluon::hooks::GitHookKind::PreCommit => "Audits staged changes (`--staged`).",
+        hadron_gluon::hooks::GitHookKind::PrePush => "Audits outgoing pushed ref ranges.",
+    }
+}
+
+pub(super) fn format_hook_indicators(
+    status: &hadron_gluon::hooks::SingleHookStatus,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if status.strict {
+        out.push("Strict");
+    }
+    if status.has_user_hook {
+        out.push("User Hook");
+    }
+    out
 }
 
 pub(in crate::app) use crate::workspace_io::toggle_schedule_enabled;
@@ -2779,5 +3118,66 @@ mod overlay_tests {
             !sched_dir.join("tasks").join("daily").join("TASK.md").exists(),
             "corrupt schedules.json must abort before writing TASK.md"
         );
+    }
+
+    #[test]
+    fn hook_state_badge_and_indicators_map_all_states() {
+        use hadron_gluon::hooks::{GitHookKind, HookInstallState, SingleHookStatus};
+
+        let _theme_guard = crate::theme::lock_obsidian_theme();
+
+        assert_eq!(
+            hook_state_badge(HookInstallState::Installed),
+            ("Installed", HookBadgeTone::Success)
+        );
+        assert_eq!(
+            hook_state_badge(HookInstallState::InstalledNotExecutable),
+            ("Not Executable", HookBadgeTone::Warning)
+        );
+        assert_eq!(
+            hook_state_badge(HookInstallState::UnmanagedHookPresent),
+            ("Unmanaged", HookBadgeTone::Warning)
+        );
+        assert_eq!(
+            hook_state_badge(HookInstallState::Malformed),
+            ("Malformed", HookBadgeTone::Error)
+        );
+        assert_eq!(
+            hook_state_badge(HookInstallState::NotInstalled),
+            ("Not Installed", HookBadgeTone::Muted)
+        );
+
+        assert_eq!(hook_badge_color(HookBadgeTone::Success), theme::success());
+        assert_eq!(hook_badge_color(HookBadgeTone::Warning), theme::warning());
+        assert_eq!(hook_badge_color(HookBadgeTone::Error), theme::error());
+        assert_eq!(hook_badge_color(HookBadgeTone::Muted), theme::text_muted());
+
+        assert!(hook_kind_description(GitHookKind::PreCommit).contains("--staged"));
+        assert!(hook_kind_description(GitHookKind::PrePush).contains("pushed"));
+
+        let strict_with_user = SingleHookStatus {
+            hook: GitHookKind::PrePush,
+            path: "/repo/.git/hooks/pre-push".to_string(),
+            installed: true,
+            strict: true,
+            executable: true,
+            has_user_hook: true,
+            state: HookInstallState::Installed,
+        };
+        assert_eq!(
+            format_hook_indicators(&strict_with_user),
+            vec!["Strict", "User Hook"]
+        );
+
+        let plain_uninstalled = SingleHookStatus {
+            hook: GitHookKind::PreCommit,
+            path: "/repo/.git/hooks/pre-commit".to_string(),
+            installed: false,
+            strict: false,
+            executable: false,
+            has_user_hook: false,
+            state: HookInstallState::NotInstalled,
+        };
+        assert!(format_hook_indicators(&plain_uninstalled).is_empty());
     }
 }

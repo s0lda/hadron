@@ -3467,6 +3467,7 @@ impl Chamber {
                 self.settings_open = true;
                 self.settings_target = crate::app::providers::SettingsTarget::GateRules;
                 self.refresh_project_rules_in_background(cx);
+                self.refresh_git_hooks_in_background(cx);
                 cx.notify();
             }
             Ok(_) => {
@@ -3497,6 +3498,105 @@ impl Chamber {
                 .detach();
             }
         }
+    }
+
+    /// Inspect managed Git audit hooks (`pre-commit` / `pre-push`) off the UI thread.
+    pub(super) fn refresh_git_hooks_in_background(&mut self, cx: &mut Context<Self>) {
+        self.git_hooks_refresh_seq = self.git_hooks_refresh_seq.wrapping_add(1);
+        let seq = self.git_hooks_refresh_seq;
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let root_bg = root.clone();
+        self.git_hooks_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { load_git_hooks_status_report(&root_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_git_hooks_refresh(
+                    chamber.git_hooks_refresh_seq,
+                    seq,
+                    current_root,
+                    &root,
+                ) {
+                    return;
+                }
+                chamber.git_hooks_loading = false;
+                match res {
+                    Ok(report) => {
+                        chamber.cached_git_hooks_status = Some(report);
+                        chamber.cached_git_hooks_error = None;
+                    }
+                    Err(err) => {
+                        chamber.cached_git_hooks_status = None;
+                        chamber.cached_git_hooks_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Install or uninstall a managed Git audit hook off the UI thread and refresh cached status.
+    pub(super) fn run_git_hook_action_in_background(
+        &mut self,
+        kind: hadron_gluon::hooks::GitHookKind,
+        action: GitHookUiAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_hooks_refresh_seq = self.git_hooks_refresh_seq.wrapping_add(1);
+        let seq = self.git_hooks_refresh_seq;
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let root_bg = root.clone();
+        self.git_hooks_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (action_res, status_res) = cx
+                .background_executor()
+                .spawn(async move { run_git_hook_action_with_status(&root_bg, kind, action) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path).to_path_buf();
+                let same_repo = current_root == root;
+                let should_apply = should_apply_git_hooks_refresh(
+                    chamber.git_hooks_refresh_seq,
+                    seq,
+                    &current_root,
+                    &root,
+                );
+                if same_repo {
+                    match action_res {
+                        Ok(msg) => {
+                            chamber.show_toast(toasts::ToastKind::Success, msg, Some(4), cx);
+                        }
+                        Err(err) => {
+                            chamber.show_toast(toasts::ToastKind::Error, err, Some(6), cx);
+                        }
+                    }
+                }
+                if !should_apply {
+                    return;
+                }
+                chamber.git_hooks_loading = false;
+                match status_res {
+                    Ok(report) => {
+                        chamber.cached_git_hooks_status = Some(report);
+                        chamber.cached_git_hooks_error = None;
+                    }
+                    Err(err) => {
+                        chamber.cached_git_hooks_status = None;
+                        chamber.cached_git_hooks_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Run a scheduled job immediately by ID on the background executor.
@@ -7941,6 +8041,267 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         );
         assert_eq!(status, None);
     }
+
+    #[test]
+    fn should_apply_git_hooks_refresh_rejects_stale_seq_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_git_hooks_refresh(4, 4, repo_a, repo_a));
+        assert!(
+            !should_apply_git_hooks_refresh(5, 4, repo_a, repo_a),
+            "newer hook refresh or action must drop stale status snapshot"
+        );
+        assert!(
+            !should_apply_git_hooks_refresh(4, 4, repo_b, repo_a),
+            "project switch must drop hook status from previous repo"
+        );
+    }
+
+    #[test]
+    fn parse_hook_status_report_json_parses_all_states_and_errors() {
+        let json = r#"{
+            "ok": true,
+            "repo_root": "/tmp/repo",
+            "hooks_dir": "/tmp/repo/.git/hooks",
+            "hooks": [
+                {
+                    "hook": "pre-commit",
+                    "path": "/tmp/repo/.git/hooks/pre-commit",
+                    "installed": true,
+                    "strict": true,
+                    "executable": true,
+                    "has_user_hook": true,
+                    "state": "installed"
+                },
+                {
+                    "hook": "pre-push",
+                    "path": "/tmp/repo/.git/hooks/pre-push",
+                    "installed": true,
+                    "strict": false,
+                    "executable": false,
+                    "has_user_hook": false,
+                    "state": "installed_not_executable"
+                }
+            ]
+        }"#;
+        let report = parse_hook_status_report_json(json).expect("valid status JSON");
+        assert!(report.ok);
+        assert_eq!(report.hooks.len(), 2);
+        assert_eq!(report.hooks[0].hook, hadron_gluon::hooks::GitHookKind::PreCommit);
+        assert_eq!(
+            report.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::Installed
+        );
+        assert!(report.hooks[0].strict);
+        assert!(report.hooks[0].has_user_hook);
+        assert_eq!(report.hooks[1].hook, hadron_gluon::hooks::GitHookKind::PrePush);
+        assert_eq!(
+            report.hooks[1].state,
+            hadron_gluon::hooks::HookInstallState::InstalledNotExecutable
+        );
+
+        for (raw_state, expected) in [
+            ("unmanaged_hook_present", hadron_gluon::hooks::HookInstallState::UnmanagedHookPresent),
+            ("malformed", hadron_gluon::hooks::HookInstallState::Malformed),
+            ("not_installed", hadron_gluon::hooks::HookInstallState::NotInstalled),
+        ] {
+            let single = format!(
+                r#"{{"ok":true,"repo_root":"/r","hooks_dir":"/r/.git/hooks","hooks":[{{"hook":"pre-commit","path":"/r/.git/hooks/pre-commit","installed":false,"strict":false,"executable":false,"has_user_hook":false,"state":"{raw_state}"}}]}}"#
+            );
+            let parsed = parse_hook_status_report_json(&single).expect("parse variant");
+            assert_eq!(parsed.hooks[0].state, expected);
+        }
+
+        let err_json = r#"{"ok":false,"repo_root":"/tmp/nope","hooks_dir":"","hooks":[],"error":"not a git repository"}"#;
+        let err = parse_hook_status_report_json(err_json).expect_err("ok=false must surface error");
+        assert!(err.contains("not a git repository"), "{err}");
+    }
+
+    #[test]
+    fn run_git_hook_action_with_status_round_trips_install_strict_and_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let init_out = hadron_lattice::wsl::git_command(tmp.path())
+            .arg("init")
+            .output()
+            .expect("git init");
+        assert!(init_out.status.success());
+
+        let initial = load_git_hooks_status_report(tmp.path()).expect("initial status");
+        assert_eq!(initial.hooks.len(), 2);
+        assert_eq!(
+            initial.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::NotInstalled
+        );
+
+        let (install_res, after_install) = run_git_hook_action_with_status(
+            tmp.path(),
+            hadron_gluon::hooks::GitHookKind::PreCommit,
+            GitHookUiAction::Install { strict: true },
+        );
+        assert!(install_res.is_ok(), "{install_res:?}");
+        let report = after_install.expect("status after install");
+        assert_eq!(
+            report.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::Installed
+        );
+        assert!(report.hooks[0].strict);
+
+        let (uninstall_res, after_uninstall) = run_git_hook_action_with_status(
+            tmp.path(),
+            hadron_gluon::hooks::GitHookKind::PreCommit,
+            GitHookUiAction::Uninstall,
+        );
+        assert!(uninstall_res.is_ok(), "{uninstall_res:?}");
+        let report = after_uninstall.expect("status after uninstall");
+        assert_eq!(
+            report.hooks[0].state,
+            hadron_gluon::hooks::HookInstallState::NotInstalled
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitHookUiAction {
+    Install { strict: bool },
+    Uninstall,
+}
+
+#[derive(serde::Deserialize)]
+struct RawHookStatusReport {
+    ok: bool,
+    repo_root: String,
+    hooks_dir: String,
+    #[serde(default)]
+    hooks: Vec<RawSingleHookStatus>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawSingleHookStatus {
+    hook: String,
+    path: String,
+    installed: bool,
+    strict: bool,
+    executable: bool,
+    has_user_hook: bool,
+    state: String,
+}
+
+pub(super) fn should_apply_git_hooks_refresh(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+fn parse_hook_status_report_json(
+    json: &str,
+) -> Result<hadron_gluon::hooks::HookStatusReport, String> {
+    let raw: RawHookStatusReport =
+        serde_json::from_str(json).map_err(|e| format!("invalid hook status JSON: {e}"))?;
+    if !raw.ok {
+        return Err(raw
+            .error
+            .unwrap_or_else(|| "failed to inspect git hooks".to_string()));
+    }
+    let mut hooks = Vec::with_capacity(raw.hooks.len());
+    for entry in raw.hooks {
+        let hook = match entry.hook.as_str() {
+            "pre-commit" => hadron_gluon::hooks::GitHookKind::PreCommit,
+            "pre-push" => hadron_gluon::hooks::GitHookKind::PrePush,
+            other => return Err(format!("unknown git hook kind `{other}`")),
+        };
+        let state = match entry.state.as_str() {
+            "installed" => hadron_gluon::hooks::HookInstallState::Installed,
+            "installed_not_executable" => {
+                hadron_gluon::hooks::HookInstallState::InstalledNotExecutable
+            }
+            "unmanaged_hook_present" => hadron_gluon::hooks::HookInstallState::UnmanagedHookPresent,
+            "malformed" => hadron_gluon::hooks::HookInstallState::Malformed,
+            "not_installed" => hadron_gluon::hooks::HookInstallState::NotInstalled,
+            other => return Err(format!("unknown git hook state `{other}`")),
+        };
+        hooks.push(hadron_gluon::hooks::SingleHookStatus {
+            hook,
+            path: entry.path,
+            installed: entry.installed,
+            strict: entry.strict,
+            executable: entry.executable,
+            has_user_hook: entry.has_user_hook,
+            state,
+        });
+    }
+    Ok(hadron_gluon::hooks::HookStatusReport {
+        ok: raw.ok,
+        repo_root: raw.repo_root,
+        hooks_dir: raw.hooks_dir,
+        hooks,
+        error: raw.error,
+    })
+}
+
+fn load_git_hooks_status_report(
+    repo_root: &std::path::Path,
+) -> Result<hadron_gluon::hooks::HookStatusReport, String> {
+    let args = hadron_gluon::hooks::HookArgs {
+        action: hadron_gluon::hooks::HookAction::Status,
+        repo: Some(repo_root.to_path_buf()),
+        json: true,
+        help: false,
+    };
+    let (code, output) = hadron_gluon::hooks::execute_hook_cli(&args, repo_root);
+    parse_hook_status_report_json(&output).or_else(|parse_err| {
+        if code == 0 {
+            Err(parse_err)
+        } else if output.trim().is_empty() {
+            Err(format!("hook status exited with code {code}"))
+        } else {
+            Err(output.trim().to_string())
+        }
+    })
+}
+
+fn run_git_hook_action_with_status(
+    repo_root: &std::path::Path,
+    kind: hadron_gluon::hooks::GitHookKind,
+    action: GitHookUiAction,
+) -> (Result<String, String>, Result<hadron_gluon::hooks::HookStatusReport, String>) {
+    let hook_action = match action {
+        GitHookUiAction::Install { strict } => hadron_gluon::hooks::HookAction::Install {
+            targets: vec![kind],
+            strict,
+            force: false,
+        },
+        GitHookUiAction::Uninstall => hadron_gluon::hooks::HookAction::Uninstall {
+            targets: vec![kind],
+        },
+    };
+    let args = hadron_gluon::hooks::HookArgs {
+        action: hook_action,
+        repo: Some(repo_root.to_path_buf()),
+        json: false,
+        help: false,
+    };
+    let (code, output) = hadron_gluon::hooks::execute_hook_cli(&args, repo_root);
+    let action_res = if code == 0 {
+        let msg = output.trim();
+        Ok(if msg.is_empty() {
+            format!("Updated {} hook.", kind.filename())
+        } else {
+            msg.to_string()
+        })
+    } else {
+        let msg = output.trim();
+        Err(if msg.is_empty() {
+            format!("{} hook action failed (exit {code})", kind.filename())
+        } else {
+            msg.to_string()
+        })
+    };
+    let status_res = load_git_hooks_status_report(repo_root);
+    (action_res, status_res)
 }
 
 pub(super) fn normalize_open_file_path(path: &str) -> String {

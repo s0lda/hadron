@@ -525,6 +525,7 @@ impl Chamber {
                 self.agy_bridge_probe = None;
                 self.http_model_probe = None;
                 self.refresh_project_rules_in_background(cx);
+                self.refresh_git_hooks_in_background(cx);
             }
             SettingsTarget::Appearance => {
                 self.acp_model_probe = None;
