@@ -112,6 +112,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "loop", detail: "Execute an iterative autonomous loop until a condition or count (e.g. /loop 5 fix compiler errors)", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "schedule", detail: "Manage scheduled tasks: /schedule [list|add|remove|run|skip|enable|disable|settings]", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "rules", detail: "Manage declarative project merge-gate rules (.hadron/rules.json): /rules [list|add|remove|enable|disable|preset|test|settings]", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "audit-diff", detail: "Run static merge-gate diff audit: /audit-diff [--working-tree|--staged|--base <ref>|--commit <rev>] [--head <ref>] [--liveness] [--strict]", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "hook", detail: "Manage Git audit hooks (pre-commit / pre-push): /hook [status|install|uninstall] [--pre-commit|--pre-push|--all] [--strict] [--force] [--json]", arity: Arity::Line, arg: ArgSource::None, listed: true },
     // The skill commands. Each posts a message carrying the skill's own canonical
     // trigger, so the engine selects the procedure — see `skill_command_body`.
     Command { name: "brainstorm", detail: "Explore a design before any code (e.g. /brainstorm @Quark the new menu)", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
@@ -4457,6 +4459,17 @@ mod tests {
         let cmd = COMMANDS.iter().find(|c| c.name == "rules");
         assert!(cmd.is_some(), "/rules must be registered in COMMANDS");
         assert!(cmd.unwrap().listed);
+    }
+
+    #[test]
+    fn audit_diff_and_hook_commands_are_registered_in_commands_table() {
+        let audit = command("audit-diff").expect("/audit-diff must be registered in COMMANDS");
+        assert!(audit.listed);
+        assert_eq!(audit.arity, Arity::Line);
+
+        let hook = command("hook").expect("/hook must be registered in COMMANDS");
+        assert!(hook.listed);
+        assert_eq!(hook.arity, Arity::Line);
     }
 
     #[test]

@@ -98,6 +98,8 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/gate-status` | `/gate-status` | Show which branch the Merge Gate is currently testing and time remaining. | `/gate-status` |
 | `/gate-cancel` | `/gate-cancel` | Check active merge-gate runs and show how to `/stop` or `/abandon` them. | `/gate-cancel` |
 | `/rules` | `/rules [list\|add\|remove\|enable\|disable\|preset\|test\|settings]` | Manage declarative project merge-gate rules (`.hadron/rules.json`), apply starter presets (`rust`, `typescript`, `python`, `general`), test snippets live, or open `Settings > Gate Rules`. | `/rules preset typescript` |
+| `/audit-diff` | `/audit-diff [--working-tree\|--staged\|--base <ref>\|--commit <rev>] [--head <ref>] [--liveness] [--strict]` | Run the static RedTeamAuditor, InvariantLinter, `.hadron/rules.json`, and optional Rule 1 `--liveness` audit off-thread against branch, staged, working-tree, or commit diffs. | `/audit-diff --working-tree --strict` |
+| `/hook` | `/hook [status\|install\|uninstall] [--pre-commit\|--pre-push\|--all] [--strict] [--force] [--json]` | Inspect, install, or uninstall marker-delimited Hadron Git audit hooks (`pre-commit` / `pre-push`) off-thread without clobbering existing user hooks. | `/hook install --all --strict` |
 | `/abandon` | `/abandon @Quark [confirm]` | Archive-tag then discard a quark's pending unmerged branch. | `/abandon @Quark confirm` |
 | `/unabandon` | `/unabandon <branch\|tag>` | Restore an archived `quark/*` branch from its `archive/*` tag without double-prefixing. | `/unabandon quark/<seat>/<id>` |
 | `/revert` | `/revert` | Revert the last landed commit on the base branch via `git revert`. | `/revert` |

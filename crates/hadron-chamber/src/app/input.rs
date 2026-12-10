@@ -99,7 +99,13 @@ impl super::Chamber {
                 let cmd_ev = slash_command_event(cmd, args);
                 self.append_and_reload(cmd_ev, cx);
             }
-            self.handle_chat_command(cmd, args, window, cx);
+            match cmd.as_str() {
+                "audit-diff" => self.handle_audit_diff_command(args, cx),
+                "hook" => self.handle_hook_command(args, cx),
+                _ => {
+                    self.handle_chat_command(cmd, args, window, cx);
+                }
+            }
         }
         let text = match body {
             Some(body) => body,
@@ -357,6 +363,262 @@ impl super::Chamber {
         });
         cx.notify();
         true
+    }
+
+    /// Run `/audit-diff` off the UI thread and post a non-waking `Actor::Gluon` notice.
+    fn handle_audit_diff_command(&mut self, args: &str, cx: &mut Context<Self>) {
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let args_owned = args.to_string();
+        self.spawn_background_command_notice(
+            move || execute_audit_diff_chat_command(&repo_root, &args_owned),
+            cx,
+        );
+    }
+
+    /// Run `/hook` off the UI thread and post a non-waking `Actor::Gluon` notice.
+    fn handle_hook_command(&mut self, args: &str, cx: &mut Context<Self>) {
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let args_owned = args.to_string();
+        self.spawn_background_command_notice(
+            move || execute_hook_chat_command(&repo_root, &args_owned),
+            cx,
+        );
+    }
+}
+
+const AUDIT_DIFF_CHAT_USAGE: &str = "Usage: `/audit-diff [--working-tree | --staged | --base <ref> | --commit <rev>] [--head <ref>] [--liveness] [--strict]`";
+const HOOK_CHAT_USAGE: &str = "Usage: `/hook [status | install | uninstall] [--pre-commit | --pre-push | --all] [--strict] [--force] [--json]`";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AuditDiffChatArgs {
+    base: Option<String>,
+    head: Option<String>,
+    staged: bool,
+    working_tree: bool,
+    commit: Option<String>,
+    liveness: bool,
+    strict: bool,
+    help: bool,
+}
+
+fn parse_audit_diff_chat_args(raw: &str) -> Result<AuditDiffChatArgs, String> {
+    let mut parsed = AuditDiffChatArgs::default();
+    let mut it = raw.split_whitespace().peekable();
+    while let Some(tok) = it.next() {
+        let (flag, inline) = match tok.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (tok, None),
+        };
+        match flag {
+            "-h" | "--help" | "help" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                parsed.help = true;
+            }
+            "--staged" | "--cached" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                parsed.staged = true;
+            }
+            "--working-tree" | "--wt" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                parsed.working_tree = true;
+            }
+            "--liveness" => {
+                if inline.is_some() {
+                    return Err("--liveness does not take a value".to_string());
+                }
+                parsed.liveness = true;
+            }
+            "--strict" => {
+                if inline.is_some() {
+                    return Err("--strict does not take a value".to_string());
+                }
+                parsed.strict = true;
+            }
+            "--base" => {
+                let val = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .ok_or_else(|| "--base requires a git ref value".to_string())?,
+                };
+                if val.is_empty() {
+                    return Err("--base requires a non-empty git ref".to_string());
+                }
+                parsed.base = Some(val.to_string());
+            }
+            "--head" => {
+                let val = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .ok_or_else(|| "--head requires a git ref value".to_string())?,
+                };
+                if val.is_empty() {
+                    return Err("--head requires a non-empty git ref".to_string());
+                }
+                parsed.head = Some(val.to_string());
+            }
+            "--commit" => {
+                let val = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .ok_or_else(|| "--commit requires a commit ref value".to_string())?,
+                };
+                if val.is_empty() {
+                    return Err("--commit requires a non-empty commit ref".to_string());
+                }
+                parsed.commit = Some(val.to_string());
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+
+    if parsed.help {
+        return Ok(parsed);
+    }
+    if parsed.staged && parsed.working_tree {
+        return Err("--staged/--cached cannot be combined with --working-tree".to_string());
+    }
+    if parsed.staged && (parsed.base.is_some() || parsed.head.is_some()) {
+        return Err("--staged/--cached cannot be combined with --base or --head".to_string());
+    }
+    if parsed.working_tree && (parsed.base.is_some() || parsed.head.is_some()) {
+        return Err("--working-tree cannot be combined with --base or --head".to_string());
+    }
+    if parsed.commit.is_some()
+        && (parsed.staged || parsed.working_tree || parsed.base.is_some() || parsed.head.is_some())
+    {
+        return Err("--commit cannot be combined with --base, --head, --staged, or --working-tree".to_string());
+    }
+
+    Ok(parsed)
+}
+
+fn format_audit_diff_chat_warnings(report: &hadron_gatekeeper::DiffAuditReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for w in &report.warnings {
+        lines.push(format!(
+            "- [{}] ({}:{}) {}",
+            w.rule_name, w.file_path, w.line_number, w.snippet
+        ));
+    }
+    for f in &report.red_team.findings {
+        let loc = match f.line_number {
+            Some(line) => format!(" ({}:{line})", f.file),
+            None => format!(" ({})", f.file),
+        };
+        lines.push(format!(
+            "- [red-team/{:?}]{loc} {}",
+            f.severity, f.description
+        ));
+    }
+    for l in report.format_liveness_warnings() {
+        lines.push(l);
+    }
+    lines
+}
+
+fn execute_audit_diff_chat_command(repo_root: &std::path::Path, args: &str) -> String {
+    let parsed = match parse_audit_diff_chat_args(args) {
+        Ok(p) => p,
+        Err(err) => return format!("**audit-diff**: {err}\n{AUDIT_DIFF_CHAT_USAGE}"),
+    };
+    if parsed.help {
+        return format!(
+            "{AUDIT_DIFF_CHAT_USAGE}\n\
+             - Default scope: branch diff against the repo default branch (`<base>...HEAD`).\n\
+             - `--working-tree` / `--staged` / `--commit <rev>` select uncommitted, staged, or single-commit diffs.\n\
+             - `--liveness` enables opt-in Rule 1 caller liveness checks; `--strict` fails on warnings."
+        );
+    }
+    let scope = if let Some(rev) = parsed.commit {
+        hadron_gluon::merge::DiffScope::Commit { rev }
+    } else if parsed.staged {
+        hadron_gluon::merge::DiffScope::Staged
+    } else if parsed.working_tree {
+        hadron_gluon::merge::DiffScope::WorkingTree
+    } else {
+        let base = parsed
+            .base
+            .unwrap_or_else(|| hadron_gluon::worktree::default_branch(repo_root));
+        match parsed.head {
+            Some(head) => hadron_gluon::merge::DiffScope::Range { base, head },
+            None => hadron_gluon::merge::DiffScope::Branch { base },
+        }
+    };
+    let scope_desc = scope.describe();
+    match hadron_gluon::merge::audit_diff_with_scope_with_liveness(
+        repo_root,
+        &scope,
+        parsed.liveness,
+    ) {
+        hadron_gluon::merge::StructuredDiffAudit::Report(report) => {
+            if let Some(rejection) = report.rejection("audit-diff") {
+                return format!("**audit-diff blocked** ({scope_desc}):\n\n{rejection}");
+            }
+            let warn_count = report.total_warning_count();
+            if warn_count > 0 {
+                let warning_lines = format_audit_diff_chat_warnings(&report).join("\n");
+                if parsed.strict {
+                    format!(
+                        "**audit-diff blocked (`--strict`)** ({scope_desc}) — {warn_count} warning(s):\n{warning_lines}"
+                    )
+                } else {
+                    format!(
+                        "**audit-diff clean with {warn_count} warning(s)** ({scope_desc}):\n{warning_lines}"
+                    )
+                }
+            } else {
+                format!(
+                    "**audit-diff clean** ({scope_desc}) — RedTeamAuditor and InvariantLinter found nothing blocking."
+                )
+            }
+        }
+        hadron_gluon::merge::StructuredDiffAudit::RuleError(err) => {
+            format!("**audit-diff rule error** ({scope_desc}): {err}")
+        }
+        hadron_gluon::merge::StructuredDiffAudit::Unavailable(err) => {
+            format!("**audit-diff unavailable** ({scope_desc}): {err}")
+        }
+    }
+}
+
+fn execute_hook_chat_command(repo_root: &std::path::Path, args: &str) -> String {
+    let argv: Vec<String> = std::iter::once("hook".to_string())
+        .chain(args.split_whitespace().map(str::to_string))
+        .collect();
+    let parsed = match hadron_gluon::hooks::parse_hook_args(argv) {
+        Ok(p) => p,
+        Err(err) => return format!("**hook**: {err}\n{HOOK_CHAT_USAGE}"),
+    };
+    if parsed.help {
+        return format!(
+            "{HOOK_CHAT_USAGE}\n\
+             - `status` (default): inspect `pre-commit` and `pre-push` managed audit hooks.\n\
+             - `install`: install or update marker-delimited hook blocks without clobbering user hooks.\n\
+             - `uninstall`: remove only Hadron's managed block and restore user scripts."
+        );
+    }
+    let (code, output) = hadron_gluon::hooks::execute_hook_cli(&parsed, repo_root);
+    let trimmed = output.trim();
+    if parsed.json {
+        return format!("```json\n{trimmed}\n```");
+    }
+    if trimmed.is_empty() {
+        if code == 0 {
+            "**hook**: ok".to_string()
+        } else {
+            format!("**hook**: failed (exit {code})")
+        }
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -1033,6 +1295,8 @@ mod tests {
             "scout",
             "clip",
             "rules",
+            "audit-diff",
+            "hook",
         ];
         for cmd in crate::text::COMMANDS {
             assert!(
@@ -1288,6 +1552,89 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn parse_audit_diff_chat_args_handles_scopes_flags_and_conflicts() {
+        let def = parse_audit_diff_chat_args("").unwrap();
+        assert_eq!(def, AuditDiffChatArgs::default());
+
+        let wt = parse_audit_diff_chat_args("--working-tree --liveness --strict").unwrap();
+        assert!(wt.working_tree && wt.liveness && wt.strict);
+
+        let range = parse_audit_diff_chat_args("--base=main --head feat/x").unwrap();
+        assert_eq!(range.base.as_deref(), Some("main"));
+        assert_eq!(range.head.as_deref(), Some("feat/x"));
+
+        let commit = parse_audit_diff_chat_args("--commit HEAD").unwrap();
+        assert_eq!(commit.commit.as_deref(), Some("HEAD"));
+
+        let help = parse_audit_diff_chat_args("--help").unwrap();
+        assert!(help.help);
+
+        assert!(parse_audit_diff_chat_args("--staged --working-tree").is_err());
+        assert!(parse_audit_diff_chat_args("--base main --staged").is_err());
+        assert!(parse_audit_diff_chat_args("--commit HEAD --head main").is_err());
+        assert!(parse_audit_diff_chat_args("--unknown").is_err());
+    }
+
+    #[test]
+    fn execute_audit_diff_and_hook_chat_commands_run_against_temp_git_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        hadron_gluon::snapshot::git(root, &["init", "-q"]).unwrap();
+        std::fs::write(root.join("clean.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        hadron_gluon::snapshot::git(root, &["add", "clean.rs"]).unwrap();
+        hadron_gluon::snapshot::git(root, &["commit", "-q", "-m", "initial"]).unwrap();
+
+        // Clean working tree audit reports clean.
+        let clean_out = execute_audit_diff_chat_command(root, "--working-tree --strict");
+        assert!(
+            clean_out.contains("audit-diff clean"),
+            "expected clean working tree notice, got: {clean_out}"
+        );
+
+        // Help output works cleanly without failing.
+        let help_out = execute_audit_diff_chat_command(root, "--help");
+        assert!(help_out.contains("Usage: `/audit-diff"));
+
+        // Introduce a synthetic AWS-style fixture into working tree -> audit-diff blocks it.
+        let fixture = format!(
+            "pub const SAMPLE: &str = \"{}{}IOSFODNN7EXAMPLE\";\n",
+            "AK", "IA"
+        );
+        std::fs::write(root.join("sample.rs"), fixture).unwrap();
+        let blocked_out = execute_audit_diff_chat_command(root, "--working-tree");
+        assert!(
+            blocked_out.contains("audit-diff blocked"),
+            "expected blocked audit notice for secret, got: {blocked_out}"
+        );
+
+        // /hook status -> install -> status --json -> uninstall lifecycle.
+        let status_before = execute_hook_chat_command(root, "status");
+        assert!(
+            status_before.contains("not_installed") || status_before.contains("not installed"),
+            "unexpected initial hook status: {status_before}"
+        );
+
+        let installed = execute_hook_chat_command(root, "install --pre-commit --strict");
+        assert!(
+            installed.contains("pre-commit"),
+            "install output should mention pre-commit: {installed}"
+        );
+
+        let status_json = execute_hook_chat_command(root, "status --json");
+        assert!(status_json.starts_with("```json\n"));
+        assert!(status_json.contains("\"strict\": true"));
+
+        let uninstalled = execute_hook_chat_command(root, "uninstall --pre-commit");
+        assert!(
+            uninstalled.contains("pre-commit"),
+            "uninstall output should mention pre-commit: {uninstalled}"
+        );
+
+        let hook_help = execute_hook_chat_command(root, "--help");
+        assert!(hook_help.contains("Usage: `/hook"));
     }
 }
 
