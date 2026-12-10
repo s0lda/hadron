@@ -3910,6 +3910,7 @@ impl Chamber {
     /// Close the currently open file preview in the File Tree inspector tab,
     /// returning to the previously active tab (e.g. Plans, Changes) if recorded.
     pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
+        let _ = self.next_file_tree_open_seq();
         self.parsed_markdown.borrow_mut().remove(&usize::MAX);
         self.file_tree_open = None;
         if let Some(prev) = self.file_tree_previous_tab.take() {
@@ -4012,32 +4013,7 @@ impl Chamber {
                 }
             }
             ContextMenuAction::OpenFile(path) => {
-                let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let clean_path = path.trim_matches('`').trim();
-                let clean_path = clean_path
-                    .split('#')
-                    .next()
-                    .unwrap_or(clean_path)
-                    .split(':')
-                    .next()
-                    .unwrap_or(clean_path)
-                    .trim();
-                if let Some(content) = crate::sys::read_workspace_file(&repo_root, clean_path) {
-                    self.parsed_markdown.borrow_mut().remove(&usize::MAX);
-                    if self.right_rail_tab != RightRailTab::FileTree {
-                        self.file_tree_previous_tab = Some(self.right_rail_tab);
-                    }
-                    self.file_tree_open = Some((clean_path.to_string(), content));
-                    self.right_rail_tab = RightRailTab::FileTree;
-                    self.prefs.inspector_collapsed = false;
-                    self.save_prefs_in_background(cx);
-                    cx.notify();
-                } else {
-                    eprintln!(
-                        "chamber: could not read workspace file at {clean_path:?} (repo_root: {})",
-                        repo_root.display()
-                    );
-                }
+                self.open_workspace_file_in_background(path, true, cx);
             }
             ContextMenuAction::CopyPath(path) => {
                 crate::sys::copy_to_system_clipboard(&path);
@@ -4257,6 +4233,7 @@ impl Chamber {
                                 if chamber.file_tree_open.as_ref().is_some_and(|(open_p, _)| {
                                     open_p == &clean || open_p.starts_with(&format!("{clean}/"))
                                 }) {
+                                    let _ = chamber.next_file_tree_open_seq();
                                     chamber.file_tree_open = None;
                                 }
                                 chamber.file_tree_expanded.remove(&clean);
@@ -4308,6 +4285,68 @@ impl Chamber {
     fn next_file_tree_refresh_seq(&mut self) -> u64 {
         self.file_tree_refresh_seq = self.file_tree_refresh_seq.wrapping_add(1);
         self.file_tree_refresh_seq
+    }
+
+    pub(super) fn next_file_tree_open_seq(&mut self) -> u64 {
+        self.file_tree_open_seq = self.file_tree_open_seq.wrapping_add(1);
+        self.file_tree_open_seq
+    }
+
+    /// Read a workspace file off the GPUI UI thread and apply the preview only if no
+    /// newer open/close/delete or project switch occurred while the read was in flight.
+    pub(super) fn open_workspace_file_in_background(
+        &mut self,
+        raw_path: String,
+        switch_to_file_tree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let clean_path = normalize_open_file_path(&raw_path);
+        let seq = self.next_file_tree_open_seq();
+        let repo_bg = repo_root.clone();
+        let file_bg = clean_path.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { crate::sys::read_workspace_file(&repo_bg, &file_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_file_tree_open(
+                    chamber.file_tree_open_seq,
+                    seq,
+                    current_root,
+                    &repo_root,
+                ) {
+                    return;
+                }
+                if let Some(content) = loaded {
+                    chamber.parsed_markdown.borrow_mut().remove(&usize::MAX);
+                    if switch_to_file_tree {
+                        if chamber.right_rail_tab != RightRailTab::FileTree {
+                            chamber.file_tree_previous_tab = Some(chamber.right_rail_tab);
+                        }
+                        chamber.right_rail_tab = RightRailTab::FileTree;
+                        chamber.prefs.inspector_collapsed = false;
+                        chamber.save_prefs_in_background(cx);
+                    }
+                    chamber.file_tree_open = Some((clean_path, content));
+                    cx.notify();
+                } else {
+                    eprintln!(
+                        "chamber: could not read workspace file at {clean_path:?} (repo_root: {})",
+                        repo_root.display()
+                    );
+                    chamber.toast_manager.push(
+                        ToastKind::Error,
+                        format!("Could not read workspace file `{clean_path}`"),
+                        Some(4),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_file_tree_snapshot(
@@ -7704,4 +7743,64 @@ error: could not compile `hadron` (lib test) due to 1 previous error
         assert_eq!(cache[0].name, "Alpha Theme");
         assert_eq!(cache[1].name, "Custom Obsidian Neutral 2");
     }
+
+    #[test]
+    fn normalize_open_file_path_strips_anchors_and_line_suffixes_preserving_windows_drives() {
+        assert_eq!(
+            normalize_open_file_path("  `crates/hadron-chamber/src/lib.rs:42:10` "),
+            "crates/hadron-chamber/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_open_file_path("docs/README.md#L12-L20"),
+            "docs/README.md"
+        );
+        assert_eq!(
+            normalize_open_file_path(r"C:\dev\hadron\Cargo.toml:15"),
+            r"C:\dev\hadron\Cargo.toml"
+        );
+        assert_eq!(
+            normalize_open_file_path(r"C:\dev\hadron\Cargo.toml"),
+            r"C:\dev\hadron\Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn should_apply_file_tree_open_rejects_stale_seq_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_file_tree_open(3, 3, repo_a, repo_a));
+        assert!(
+            !should_apply_file_tree_open(4, 3, repo_a, repo_a),
+            "newer click/close/delete must drop stale in-flight read"
+        );
+        assert!(
+            !should_apply_file_tree_open(3, 3, repo_b, repo_a),
+            "project switch must drop read from previous repo"
+        );
+    }
+}
+
+pub(super) fn normalize_open_file_path(path: &str) -> String {
+    let clean = path.trim().trim_matches('`').trim();
+    let clean = clean.split('#').next().unwrap_or(clean);
+    let clean = match clean.find(':') {
+        Some(1) if clean.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) => {
+            match clean[2..].find(':') {
+                Some(idx) => &clean[..2 + idx],
+                None => clean,
+            }
+        }
+        Some(idx) => &clean[..idx],
+        None => clean,
+    };
+    clean.trim().to_string()
+}
+
+pub(super) fn should_apply_file_tree_open(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
 }

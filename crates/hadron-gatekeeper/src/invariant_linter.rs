@@ -289,6 +289,14 @@ fn is_backend_subprocess_guarded_path(path: &str) -> bool {
             .any(|suffix| norm.ends_with(suffix))
 }
 
+fn is_backend_wait_exempt_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    // Interactive PTY driver and bounded post-kill child reapers legitimately call `.wait()`.
+    norm.ends_with("crates/hadron-forge/src/pty.rs")
+        || norm.ends_with("crates/hadron-gluon/src/statusline.rs")
+        || norm.ends_with("crates/hadron-chamber/src/launcher.rs")
+}
+
 fn has_sync_wait_with_output(code: &str) -> bool {
     const NEEDLE: &str = ".wait_with_output(";
     let mut rest = code;
@@ -315,12 +323,45 @@ fn has_sync_wait_with_output(code: &str) -> bool {
     false
 }
 
-fn has_backend_unbounded_subprocess_call(trimmed: &str) -> bool {
+fn has_sync_wait(code: &str) -> bool {
+    if code.contains("tokio::join!") || code.contains("tokio::try_join!") {
+        return false;
+    }
+    const ALLOWLISTED_WAIT_RECEIVERS: [&str; 3] =
+        ["barrier.wait(", "ready.wait(", "server_ready.wait("];
+    let mut scrubbed = code.to_string();
+    for pat in ALLOWLISTED_WAIT_RECEIVERS {
+        scrubbed = replace_ident_boundary_token(&scrubbed, pat, "__NON_SUBPROCESS_WAIT__(");
+    }
+    const NEEDLE: &str = ".wait(";
+    let mut rest = scrubbed.as_str();
+    while let Some(idx) = rest.find(NEEDLE) {
+        let after = &rest[idx + NEEDLE.len()..];
+        // Only zero-arg `.wait()` matches `Child::wait()` (ignores `Condvar::wait(guard)`).
+        if let Some(tail) = after.trim_start().strip_prefix(')') {
+            let t = tail.trim_start();
+            let is_awaited = t.strip_prefix(".await").is_some_and(|after_await| {
+                after_await
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            });
+            if !is_awaited {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_backend_unbounded_subprocess_call(path: &str, trimmed: &str) -> bool {
     let code = strip_line_comments_and_strings(trimmed);
     let scrubbed = scrub_non_subprocess_status(&code);
     scrubbed.contains(".output()")
         || scrubbed.contains(".status()")
         || has_sync_wait_with_output(&scrubbed)
+        || (!is_backend_wait_exempt_path(path) && has_sync_wait(&scrubbed))
 }
 
 fn has_raw_powershell_command(trimmed: &str) -> bool {
@@ -425,9 +466,11 @@ fn contains_ident_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Detect synchronous `std::fs::` or aliased `fs::` filesystem I/O calls outside comments/strings.
+/// Detect synchronous `std::fs::`, aliased `fs::`, or `read_workspace_file(` filesystem I/O
+/// calls outside comments/strings.
 fn has_sync_fs_io(trimmed: &str) -> bool {
-    if trimmed.contains("std::fs::") {
+    let code = strip_line_comments_and_strings(trimmed);
+    if code.contains("std::fs::") || contains_ident_token(&code, "read_workspace_file(") {
         return true;
     }
     const ALIASED_FS_CALLS: [&str; 12] = [
@@ -446,7 +489,7 @@ fn has_sync_fs_io(trimmed: &str) -> bool {
     ];
     ALIASED_FS_CALLS
         .iter()
-        .any(|needle| contains_ident_token(trimmed, needle))
+        .any(|needle| contains_ident_token(&code, needle))
 }
 
 fn has_fs_rename(trimmed: &str) -> bool {
@@ -1383,11 +1426,11 @@ impl InvariantLinter {
                 // 12. Backend Unbounded Subprocess Guard (`always.md`): production backend
                 // commands must run through SSOT `hadron_lattice::sys::process::run_bounded`
                 // (or `hadron_forge::exec::run_bounded`), never unbounded `.output()`,
-                // `.status()`, or synchronous `.wait_with_output()`.
+                // `.status()`, synchronous `.wait_with_output()`, or bare synchronous `.wait()`.
                 if is_prod_rs
                     && is_backend_subprocess_guarded_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
-                    && has_backend_unbounded_subprocess_call(trimmed)
+                    && has_backend_unbounded_subprocess_call(&current_file, trimmed)
                 {
                     violations.push(InvariantViolation {
                         rule_name: "Backend Unbounded Subprocess Guard".to_string(),
@@ -2818,5 +2861,79 @@ diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/them
         );
         assert_eq!(violations[0].rule_name, "Production Lock Unwrap/Expect Guard");
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/theme.rs");
+    }
+
+    #[test]
+    fn test_ui_io_guard_blocks_sync_read_workspace_file_and_allows_background_executor() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/actions.rs b/crates/hadron-chamber/src/app/actions.rs
++++ b/crates/hadron-chamber/src/app/actions.rs
+@@ -4000,1 +4000,10 @@ fn handle_context_menu_action(&mut self, cx: &mut Context<Self>)
++    if let Some(body) = crate::sys::read_workspace_file(&repo_root, path) {
++        self.file_tree_open = Some((path.to_string(), body));
++    }
++    let _ = cx.background_executor().spawn(async move {
++        crate::sys::read_workspace_file(&repo_root, path)
++    });
+diff --git a/crates/hadron-chamber/src/app/render/terminal.rs b/crates/hadron-chamber/src/app/render/terminal.rs
++++ b/crates/hadron-chamber/src/app/render/terminal.rs
+@@ -100,1 +100,3 @@ fn helper_row()
++    let _ = crate::sys::read_workspace_file(&repo_root, \"README.md\");
+";
+        let violations = linter.lint_diff(diff);
+        let ui_violations: Vec<&InvariantViolation> = violations
+            .iter()
+            .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+            .collect();
+        assert_eq!(
+            ui_violations.len(),
+            2,
+            "expected sync read_workspace_file blocked in actions UI method and strict render path, but allowed inside background_executor: {ui_violations:?}"
+        );
+        assert_eq!(ui_violations[0].file_path, "crates/hadron-chamber/src/app/actions.rs");
+        assert_eq!(ui_violations[1].file_path, "crates/hadron-chamber/src/app/render/terminal.rs");
+    }
+
+    #[test]
+    fn test_backend_subprocess_guard_blocks_sync_wait_with_async_and_exempt_allowlists() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-gluon/src/merge.rs b/crates/hadron-gluon/src/merge.rs
++++ b/crates/hadron-gluon/src/merge.rs
+@@ -930,1 +930,8 @@ async fn run_gate()
++    let _ = tokio::join!(stdout_fut, stderr_fut, child.wait());
++    let _ = child.wait().await;
++    let _ = condvar.wait(guard);
++    let _ = barrier.wait();
++    let _ = child.wait();
+diff --git a/crates/hadron-gluon/src/statusline.rs b/crates/hadron-gluon/src/statusline.rs
++++ b/crates/hadron-gluon/src/statusline.rs
+@@ -225,1 +225,3 @@ fn reap()
++    let _ = child.wait();
+diff --git a/crates/hadron-forge/src/pty.rs b/crates/hadron-forge/src/pty.rs
++++ b/crates/hadron-forge/src/pty.rs
+@@ -215,1 +215,3 @@ fn wait_pty()
++    let _ = child.wait();
+diff --git a/crates/hadron-chamber/src/launcher.rs b/crates/hadron-chamber/src/launcher.rs
++++ b/crates/hadron-chamber/src/launcher.rs
+@@ -415,1 +415,3 @@ fn shutdown()
++    let _ = child.wait();
++    let _ = Command::new(\"git\").output();
+";
+        let violations = linter.lint_diff(diff);
+        let backend_violations: Vec<&InvariantViolation> = violations
+            .iter()
+            .filter(|v| v.rule_name == "Backend Unbounded Subprocess Guard")
+            .collect();
+        assert_eq!(
+            backend_violations.len(),
+            2,
+            "expected bare sync child.wait() blocked in merge.rs and .output() still blocked in launcher.rs, got: {backend_violations:?}"
+        );
+        assert_eq!(backend_violations[0].file_path, "crates/hadron-gluon/src/merge.rs");
+        assert!(backend_violations[0].snippet.contains("child.wait()"));
+        assert_eq!(backend_violations[1].file_path, "crates/hadron-chamber/src/launcher.rs");
+        assert!(backend_violations[1].snippet.contains(".output()"));
     }
 }

@@ -730,6 +730,9 @@ struct Chamber {
     /// Monotonic sequence guard for asynchronous File Tree refreshes & mutations so
     /// older in-flight background scans never overwrite newer interactive updates.
     file_tree_refresh_seq: u64,
+    /// Monotonic sequence guard for asynchronous workspace file preview reads so
+    /// stale background reads never overwrite a newer click, close, delete, or project switch.
+    file_tree_open_seq: u64,
     _lock_file: Option<std::fs::File>,
     git_statuses: std::collections::HashMap<String, crate::vcs::GitStatus>,
     completion_files: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
@@ -2347,6 +2350,7 @@ impl Chamber {
             agy_bridge_probe: None,
             file_tree_paths: files,
             file_tree_refresh_seq: 0,
+            file_tree_open_seq: 0,
             _lock_file: lock_file,
             git_statuses: if workspace_mode == WorkspaceMode::Selector || is_wsl {
                 std::collections::HashMap::new()
