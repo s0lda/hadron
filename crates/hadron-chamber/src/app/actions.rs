@@ -541,21 +541,28 @@ impl Chamber {
         .detach();
     }
 
+    pub(super) fn next_github_refresh_seq(&mut self) -> u64 {
+        self.github_refresh_seq = self.github_refresh_seq.wrapping_add(1);
+        self.github_refresh_seq
+    }
+
     /// Asynchronously refresh local repository health, git remote tracking, GitHub Actions, Security Alerts, and Issues/PRs.
     pub(super) fn refresh_remote_and_github(&mut self, cx: &mut Context<Self>) {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let seq = self.next_github_refresh_seq();
         self.github_status_msg = Some("Refreshing remote & GitHub...".to_string());
+        let repo_bg = repo_root.clone();
         cx.spawn(async move |this, cx| {
             let (health, remote_info, issues_res, prs_res, actions_res, alerts_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let health = hadron_gatekeeper::RepoMonitor::check_repo(&repo_root);
-                    let remote_info = crate::vcs::get_remote_tracking_info(&repo_root);
-                    let issues_res = crate::vcs::fetch_github_issues(&repo_root);
-                    let prs_res = crate::vcs::fetch_github_prs(&repo_root);
-                    let actions_res = crate::vcs::fetch_github_actions(&repo_root);
+                    let health = hadron_gatekeeper::RepoMonitor::check_repo(&repo_bg);
+                    let remote_info = crate::vcs::get_remote_tracking_info(&repo_bg);
+                    let issues_res = crate::vcs::fetch_github_issues(&repo_bg);
+                    let prs_res = crate::vcs::fetch_github_prs(&repo_bg);
+                    let actions_res = crate::vcs::fetch_github_actions(&repo_bg);
                     let alerts_res = crate::vcs::fetch_github_security_alerts(
-                        &repo_root,
+                        &repo_bg,
                         remote_info.repo_slug.as_deref(),
                     );
                     (health, remote_info, issues_res, prs_res, actions_res, alerts_res)
@@ -563,30 +570,28 @@ impl Chamber {
                 .await;
 
             let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_github_refresh(
+                    chamber.github_refresh_seq,
+                    seq,
+                    current_root,
+                    &repo_root,
+                ) {
+                    return;
+                }
                 chamber.repo_health_report = Some(health);
                 chamber.git_remote_info = Some(remote_info);
-                match issues_res {
-                    Ok(issues) => {
-                        chamber.github_issues = Some(issues);
-                        chamber.github_status_msg = None;
-                    }
-                    Err(e) => {
-                        chamber.github_issues = None;
-                        chamber.github_status_msg = Some(e);
-                    }
-                }
-                match prs_res {
-                    Ok(prs) => chamber.github_prs = Some(prs),
-                    Err(_) => chamber.github_prs = None,
-                }
-                match actions_res {
-                    Ok(runs) => chamber.github_actions = Some(runs),
-                    Err(_) => chamber.github_actions = None,
-                }
-                match alerts_res {
-                    Ok(alerts) => chamber.github_security_alerts = Some(alerts),
-                    Err(_) => chamber.github_security_alerts = None,
-                }
+                apply_github_refresh_results(
+                    &mut chamber.github_issues,
+                    &mut chamber.github_prs,
+                    &mut chamber.github_actions,
+                    &mut chamber.github_security_alerts,
+                    &mut chamber.github_status_msg,
+                    issues_res,
+                    prs_res,
+                    actions_res,
+                    alerts_res,
+                );
                 cx.notify();
             });
         })
@@ -1188,6 +1193,7 @@ impl Chamber {
                         .or_else(|| Some("active plan".to_string()))
                 } else {
                     self.last_plan_path = None;
+                    let _ = self.next_mission_plan_refresh_seq();
                     *self.cached_plan_dag.borrow_mut() = None;
                     None
                 };
@@ -4543,55 +4549,69 @@ impl Chamber {
                 };
                 if dst_rel != clean_target {
                     let seq = self.next_file_tree_refresh_seq();
-                    let _ = self.next_file_tree_open_seq();
+                    let open_seq_at_start = self.next_file_tree_open_seq();
                     let mut expanded = self.file_tree_expanded.clone();
                     if expanded.remove(&clean_target) {
                         expanded.insert(dst_rel.clone());
                     }
+                    let repo_bg = repo_root.clone();
                     cx.spawn(async move |this, cx| {
                         let src_bg = clean_target.clone();
                         let dst_bg = dst_rel.clone();
                         let res = cx
                             .background_executor()
                             .spawn(async move {
-                                crate::sys::rename_workspace_item(&repo_root, &src_bg, &dst_bg)?;
+                                crate::sys::rename_workspace_item(&repo_bg, &src_bg, &dst_bg)?;
                                 let (paths, statuses) =
-                                    scan_file_tree_snapshot(&repo_root, &expanded);
+                                    scan_file_tree_snapshot(&repo_bg, &expanded);
                                 Ok::<_, String>((paths, statuses))
                             })
                             .await;
                         let _ = this.update(cx, |chamber, cx| {
+                            let same_repo = crate::vcs::repo_root_of(&chamber.path) == repo_root;
                             match res {
                                 Ok((paths, statuses)) => {
-                                    if let Some((open_p, content)) = chamber.file_tree_open.take() {
-                                        if open_p == clean_target {
-                                            let _ = chamber.next_file_tree_open_seq();
-                                            chamber.file_tree_open =
-                                                Some((dst_rel.clone(), content));
-                                        } else if let Some(rest) =
-                                            open_p.strip_prefix(&format!("{clean_target}/"))
-                                        {
-                                            let _ = chamber.next_file_tree_open_seq();
-                                            chamber.file_tree_open =
-                                                Some((format!("{dst_rel}/{rest}"), content));
-                                        } else {
-                                            chamber.file_tree_open = Some((open_p, content));
+                                    let current_root = crate::vcs::repo_root_of(&chamber.path);
+                                    if should_apply_file_tree_rename(
+                                        chamber.file_tree_open_seq,
+                                        open_seq_at_start,
+                                        current_root,
+                                        &repo_root,
+                                    ) {
+                                        if let Some((open_p, content)) = chamber.file_tree_open.take() {
+                                            if open_p == clean_target {
+                                                let _ = chamber.next_file_tree_open_seq();
+                                                chamber.file_tree_open =
+                                                    Some((dst_rel.clone(), content));
+                                            } else if let Some(rest) =
+                                                open_p.strip_prefix(&format!("{clean_target}/"))
+                                            {
+                                                let _ = chamber.next_file_tree_open_seq();
+                                                chamber.file_tree_open =
+                                                    Some((format!("{dst_rel}/{rest}"), content));
+                                            } else {
+                                                chamber.file_tree_open = Some((open_p, content));
+                                            }
                                         }
                                     }
-                                    if chamber.file_tree_expanded.remove(&clean_target) {
-                                        chamber.file_tree_expanded.insert(dst_rel.clone());
+                                    if same_repo {
+                                        if chamber.file_tree_expanded.remove(&clean_target) {
+                                            chamber.file_tree_expanded.insert(dst_rel.clone());
+                                        }
+                                        chamber.apply_file_tree_snapshot(
+                                            seq, paths, statuses, true, cx,
+                                        );
+                                        chamber.toast_manager.push(
+                                            ToastKind::Success,
+                                            format!("Renamed '{clean_target}' to '{dst_rel}'"),
+                                            Some(3),
+                                        );
                                     }
-                                    chamber.apply_file_tree_snapshot(
-                                        seq, paths, statuses, true, cx,
-                                    );
-                                    chamber.toast_manager.push(
-                                        ToastKind::Success,
-                                        format!("Renamed '{clean_target}' to '{dst_rel}'"),
-                                        Some(3),
-                                    );
                                 }
                                 Err(e) => {
-                                    chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                                    if same_repo {
+                                        chamber.toast_manager.push(ToastKind::Error, e, Some(4));
+                                    }
                                 }
                             }
                             cx.notify();
@@ -7781,6 +7801,146 @@ error: could not compile `hadron` (lib test) due to 1 previous error
             "project switch must drop read from previous repo"
         );
     }
+
+    #[test]
+    fn should_apply_file_tree_rename_rejects_mid_rename_open_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_file_tree_rename(5, 5, repo_a, repo_a));
+        assert!(
+            !should_apply_file_tree_rename(6, 5, repo_a, repo_a),
+            "in-flight open started during rename must prevent rename from remapping/bumping open_seq"
+        );
+        assert!(
+            !should_apply_file_tree_rename(5, 5, repo_b, repo_a),
+            "project switch must drop rename open-file remap from previous repo"
+        );
+    }
+
+    #[test]
+    fn should_apply_github_refresh_rejects_stale_seq_or_project_switch() {
+        let repo_a = std::path::Path::new("/tmp/repo-a");
+        let repo_b = std::path::Path::new("/tmp/repo-b");
+        assert!(should_apply_github_refresh(2, 2, repo_a, repo_a));
+        assert!(
+            !should_apply_github_refresh(3, 2, repo_a, repo_a),
+            "newer github refresh must drop stale response"
+        );
+        assert!(
+            !should_apply_github_refresh(2, 2, repo_b, repo_a),
+            "project switch must drop github response from previous repo"
+        );
+    }
+
+    #[test]
+    fn apply_github_refresh_results_preserves_cached_data_on_transient_errors() {
+        let cached_issue = crate::vcs::GitHubIssueInfo {
+            number: 10,
+            title: "Cached issue".into(),
+            author: "alice".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/issues/10".into(),
+            created_at: "2026-12-10".into(),
+        };
+        let cached_pr = crate::vcs::GitHubPrInfo {
+            number: 20,
+            title: "Cached PR".into(),
+            author: "bob".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/pull/20".into(),
+            head_branch: "feat/x".into(),
+        };
+        let cached_run = crate::vcs::GitHubWorkflowRunInfo {
+            id: 30,
+            title: "CI".into(),
+            workflow_name: "Test".into(),
+            head_branch: "main".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            event: "push".into(),
+            url: "https://example.invalid/actions/runs/30".into(),
+            created_at: "2026-12-10".into(),
+        };
+        let cached_alert = crate::vcs::GitHubSecurityAlertInfo {
+            source: "Dependabot".into(),
+            number: 40,
+            severity: "high".into(),
+            rule_id: "RUSTSEC-0001".into(),
+            summary: "Cached alert".into(),
+            location: Some("Cargo.lock".into()),
+            state: "open".into(),
+            url: "https://example.invalid/security/40".into(),
+            created_at: "2026-12-10".into(),
+        };
+
+        let mut issues = Some(vec![cached_issue.clone()]);
+        let mut prs = Some(vec![cached_pr.clone()]);
+        let mut actions = Some(vec![cached_run.clone()]);
+        let mut alerts = Some(vec![cached_alert.clone()]);
+        let mut status = Some("Refreshing remote & GitHub...".to_string());
+
+        apply_github_refresh_results(
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            Err("gh timeout".into()),
+            Err("rate limit".into()),
+            Err("503".into()),
+            Err("gateway error".into()),
+        );
+
+        assert_eq!(issues.as_ref().map(Vec::len), Some(1));
+        assert_eq!(prs.as_ref().map(Vec::len), Some(1));
+        assert_eq!(actions.as_ref().map(Vec::len), Some(1));
+        assert_eq!(alerts.as_ref().map(Vec::len), Some(1));
+        let msg = status.as_deref().expect("error status recorded");
+        assert!(msg.contains("Issues: gh timeout"), "{msg}");
+        assert!(msg.contains("PRs: rate limit"), "{msg}");
+        assert!(msg.contains("Actions: 503"), "{msg}");
+        assert!(msg.contains("Security alerts: gateway error"), "{msg}");
+
+        // Partial success updates successful slices while preserving failing slices.
+        let new_pr = crate::vcs::GitHubPrInfo {
+            number: 21,
+            title: "Fresh PR".into(),
+            author: "carol".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/pull/21".into(),
+            head_branch: "feat/y".into(),
+        };
+        apply_github_refresh_results(
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            Ok(vec![]),
+            Ok(vec![new_pr]),
+            Err("actions still down".into()),
+            Ok(vec![]),
+        );
+        assert_eq!(issues.as_ref().map(Vec::len), Some(0));
+        assert_eq!(prs.as_ref().map(|v| v[0].number), Some(21));
+        assert_eq!(actions.as_ref().map(Vec::len), Some(1));
+        assert_eq!(alerts.as_ref().map(Vec::len), Some(0));
+        assert_eq!(status.as_deref(), Some("Actions: actions still down"));
+
+        // Full success clears error status.
+        apply_github_refresh_results(
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            Ok(vec![cached_issue]),
+            Ok(vec![cached_pr]),
+            Ok(vec![cached_run]),
+            Ok(vec![cached_alert]),
+        );
+        assert_eq!(status, None);
+    }
 }
 
 pub(super) fn normalize_open_file_path(path: &str) -> String {
@@ -7806,4 +7966,58 @@ pub(super) fn should_apply_file_tree_open(
     request_repo_root: &std::path::Path,
 ) -> bool {
     current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+pub(super) fn should_apply_file_tree_rename(
+    current_open_seq: u64,
+    open_seq_at_start: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_open_seq == open_seq_at_start && current_repo_root == request_repo_root
+}
+
+pub(super) fn should_apply_github_refresh(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_github_refresh_results(
+    github_issues: &mut Option<Vec<crate::vcs::GitHubIssueInfo>>,
+    github_prs: &mut Option<Vec<crate::vcs::GitHubPrInfo>>,
+    github_actions: &mut Option<Vec<crate::vcs::GitHubWorkflowRunInfo>>,
+    github_security_alerts: &mut Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
+    github_status_msg: &mut Option<String>,
+    issues_res: Result<Vec<crate::vcs::GitHubIssueInfo>, String>,
+    prs_res: Result<Vec<crate::vcs::GitHubPrInfo>, String>,
+    actions_res: Result<Vec<crate::vcs::GitHubWorkflowRunInfo>, String>,
+    alerts_res: Result<Vec<crate::vcs::GitHubSecurityAlertInfo>, String>,
+) {
+    let mut errors = Vec::new();
+    match issues_res {
+        Ok(issues) => *github_issues = Some(issues),
+        Err(e) => errors.push(format!("Issues: {e}")),
+    }
+    match prs_res {
+        Ok(prs) => *github_prs = Some(prs),
+        Err(e) => errors.push(format!("PRs: {e}")),
+    }
+    match actions_res {
+        Ok(runs) => *github_actions = Some(runs),
+        Err(e) => errors.push(format!("Actions: {e}")),
+    }
+    match alerts_res {
+        Ok(alerts) => *github_security_alerts = Some(alerts),
+        Err(e) => errors.push(format!("Security alerts: {e}")),
+    }
+    *github_status_msg = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join(" | "))
+    };
 }

@@ -410,6 +410,7 @@ struct Chamber {
     pub(super) github_actions: Option<Vec<crate::vcs::GitHubWorkflowRunInfo>>,
     pub(super) github_security_alerts: Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
     pub(super) github_status_msg: Option<String>,
+    pub(super) github_refresh_seq: u64,
     pub(super) git_focus: FocusHandle,
     pub(super) git_cursor_branch: Option<usize>,
     pub(super) git_cursor_worktree: Option<usize>,
@@ -470,6 +471,7 @@ struct Chamber {
     pub(super) split_canvas: render::split_canvas::SplitCanvasState,
     pub(super) file_tree_previous_tab: Option<RightRailTab>,
     pub(super) last_plan_path: Option<String>,
+    pub(super) mission_plan_refresh_seq: u64,
     pub(super) manual_plan_override_at_message_len: Option<usize>,
     pub(super) last_incomplete_task: Option<String>,
     /// Encapsulated Chat and Event Log virtual list indices, `ListState` handles,
@@ -1815,6 +1817,7 @@ impl Chamber {
                     chamber.git_branch_diff_seq,
                     chamber.git_working_diff_seq,
                     chamber.git_worktrees_refresh_seq,
+                    chamber.mission_plan_refresh_seq,
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -1863,6 +1866,7 @@ impl Chamber {
                         state.19,
                         state.20,
                         state.21,
+                        state.22,
                     )
                 })
                 .await;
@@ -2179,6 +2183,7 @@ impl Chamber {
             github_actions: None,
             github_security_alerts: None,
             github_status_msg: None,
+            github_refresh_seq: 0,
             git_focus: cx.focus_handle(),
             git_cursor_branch: None,
             git_cursor_worktree: None,
@@ -2221,6 +2226,7 @@ impl Chamber {
             split_canvas: render::split_canvas::SplitCanvasState::new(),
             file_tree_previous_tab: None,
             last_plan_path: None,
+            mission_plan_refresh_seq: 0,
             manual_plan_override_at_message_len: None,
             last_incomplete_task: None,
             list_caches,

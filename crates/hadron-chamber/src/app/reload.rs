@@ -461,6 +461,7 @@ pub(super) struct FieldPoll {
     pub(super) git_branch_diff_seq: u64,
     pub(super) git_working_diff_seq: u64,
     pub(super) git_worktrees_refresh_seq: u64,
+    pub(super) mission_plan_refresh_seq: u64,
 }
 
 pub(super) fn should_scan_skills_on_poll(
@@ -514,6 +515,7 @@ impl FieldPoll {
         git_branch_diff_seq: u64,
         git_working_diff_seq: u64,
         git_worktrees_refresh_seq: u64,
+        mission_plan_refresh_seq: u64,
     ) -> Self {
         let (events, field_epoch) = field_write_queue.read_events_if_quiescent(path);
         let read_strict = |p: &std::path::Path| -> Option<Team> {
@@ -623,6 +625,7 @@ impl FieldPoll {
             git_branch_diff_seq,
             git_working_diff_seq,
             git_worktrees_refresh_seq,
+            mission_plan_refresh_seq,
         }
     }
 }
@@ -1058,24 +1061,26 @@ impl super::Chamber {
                     self.startup_workspace_scan_applied = true;
                     changed = true;
                 }
-                let plan_paths_changed = scan.plan_paths != self.cached_plan_paths;
-                let plan_content_changed = scan.active_plan_content.is_some()
-                    && scan.active_plan_content != self.cached_active_plan_content;
-                let plan_landed_changed = scan.plan_landed_commits != self.cached_plan_landed_commits;
-                if plan_paths_changed || plan_content_changed || plan_landed_changed {
-                    if plan_paths_changed {
-                        self.cached_plan_paths = scan.plan_paths;
-                        self.manual_plan_override_at_message_len = None;
+                if poll.mission_plan_refresh_seq == self.mission_plan_refresh_seq {
+                    let plan_paths_changed = scan.plan_paths != self.cached_plan_paths;
+                    let plan_content_changed = scan.active_plan_content.is_some()
+                        && scan.active_plan_content != self.cached_active_plan_content;
+                    let plan_landed_changed = scan.plan_landed_commits != self.cached_plan_landed_commits;
+                    if plan_paths_changed || plan_content_changed || plan_landed_changed {
+                        if plan_paths_changed {
+                            self.cached_plan_paths = scan.plan_paths;
+                            self.manual_plan_override_at_message_len = None;
+                        }
+                        if let Some(plan_content) = scan.active_plan_content {
+                            self.cached_active_plan_content = Some(plan_content);
+                        } else if plan_paths_changed {
+                            self.cached_active_plan_content = None;
+                        }
+                        self.cached_plan_landed_commits = scan.plan_landed_commits;
+                        *self.cached_plan_dag.borrow_mut() = None;
+                        self.update_active_plan();
+                        changed = true;
                     }
-                    if let Some(plan_content) = scan.active_plan_content {
-                        self.cached_active_plan_content = Some(plan_content);
-                    } else if plan_paths_changed {
-                        self.cached_active_plan_content = None;
-                    }
-                    self.cached_plan_landed_commits = scan.plan_landed_commits;
-                    *self.cached_plan_dag.borrow_mut() = None;
-                    self.update_active_plan();
-                    changed = true;
                 }
                 if scan.nucleus_docs != self.cached_nucleus_docs
                     || scan.nucleus_fingerprint != self.cached_nucleus_fingerprint
@@ -1325,30 +1330,49 @@ impl super::Chamber {
         }
     }
 
+    pub(super) fn next_mission_plan_refresh_seq(&mut self) -> u64 {
+        self.mission_plan_refresh_seq = self.mission_plan_refresh_seq.wrapping_add(1);
+        self.mission_plan_refresh_seq
+    }
+
     pub(super) fn refresh_mission_plan(&mut self, cx: &mut Context<Self>) {
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let active_hint = self.last_plan_path.clone();
+        let seq = self.next_mission_plan_refresh_seq();
+        let root_bg = root.clone();
+        let hint_bg = active_hint.clone();
         cx.spawn(async move |this, cx| {
             let (fp, base_branch, plan_paths, active_content, landed_commits) = cx
                 .background_executor()
                 .spawn(async move {
                     crate::vcs::clear_unmerged_commit_cache();
-                    let fp = crate::vcs::branch_fingerprint(&root);
-                    let base_branch = hadron_gluon::worktree::default_branch(&root);
-                    let plan_paths = scan_all_plan_paths(&root);
-                    let target = active_hint
+                    let fp = crate::vcs::branch_fingerprint(&root_bg);
+                    let base_branch = hadron_gluon::worktree::default_branch(&root_bg);
+                    let plan_paths = scan_all_plan_paths(&root_bg);
+                    let target = hint_bg
                         .or_else(|| newest_plan_from_list_with_mtime(&plan_paths).map(|(_, p)| p));
                     let active_content = target.and_then(|rel| {
-                        crate::sys::read_workspace_file(&root, &rel).map(|body| (rel, body))
+                        crate::sys::read_workspace_file(&root_bg, &rel).map(|body| (rel, body))
                     });
                     let landed_commits = active_content
                         .as_ref()
-                        .map(|(_, body)| collect_plan_landed_commits(&root, body, &base_branch))
+                        .map(|(_, body)| collect_plan_landed_commits(&root_bg, body, &base_branch))
                         .unwrap_or_default();
                     (fp, base_branch, plan_paths, active_content, landed_commits)
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_mission_plan_refresh(
+                    chamber.mission_plan_refresh_seq,
+                    seq,
+                    current_root,
+                    &root,
+                    chamber.last_plan_path.as_deref(),
+                    active_hint.as_deref(),
+                ) {
+                    return;
+                }
                 chamber.git_branch_fingerprint = Some(fp);
                 chamber.git_base_branch = base_branch;
                 chamber.cached_plan_paths = plan_paths;
@@ -1858,6 +1882,21 @@ pub(in crate::app) fn should_apply_branch_diff_update(
     branch_diff_loading: bool,
 ) -> bool {
     expected_seq == current_seq && selected_branch_is_some && !branch_diff_loading
+}
+
+/// Pure sequence, repo-root, and target-plan guard for `refresh_mission_plan` so rapid
+/// plan dropdown switches or project switches drop stale background plan reads.
+pub(in crate::app) fn should_apply_mission_plan_refresh(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &Path,
+    request_repo_root: &Path,
+    current_target_plan: Option<&str>,
+    request_target_plan: Option<&str>,
+) -> bool {
+    current_seq == request_seq
+        && current_repo_root == request_repo_root
+        && current_target_plan == request_target_plan
 }
 
 fn gluon_running_edge(last: bool, now: bool) -> Option<bool> {
@@ -2562,5 +2601,55 @@ mod tests {
             .find(|s| s.id == "custom-audit")
             .expect("custom-audit should be in gathered skill corpus");
         assert_eq!(custom.triggers, vec!["run custom audit".to_string()]);
+    }
+
+    #[test]
+    fn should_apply_mission_plan_refresh_rejects_stale_seq_target_change_or_project_switch() {
+        let repo_a = Path::new("/tmp/repo-a");
+        let repo_b = Path::new("/tmp/repo-b");
+        assert!(should_apply_mission_plan_refresh(
+            4,
+            4,
+            repo_a,
+            repo_a,
+            Some(".hadron/docs/plans/b.md"),
+            Some(".hadron/docs/plans/b.md"),
+        ));
+        assert!(should_apply_mission_plan_refresh(
+            1, 1, repo_a, repo_a, None, None
+        ));
+        assert!(
+            !should_apply_mission_plan_refresh(
+                5,
+                4,
+                repo_a,
+                repo_a,
+                Some(".hadron/docs/plans/b.md"),
+                Some(".hadron/docs/plans/b.md"),
+            ),
+            "newer refresh_mission_plan must drop stale background result"
+        );
+        assert!(
+            !should_apply_mission_plan_refresh(
+                4,
+                4,
+                repo_a,
+                repo_a,
+                Some(".hadron/docs/plans/c.md"),
+                Some(".hadron/docs/plans/b.md"),
+            ),
+            "target plan switch must drop stale plan read"
+        );
+        assert!(
+            !should_apply_mission_plan_refresh(
+                4,
+                4,
+                repo_b,
+                repo_a,
+                Some(".hadron/docs/plans/b.md"),
+                Some(".hadron/docs/plans/b.md"),
+            ),
+            "project switch must drop plan read from previous repo"
+        );
     }
 }
