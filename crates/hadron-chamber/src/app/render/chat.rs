@@ -3003,19 +3003,12 @@ impl super::Chamber {
 /// Badge tint for an engine receipt: green when the gate passed or was already on base,
 /// red when it failed, conflicted, or was rejected, muted for everything else.
 fn receipt_gate_tint(receipt: &hadron_lattice::WorkerReceipt) -> gpui::Rgba {
-    match &receipt.gate {
-        hadron_lattice::GateVerdict::Passed | hadron_lattice::GateVerdict::AlreadyOnBase => {
-            crate::theme::success()
-        }
-        hadron_lattice::GateVerdict::Red
-        | hadron_lattice::GateVerdict::Conflicted
-        | hadron_lattice::GateVerdict::Rejected { .. } => crate::theme::error(),
-        hadron_lattice::GateVerdict::Other(v) if v.eq_ignore_ascii_case("blocked") => {
-            crate::theme::error()
-        }
-        hadron_lattice::GateVerdict::NoCommits
-        | hadron_lattice::GateVerdict::Skipped
-        | hadron_lattice::GateVerdict::Other(_) => crate::theme::text_muted(),
+    if receipt.gate.is_passed() {
+        crate::theme::success()
+    } else if receipt.gate.is_blocked() {
+        crate::theme::error()
+    } else {
+        crate::theme::text_muted()
     }
 }
 

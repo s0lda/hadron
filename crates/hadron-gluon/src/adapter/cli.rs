@@ -1020,9 +1020,9 @@ impl<R: CliRunner> CliQuark<R> {
                     a
                 } else {
                     Activity::speaking(quark_id.clone(), acc.draft())
-                };
+                }
+                .with_error(is_error);
                 activity.started = Some(turn_started);
-                activity.is_error = is_error;
                 crate::adapter::telemetry::TurnTelemetrySink::publish_activity(dir, &mut activity);
             }
             true
