@@ -759,7 +759,16 @@ impl LiveFeed {
     }
 
     pub(super) fn publish(&self, doing: Doing, detail: &str) {
-        self.emit(doing, |quark| Activity::new(quark, doing, detail));
+        let force_error = Activity::is_error_detail_label(detail);
+        self.emit(doing, force_error, |quark| Activity::new(quark, doing, detail));
+    }
+
+    /// Publish an explicit error-state live activity, bypassing the throttle so the
+    /// liveness watchdog immediately observes [`Activity::is_error_state`] as `true`.
+    pub(super) fn publish_error(&self, detail: &str) {
+        self.emit(Doing::Thinking, true, |quark| {
+            Activity::new(quark, Doing::Thinking, detail).with_error(true)
+        });
     }
 
     /// Publish the reply **as it streams**, so the chamber can render a provisional
@@ -773,7 +782,7 @@ impl LiveFeed {
     /// hundreds of times a turn.
     pub(super) fn publish_draft(&self, message: &str) {
         *self.draft.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.to_string());
-        self.emit(Doing::Speaking, |quark| Activity::speaking(quark, message));
+        self.emit(Doing::Speaking, false, |quark| Activity::speaking(quark, message));
     }
 
     /// The shared gate both publishers pass through: the turn must be live, the
@@ -784,11 +793,11 @@ impl LiveFeed {
     /// Every activity carries the turn's draft, not just the speaking one: the live
     /// file is one overwritten slot, so an activity that dropped it would take the
     /// chat bubble down with it until the next chunk arrived.
-    fn emit(&self, doing: Doing, build: impl FnOnce(QuarkId) -> Activity) {
+    fn emit(&self, doing: Doing, force: bool, build: impl FnOnce(QuarkId) -> Activity) {
         if !self.active.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let forced = matches!(doing, Doing::Working | Doing::Planning);
+        let forced = force || matches!(doing, Doing::Working | Doing::Planning);
         {
             let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -798,6 +807,8 @@ impl LiveFeed {
             }
         }
         let mut activity = build(self.quark.clone());
+        let is_error = activity.is_error || Activity::is_error_detail_label(&activity.detail);
+        activity = activity.with_error(is_error);
         if activity.full.is_none() {
             activity.full = self.draft.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
@@ -1119,6 +1130,9 @@ impl super::AcpQuark {
                                                 .observe_tool_call(&call);
                                             if let Some(diag) = fired {
                                                 term::warn(Source::Acp, &format!("{}: {diag}", quark.as_str()));
+                                                if let Some(feed) = &live {
+                                                    feed.publish_error(&first_line_truncated(&diag));
+                                                }
                                                 let _ = handler_cancels.send(());
                                             }
                                         }

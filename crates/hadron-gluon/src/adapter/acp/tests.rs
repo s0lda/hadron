@@ -2001,6 +2001,46 @@ fn acp_quark_has_forge_tools_reads_live_session_flag() {
     assert!(q.has_forge_tools());
 }
 
+#[test]
+fn live_feed_publish_error_and_error_detail_labels_stamp_typed_is_error() {
+    let dir = quota_tmp_dir();
+    let quark = QuarkId::new("acp-error-parity");
+    let feed = super::session::LiveFeed {
+        dir: dir.clone(),
+        quark: quark.clone(),
+        last: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        draft: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    };
+    let read = || hadron_lattice::live::read(&dir, &quark, Utc::now()).expect("published");
+
+    // Healthy tool activity carries is_error = false.
+    feed.publish(Doing::Working, "Reading eval.rs");
+    let healthy = read();
+    assert!(!healthy.is_error);
+    assert!(!healthy.is_error_state());
+
+    // Explicit publish_error immediately bypasses throttle (even right after Doing::Working)
+    // and stamps typed is_error = true so until_silent_with_error_grace clamps grace window.
+    feed.publish_error("LoopWatchdog auto-diagnostic: repeated tool calls");
+    let err_act = read();
+    assert!(err_act.is_error);
+    assert!(err_act.is_error_state());
+    assert!(err_act.detail.contains("LoopWatchdog"));
+
+    // Legacy error detail labels published via LiveFeed::publish also stamp typed is_error = true.
+    feed.publish(Doing::Working, "Searching files");
+    assert!(!read().is_error);
+    feed.publish(Doing::Thinking, "error message");
+    let label_err = read();
+    assert!(label_err.is_error);
+    assert!(label_err.is_error_state());
+    assert_eq!(label_err.detail, "error message");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 
 
 

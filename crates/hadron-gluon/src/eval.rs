@@ -189,6 +189,8 @@ pub struct EvalDelta {
     pub cache_hit_ratio_delta: Option<f64>,
     pub gate_passed_delta: isize,
     pub gate_blocked_delta: isize,
+    #[serde(default)]
+    pub audit_blocks_delta: isize,
     pub gate_pass_rate_delta: Option<f64>,
     #[serde(default)]
     pub turn_errors_delta: isize,
@@ -402,6 +404,8 @@ impl EvalDelta {
             },
             gate_passed_delta: candidate.gate.passed as isize - baseline.gate.passed as isize,
             gate_blocked_delta: candidate.gate.blocked as isize - baseline.gate.blocked as isize,
+            audit_blocks_delta: candidate.gate.audit_blocks as isize
+                - baseline.gate.audit_blocks as isize,
             gate_pass_rate_delta: match (baseline.gate.pass_rate, candidate.gate.pass_rate) {
                 (Some(b), Some(c)) => Some(c - b),
                 _ => None,
@@ -463,6 +467,12 @@ impl EvalDelta {
             "| Gate passed / blocked | {:+} / {:+} |\n",
             self.gate_passed_delta, self.gate_blocked_delta
         ));
+        if self.audit_blocks_delta != 0 {
+            out.push_str(&format!(
+                "| Gate audit blocks (fail-closed) | {:+} |\n",
+                self.audit_blocks_delta
+            ));
+        }
         if let Some(d) = self.gate_pass_rate_delta {
             out.push_str(&format!("| Gate pass rate | {:+.1} pp |\n", d * 100.0));
         }
@@ -1615,7 +1625,8 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
                             // audit rejections too; refine from the matching Gluon handback prose.
                             if let Some(
                                 prose_reason @ (GateBlockReasonKind::RedTeam
-                                | GateBlockReasonKind::InvariantLint),
+                                | GateBlockReasonKind::InvariantLint
+                                | GateBlockReasonKind::AuditUnavailable),
                             ) = classify_prose_block_reason(body)
                             {
                                 summary.rebase_conflicts =
@@ -1668,27 +1679,31 @@ fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
 
         let Actor::Quark(q) = &e.from else { continue };
         match &e.kind {
-            Kind::Status {
-                state: QuarkState::Excited,
-            } => {
-                pending_excited
-                    .entry(q.as_str())
-                    .or_default()
-                    .push_back(e.ts);
-            }
-            Kind::Status {
-                state: QuarkState::Ground | QuarkState::Waiting | QuarkState::Error,
-            } => {
-                if let Some(start) = pending_excited.get_mut(q.as_str()).and_then(VecDeque::pop_front) {
-                    let millis = e.ts.signed_duration_since(start).num_milliseconds();
-                    if millis >= 0 {
-                        samples.push(millis as f64 / 1000.0);
-                        if let Some(turn_id) = e.turn {
-                            measured_turns.insert(turn_id);
+            Kind::Status { state } => match state {
+                QuarkState::Excited => {
+                    pending_excited
+                        .entry(q.as_str())
+                        .or_default()
+                        .push_back(e.ts);
+                }
+                QuarkState::Ground
+                | QuarkState::Waiting
+                | QuarkState::Blocked
+                | QuarkState::Error => {
+                    if let Some(start) =
+                        pending_excited.get_mut(q.as_str()).and_then(VecDeque::pop_front)
+                    {
+                        let millis = e.ts.signed_duration_since(start).num_milliseconds();
+                        if millis >= 0 {
+                            samples.push(millis as f64 / 1000.0);
+                            if let Some(turn_id) = e.turn {
+                                measured_turns.insert(turn_id);
+                            }
                         }
                     }
                 }
-            }
+                QuarkState::Thinking => {}
+            },
             _ => {}
         }
     }
@@ -3001,5 +3016,248 @@ mod tests {
         let parsed: TrajectoryEvalReport = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.turn_latency, LatencySummary::default());
         assert_eq!(parsed.gate_latency, LatencySummary::default());
+    }
+
+    #[test]
+    fn extract_turn_latency_isolates_blocked_turns_without_fifo_desync() {
+        let roster = test_roster();
+        let skills = builtins();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let turn1 = Ulid::new();
+        let turn2 = Ulid::new();
+
+        let mk_status = |state: QuarkState, offset_secs: i64, turn: Option<Ulid>| {
+            let mut ev = Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Status { state },
+            );
+            if let Some(tid) = turn {
+                ev = ev.with_turn(tid);
+            }
+            ev.ts = base + chrono::Duration::seconds(offset_secs);
+            ev
+        };
+
+        let events = vec![
+            // Turn 1: red-gate blocked after 12s (previously leaked Excited in FIFO).
+            mk_status(QuarkState::Excited, 0, None),
+            mk_status(QuarkState::Blocked, 12, Some(turn1)),
+            // Turn 2: intermediate Thinking must NOT pop Excited; finishes Ground after 18s.
+            mk_status(QuarkState::Excited, 100, None),
+            mk_status(QuarkState::Thinking, 105, Some(turn2)),
+            mk_status(QuarkState::Ground, 118, Some(turn2)),
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.turn_latency.samples, 2);
+        assert!(
+            (report.turn_latency.p50_secs.unwrap() - 15.0).abs() < 1e-6,
+            "expected exact midpoint of [12.0, 18.0], got {:?}",
+            report.turn_latency
+        );
+        assert!(
+            (report.turn_latency.max_secs.unwrap() - 18.0).abs() < 1e-6,
+            "Blocked turn must not leak Excited into Turn 2 (would yield 118.0s), got {:?}",
+            report.turn_latency
+        );
+    }
+
+    #[test]
+    fn evaluate_recent_archives_only_computes_exact_pooled_latency_percentiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hadron_dir = tmp.path().join(".hadron");
+        let sessions_dir = hadron_dir.join("sessions");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let write_latency_session = |path: &Path, turns: &[(i64, f64)]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            for (idx, &(turn_secs, gate_secs)) in turns.iter().enumerate() {
+                let turn_id = Ulid::new();
+                let start = base + chrono::Duration::seconds(idx as i64 * 1000);
+                let end = start + chrono::Duration::seconds(turn_secs);
+
+                let mut excited = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    None,
+                    Kind::Status {
+                        state: QuarkState::Excited,
+                    },
+                );
+                excited.ts = start;
+                hadron_lattice::io::append_event(path, &excited).unwrap();
+
+                let mut reply = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    Some(QuarkId::new("orch")),
+                    Kind::Message {
+                        body: format!("@orchestrator turn {idx}"),
+                    },
+                )
+                .with_turn(turn_id)
+                .with_receipt(WorkerReceipt::from_parts(
+                    format!("quark/opus/01POOL{idx}"),
+                    Some("12345678"),
+                    &["src/lib.rs".to_string()],
+                    GateVerdict::Passed,
+                    Some(gate_secs),
+                ));
+                reply.ts = end - chrono::Duration::seconds(1);
+                hadron_lattice::io::append_event(path, &reply).unwrap();
+
+                let mut ground = Event::new(
+                    Actor::Quark(QuarkId::new("opus")),
+                    None,
+                    Kind::Status {
+                        state: QuarkState::Ground,
+                    },
+                )
+                .with_turn(turn_id);
+                ground.ts = end;
+                hadron_lattice::io::append_event(path, &ground).unwrap();
+            }
+        };
+
+        let active_field = hadron_dir.join("field.jsonl");
+        // Active session outlier must be strictly excluded from archive evaluation.
+        write_latency_session(&active_field, &[(500, 99.0)]);
+
+        // Archive 1: 3 fast turns (10s, gate 2.0s).
+        write_latency_session(
+            &sessions_dir.join("20261201_100000").join("field.jsonl"),
+            &[(10, 2.0), (10, 2.0), (10, 2.0)],
+        );
+        // Archive 2: 1 slow turn (90s, gate 20.0s).
+        write_latency_session(
+            &sessions_dir.join("20261202_100000").join("field.jsonl"),
+            &[(90, 20.0)],
+        );
+
+        let (count, report) = evaluate_recent_archives_only(&active_field, None, 5)
+            .unwrap()
+            .expect("2 archives expected");
+        assert_eq!(count.get(), 2);
+
+        // Pooled turns: [10, 10, 10, 90] -> p50 = 10.0 (weighted average would be 30.0), p90 = 66.0, max = 90.0.
+        assert_eq!(report.turn_latency.samples, 4);
+        assert!((report.turn_latency.p50_secs.unwrap() - 10.0).abs() < 1e-6);
+        assert!((report.turn_latency.p90_secs.unwrap() - 66.0).abs() < 1e-6);
+        assert!((report.turn_latency.max_secs.unwrap() - 90.0).abs() < 1e-6);
+
+        // Pooled gates: [2, 2, 2, 20] -> p50 = 2.0, p90 = 14.6, max = 20.0.
+        assert_eq!(report.gate_latency.samples, 4);
+        assert!((report.gate_latency.p50_secs.unwrap() - 2.0).abs() < 1e-6);
+        assert!((report.gate_latency.p90_secs.unwrap() - 14.6).abs() < 1e-6);
+        assert!((report.gate_latency.max_secs.unwrap() - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn evaluate_legacy_conflicted_refines_audit_unavailable_and_eval_delta_tracks_audit_blocks() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let baseline_events = vec![
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator legacy fail-closed audit".to_string(),
+                },
+            )
+            .with_receipt(
+                "branch: `quark/opus/01LAUD` | head: `aaaa1111` | files (1): `a.rs` | gate: `conflicted`"
+                    .into(),
+            ),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\n\ncould not merge `quark/opus/01LAUD` → `main`:\n\nMerge gate rejected: failed to compute diff against main"
+                    ),
+                },
+            ),
+        ];
+
+        let baseline = evaluate_field_events(&baseline_events, &roster, &skills);
+        assert_eq!(baseline.gate.blocked, 1);
+        assert_eq!(baseline.gate.rebase_conflicts, 0);
+        assert_eq!(baseline.gate.audit_blocks, 1);
+
+        let candidate_events = vec![
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator audit block 1".to_string(),
+                },
+            )
+            .with_receipt(WorkerReceipt::from_parts(
+                "quark/opus/01AUD1",
+                Some("bbbb1111"),
+                &["a.rs".to_string()],
+                GateVerdict::Rejected {
+                    reason: "audit".to_string(),
+                },
+                Some(0.5),
+            )),
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator audit block 2".to_string(),
+                },
+            )
+            .with_receipt(WorkerReceipt::from_parts(
+                "quark/opus/01AUD2",
+                Some("cccc2222"),
+                &["b.rs".to_string()],
+                GateVerdict::Rejected {
+                    reason: "audit".to_string(),
+                },
+                Some(0.7),
+            )),
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator audit block 3".to_string(),
+                },
+            )
+            .with_receipt(WorkerReceipt::from_parts(
+                "quark/opus/01AUD3",
+                Some("dddd3333"),
+                &["c.rs".to_string()],
+                GateVerdict::Rejected {
+                    reason: "audit".to_string(),
+                },
+                Some(0.9),
+            )),
+        ];
+        let candidate = evaluate_field_events(&candidate_events, &roster, &skills);
+        assert_eq!(candidate.gate.audit_blocks, 3);
+
+        let delta = EvalDelta::diff(&baseline, &candidate);
+        assert_eq!(delta.audit_blocks_delta, 2);
+        let md = delta.to_markdown();
+        assert!(md.contains("| Gate audit blocks (fail-closed) | +2 |"), "{md}");
+
+        // Zero delta omits the audit-blocks row from Markdown.
+        let zero_delta = EvalDelta::diff(&baseline, &baseline);
+        assert_eq!(zero_delta.audit_blocks_delta, 0);
+        assert!(!zero_delta.to_markdown().contains("Gate audit blocks (fail-closed)"));
+
+        // v1 compatibility: EvalDelta JSON without `audit_blocks_delta` defaults to 0.
+        let mut raw = serde_json::to_value(&delta).unwrap();
+        raw.as_object_mut().unwrap().remove("audit_blocks_delta");
+        let parsed: EvalDelta = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.audit_blocks_delta, 0);
     }
 }
