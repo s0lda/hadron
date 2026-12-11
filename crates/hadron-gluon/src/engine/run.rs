@@ -61,7 +61,7 @@ async fn until_silent_with_error_grace(
             .max(std::time::Duration::from_millis(10));
         tokio::time::sleep(tick).await;
         if let Some(activity) = hadron_lattice::live::read(live_dir, quark, chrono::Utc::now()) {
-            let is_error_detail = activity.detail == "error message" || activity.detail == "error";
+            let is_error_detail = activity.is_error_state();
             if is_error_detail {
                 in_error_detail = true;
                 // Start/refresh the error grace window from when each error step arrived
@@ -1952,7 +1952,7 @@ impl super::Engine {
                             Ok(super::merge::PreGateOutcome::Ready { passed: false, tail, .. }) => {
                                 Some(format!("merge gate FAILED: {tail}"))
                             }
-                            Ok(super::merge::PreGateOutcome::Conflicted(err)) => {
+                            Ok(super::merge::PreGateOutcome::Conflicted { err, .. }) => {
                                 Some(format!("merge gate conflicted: {err}"))
                             }
                             Ok(super::merge::PreGateOutcome::AuditRejected { reason, .. }) => {
@@ -2185,10 +2185,8 @@ pub(super) fn is_worker_escalation_or_question(event: &Event, orchestrator: &Qua
     let Kind::Message { body } = &event.kind else {
         return false;
     };
-    if let Some(receipt) = event.receipt.as_deref() {
-        let has_work_or_passed = receipt.contains("files (")
-            || receipt.contains("gate: `passed`")
-            || receipt.contains("gate: `already on base`");
+    if let Some(receipt) = event.receipt.as_ref() {
+        let has_work_or_passed = receipt.has_changes() || receipt.gate.is_passed();
         if has_work_or_passed {
             return false;
         }
@@ -2347,6 +2345,36 @@ mod tests {
         assert!(
             silent_duration < std::time::Duration::from_secs(6),
             "until_silent_with_error_grace must clamp 600s deadline to error_grace after the initial 5s poll tick when activity.detail is 'error message', took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn until_silent_clamps_deadline_on_typed_is_error_activity() {
+        let temp = tempfile::tempdir().unwrap();
+        let qid = QuarkId::new("test-quark-typed-err");
+        let live_dir = temp.path().to_path_buf();
+
+        let mut activity = hadron_lattice::live::Activity::new(
+            qid.clone(),
+            hadron_lattice::live::Doing::Working,
+            "retrying upstream EOF",
+        )
+        .with_error(true);
+        crate::adapter::telemetry::TurnTelemetrySink::publish_activity(&live_dir, &mut activity);
+
+        let start = std::time::Instant::now();
+        let silent_duration = until_silent_with_error_grace(
+            &live_dir,
+            &qid,
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+
+        assert!(
+            silent_duration < std::time::Duration::from_secs(6),
+            "until_silent_with_error_grace must clamp deadline when Activity.is_error is true regardless of detail string, took {:?}",
             start.elapsed()
         );
     }

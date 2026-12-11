@@ -96,6 +96,14 @@ pub struct Activity {
     /// older live file still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+    /// Whether this live activity represents an active error/retry step rather than
+    /// healthy progress. When `true`, the liveness watchdog clamps the silence grace
+    /// window instead of treating error heartbeats as healthy signs of life.
+    ///
+    /// `serde(default)` so live files written by older builds still parse (`false`),
+    /// with [`Activity::is_error_state`] preserving the legacy `detail` fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
 
 /// Status metadata snapshot for a live quark, including last activity and bytes streamed.
@@ -120,6 +128,7 @@ impl Activity {
             detail: one_line(detail),
             full: None,
             started: None,
+            is_error: false,
         }
     }
 
@@ -139,6 +148,7 @@ impl Activity {
             detail: String::new(),
             full: Some(message.to_string()),
             started: None,
+            is_error: false,
         }
     }
 
@@ -154,7 +164,28 @@ impl Activity {
             detail: one_line(branch),
             full: None,
             started: Some(started),
+            is_error: false,
         }
+    }
+
+    /// Stamp whether this live activity represents an error state.
+    pub fn with_error(mut self, is_error: bool) -> Self {
+        self.is_error = is_error;
+        self
+    }
+
+    /// Returns `true` for legacy error-state status labels emitted by older CLI streams
+    /// (`"error message"` or `"error"`). Shared SSOT used by [`Activity::is_error_state`]
+    /// and stream accumulators.
+    pub fn is_error_detail_label(detail: &str) -> bool {
+        detail == "error message" || detail == "error"
+    }
+
+    /// Returns `true` when this live activity represents an error state — either
+    /// stamped explicitly via [`Activity::is_error`] or carrying a legacy error
+    /// detail label (`"error message"` / `"error"`).
+    pub fn is_error_state(&self) -> bool {
+        self.is_error || Self::is_error_detail_label(&self.detail)
     }
 
     /// Is this activity recent enough to believe? A file left behind by a killed
@@ -524,5 +555,38 @@ mod tests {
 
         let refreshed = read(&dir, &id, Utc::now()).expect("now fresh again");
         assert_eq!(refreshed.full.as_deref(), Some("streaming draft"));
+    }
+
+    #[test]
+    fn activity_is_error_state_handles_typed_flag_and_legacy_labels() {
+        let normal = Activity::new(QuarkId::new("agy"), Doing::Working, "running cargo test");
+        assert!(!normal.is_error);
+        assert!(!normal.is_error_state());
+        let normal_json = serde_json::to_string(&normal).unwrap();
+        assert!(
+            !normal_json.contains("is_error"),
+            "false is_error should be omitted for compact live payloads: {normal_json}"
+        );
+
+        let typed = Activity::new(QuarkId::new("agy"), Doing::Working, "retrying upstream EOF")
+            .with_error(true);
+        assert!(typed.is_error_state());
+        let typed_json = serde_json::to_string(&typed).unwrap();
+        let back: Activity = serde_json::from_str(&typed_json).unwrap();
+        assert!(back.is_error);
+        assert!(back.is_error_state());
+
+        let legacy_err_msg: Activity = serde_json::from_str(
+            r#"{"quark":"agy","at":"2026-08-01T00:00:00Z","doing":"working","detail":"error message"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_err_msg.is_error);
+        assert!(legacy_err_msg.is_error_state());
+
+        let legacy_err: Activity = serde_json::from_str(
+            r#"{"quark":"agy","at":"2026-08-01T00:00:00Z","doing":"working","detail":"error"}"#,
+        )
+        .unwrap();
+        assert!(legacy_err.is_error_state());
     }
 }

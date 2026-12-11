@@ -2147,6 +2147,8 @@ mod tests {
             cache_hit_ratio: Some(0.5),
             gate: GateSummary::default(),
             reliability: hadron_gluon::eval::RuntimeReliabilitySummary::default(),
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
         };
 
         assert_eq!(
@@ -2308,6 +2310,8 @@ mod tests {
             cache_hit_ratio: Some(0.9),
             gate: GateSummary::default(),
             reliability: RuntimeReliabilitySummary::default(),
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
         };
 
         let clean = eval_reliability_display(&report.reliability);
@@ -2465,6 +2469,8 @@ mod tests {
                 cache_hit_ratio: None,
                 gate: GateSummary::default(),
                 reliability: RuntimeReliabilitySummary::default(),
+                turn_latency: Default::default(),
+                gate_latency: Default::default(),
             },
             baseline_delta: None,
         };
@@ -2524,6 +2530,8 @@ mod tests {
                     ..Default::default()
                 },
                 reliability,
+                turn_latency: Default::default(),
+                gate_latency: Default::default(),
             }
         };
 
@@ -2767,7 +2775,7 @@ mod tests {
                 .with_answers(ask.id)
                 .with_receipt(format!(
                     "branch: `quark/opus/01PASS{i}` | head: `1111111{i}` | files (1): `a.rs` | gate: `passed`"
-                ));
+                ).into());
                 hadron_lattice::io::append_event(path, &reply).unwrap();
             }
             for i in 0..blocked_gates {
@@ -2781,7 +2789,7 @@ mod tests {
                 .with_answers(ask.id)
                 .with_receipt(format!(
                     "branch: `quark/opus/01FAIL{i}` | head: `2222222{i}` | files (1): `b.rs` | gate: `failed`"
-                ));
+                ).into());
                 hadron_lattice::io::append_event(path, &reply).unwrap();
             }
             for _ in 0..turn_errors {

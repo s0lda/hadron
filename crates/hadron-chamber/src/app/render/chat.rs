@@ -2403,7 +2403,7 @@ impl super::Chamber {
                     );
                 }
             }
-            if let Some(receipt) = m.receipt.as_deref() {
+            if let Some(receipt) = m.receipt.as_ref() {
                 let tint = receipt_gate_tint(receipt);
                 let tip = SharedString::from(receipt_tooltip_text(receipt));
                 row = row.child(
@@ -3000,28 +3000,29 @@ impl super::Chamber {
 
 }
 
-/// The semantic theme accent for a gluon message's severity card, or `None` for
-/// an unlabelled message (no card).
-/// The gate verdict an engine receipt records (`gate: `<verdict>``), if any.
-fn receipt_gate_verdict(receipt: &str) -> Option<&str> {
-    let rest = &receipt[receipt.find("gate: `")? + "gate: `".len()..];
-    rest.find('`').map(|end| &rest[..end])
-}
-
-/// Badge tint for an engine receipt: green when the gate passed, red when it failed
-/// or conflicted, muted for everything else (pending, no commits, unknown).
-fn receipt_gate_tint(receipt: &str) -> gpui::Rgba {
-    match receipt_gate_verdict(receipt).map(str::to_ascii_lowercase).as_deref() {
-        Some("passed" | "pass" | "landed") => crate::theme::success(),
-        Some("failed" | "fail" | "conflicted" | "blocked") => crate::theme::error(),
-        Some(v) if v.starts_with("rejected") => crate::theme::error(),
-        _ => crate::theme::text_muted(),
+/// Badge tint for an engine receipt: green when the gate passed or was already on base,
+/// red when it failed, conflicted, or was rejected, muted for everything else.
+fn receipt_gate_tint(receipt: &hadron_lattice::WorkerReceipt) -> gpui::Rgba {
+    match &receipt.gate {
+        hadron_lattice::GateVerdict::Passed | hadron_lattice::GateVerdict::AlreadyOnBase => {
+            crate::theme::success()
+        }
+        hadron_lattice::GateVerdict::Red
+        | hadron_lattice::GateVerdict::Conflicted
+        | hadron_lattice::GateVerdict::Rejected { .. } => crate::theme::error(),
+        hadron_lattice::GateVerdict::Other(v) if v.eq_ignore_ascii_case("blocked") => {
+            crate::theme::error()
+        }
+        hadron_lattice::GateVerdict::NoCommits
+        | hadron_lattice::GateVerdict::Skipped
+        | hadron_lattice::GateVerdict::Other(_) => crate::theme::text_muted(),
     }
 }
 
 /// Full receipt for the badge tooltip: one `key: value` part per line, backticks dropped.
-fn receipt_tooltip_text(receipt: &str) -> String {
-    let parts: Vec<String> = receipt
+fn receipt_tooltip_text(receipt: &hadron_lattice::WorkerReceipt) -> String {
+    let display = receipt.to_display_line();
+    let parts: Vec<String> = display
         .split(" | ")
         .map(|part| part.trim().replace('`', ""))
         .filter(|part| !part.is_empty())
@@ -3069,34 +3070,91 @@ fn promote_lesson_fields(text: &str, fallback_ts: i64) -> (String, String) {
 
 #[cfg(test)]
 mod receipt_badge_tests {
-    use super::{receipt_gate_tint, receipt_gate_verdict, receipt_tooltip_text};
+    use super::{receipt_gate_tint, receipt_tooltip_text};
+    use hadron_lattice::{GateVerdict, WorkerReceipt};
 
     const PASSED: &str = "branch: `quark/a/01` | head: `abcdef12` | files (1): `a.rs` | gate: `passed`";
 
     #[test]
     fn reads_the_gate_verdict() {
-        assert_eq!(receipt_gate_verdict(PASSED), Some("passed"));
-        assert_eq!(receipt_gate_verdict("gate: `no commits`"), Some("no commits"));
-        assert_eq!(receipt_gate_verdict("branch: `b`"), None);
-        assert_eq!(receipt_gate_verdict("gate: `unterminated"), None);
+        assert_eq!(WorkerReceipt::parse_legacy(PASSED).gate, GateVerdict::Passed);
+        assert_eq!(
+            WorkerReceipt::parse_legacy("gate: `no commits`").gate,
+            GateVerdict::NoCommits
+        );
+        assert_eq!(
+            WorkerReceipt::parse_legacy("gate: `already on base`").gate,
+            GateVerdict::AlreadyOnBase
+        );
+        assert_eq!(
+            WorkerReceipt::parse_legacy("gate: `rejected (audit)`").gate,
+            GateVerdict::Rejected {
+                reason: "audit".to_string()
+            }
+        );
+        assert_eq!(
+            WorkerReceipt::parse_legacy("branch: `b`").gate,
+            GateVerdict::Other(String::new())
+        );
+        assert_eq!(
+            WorkerReceipt::parse_legacy("gate: `unterminated").gate,
+            GateVerdict::Other(String::new())
+        );
     }
 
     #[test]
     fn tint_follows_the_gate() {
-        assert_eq!(receipt_gate_tint(PASSED), crate::theme::success());
-        assert_eq!(receipt_gate_tint("gate: `FAILED`"), crate::theme::error());
-        assert_eq!(receipt_gate_tint("gate: `conflicted`"), crate::theme::error());
-        assert_eq!(receipt_gate_tint("gate: `rejected (red-team)`"), crate::theme::error());
-        assert_eq!(receipt_gate_tint("gate: `rejected (invariant)`"), crate::theme::error());
-        assert_eq!(receipt_gate_tint("gate: `pending`"), crate::theme::text_muted());
-        assert_eq!(receipt_gate_tint("branch: `b`"), crate::theme::text_muted());
+        assert_eq!(receipt_gate_tint(&WorkerReceipt::parse_legacy(PASSED)), crate::theme::success());
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `already on base`")),
+            crate::theme::success()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `FAILED`")),
+            crate::theme::error()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `conflicted`")),
+            crate::theme::error()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `rejected (red-team)`")),
+            crate::theme::error()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `rejected (invariant)`")),
+            crate::theme::error()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `rejected (audit)`")),
+            crate::theme::error()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("gate: `pending`")),
+            crate::theme::text_muted()
+        );
+        assert_eq!(
+            receipt_gate_tint(&WorkerReceipt::parse_legacy("branch: `b`")),
+            crate::theme::text_muted()
+        );
     }
 
     #[test]
     fn tooltip_lists_every_part_on_its_own_line() {
         assert_eq!(
-            receipt_tooltip_text(PASSED),
+            receipt_tooltip_text(&WorkerReceipt::parse_legacy(PASSED)),
             "Engine Receipt\nbranch: quark/a/01\nhead: abcdef12\nfiles (1): a.rs\ngate: passed"
+        );
+        let timed = WorkerReceipt::from_parts(
+            "quark/a/01",
+            Some("abcdef123456"),
+            &["a.rs".to_string()],
+            GateVerdict::Passed,
+            Some(4.25),
+        );
+        assert_eq!(
+            receipt_tooltip_text(&timed),
+            "Engine Receipt\nbranch: quark/a/01\nhead: abcdef12\nfiles (1): a.rs\ngate: passed\ntime: 4.2s"
         );
     }
 }

@@ -4,12 +4,13 @@
 //! skill selection, prompt-cache efficiency, and merge-gate metrics, and supports
 //! comparing a candidate transcript against a saved baseline report.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use hadron_lattice::{
-    Actor, EnergyState, Event, Flavor, Kind, QuarkCard, QuarkId, QuarkState, Team,
+    Actor, EnergyState, Event, Flavor, GateVerdict, Kind, QuarkCard, QuarkId, QuarkState, Team,
+    WorkerReceipt,
 };
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -70,6 +71,66 @@ pub struct GateSummary {
     pub rebase_conflicts: usize,
     #[serde(default)]
     pub test_failures: usize,
+    #[serde(default)]
+    pub audit_blocks: usize,
+}
+
+/// Percentile latency summary (in seconds) computed from field event telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencySummary {
+    pub samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_secs: Option<f64>,
+}
+
+impl LatencySummary {
+    /// Compute deterministic linear-interpolated `p50`, `p90`, and `max` latency
+    /// statistics (in seconds) from finite non-negative samples.
+    pub fn from_samples(raw: &[f64]) -> Self {
+        let mut sorted: Vec<f64> = raw
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
+        if sorted.is_empty() {
+            return Self::default();
+        }
+        sorted.sort_by(f64::total_cmp);
+        let max_secs = sorted.last().copied();
+        Self {
+            samples: sorted.len(),
+            p50_secs: percentile_sorted(&sorted, 0.50),
+            p90_secs: percentile_sorted(&sorted, 0.90),
+            max_secs,
+        }
+    }
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
+    }
+    let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    Some(sorted[lo] + frac * (sorted[hi] - sorted[lo]))
+}
+
+fn format_latency_summary(summary: &LatencySummary) -> String {
+    match (summary.p50_secs, summary.p90_secs, summary.max_secs) {
+        (Some(p50), Some(p90), Some(max)) if summary.samples > 0 => {
+            format!("{p50:.1}s / {p90:.1}s / {max:.1}s ({})", summary.samples)
+        }
+        _ => format!("n/a ({})", summary.samples),
+    }
 }
 
 /// Aggregate runtime reliability and advisory counters across the transcript.
@@ -103,6 +164,10 @@ pub struct TrajectoryEvalReport {
     pub gate: GateSummary,
     #[serde(default)]
     pub reliability: RuntimeReliabilitySummary,
+    #[serde(default)]
+    pub turn_latency: LatencySummary,
+    #[serde(default)]
+    pub gate_latency: LatencySummary,
 }
 
 /// Signed metric delta between a baseline [`TrajectoryEvalReport`] and a candidate report.
@@ -137,6 +202,10 @@ pub struct EvalDelta {
     pub liveness_advisories_delta: isize,
     #[serde(default)]
     pub evidence_claim_advisories_delta: isize,
+    #[serde(default)]
+    pub turn_latency_p50_delta: Option<f64>,
+    #[serde(default)]
+    pub gate_latency_p50_delta: Option<f64>,
     pub skill_histogram_delta: BTreeMap<String, isize>,
 }
 
@@ -201,6 +270,20 @@ impl TrajectoryEvalReport {
             self.gate.invariant_lint_blocks,
             self.gate.rebase_conflicts,
             self.gate.test_failures
+        ));
+        if self.gate.audit_blocks > 0 {
+            out.push_str(&format!(
+                "| Gate audit blocks (fail-closed) | {} |\n",
+                self.gate.audit_blocks
+            ));
+        }
+        out.push_str(&format!(
+            "| Turn latency (p50 / p90 / max, n) | {} |\n",
+            format_latency_summary(&self.turn_latency)
+        ));
+        out.push_str(&format!(
+            "| Gate latency (p50 / p90 / max, n) | {} |\n",
+            format_latency_summary(&self.gate_latency)
         ));
         out.push_str(&format!(
             "| Turn errors / stream retries | {} / {} |\n",
@@ -336,6 +419,20 @@ impl EvalDelta {
             evidence_claim_advisories_delta: candidate.reliability.evidence_claim_advisories
                 as isize
                 - baseline.reliability.evidence_claim_advisories as isize,
+            turn_latency_p50_delta: match (
+                baseline.turn_latency.p50_secs,
+                candidate.turn_latency.p50_secs,
+            ) {
+                (Some(b), Some(c)) => Some(c - b),
+                _ => None,
+            },
+            gate_latency_p50_delta: match (
+                baseline.gate_latency.p50_secs,
+                candidate.gate_latency.p50_secs,
+            ) {
+                (Some(b), Some(c)) => Some(c - b),
+                _ => None,
+            },
             skill_histogram_delta,
         }
     }
@@ -381,6 +478,12 @@ impl EvalDelta {
             "| Advisories (Rule 1 liveness / evidence claim) | {:+} / {:+} |\n",
             self.liveness_advisories_delta, self.evidence_claim_advisories_delta
         ));
+        if let Some(d) = self.turn_latency_p50_delta {
+            out.push_str(&format!("| Turn latency p50 | {:+.1}s |\n", d));
+        }
+        if let Some(d) = self.gate_latency_p50_delta {
+            out.push_str(&format!("| Gate latency p50 | {:+.1}s |\n", d));
+        }
         if !self.skill_histogram_delta.is_empty() {
             out.push_str("\n### Skill Histogram Delta\n\n");
             for (skill, delta) in &self.skill_histogram_delta {
@@ -452,6 +555,8 @@ pub fn evaluate_field_events(
     };
     let gate = evaluate_gate_outcomes(events);
     let reliability = evaluate_reliability(events);
+    let turn_latency = LatencySummary::from_samples(&extract_turn_latency_samples(events));
+    let gate_latency = LatencySummary::from_samples(&extract_gate_latency_samples(events));
 
     TrajectoryEvalReport {
         schema_version: EVAL_SCHEMA_VERSION,
@@ -469,6 +574,8 @@ pub fn evaluate_field_events(
         cache_hit_ratio,
         gate,
         reliability,
+        turn_latency,
+        gate_latency,
     }
 }
 
@@ -618,7 +725,18 @@ fn evaluate_field_files(
         .iter()
         .map(|events| evaluate_field_events(events, &roster, &skills))
         .collect();
-    Ok(merge_reports(&reports))
+    let mut merged = merge_reports(&reports);
+    if session_events.len() > 1 {
+        let mut all_turn_samples = Vec::new();
+        let mut all_gate_samples = Vec::new();
+        for events in &session_events {
+            all_turn_samples.extend(extract_turn_latency_samples(events));
+            all_gate_samples.extend(extract_gate_latency_samples(events));
+        }
+        merged.turn_latency = LatencySummary::from_samples(&all_turn_samples);
+        merged.gate_latency = LatencySummary::from_samples(&all_gate_samples);
+    }
+    Ok(merged)
 }
 
 fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
@@ -641,6 +759,8 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         cache_hit_ratio: None,
         gate: GateSummary::default(),
         reliability: RuntimeReliabilitySummary::default(),
+        turn_latency: LatencySummary::default(),
+        gate_latency: LatencySummary::default(),
     };
 
     for r in reports {
@@ -672,6 +792,7 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         merged.gate.invariant_lint_blocks += r.gate.invariant_lint_blocks;
         merged.gate.rebase_conflicts += r.gate.rebase_conflicts;
         merged.gate.test_failures += r.gate.test_failures;
+        merged.gate.audit_blocks += r.gate.audit_blocks;
         merged.reliability.turn_errors += r.reliability.turn_errors;
         merged.reliability.stream_error_retries += r.reliability.stream_error_retries;
         merged.reliability.quota_depleted_skips += r.reliability.quota_depleted_skips;
@@ -687,7 +808,42 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
     }
     let gate_total = merged.gate.passed + merged.gate.blocked;
     merged.gate.pass_rate = (gate_total > 0).then(|| merged.gate.passed as f64 / gate_total as f64);
+    merged.turn_latency = merge_latency_summaries(reports.iter().map(|r| &r.turn_latency));
+    merged.gate_latency = merge_latency_summaries(reports.iter().map(|r| &r.gate_latency));
     merged
+}
+
+fn merge_latency_summaries<'a>(
+    summaries: impl Iterator<Item = &'a LatencySummary>,
+) -> LatencySummary {
+    let mut total_samples = 0usize;
+    let mut max_secs: Option<f64> = None;
+    let mut p50_weighted = 0.0f64;
+    let mut p90_weighted = 0.0f64;
+    let mut weighted_samples = 0usize;
+    for s in summaries {
+        if s.samples == 0 {
+            continue;
+        }
+        total_samples += s.samples;
+        if let Some(m) = s.max_secs {
+            max_secs = Some(max_secs.map_or(m, |cur| cur.max(m)));
+        }
+        if let (Some(p50), Some(p90)) = (s.p50_secs, s.p90_secs) {
+            p50_weighted += p50 * s.samples as f64;
+            p90_weighted += p90 * s.samples as f64;
+            weighted_samples += s.samples;
+        }
+    }
+    if total_samples == 0 {
+        return LatencySummary::default();
+    }
+    LatencySummary {
+        samples: total_samples,
+        p50_secs: (weighted_samples > 0).then(|| p50_weighted / weighted_samples as f64),
+        p90_secs: (weighted_samples > 0).then(|| p90_weighted / weighted_samples as f64),
+        max_secs,
+    }
 }
 
 fn roster_from_team(team: &Team) -> Vec<QuarkCard> {
@@ -1278,24 +1434,30 @@ enum GateOutcomeKind {
 enum GateBlockReasonKind {
     RedTeam,
     InvariantLint,
+    AuditUnavailable,
     RebaseConflict,
     TestFailure,
 }
 
-fn classify_receipt_block_reason(receipt: &str) -> Option<GateBlockReasonKind> {
-    let verdict = parse_receipt_field(receipt, "gate")?;
-    match verdict.trim().to_ascii_lowercase().as_str() {
-        "failed" | "fail" => Some(GateBlockReasonKind::TestFailure),
-        "conflicted" => Some(GateBlockReasonKind::RebaseConflict),
-        "rejected (red-team)" => Some(GateBlockReasonKind::RedTeam),
-        "rejected (invariant)" | "rejected (rule)" => Some(GateBlockReasonKind::InvariantLint),
-        _ => None,
+fn classify_receipt_block_reason(receipt: &WorkerReceipt) -> Option<GateBlockReasonKind> {
+    match &receipt.gate {
+        GateVerdict::Red => Some(GateBlockReasonKind::TestFailure),
+        GateVerdict::Conflicted => Some(GateBlockReasonKind::RebaseConflict),
+        GateVerdict::Rejected { reason } => match reason.trim().to_ascii_lowercase().as_str() {
+            "red-team" => Some(GateBlockReasonKind::RedTeam),
+            "invariant" | "rule" => Some(GateBlockReasonKind::InvariantLint),
+            _ => Some(GateBlockReasonKind::AuditUnavailable),
+        },
+        GateVerdict::Passed
+        | GateVerdict::NoCommits
+        | GateVerdict::AlreadyOnBase
+        | GateVerdict::Skipped
+        | GateVerdict::Other(_) => None,
     }
 }
 
-fn receipt_verdict_is_legacy_conflicted(receipt: &str) -> bool {
-    parse_receipt_field(receipt, "gate")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("conflicted"))
+fn receipt_verdict_is_legacy_conflicted(receipt: &WorkerReceipt) -> bool {
+    matches!(receipt.gate, GateVerdict::Conflicted)
 }
 
 fn classify_prose_block_reason(body: &str) -> Option<GateBlockReasonKind> {
@@ -1305,6 +1467,8 @@ fn classify_prose_block_reason(body: &str) -> Option<GateBlockReasonKind> {
         || body.contains("Merge gate rejected by ProjectRules")
     {
         Some(GateBlockReasonKind::InvariantLint)
+    } else if body.contains("Merge gate rejected:") {
+        Some(GateBlockReasonKind::AuditUnavailable)
     } else if (body.contains("rebasing onto ") && body.contains(" conflicts"))
         || body.contains("AST block conflict detected")
         || body.contains("Rebase merge conflict")
@@ -1325,26 +1489,23 @@ fn record_block_reason(summary: &mut GateSummary, reason: Option<GateBlockReason
     match reason {
         Some(GateBlockReasonKind::RedTeam) => summary.red_team_blocks += 1,
         Some(GateBlockReasonKind::InvariantLint) => summary.invariant_lint_blocks += 1,
+        Some(GateBlockReasonKind::AuditUnavailable) => summary.audit_blocks += 1,
         Some(GateBlockReasonKind::RebaseConflict) => summary.rebase_conflicts += 1,
         Some(GateBlockReasonKind::TestFailure) => summary.test_failures += 1,
         None => {}
     }
 }
 
-fn parse_receipt_field<'a>(receipt: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = format!("{key}: `");
-    let start = receipt.find(&prefix)? + prefix.len();
-    let rest = &receipt[start..];
-    rest.find('`').map(|end| &rest[..end])
-}
-
-fn classify_receipt_gate_outcome(receipt: &str) -> Option<GateOutcomeKind> {
-    let verdict = parse_receipt_field(receipt, "gate")?;
-    match verdict.trim().to_ascii_lowercase().as_str() {
-        "passed" | "pass" | "landed" | "already on base" => Some(GateOutcomeKind::Passed),
-        "failed" | "fail" | "conflicted" | "blocked" => Some(GateOutcomeKind::Blocked),
-        v if v.starts_with("rejected") => Some(GateOutcomeKind::Blocked),
-        _ => None,
+fn classify_receipt_gate_outcome(receipt: &WorkerReceipt) -> Option<GateOutcomeKind> {
+    match &receipt.gate {
+        GateVerdict::Passed | GateVerdict::AlreadyOnBase => Some(GateOutcomeKind::Passed),
+        GateVerdict::Red | GateVerdict::Conflicted | GateVerdict::Rejected { .. } => {
+            Some(GateOutcomeKind::Blocked)
+        }
+        GateVerdict::Other(v) if v.eq_ignore_ascii_case("blocked") => {
+            Some(GateOutcomeKind::Blocked)
+        }
+        GateVerdict::NoCommits | GateVerdict::Skipped | GateVerdict::Other(_) => None,
     }
 }
 
@@ -1407,7 +1568,7 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
     > = HashMap::new();
 
     for e in events {
-        if let Some(receipt) = e.receipt.as_deref() {
+        if let Some(receipt) = e.receipt.as_ref() {
             if let Some(outcome) = classify_receipt_gate_outcome(receipt) {
                 let reason = match outcome {
                     GateOutcomeKind::Passed => {
@@ -1421,10 +1582,10 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
                         r
                     }
                 };
-                if let Some(branch) = parse_receipt_field(receipt, "branch") {
+                if !receipt.branch.trim().is_empty() {
                     let from_legacy_conflicted = receipt_verdict_is_legacy_conflicted(receipt);
                     pending_gluon_ack
-                        .entry((branch.to_string(), outcome))
+                        .entry((receipt.branch.clone(), outcome))
                         .or_default()
                         .push((reason, from_legacy_conflicted));
                 }
@@ -1479,6 +1640,78 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
     let total = summary.passed + summary.blocked;
     summary.pass_rate = (total > 0).then(|| summary.passed as f64 / total as f64);
     summary
+}
+
+fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
+    let mut samples = Vec::new();
+    let mut pending_excited: HashMap<&str, VecDeque<chrono::DateTime<chrono::Utc>>> =
+        HashMap::new();
+    let mut measured_turns: HashSet<Ulid> = HashSet::new();
+    let mut turn_bounds: HashMap<Ulid, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, usize)> =
+        HashMap::new();
+
+    for e in events {
+        if let Some(turn_id) = e.turn {
+            turn_bounds
+                .entry(turn_id)
+                .and_modify(|(min_ts, max_ts, count)| {
+                    if e.ts < *min_ts {
+                        *min_ts = e.ts;
+                    }
+                    if e.ts > *max_ts {
+                        *max_ts = e.ts;
+                    }
+                    *count += 1;
+                })
+                .or_insert((e.ts, e.ts, 1));
+        }
+
+        let Actor::Quark(q) = &e.from else { continue };
+        match &e.kind {
+            Kind::Status {
+                state: QuarkState::Excited,
+            } => {
+                pending_excited
+                    .entry(q.as_str())
+                    .or_default()
+                    .push_back(e.ts);
+            }
+            Kind::Status {
+                state: QuarkState::Ground | QuarkState::Waiting | QuarkState::Error,
+            } => {
+                if let Some(start) = pending_excited.get_mut(q.as_str()).and_then(VecDeque::pop_front) {
+                    let millis = e.ts.signed_duration_since(start).num_milliseconds();
+                    if millis >= 0 {
+                        samples.push(millis as f64 / 1000.0);
+                        if let Some(turn_id) = e.turn {
+                            measured_turns.insert(turn_id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fallback for synthetic transcripts carrying turn ULIDs without Status::Excited/Ground pairs.
+    for (turn_id, (min_ts, max_ts, count)) in turn_bounds {
+        if count >= 2 && !measured_turns.contains(&turn_id) {
+            let millis = max_ts.signed_duration_since(min_ts).num_milliseconds();
+            if millis > 0 {
+                samples.push(millis as f64 / 1000.0);
+            }
+        }
+    }
+
+    samples
+}
+
+fn extract_gate_latency_samples(events: &[Event]) -> Vec<f64> {
+    events
+        .iter()
+        .filter_map(|e| e.receipt.as_ref().and_then(|r| r.gate_secs))
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .collect()
 }
 
 fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
@@ -1932,7 +2165,7 @@ mod tests {
         )
         .with_receipt(format!(
             "branch: `{branch_a}` | head: `11111111` | files (1): `a.rs` | gate: `FAILED`"
-        ));
+        ).into());
         let gluon_handback = Event::new(
             Actor::Gluon,
             Some(QuarkId::new("opus")),
@@ -1952,7 +2185,7 @@ mod tests {
         )
         .with_receipt(format!(
             "branch: `{branch_a}` | head: `22222222` | files (1): `a.rs` | gate: `passed`"
-        ));
+        ).into());
         let gluon_merged_a = Event::new(
             Actor::Gluon,
             None,
@@ -1970,7 +2203,7 @@ mod tests {
         )
         .with_receipt(
             "branch: `quark/opus/01RO` | head: `33333333` | changes: `none` | gate: `no commits`"
-                .to_string(),
+                .into(),
         );
         // Orchestrator / legacy turn with no receipt falls back to Gluon prose.
         let gluon_merged_orch = Event::new(
@@ -2202,7 +2435,7 @@ mod tests {
             )
             .with_receipt(format!(
                 "branch: `{branch_test}` | head: `11111111` | files (1): `a.rs` | gate: `FAILED`"
-            )),
+            ).into()),
             Event::new(
                 Actor::Gluon,
                 Some(QuarkId::new("opus")),
@@ -2222,7 +2455,7 @@ mod tests {
             )
             .with_receipt(format!(
                 "branch: `{branch_rebase}` | head: `22222222` | files (1): `b.rs` | gate: `conflicted`"
-            )),
+            ).into()),
             Event::new(
                 Actor::Gluon,
                 Some(QuarkId::new("opus")),
@@ -2242,7 +2475,7 @@ mod tests {
             )
             .with_receipt(format!(
                 "branch: `{branch_redteam}` | head: `33333333` | files (1): `c.rs` | gate: `passed`"
-            )),
+            ).into()),
             Event::new(
                 Actor::Gluon,
                 Some(QuarkId::new("opus")),
@@ -2567,7 +2800,7 @@ mod tests {
                 Some(QuarkId::new("orch")),
                 Kind::Message { body: "@orchestrator secret attempt".to_string() },
             )
-            .with_receipt("branch: `quark/opus/01RT1` | head: `11111111` | files (1): `k.rs` | gate: `rejected (red-team)`".to_string()),
+            .with_receipt("branch: `quark/opus/01RT1` | head: `11111111` | files (1): `k.rs` | gate: `rejected (red-team)`".into()),
             Event::new(
                 Actor::Gluon,
                 Some(QuarkId::new("opus")),
@@ -2583,20 +2816,20 @@ mod tests {
                 Some(QuarkId::new("orch")),
                 Kind::Message { body: "@orchestrator lint attempt".to_string() },
             )
-            .with_receipt("branch: `quark/opus/01INV1` | head: `22222222` | files (1): `a.rs` | gate: `rejected (invariant)`".to_string()),
+            .with_receipt("branch: `quark/opus/01INV1` | head: `22222222` | files (1): `a.rs` | gate: `rejected (invariant)`".into()),
             Event::new(
                 Actor::Quark(QuarkId::new("opus")),
                 Some(QuarkId::new("orch")),
                 Kind::Message { body: "@orchestrator rule attempt".to_string() },
             )
-            .with_receipt("branch: `quark/opus/01RULE1` | head: `33333333` | files (1): `b.rs` | gate: `rejected (rule)`".to_string()),
+            .with_receipt("branch: `quark/opus/01RULE1` | head: `33333333` | files (1): `b.rs` | gate: `rejected (rule)`".into()),
             // 3. Legacy pre-split receipt (`gate: conflicted`) paired with RedTeamAuditor handback.
             Event::new(
                 Actor::Quark(QuarkId::new("opus")),
                 Some(QuarkId::new("orch")),
                 Kind::Message { body: "@orchestrator legacy redteam".to_string() },
             )
-            .with_receipt("branch: `quark/opus/01LEG1` | head: `44444444` | files (1): `c.rs` | gate: `conflicted`".to_string()),
+            .with_receipt("branch: `quark/opus/01LEG1` | head: `44444444` | files (1): `c.rs` | gate: `conflicted`".into()),
             Event::new(
                 Actor::Gluon,
                 Some(QuarkId::new("opus")),
@@ -2612,7 +2845,7 @@ mod tests {
                 Some(QuarkId::new("orch")),
                 Kind::Message { body: "@orchestrator genuine conflict".to_string() },
             )
-            .with_receipt("branch: `quark/opus/01CONF1` | head: `55555555` | files (1): `d.rs` | gate: `conflicted`".to_string()),
+            .with_receipt("branch: `quark/opus/01CONF1` | head: `55555555` | files (1): `d.rs` | gate: `conflicted`".into()),
             Event::new(
                 Actor::Gluon,
                 Some(QuarkId::new("opus")),
@@ -2630,5 +2863,143 @@ mod tests {
         assert_eq!(report.gate.invariant_lint_blocks, 2);
         assert_eq!(report.gate.rebase_conflicts, 1);
         assert_eq!(report.gate.test_failures, 0);
+    }
+
+    #[test]
+    fn evaluate_gate_outcomes_classifies_rejected_audit_and_already_on_base() {
+        let roster = test_roster();
+        let skills = builtins();
+        let events = vec![
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator audit unavailable".to_string(),
+                },
+            )
+            .with_receipt(WorkerReceipt::from_parts(
+                "quark/opus/01AUD",
+                Some("aaaa1111"),
+                &["a.rs".to_string()],
+                GateVerdict::Rejected {
+                    reason: "audit".to_string(),
+                },
+                Some(0.4),
+            )),
+            Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "@orchestrator already landed".to_string(),
+                },
+            )
+            .with_receipt(WorkerReceipt::from_parts(
+                "quark/opus/01BASE",
+                Some("bbbb2222"),
+                &[],
+                GateVerdict::AlreadyOnBase,
+                Some(1.2),
+            )),
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.gate.passed, 1);
+        assert_eq!(report.gate.blocked, 1);
+        assert_eq!(report.gate.audit_blocks, 1);
+        assert_eq!(report.gate.red_team_blocks, 0);
+        assert_eq!(report.gate.invariant_lint_blocks, 0);
+        assert_eq!(report.gate_latency.samples, 2);
+        let md = report.to_markdown();
+        assert!(md.contains("| Gate audit blocks (fail-closed) | 1 |"), "{md}");
+    }
+
+    #[test]
+    fn evaluate_latency_summary_computes_turn_and_gate_percentiles_and_markdown() {
+        let roster = test_roster();
+        let skills = builtins();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let mut events = Vec::new();
+        // 3 turns lasting 10s, 20s, and 50s, with gate durations 2.0s, 4.0s, 10.0s.
+        for (idx, (turn_secs, gate_secs)) in [(10i64, 2.0f64), (20, 4.0), (50, 10.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let turn_id = Ulid::new();
+            let start = base + chrono::Duration::seconds(idx as i64 * 100);
+            let end = start + chrono::Duration::seconds(turn_secs);
+
+            let mut excited = Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Status {
+                    state: QuarkState::Excited,
+                },
+            );
+            excited.ts = start;
+            events.push(excited);
+
+            let mut reply = Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: format!("@orchestrator task {idx} done"),
+                },
+            )
+            .with_turn(turn_id)
+            .with_receipt(WorkerReceipt::from_parts(
+                format!("quark/opus/01T{idx}"),
+                Some("12345678"),
+                &["src/lib.rs".to_string()],
+                GateVerdict::Passed,
+                Some(gate_secs),
+            ));
+            reply.ts = end - chrono::Duration::seconds(1);
+            events.push(reply);
+
+            let mut ground = Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Status {
+                    state: QuarkState::Ground,
+                },
+            )
+            .with_turn(turn_id);
+            ground.ts = end;
+            events.push(ground);
+        }
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.schema_version, EVAL_SCHEMA_VERSION);
+        assert_eq!(report.turn_latency.samples, 3);
+        assert!((report.turn_latency.p50_secs.unwrap() - 20.0).abs() < 1e-6);
+        assert!((report.turn_latency.p90_secs.unwrap() - 44.0).abs() < 1e-6);
+        assert!((report.turn_latency.max_secs.unwrap() - 50.0).abs() < 1e-6);
+
+        assert_eq!(report.gate_latency.samples, 3);
+        assert!((report.gate_latency.p50_secs.unwrap() - 4.0).abs() < 1e-6);
+        assert!((report.gate_latency.p90_secs.unwrap() - 8.8).abs() < 1e-6);
+        assert!((report.gate_latency.max_secs.unwrap() - 10.0).abs() < 1e-6);
+
+        let md = report.to_markdown();
+        assert!(
+            md.contains("| Turn latency (p50 / p90 / max, n) | 20.0s / 44.0s / 50.0s (3) |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| Gate latency (p50 / p90 / max, n) | 4.0s / 8.8s / 10.0s (3) |"),
+            "{md}"
+        );
+
+        // v1 baseline compatibility: omitting latency fields defaults cleanly.
+        let mut raw: serde_json::Value = serde_json::to_value(&report).unwrap();
+        let obj = raw.as_object_mut().unwrap();
+        obj.remove("turn_latency");
+        obj.remove("gate_latency");
+        let parsed: TrajectoryEvalReport = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.turn_latency, LatencySummary::default());
+        assert_eq!(parsed.gate_latency, LatencySummary::default());
     }
 }

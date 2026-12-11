@@ -81,13 +81,21 @@ impl AuditRejectionKind {
         }
     }
 
-    pub(super) fn receipt_verdict(self) -> &'static str {
-        match self {
-            Self::RedTeam => "rejected (red-team)",
-            Self::InvariantLint => "rejected (invariant)",
-            Self::ProjectRule => "rejected (rule)",
-            Self::Audit => "rejected (audit)",
+    pub(super) fn gate_verdict(self) -> hadron_lattice::GateVerdict {
+        let reason = match self {
+            Self::RedTeam => "red-team",
+            Self::InvariantLint => "invariant",
+            Self::ProjectRule => "rule",
+            Self::Audit => "audit",
+        };
+        hadron_lattice::GateVerdict::Rejected {
+            reason: reason.to_string(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn receipt_verdict(self) -> String {
+        self.gate_verdict().display_label().into_owned()
     }
 }
 
@@ -96,12 +104,18 @@ impl AuditRejectionKind {
 /// remain responsive while a quark's test suite runs.
 pub(super) enum PreGateOutcome {
     NoCommits,
-    Conflicted(String),
+    Conflicted {
+        err: String,
+        gate_secs: f64,
+    },
     AuditRejected {
         kind: AuditRejectionKind,
         reason: String,
+        gate_secs: f64,
     },
-    Emptied,
+    Emptied {
+        gate_secs: f64,
+    },
     Ready {
         state: hadron_gatekeeper::BranchState,
         passed: bool,
@@ -113,7 +127,21 @@ pub(super) enum PreGateOutcome {
         /// Non-blocking `Warn` project gate rule violations from `.hadron/rules.json`.
         rule_warnings: Vec<hadron_gatekeeper::InvariantViolation>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        gate_secs: f64,
     },
+}
+
+impl PreGateOutcome {
+    /// Active pre-gate wall-clock duration in seconds (`None` when no commits ran the gate).
+    pub(super) fn gate_secs(&self) -> Option<f64> {
+        match self {
+            Self::NoCommits => None,
+            Self::Conflicted { gate_secs, .. }
+            | Self::AuditRejected { gate_secs, .. }
+            | Self::Emptied { gate_secs }
+            | Self::Ready { gate_secs, .. } => Some(*gate_secs),
+        }
+    }
 }
 
 /// A specific diagnostic fault point extracted from compiler/test/git output.
@@ -902,6 +930,10 @@ impl super::Engine {
         if state.commits == 0 {
             return Ok(PreGateOutcome::NoCommits);
         }
+        let gate_started = std::time::Instant::now();
+        let elapsed_secs = || {
+            (gate_started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0
+        };
 
         let state = if state.dirty {
             state
@@ -909,7 +941,10 @@ impl super::Engine {
             heartbeat.set_stage(&format!("syncing branch onto {}", t.base));
             match runner.sync(&t.wt, &t.base) {
                 crate::merge::Synced::Conflicted(err) => {
-                    return Ok(PreGateOutcome::Conflicted(err));
+                    return Ok(PreGateOutcome::Conflicted {
+                        err,
+                        gate_secs: elapsed_secs(),
+                    });
                 }
                 crate::merge::Synced::AlreadyCurrent => state,
                 crate::merge::Synced::Rebased => BranchState {
@@ -919,7 +954,9 @@ impl super::Engine {
             }
         };
         if state.commits == 0 {
-            return Ok(PreGateOutcome::Emptied);
+            return Ok(PreGateOutcome::Emptied {
+                gate_secs: elapsed_secs(),
+            });
         }
 
         // Fail fast: the static diff audit takes milliseconds, the suite takes minutes.
@@ -931,7 +968,11 @@ impl super::Engine {
             other => {
                 if let Some(reason) = other.rejection() {
                     let kind = AuditRejectionKind::from_reason(&reason);
-                    return Ok(PreGateOutcome::AuditRejected { kind, reason });
+                    return Ok(PreGateOutcome::AuditRejected {
+                        kind,
+                        reason,
+                        gate_secs: elapsed_secs(),
+                    });
                 }
                 Vec::new()
             }
@@ -988,6 +1029,7 @@ impl super::Engine {
             tally,
             rule_warnings,
             permit,
+            gate_secs: elapsed_secs(),
         })
     }
 
@@ -1053,7 +1095,7 @@ impl super::Engine {
                 .await?;
                 return Ok(true);
             }
-            PreGateOutcome::Conflicted(err) => {
+            PreGateOutcome::Conflicted { err, .. } => {
                 // A conflict a machine must not resolve *unattended* — but the quark
                 // whose branch it is may absolutely resolve it, in its own tree, with
                 // its own judgment. Hand it back rather than freezing it.
@@ -1083,7 +1125,7 @@ impl super::Engine {
             // early-out above: this branch has been visibly failing, and going quiet is
             // indistinguishable from the gate breaking. `Actor::Gluon` + `to: None` + no
             // line starting with `@` prints without waking a seat.
-            PreGateOutcome::Emptied => {
+            PreGateOutcome::Emptied { .. } => {
                 record_quark_turn_outcome(
                     self,
                     &hadron_dir,
@@ -1119,6 +1161,7 @@ impl super::Engine {
                 tally,
                 rule_warnings,
                 permit,
+                ..
             } => (state, passed, tail, tally, rule_warnings, permit),
         };
 
@@ -2387,9 +2430,10 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             .await
             .unwrap();
         match out {
-            PreGateOutcome::AuditRejected { kind, reason } => {
+            PreGateOutcome::AuditRejected { kind, reason, gate_secs } => {
                 assert_eq!(kind, AuditRejectionKind::RedTeam);
-                assert!(reason.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {reason}")
+                assert!(reason.starts_with("Merge gate rejected by RedTeamAuditor"), "got: {reason}");
+                assert!(gate_secs >= 0.0 && gate_secs.is_finite());
             }
             _ => panic!("an audit violation must reject at the pre-gate as AuditRejected"),
         }

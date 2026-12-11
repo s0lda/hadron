@@ -6545,6 +6545,8 @@ mod tests {
                 liveness_advisories: 3,
                 evidence_claim_advisories: 5,
             },
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
         };
 
         let without_dream = format_eval_command_summary_with_scope(&report, None, None);

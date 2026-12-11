@@ -570,7 +570,7 @@ impl super::Engine {
                             idx,
                             crate::adapter::prompt::append_structured_receipt(
                                 body,
-                                e.receipt.as_deref(),
+                                e.receipt.as_ref(),
                             )
                             .into_owned(),
                         )
@@ -738,7 +738,7 @@ impl super::Engine {
                     } else {
                         crate::adapter::prompt::append_structured_receipt(
                             body,
-                            trigger.receipt.as_deref(),
+                            trigger.receipt.as_ref(),
                         )
                         .into_owned()
                     };

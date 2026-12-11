@@ -565,3 +565,94 @@ fn split_legacy_engine_receipt_leaves_other_bodies_alone() {
         assert_eq!(split_legacy_engine_receipt(body), (body, None), "{body:?}");
     }
 }
+
+#[test]
+fn worker_receipt_accepts_both_legacy_string_and_structured_json_in_schema_v1() {
+    let legacy_line = r#"{"v":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ts":"2026-07-10T14:00:00Z","from":"opus","to":"orch","receipt":"branch: `quark/opus/01` | head: `abcdef12` | files (3): `a.rs`, `b.rs` (+1 more) | gate: `rejected (audit)`","kind":"message","body":"done"}"#;
+    let (legacy_ev, migrated) = Event::from_versioned_json(legacy_line).unwrap();
+    assert!(!migrated);
+    let r = legacy_ev.receipt.as_ref().expect("legacy receipt parsed");
+    assert_eq!(r.branch, "quark/opus/01");
+    assert_eq!(r.head.as_deref(), Some("abcdef12"));
+    assert_eq!(r.files, vec!["a.rs".to_string(), "b.rs".to_string()]);
+    assert_eq!(r.extra_files, 1);
+    assert_eq!(r.total_files(), 3);
+    assert!(r.has_changes());
+    assert_eq!(
+        r.gate,
+        GateVerdict::Rejected {
+            reason: "audit".to_string()
+        }
+    );
+    assert_eq!(r.gate_secs, None);
+
+    // Structured JSON round-trip preserves gate_secs and FIELD_SCHEMA_VERSION = 1.
+    let typed = WorkerReceipt::from_parts(
+        "quark/opus/02",
+        Some("1234567890abcdef"),
+        &["src/lib.rs".to_string()],
+        GateVerdict::AlreadyOnBase,
+        Some(14.375),
+    );
+    let ev = Event::new(
+        Actor::Quark(QuarkId::new("opus")),
+        Some(QuarkId::new("orch")),
+        Kind::Message { body: "ok".into() },
+    )
+    .with_receipt(typed.clone());
+    let encoded = serde_json::to_string(&ev).unwrap();
+    assert!(encoded.contains("\"gate\":\"already_on_base\""), "{encoded}");
+    assert!(encoded.contains("\"gate_secs\":14.375"), "{encoded}");
+    let (decoded, migrated2) = Event::from_versioned_json(&encoded).unwrap();
+    assert!(!migrated2);
+    assert_eq!(decoded.v, FIELD_SCHEMA_VERSION);
+    assert_eq!(decoded.receipt, Some(typed));
+}
+
+#[test]
+fn gate_verdict_and_worker_receipt_display_parse_parity() {
+    let cases = [
+        (GateVerdict::Passed, "passed", true, false),
+        (GateVerdict::AlreadyOnBase, "already on base", true, false),
+        (GateVerdict::NoCommits, "no commits", false, false),
+        (GateVerdict::Red, "FAILED", false, true),
+        (GateVerdict::Conflicted, "conflicted", false, true),
+        (GateVerdict::Skipped, "skipped", false, false),
+        (
+            GateVerdict::Rejected {
+                reason: "red-team".to_string(),
+            },
+            "rejected (red-team)",
+            false,
+            true,
+        ),
+        (
+            GateVerdict::Rejected {
+                reason: "audit".to_string(),
+            },
+            "rejected (audit)",
+            false,
+            true,
+        ),
+        (GateVerdict::Other("pending".to_string()), "pending", false, false),
+        (GateVerdict::Other("blocked".to_string()), "blocked", false, true),
+    ];
+
+    for (verdict, label, expect_passed, expect_blocked) in cases {
+        assert_eq!(verdict.display_label(), label);
+        assert_eq!(GateVerdict::parse_legacy(label), verdict);
+        assert_eq!(verdict.is_passed(), expect_passed, "{verdict:?}");
+        assert_eq!(verdict.is_blocked(), expect_blocked, "{verdict:?}");
+
+        let receipt = WorkerReceipt::from_parts(
+            "quark/a/01",
+            Some("deadbeef0000"),
+            &["src/main.rs".to_string()],
+            verdict.clone(),
+            Some(2.5),
+        );
+        let line = receipt.to_display_line();
+        let reparsed = WorkerReceipt::parse_legacy(&line);
+        assert_eq!(reparsed, receipt, "round-trip failed for `{line}`");
+    }
+}

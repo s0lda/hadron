@@ -175,7 +175,7 @@ impl StreamAccumulator {
                     {
                         self.error_step_count = 0;
                         self.in_error_state = false;
-                        if self.status == "error message" || self.status == "error" {
+                        if hadron_lattice::Activity::is_error_detail_label(&self.status) {
                             self.status.clear();
                         }
                     }
@@ -265,7 +265,7 @@ impl StreamAccumulator {
     }
 
     pub fn in_error_state(&self) -> bool {
-        self.in_error_state
+        self.in_error_state || hadron_lattice::Activity::is_error_detail_label(&self.status)
     }
 
     pub fn conversation_id(&self) -> Option<&str> {

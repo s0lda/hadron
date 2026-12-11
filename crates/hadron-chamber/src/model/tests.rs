@@ -1957,7 +1957,14 @@ fn a_structured_receipt_reaches_the_row_and_the_body_stays_clean() {
     let view = project(&[event]);
     let row = &view.messages[0];
     assert_eq!(row.body, "@orchestrator done");
-    assert_eq!(row.receipt.as_deref(), Some("branch: `b` | gate: `passed`"));
+    assert_eq!(
+        row.receipt.as_ref().map(hadron_lattice::WorkerReceipt::to_display_line).as_deref(),
+        Some("branch: `b` | gate: `passed`")
+    );
+    assert_eq!(
+        row.receipt.as_ref().map(|r| &r.gate),
+        Some(&hadron_lattice::GateVerdict::Passed)
+    );
 }
 
 #[test]
@@ -1967,7 +1974,14 @@ fn a_legacy_receipt_footer_is_lifted_out_of_the_body() {
     let view = project(&[event]);
     let row = &view.messages[0];
     assert_eq!(row.body, "@orchestrator done");
-    assert_eq!(row.receipt.as_deref(), Some("branch: `b` | gate: `FAILED`"));
+    assert_eq!(
+        row.receipt.as_ref().map(hadron_lattice::WorkerReceipt::to_display_line).as_deref(),
+        Some("branch: `b` | gate: `FAILED`")
+    );
+    assert_eq!(
+        row.receipt.as_ref().map(|r| &r.gate),
+        Some(&hadron_lattice::GateVerdict::Red)
+    );
 }
 
 #[test]
@@ -1985,5 +1999,12 @@ fn a_structured_receipt_wins_over_a_leftover_footer_which_is_still_stripped() {
         .with_receipt("gate: `passed`".into());
     let view = project(&[event]);
     assert_eq!(view.messages[0].body, "done");
-    assert_eq!(view.messages[0].receipt.as_deref(), Some("gate: `passed`"));
+    assert_eq!(
+        view.messages[0].receipt.as_ref().map(hadron_lattice::WorkerReceipt::to_display_line).as_deref(),
+        Some("gate: `passed`")
+    );
+    assert_eq!(
+        view.messages[0].receipt.as_ref().map(|r| &r.gate),
+        Some(&hadron_lattice::GateVerdict::Passed)
+    );
 }

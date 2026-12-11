@@ -78,7 +78,7 @@ pub struct MessageRow {
     /// The engine's verification receipt for a worker report, shown as a badge.
     /// Never part of `body`: legacy footers are split off in `render_row`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<String>,
+    pub receipt: Option<hadron_lattice::WorkerReceipt>,
 }
 
 impl MessageRow {
@@ -1204,7 +1204,10 @@ fn render_row(e: &Event, turn_usages: &HashMap<String, hadron_lattice::Usage>) -
     // Always lift a legacy footer out of a message body; a structured receipt wins.
     let (body, legacy_receipt) = match &e.kind {
         Kind::Message { .. } => match hadron_lattice::split_legacy_engine_receipt(&body) {
-            (clean, Some(r)) => (clean.to_string(), Some(r.to_string())),
+            (clean, Some(r)) => (
+                clean.to_string(),
+                Some(hadron_lattice::WorkerReceipt::parse_legacy(r)),
+            ),
             (_, None) => (body, None),
         },
         _ => (body, None),

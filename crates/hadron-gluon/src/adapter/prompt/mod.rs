@@ -145,9 +145,12 @@ pub(crate) fn compact_historical_field_body<'a>(
 /// in `field.jsonl` for the Chamber badge UI (SSOT — Rule 3).
 pub(crate) fn append_structured_receipt<'a>(
     body: &'a str,
-    receipt: Option<&str>,
+    receipt: Option<&hadron_lattice::WorkerReceipt>,
 ) -> std::borrow::Cow<'a, str> {
-    match receipt.map(str::trim).filter(|r| !r.is_empty()) {
+    match receipt
+        .map(hadron_lattice::WorkerReceipt::to_display_line)
+        .filter(|r| !r.is_empty())
+    {
         Some(r) if !body.contains("[Engine Receipt]") => {
             std::borrow::Cow::Owned(format!("{body}\n[Engine Receipt] {r}"))
         }
@@ -173,7 +176,7 @@ fn render_field_window_lines(
         if let Kind::Message { body } = &e.kind {
             let is_recent_tail = msg_pos >= tail_cutoff;
             let compacted = compact_historical_field_body(&e.from, body, is_recent_tail);
-            let with_receipt = append_structured_receipt(&compacted, e.receipt.as_deref());
+            let with_receipt = append_structured_receipt(&compacted, e.receipt.as_ref());
             lines.push(render_event_line(&e.from, &e.to, &with_receipt, roster));
         }
     }

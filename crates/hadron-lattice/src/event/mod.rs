@@ -165,6 +165,332 @@ pub enum Kind {
     Unknown { kind: String, raw: Value },
 }
 
+/// Maximum number of changed file paths listed inline in an engine verification receipt.
+pub const MAX_RECEIPT_PATHS: usize = 8;
+
+/// Machine-verified merge-gate verdict recorded on a [`WorkerReceipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateVerdict {
+    Passed,
+    NoCommits,
+    AlreadyOnBase,
+    Rejected { reason: String },
+    Red,
+    Conflicted,
+    Skipped,
+    Other(String),
+}
+
+impl GateVerdict {
+    /// Parse a legacy receipt `gate: \`<verdict>\`` label into a typed [`GateVerdict`].
+    pub fn parse_legacy(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "passed" | "pass" | "landed" => Self::Passed,
+            "no commits" | "no_commits" => Self::NoCommits,
+            "already on base" | "already_on_base" => Self::AlreadyOnBase,
+            "failed" | "fail" | "red" => Self::Red,
+            "conflicted" => Self::Conflicted,
+            "skipped" => Self::Skipped,
+            _ if lower.starts_with("rejected") => {
+                let rest = trimmed["rejected".len()..].trim();
+                let reason = if let Some(inner) =
+                    rest.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                {
+                    inner.trim()
+                } else {
+                    rest.trim_start_matches(':').trim()
+                };
+                Self::Rejected {
+                    reason: reason.to_string(),
+                }
+            }
+            _ => Self::Other(trimmed.to_string()),
+        }
+    }
+
+    /// Canonical human-readable label for display lines, tooltips, and prompts.
+    pub fn display_label(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Passed => std::borrow::Cow::Borrowed("passed"),
+            Self::NoCommits => std::borrow::Cow::Borrowed("no commits"),
+            Self::AlreadyOnBase => std::borrow::Cow::Borrowed("already on base"),
+            Self::Rejected { reason } => {
+                let trimmed = reason.trim();
+                if trimmed.is_empty() {
+                    std::borrow::Cow::Borrowed("rejected")
+                } else {
+                    std::borrow::Cow::Owned(format!("rejected ({trimmed})"))
+                }
+            }
+            Self::Red => std::borrow::Cow::Borrowed("FAILED"),
+            Self::Conflicted => std::borrow::Cow::Borrowed("conflicted"),
+            Self::Skipped => std::borrow::Cow::Borrowed("skipped"),
+            Self::Other(s) => std::borrow::Cow::Owned(s.clone()),
+        }
+    }
+
+    /// Returns `true` if this verdict represents a passing / landed merge gate.
+    pub fn is_passed(&self) -> bool {
+        matches!(self, Self::Passed | Self::AlreadyOnBase)
+    }
+
+    /// Returns `true` if this verdict represents a blocked / failed merge gate.
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::Red | Self::Conflicted | Self::Rejected { .. })
+            || matches!(self, Self::Other(s) if s.eq_ignore_ascii_case("blocked"))
+    }
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn sanitize_gate_secs(secs: Option<f64>) -> Option<f64> {
+    secs.filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| (s * 1000.0).round() / 1000.0)
+}
+
+fn extract_backticked_value<'a>(segment: &'a str, key_colon: &str) -> Option<&'a str> {
+    let rest = segment.strip_prefix(key_colon)?.trim();
+    let after_open = rest.strip_prefix('`')?;
+    let end = after_open.find('`')?;
+    Some(&after_open[..end])
+}
+
+fn extract_all_backticked(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        out.push(after[..close].to_string());
+        rest = &after[close + 1..];
+    }
+    out
+}
+
+fn extract_extra_count(s: &str) -> Option<usize> {
+    let start = s.find("(+")? + 2;
+    let rest = &s[start..];
+    let end = rest.find(" more)")?;
+    rest[..end].trim().parse::<usize>().ok()
+}
+
+/// Machine-generated engine verification receipt for a worker report.
+///
+/// Serializes as a structured JSON object on [`Event::receipt`] (additive within
+/// [`FIELD_SCHEMA_VERSION`] `= 1`) and deserializes backwards-compatibly from both
+/// structured JSON objects and legacy pipe-delimited receipt strings.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkerReceipt {
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub extra_files: usize,
+    pub gate: GateVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_secs: Option<f64>,
+}
+
+impl WorkerReceipt {
+    /// Construct a typed receipt from worktree snapshot and gate telemetry,
+    /// capping inline `files` at [`MAX_RECEIPT_PATHS`] and recording overflow in
+    /// `extra_files`.
+    pub fn from_parts(
+        branch: impl Into<String>,
+        head_sha: Option<&str>,
+        changed_paths: &[String],
+        gate: GateVerdict,
+        gate_secs: Option<f64>,
+    ) -> Self {
+        let head = head_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|sha| sha.chars().take(8).collect());
+        let files = changed_paths
+            .iter()
+            .take(MAX_RECEIPT_PATHS)
+            .cloned()
+            .collect();
+        let extra_files = changed_paths.len().saturating_sub(MAX_RECEIPT_PATHS);
+        Self {
+            branch: branch.into(),
+            head,
+            files,
+            extra_files,
+            gate,
+            gate_secs: sanitize_gate_secs(gate_secs),
+        }
+    }
+
+    /// Total number of changed files represented by this receipt (`files.len() + extra_files`).
+    pub fn total_files(&self) -> usize {
+        self.files.len().saturating_add(self.extra_files)
+    }
+
+    /// Whether this receipt records at least one changed file.
+    pub fn has_changes(&self) -> bool {
+        self.total_files() > 0
+    }
+
+    /// Whether this receipt carries no meaningful metadata at all.
+    pub fn is_empty(&self) -> bool {
+        self.branch.trim().is_empty()
+            && self.head.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.files.is_empty()
+            && self.extra_files == 0
+            && self.gate.display_label().is_empty()
+            && self.gate_secs.is_none()
+    }
+
+    /// Format this receipt as the canonical single-line display summary shared by
+    /// prompt injection (`[Engine Receipt] ...`) and Chamber badge tooltips (SSOT).
+    pub fn to_display_line(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.branch.trim().is_empty() {
+            parts.push(format!("branch: `{}`", self.branch.trim()));
+        }
+        if let Some(sha) = self.head.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let short: String = sha.chars().take(8).collect();
+            parts.push(format!("head: `{short}`"));
+        }
+        let total = self.total_files();
+        if total > 0 {
+            let shown: Vec<String> = self.files.iter().map(|p| format!("`{p}`")).collect();
+            let file_list = if self.extra_files > 0 {
+                if shown.is_empty() {
+                    format!("(+{} more)", self.extra_files)
+                } else {
+                    format!("{} (+{} more)", shown.join(", "), self.extra_files)
+                }
+            } else {
+                shown.join(", ")
+            };
+            parts.push(format!("files ({total}): {file_list}"));
+        } else if matches!(self.gate, GateVerdict::NoCommits) {
+            parts.push("changes: `none`".to_string());
+        }
+        let verdict = self.gate.display_label();
+        if !verdict.is_empty() {
+            parts.push(format!("gate: `{verdict}`"));
+        }
+        if let Some(secs) = sanitize_gate_secs(self.gate_secs) {
+            parts.push(format!("time: `{secs:.1}s`"));
+        }
+        parts.join(" | ")
+    }
+
+    /// Parse a legacy pipe-delimited receipt string
+    /// (`"branch: \`...\` | head: \`...\` | files (N): \`...\` (+M more) | gate: \`...\`"`)
+    /// into a typed [`WorkerReceipt`].
+    pub fn parse_legacy(raw: &str) -> Self {
+        let mut branch = String::new();
+        let mut head = None;
+        let mut files = Vec::new();
+        let mut extra_files = 0usize;
+        let mut gate = GateVerdict::Other(String::new());
+        let mut gate_secs = None;
+
+        for segment in raw.split(" | ") {
+            let seg = segment.trim();
+            if let Some(val) = extract_backticked_value(seg, "branch:") {
+                branch = val.to_string();
+            } else if let Some(val) = extract_backticked_value(seg, "head:") {
+                if !val.trim().is_empty() {
+                    head = Some(val.trim().to_string());
+                }
+            } else if let Some(rest) = seg.strip_prefix("files (") {
+                if let Some((count_str, after_paren)) = rest.split_once("):") {
+                    let declared_total = count_str.trim().parse::<usize>().ok();
+                    files = extract_all_backticked(after_paren);
+                    extra_files = extract_extra_count(after_paren).unwrap_or_else(|| {
+                        declared_total
+                            .map(|tot| tot.saturating_sub(files.len()))
+                            .unwrap_or(0)
+                    });
+                }
+            } else if let Some(val) = extract_backticked_value(seg, "gate:") {
+                gate = GateVerdict::parse_legacy(val);
+            } else if let Some(val) = extract_backticked_value(seg, "time:")
+                .or_else(|| extract_backticked_value(seg, "gate_secs:"))
+            {
+                let numeric = val.trim().trim_end_matches('s').trim();
+                if let Ok(parsed) = numeric.parse::<f64>() {
+                    gate_secs = sanitize_gate_secs(Some(parsed));
+                }
+            }
+        }
+
+        Self {
+            branch,
+            head,
+            files,
+            extra_files,
+            gate,
+            gate_secs,
+        }
+    }
+}
+
+impl From<&str> for WorkerReceipt {
+    fn from(raw: &str) -> Self {
+        Self::parse_legacy(raw)
+    }
+}
+
+impl From<String> for WorkerReceipt {
+    fn from(raw: String) -> Self {
+        Self::parse_legacy(&raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerReceipt {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WorkerReceiptObj {
+            #[serde(default)]
+            branch: String,
+            #[serde(default)]
+            head: Option<String>,
+            #[serde(default)]
+            files: Vec<String>,
+            #[serde(default)]
+            extra_files: usize,
+            gate: GateVerdict,
+            #[serde(default)]
+            gate_secs: Option<f64>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum ReceiptWire {
+            Structured(WorkerReceiptObj),
+            Legacy(String),
+        }
+
+        match ReceiptWire::deserialize(d)? {
+            ReceiptWire::Structured(o) => Ok(WorkerReceipt {
+                branch: o.branch,
+                head: o.head,
+                files: o.files,
+                extra_files: o.extra_files,
+                gate: o.gate,
+                gate_secs: sanitize_gate_secs(o.gate_secs),
+            }),
+            ReceiptWire::Legacy(s) => Ok(WorkerReceipt::parse_legacy(&s)),
+        }
+    }
+}
+
 /// Frozen schema version for `field.jsonl` event lines.
 pub const FIELD_SCHEMA_VERSION: u32 = 1;
 
@@ -185,9 +511,9 @@ pub struct Event {
     pub full: Option<String>,
     /// Optional notification classification (Info, Warning, Error) for system/gluon events.
     pub severity: Option<Severity>,
-    /// Machine-generated engine receipt (branch, head, files, gate) for a worker report.
+    /// Machine-generated engine receipt (branch, head, files, gate, timing) for a worker report.
     /// Kept out of the message body so the chat shows it as a badge, not prose.
-    pub receipt: Option<String>,
+    pub receipt: Option<WorkerReceipt>,
     /// The skill the human explicitly asked for (a skill slash command such as
     /// `/team-brainstorm`). Carried as data so the engine selects the procedure from
     /// what was typed, not by scraping the prose for a trigger word.
@@ -262,7 +588,7 @@ impl Event {
     }
 
     /// Attach the engine's verification receipt for this report.
-    pub fn with_receipt(mut self, receipt: String) -> Self {
+    pub fn with_receipt(mut self, receipt: WorkerReceipt) -> Self {
         self.receipt = Some(receipt);
         self
     }
@@ -483,7 +809,7 @@ impl<'de> Deserialize<'de> for Event {
             Some(val) => Some(serde_json::from_value(val).map_err(D::Error::custom)?),
         };
         // Additive, taken before the kind tag like the others.
-        let receipt: Option<String> = match map.remove("receipt") {
+        let receipt: Option<WorkerReceipt> = match map.remove("receipt") {
             None | Some(Value::Null) => None,
             Some(val) => Some(serde_json::from_value(val).map_err(D::Error::custom)?),
         };
