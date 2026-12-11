@@ -508,6 +508,46 @@ fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<(), Str
     Ok(())
 }
 
+/// Anchors a lexically cleaned `hooks_dir` under `canon_toplevel` or `canon_common`
+/// by walking ancestors top-down (shallowest first) and matching canonicalized prefixes.
+///
+/// This handles platform path aliases above the repository root (such as Windows 8.3
+/// short paths like `C:\Users\RUNNER~1\...` vs `C:\Users\runneradmin\...`, drive-letter
+/// casing, or macOS `/var` -> `/private/var` symlinks) even when the leaf hooks directory
+/// does not exist yet on disk, while matching shallowest-first so symlinks *inside* the
+/// repository or common git dir are preserved in the returned tail for symlink rejection.
+fn anchor_hooks_dir_under_allowed_roots(
+    clean_hooks: &Path,
+    canon_toplevel: &Path,
+    canon_common: &Path,
+) -> Option<PathBuf> {
+    let comps: Vec<Component<'_>> = clean_hooks.components().collect();
+    let mut prefix = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        // Never canonicalize a bare Windows drive/UNC prefix (e.g. `C:` without `\`),
+        // which resolves relative to that drive's current working directory.
+        if matches!(comp, Component::Prefix(_)) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => continue,
+        }
+        if let Ok(canon_prefix) = hadron_lattice::sys::paths::canonicalize(&prefix) {
+            if canon_prefix == canon_toplevel || canon_prefix == canon_common {
+                let mut anchored = canon_prefix;
+                for tail_comp in &comps[idx + 1..] {
+                    anchored.push(tail_comp.as_os_str());
+                }
+                return Some(anchored);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> {
     let repo_meta = std::fs::metadata(repo)
         .map_err(|e| format!("cannot access repository path {}: {e}", repo.display()))?;
@@ -518,6 +558,11 @@ fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> 
         ));
     }
 
+    // Keep `--git-path hooks` BEFORE `--path-format=absolute`: under
+    // `--path-format=absolute`, git resolves symlinks (`realpath`), which would
+    // hide symlinked `.git/hooks` or `core.hooksPath` components inside the repo.
+    // Relative output is anchored against canonicalized `repo` (`clean_repo`) so
+    // Windows 8.3 short paths (`RUNNER~1`) match canonical `--show-toplevel`.
     let stdout = crate::snapshot::git(
         repo,
         &[
@@ -539,7 +584,8 @@ fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> 
         return Err("git rev-parse returned incomplete repository metadata".to_string());
     }
 
-    let clean_repo = hadron_lattice::sys::paths::simplified(repo);
+    let clean_repo = hadron_lattice::sys::paths::canonicalize(repo)
+        .unwrap_or_else(|_| hadron_lattice::sys::paths::simplified(repo).to_path_buf());
     let toplevel = crate::snapshot::resolve_git_output_path(repo, lines[1], &clean_repo);
     let common_dir = crate::snapshot::resolve_git_output_path(repo, lines[2], &toplevel);
     let hooks_dir = crate::snapshot::resolve_git_output_path(repo, lines[0], &clean_repo);
@@ -557,38 +603,41 @@ fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> 
     let clean_common = lexical_clean(&common_dir);
     let clean_hooks = lexical_clean(&hooks_dir);
 
-    let inside_lexical = clean_hooks.starts_with(&clean_toplevel)
-        || clean_hooks.starts_with(&clean_common)
-        || clean_hooks.starts_with(&canon_toplevel)
-        || clean_hooks.starts_with(&canon_common);
-    if !inside_lexical {
-        return Err(format!(
-            "refusing hooks directory outside repository or git common dir: {}",
-            hooks_dir.display()
-        ));
-    }
+    let anchored_hooks =
+        anchor_hooks_dir_under_allowed_roots(&clean_hooks, &canon_toplevel, &canon_common)
+            .ok_or_else(|| {
+                format!(
+                    "refusing hooks directory outside repository or git common dir: {}",
+                    hooks_dir.display()
+                )
+            })?;
 
     for base in [&clean_toplevel, &clean_common, &canon_toplevel, &canon_common] {
         reject_symlink_components_under(base, &clean_hooks)?;
+        reject_symlink_components_under(base, &anchored_hooks)?;
     }
 
-    match std::fs::symlink_metadata(&hooks_dir) {
+    match std::fs::symlink_metadata(&anchored_hooks) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "refusing symlink hooks directory: {}",
-                    hooks_dir.display()
+                    anchored_hooks.display()
                 ));
             }
             if !meta.file_type().is_dir() {
                 return Err(format!(
                     "hooks path is not a directory: {}",
-                    hooks_dir.display()
+                    anchored_hooks.display()
                 ));
             }
-            let canon_hooks = hadron_lattice::sys::paths::canonicalize(&hooks_dir).map_err(|e| {
-                format!("cannot canonicalize hooks directory {}: {e}", hooks_dir.display())
-            })?;
+            let canon_hooks =
+                hadron_lattice::sys::paths::canonicalize(&anchored_hooks).map_err(|e| {
+                    format!(
+                        "cannot canonicalize hooks directory {}: {e}",
+                        anchored_hooks.display()
+                    )
+                })?;
             if !canon_hooks.starts_with(&canon_toplevel) && !canon_hooks.starts_with(&canon_common)
             {
                 return Err(format!(
@@ -601,14 +650,14 @@ fn resolve_hooks_location(repo: &Path) -> Result<ResolvedHooksLocation, String> 
         Err(e) => {
             return Err(format!(
                 "cannot inspect hooks directory {}: {e}",
-                hooks_dir.display()
+                anchored_hooks.display()
             ));
         }
     }
 
     Ok(ResolvedHooksLocation {
         toplevel: canon_toplevel,
-        hooks_dir: clean_hooks,
+        hooks_dir: anchored_hooks,
     })
 }
 
@@ -1886,5 +1935,95 @@ mod tests {
             execute_hook_cli(&parse_hook_args(argv(&["hook", "install"])).unwrap(), &wt_dir);
         assert_eq!(code, 0, "{out}");
         assert!(dir.path().join(".git/hooks/pre-commit").is_file());
+    }
+
+    #[test]
+    fn resolves_hooks_from_nested_subdirectory_for_default_and_custom_hooks_path() {
+        let dir = tempdir().unwrap();
+        init_git_repo(dir.path());
+        let nested = dir.path().join("crates/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let (code, out) =
+            execute_hook_cli(&parse_hook_args(argv(&["hook", "install"])).unwrap(), &nested);
+        assert_eq!(code, 0, "{out}");
+        assert!(dir.path().join(".git/hooks/pre-commit").is_file());
+
+        git_ok(dir.path(), &["config", "core.hooksPath", ".githooks"]);
+        let (code, out) =
+            execute_hook_cli(&parse_hook_args(argv(&["hook", "install"])).unwrap(), &nested);
+        assert_eq!(code, 0, "{out}");
+        assert!(dir.path().join(".githooks/pre-commit").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anchor_hooks_dir_handles_aliased_root_and_rejects_outside_and_inner_loops() {
+        let dir = tempdir().unwrap();
+        let real_repo = dir.path().join("real-repo");
+        std::fs::create_dir_all(&real_repo).unwrap();
+        init_git_repo(&real_repo);
+
+        // Symlinked parent alias simulates platform path aliases above the repo root
+        // (such as Windows 8.3 short paths `RUNNER~1` vs `runneradmin` or macOS `/var`).
+        let alias_repo = dir.path().join("alias-repo");
+        std::os::unix::fs::symlink(&real_repo, &alias_repo).unwrap();
+
+        let canon_toplevel = hadron_lattice::sys::paths::canonicalize(&real_repo).unwrap();
+        let canon_common =
+            hadron_lattice::sys::paths::canonicalize(real_repo.join(".git")).unwrap();
+
+        // Non-existent hooks subdir addressed via the aliased root anchors under canonical root.
+        let uncreated_via_alias = lexical_clean(&alias_repo.join(".githooks/nested"));
+        assert_eq!(
+            anchor_hooks_dir_under_allowed_roots(
+                &uncreated_via_alias,
+                &canon_toplevel,
+                &canon_common
+            ),
+            Some(canon_toplevel.join(".githooks/nested"))
+        );
+
+        // Traversal outside the aliased root is rejected.
+        let outside_via_alias = lexical_clean(&alias_repo.join("../outside-hooks"));
+        assert_eq!(
+            anchor_hooks_dir_under_allowed_roots(
+                &outside_via_alias,
+                &canon_toplevel,
+                &canon_common
+            ),
+            None
+        );
+
+        // End-to-end hook install through the aliased repo path succeeds.
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install"])).unwrap(),
+            &alias_repo,
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(real_repo.join(".git/hooks/pre-commit").is_file());
+
+        // An inner symlink pointing back to the repo root must NOT bypass symlink rejection.
+        let inner_loop = real_repo.join("inner-loop");
+        std::os::unix::fs::symlink(&real_repo, &inner_loop).unwrap();
+        let loop_hooks = lexical_clean(&inner_loop.join("custom-hooks"));
+        let anchored_loop = anchor_hooks_dir_under_allowed_roots(
+            &loop_hooks,
+            &canon_toplevel,
+            &canon_common,
+        )
+        .expect("anchors at shallowest repo root");
+        assert_eq!(anchored_loop, canon_toplevel.join("inner-loop/custom-hooks"));
+        let err = reject_symlink_components_under(&canon_toplevel, &anchored_loop)
+            .expect_err("inner symlink loop must be rejected");
+        assert!(err.contains("symlink"), "{err}");
+
+        git_ok(&real_repo, &["config", "core.hooksPath", "inner-loop/custom-hooks"]);
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install"])).unwrap(),
+            &alias_repo,
+        );
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("symlink"), "{out}");
     }
 }
