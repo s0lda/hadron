@@ -516,50 +516,21 @@ impl super::Chamber {
         // Section tabs keep the panel short: the header stays pinned (you always see
         // whose panel this is), and one section shows at a time below it.
         let info_selected = self.info_tab;
-        let info_tabs = h_flex()
-            .w_full()
-            .justify_start()
-            .child(
-                h_flex()
-                    .id("info-capsule-tabs")
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_full()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .max_w_full()
-                    .overflow_x_scroll()
-                    .children(InfoTab::ALL.map(|t| {
-                        let is_selected = t.index() == info_selected.index();
-                        let label = t.label();
-                        let ix = t.index();
-                        div()
-                            .id(("info-tab-pill", ix))
-                            .flex_shrink_0()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .when(is_selected, |s| {
-                                s.bg(theme::bg_elevated())
-                                    .text_color(theme::accent())
-                                    .font_weight(gpui::FontWeight::BOLD)
-                            })
-                            .when(!is_selected, |s| {
-                                s.text_color(theme::text_muted())
-                                    .hover(|h| h.text_color(theme::text()))
-                            })
-                            .text_xs()
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.info_tab = InfoTab::from_index(ix);
-                                cx.notify();
-                            }))
-                    })),
-            );
+        let info_tabs = h_flex().w_full().justify_start().child(
+            widgets::capsule_tab_bar("info-capsule-tabs")
+                .flex_none()
+                .children(InfoTab::ALL.map(|t| {
+                    let is_selected = t.index() == info_selected.index();
+                    let label = t.label();
+                    let ix = t.index();
+                    widgets::capsule_tab_pill(("info-tab-pill", ix), is_selected)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.info_tab = InfoTab::from_index(ix);
+                            cx.notify();
+                        }))
+                })),
+        );
 
         let body = match info_selected {
             InfoTab::Home => home_section.into_any_element(),
@@ -617,44 +588,20 @@ impl super::Chamber {
     pub(super) fn stats_window_tabs(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.stats_window;
         h_flex().flex_none().child(
-            h_flex()
-                .id(id)
-                .items_center()
-                .gap_1()
-                .p_1()
-                .rounded_full()
-                .bg(theme::tab_bar_bg())
-                .border_1()
-                .border_color(theme::glass_highlight())
-                .max_w_full()
-                .overflow_x_scroll()
-                .children(StatsWindow::ALL.map(|w| {
-                    let is_selected = w == selected;
-                    let label = w.label();
-                    let target_window = w;
-                    div()
-                        .id(SharedString::from(format!("{id}-pill-{}", w.label())))
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .when(is_selected, |s| {
-                            s.bg(theme::bg_elevated())
-                                .text_color(theme::accent())
-                                .font_weight(gpui::FontWeight::BOLD)
-                        })
-                        .when(!is_selected, |s| {
-                            s.text_color(theme::text_muted())
-                                .hover(|h| h.text_color(theme::text()))
-                        })
-                        .text_xs()
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.stats_window = target_window;
-                            cx.notify();
-                        }))
+            widgets::capsule_tab_bar(id).children(StatsWindow::ALL.map(|w| {
+                let is_selected = w == selected;
+                let label = w.label();
+                let target_window = w;
+                widgets::capsule_tab_pill(
+                    SharedString::from(format!("{id}-pill-{}", w.label())),
+                    is_selected,
+                )
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.stats_window = target_window;
+                    cx.notify();
                 }))
+            })),
         )
     }
 
@@ -1050,43 +997,26 @@ impl super::Chamber {
     /// Compact scope filter pills (`Current` / `Last 5` / `Last 10`) for Swarm Eval & Health.
     fn eval_scope_tabs(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.eval_scope;
-        h_flex()
-            .id(id)
-            .items_center()
+        widgets::capsule_tab_bar(id)
             .gap_0p5()
             .p_0p5()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
             .children(super::EvalScope::ALL.map(|scope| {
                 let is_selected = scope == selected;
                 let label = scope.label();
                 let target_scope = scope;
-                div()
-                    .id(SharedString::from(format!("{id}-pill-{label}")))
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_selected, |s| {
-                        s.bg(theme::bg_elevated())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_selected, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        if this.eval_scope != target_scope {
-                            this.eval_scope = target_scope;
-                            cx.notify();
-                        }
-                    }))
+                widgets::capsule_tab_pill(
+                    SharedString::from(format!("{id}-pill-{label}")),
+                    is_selected,
+                )
+                .px_2()
+                .py_0p5()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if this.eval_scope != target_scope {
+                        this.eval_scope = target_scope;
+                        cx.notify();
+                    }
+                }))
             }))
     }
 
@@ -1785,6 +1715,7 @@ fn actionable_dream_issue_count(d: &hadron_lattice::dream::DreamSummary) -> usiz
     d.dead_index_links.len()
         + d.duplicate_index_slugs.len()
         + d.orphan_notes.len()
+        + d.oversized_feature_rows.len()
         + d.stale_worktrees_found
 }
 
@@ -1855,6 +1786,12 @@ fn dream_health_advisories(dream: Option<&hadron_lattice::dream::DreamSummary>) 
         lines.push((
             true,
             preview_items("Orphan notes (unindexed)", &d.orphan_notes),
+        ));
+    }
+    if !d.oversized_feature_rows.is_empty() {
+        lines.push((
+            true,
+            preview_items("Oversized features.md rows", &d.oversized_feature_rows),
         ));
     }
     if d.stale_worktrees_found > 0 {
@@ -2293,15 +2230,20 @@ mod tests {
             dead_index_links: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             duplicate_index_slugs: vec!["dup".into()],
             orphan_notes: vec!["orph".into()],
+            oversized_feature_rows: vec!["Chamber GUI (12100 chars)".into()],
             cold_notes: vec!["cold".into()],
             ..clean_dream
         };
-        assert_eq!(actionable_dream_issue_count(&dirty_dream), 8);
+        assert_eq!(actionable_dream_issue_count(&dirty_dream), 9);
         let dirty_display = dream_health_advisories(Some(&dirty_dream));
-        assert!(dirty_display.header.contains("8 actionable"));
+        assert!(dirty_display.header.contains("9 actionable"));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("(+1 more)")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Duplicate index slugs")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Orphan notes (unindexed)")));
+        assert!(dirty_display
+            .lines
+            .iter()
+            .any(|(act, txt)| *act && txt.contains("Oversized features.md rows") && txt.contains("Chamber GUI")));
         assert!(dirty_display.lines.iter().any(|(act, txt)| *act && txt.contains("Stale worktrees found: 2")));
         assert!(dirty_display
             .lines
@@ -2309,7 +2251,7 @@ mod tests {
             .is_some_and(|(act, txt)| !*act && txt.contains("MCP-untracked")));
         assert_eq!(
             eval_health_badge(Some(&report), Some(&dirty_dream)),
-            ("8 advisory".to_string(), EvalHealthLevel::Warning)
+            ("9 advisory".to_string(), EvalHealthLevel::Warning)
         );
 
         report.double_wake_incidents.push(hadron_gluon::eval::DoubleWakeIncident {
@@ -2320,7 +2262,7 @@ mod tests {
         });
         assert_eq!(
             eval_health_badge(Some(&report), Some(&dirty_dream)),
-            ("9 alert(s)".to_string(), EvalHealthLevel::Alert)
+            ("10 alert(s)".to_string(), EvalHealthLevel::Alert)
         );
 
         let e1 = Event::new(Actor::Human, None, Kind::Message { body: "hi".into() });

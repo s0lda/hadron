@@ -635,12 +635,12 @@ impl super::Chamber {
                 .px_2p5()
                 .py_2()
                 .mb_2()
-                .max_h(px(120.0))
+                .max_h(px(100.0))
                 .overflow_y_scroll()
                 .rounded_lg()
-                .bg(theme::term_bg())
+                .bg(theme::glass_card())
                 .border_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .children(active_items.into_iter().map(|(cap, identity)| {
                     let name = identity.name;
                     let (state_color, action_icon, action_label) = match cap.doing {
@@ -690,7 +690,7 @@ impl super::Chamber {
                                     this.open_quark_info(qid_click.clone(), InfoTab::Home, cx);
                                 }))
                         })
-                        .hover(|s| s.bg(theme::glass_highlight()))
+                        .hover(|s| s.bg(theme::surface_hover()))
                         .child(
                             h_flex()
                                 .w(px(name_col_w))
@@ -727,7 +727,7 @@ impl super::Chamber {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(theme::glass_card())
+                                .bg(theme::bg_elevated())
                                 .border_1()
                                 .border_color(state_color.opacity(0.35))
                                 .child(
@@ -761,7 +761,7 @@ impl super::Chamber {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(theme::bg_surface())
+                                    .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::hairline_border())
                                     .text_xs()
@@ -781,7 +781,7 @@ impl super::Chamber {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(theme::bg_surface())
+                                    .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::hairline_border())
                                     .child(
@@ -798,50 +798,17 @@ impl super::Chamber {
         });
 
         let selected = self.chat_tab;
-        let tabs = h_flex()
-            .id("chat-capsule-tabs")
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .max_w_full()
-            .overflow_x_scroll()
-            .children(ChatTab::ALL.map(|t| {
-                let is_selected = t.index() == selected.index();
-                let label = t.label();
-                let ix = t.index();
-                div()
-                    .id(("chat-tab-pill", ix))
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .border_1()
-                    .when(is_selected, |s| {
-                        s.bg(theme::bg_elevated())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .border_color(theme::hairline_border())
-                    })
-                    .when(!is_selected, |s| {
-                        s.border_color(gpui::transparent_black())
-                            .text_color(theme::text_muted())
-                            .hover(|h| {
-                                h.text_color(theme::text())
-                                    .bg(theme::bg_surface_raised().opacity(0.5))
-                            })
-                    })
-                    .text_xs()
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.chat_tab = ChatTab::from_index(ix);
-                        cx.notify();
-                    }))
-            }));
+        let tabs = widgets::capsule_tab_bar("chat-capsule-tabs").children(ChatTab::ALL.map(|t| {
+            let is_selected = t.index() == selected.index();
+            let label = t.label();
+            let ix = t.index();
+            widgets::capsule_tab_pill(("chat-tab-pill", ix), is_selected)
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.chat_tab = ChatTab::from_index(ix);
+                    cx.notify();
+                }))
+        }));
 
         let prompt_anatomy_hud = self.render_prompt_anatomy_hud(cx);
         let header = h_flex()
@@ -983,14 +950,14 @@ impl super::Chamber {
                         let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
                         v_flex()
                             .w_full()
-                            .p_2()
+                            .p_3()
                             .rounded_xl()
                             .bg(theme::input_bg())
                             .border_1()
                             .border_color(if is_focused {
                                 theme::border_focus()
                             } else {
-                                theme::glass_highlight()
+                                theme::hairline_border()
                             })
                             .when(self.composer_preview_mode, |el| {
                                 let draft_text = self.input.read(cx).value().to_string();
@@ -1003,7 +970,7 @@ impl super::Chamber {
                                             .py_1p5()
                                             .mb_1p5()
                                             .border_b_1()
-                                            .border_color(theme::glass_highlight())
+                                            .border_color(theme::hairline_border())
                                             .text_xs()
                                             .italic()
                                             .text_color(theme::text_muted())
@@ -1017,7 +984,7 @@ impl super::Chamber {
                                             .relative()
                                             .mb_1p5()
                                             .border_b_1()
-                                            .border_color(theme::glass_highlight())
+                                            .border_color(theme::hairline_border())
                                             .child(
                                                 div()
                                                     .id("composer-preview-content")
@@ -1129,111 +1096,134 @@ impl super::Chamber {
                                                     .child(sandbox_tag(self.prefs.sandbox_mode)),
                                             )
                                             .child(
-                                                 h_flex()
-                                                     .id("picker-quark")
-                                                     .items_center()
-                                                     .gap_1()
-                                                     .px_2()
-                                                     .py_0p5()
-                                                     .rounded_md()
-                                                     .bg(theme::glass_card())
-                                                     .border_1()
-                                                     .border_color(theme::glass_highlight())
-                                                     .text_xs()
-                                                     .text_color(theme::text_muted())
-                                                     .hover(|s| s.text_color(theme::text()).bg(theme::glass_highlight()))
-                                                     .cursor_pointer()
-                                                     .child(Icon::new(IconName::Bot).xsmall())
-                                                     .child("@Quark")
-                                                     .on_click(cx.listener(|this, _, window, cx| {
-                                                         this.insert_completion_trigger("@", window, cx);
-                                                     })),
-                                             )
-                                             .child(
-                                                 h_flex()
-                                                     .id("picker-file")
-                                                     .items_center()
-                                                     .gap_1()
-                                                     .px_2()
-                                                     .py_0p5()
-                                                     .rounded_md()
-                                                     .bg(theme::glass_card())
-                                                     .border_1()
-                                                     .border_color(theme::glass_highlight())
-                                                     .text_xs()
-                                                     .text_color(theme::text_muted())
-                                                     .hover(|s| s.text_color(theme::text()).bg(theme::glass_highlight()))
-                                                     .cursor_pointer()
-                                                     .child(Icon::new(IconName::File).xsmall())
-                                                     .child("@File")
-                                                     .on_click(cx.listener(|this, _, window, cx| {
-                                                         this.insert_completion_trigger("@", window, cx);
-                                                     })),
-                                             )
-                                             .child(
-                                                 h_flex()
-                                                     .id("picker-command")
-                                                     .items_center()
-                                                     .gap_1()
-                                                     .px_2()
-                                                     .py_0p5()
-                                                     .rounded_md()
-                                                     .bg(theme::glass_card())
-                                                     .border_1()
-                                                     .border_color(theme::glass_highlight())
-                                                     .text_xs()
-                                                     .text_color(theme::text_muted())
-                                                     .hover(|s| s.text_color(theme::text()).bg(theme::glass_highlight()))
-                                                     .cursor_pointer()
-                                                     .child(Icon::new(IconName::SquareTerminal).xsmall())
-                                                     .child("/Command")
-                                                     .on_click(cx.listener(|this, _, window, cx| {
-                                                         this.insert_completion_trigger("/", window, cx);
-                                                     })),
-                                             )
-                                             .child(
-                                                 h_flex()
-                                                     .id("composer-preview-toggle")
-                                                     .items_center()
-                                                     .gap_1()
-                                                     .px_2()
-                                                     .py_0p5()
-                                                     .rounded_md()
-                                                     .bg(if self.composer_preview_mode {
-                                                         theme::glass_highlight()
-                                                     } else {
-                                                         theme::glass_card()
-                                                     })
-                                                     .border_1()
-                                                     .border_color(if self.composer_preview_mode {
-                                                         theme::accent().into()
-                                                     } else {
-                                                         theme::glass_highlight()
-                                                     })
-                                                     .text_xs()
-                                                     .text_color(if self.composer_preview_mode {
-                                                         theme::accent().into()
-                                                     } else {
-                                                         theme::text_muted()
-                                                     })
-                                                     .hover(|s| s.text_color(theme::text()).bg(theme::glass_highlight()))
-                                                     .cursor_pointer()
-                                                     .child(Icon::new(if self.composer_preview_mode { IconName::EyeOff } else { IconName::Eye }).xsmall())
-                                                     .child("Preview")
-                                                     .on_click(cx.listener(|this, _, window, cx| {
-                                                         this.composer_preview_mode = !this.composer_preview_mode;
-                                                         if this.composer_preview_mode {
-                                                             cx.on_next_frame(window, move |this, _window, cx: &mut Context<Self>| {
-                                                                 let max_offset = this.composer_preview_scroll.max_offset();
-                                                                 this.composer_preview_scroll
-                                                                     .set_offset(gpui::point(px(0.0), -max_offset.y.abs()));
-                                                                 cx.notify();
-                                                             });
-                                                         }
-                                                         window.focus(&this.input.focus_handle(cx), cx);
-                                                         cx.notify();
-                                                     })),
-                                             ),
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h(px(14.0))
+                                                    .mx_0p5()
+                                                    .bg(theme::hairline_border()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("picker-quark")
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(gpui::transparent_black())
+                                                    .border_1()
+                                                    .border_color(gpui::transparent_black())
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .hover(|s| {
+                                                        s.text_color(theme::text())
+                                                            .bg(theme::surface_hover())
+                                                            .border_color(theme::hairline_border())
+                                                    })
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(IconName::Bot).xsmall())
+                                                    .child("@Quark")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.insert_completion_trigger("@", window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("picker-file")
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(gpui::transparent_black())
+                                                    .border_1()
+                                                    .border_color(gpui::transparent_black())
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .hover(|s| {
+                                                        s.text_color(theme::text())
+                                                            .bg(theme::surface_hover())
+                                                            .border_color(theme::hairline_border())
+                                                    })
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(IconName::File).xsmall())
+                                                    .child("@File")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.insert_completion_trigger("@", window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("picker-command")
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(gpui::transparent_black())
+                                                    .border_1()
+                                                    .border_color(gpui::transparent_black())
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .hover(|s| {
+                                                        s.text_color(theme::text())
+                                                            .bg(theme::surface_hover())
+                                                            .border_color(theme::hairline_border())
+                                                    })
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(IconName::SquareTerminal).xsmall())
+                                                    .child("/Command")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.insert_completion_trigger("/", window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("composer-preview-toggle")
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(if self.composer_preview_mode {
+                                                        theme::bg_elevated().into()
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if self.composer_preview_mode {
+                                                        theme::accent().opacity(0.45).into()
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if self.composer_preview_mode {
+                                                        theme::accent().into()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .hover(|s| {
+                                                        s.text_color(theme::text())
+                                                            .bg(theme::surface_hover())
+                                                            .border_color(theme::hairline_border())
+                                                    })
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(if self.composer_preview_mode { IconName::EyeOff } else { IconName::Eye }).xsmall())
+                                                    .child("Preview")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.composer_preview_mode = !this.composer_preview_mode;
+                                                        if this.composer_preview_mode {
+                                                            cx.on_next_frame(window, move |this, _window, cx: &mut Context<Self>| {
+                                                                let max_offset = this.composer_preview_scroll.max_offset();
+                                                                this.composer_preview_scroll
+                                                                    .set_offset(gpui::point(px(0.0), -max_offset.y.abs()));
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                        window.focus(&this.input.focus_handle(cx), cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     )
                                     .child(
                                         div().text_xs().text_color(theme::text_muted()).child(
@@ -1582,7 +1572,7 @@ impl super::Chamber {
                                 .text_xs()
                                 .text_color(theme::accent())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::glass_highlight()))
+                                .hover(|s| s.bg(theme::surface_hover()))
                                 .child(Icon::new(IconName::Bot).xsmall())
                                 .child(format!("@{orch_id} · {vendor} · {model}"))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
@@ -2598,17 +2588,22 @@ impl super::Chamber {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(id.color.opacity(0.12))
-                                            .border_1()
-                                            .border_color(id.color.opacity(0.28))
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(id.color)
-                                            .child(id.name.trim_start_matches('@').to_string()),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(id.color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(id.color)
+                                                    .child(id.name.trim_start_matches('@').to_string()),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2621,10 +2616,6 @@ impl super::Chamber {
                                         this.child(
                                             div()
                                                 .text_xs()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(theme::bg_surface())
                                                 .text_color(theme::text_muted())
                                                 .child(format!("→ {}", to_name.trim_start_matches('@'))),
                                         )
@@ -2665,10 +2656,9 @@ impl super::Chamber {
                                 div()
                                     .id(SharedString::from(format!("copy-msg-btn-{ix}")))
                                     .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
+                                    .p_1()
                                     .rounded_sm()
-                                    .hover(|s| s.bg(theme::bg_surface_raised()))
+                                    .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .tooltip(|window, cx| Tooltip::new("Copy message text").build(window, cx))
@@ -2682,13 +2672,7 @@ impl super::Chamber {
                                         });
                                         window.refresh();
                                     })
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(Icon::new(IconName::Copy).xsmall())
-                                            .child("Copy"),
-                                    )
+                                    .child(Icon::new(IconName::Copy).xsmall())
                             }),
                     )
                     .when_some(summary_chip, |this, chip| this.child(chip))

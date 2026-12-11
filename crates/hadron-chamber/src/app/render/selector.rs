@@ -68,7 +68,7 @@ impl super::Chamber {
             .size_full()
             .rounded_t(top_radius)
             .rounded_b(bottom_radius)
-            .bg(theme::bg_base())
+            .bg(theme::canvas_base())
             .text_color(theme::text())
             .child(titlebar)
             .child(
@@ -232,7 +232,7 @@ impl super::Chamber {
                                 v_flex()
                                     .pt_2()
                                     .border_t_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .gap_1()
                                     .child(
                                         div()

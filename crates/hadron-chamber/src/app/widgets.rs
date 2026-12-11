@@ -560,7 +560,7 @@ pub(super) fn settings_field(
         .gap_4()
         .py_3()
         .border_b_1()
-        .border_color(theme::border())
+        .border_color(theme::hairline_border())
         .child(
             v_flex()
                 .flex_1()
@@ -610,7 +610,7 @@ pub(super) fn settings_card_section(
                 .gap_2()
                 .pb_2()
                 .border_b_1()
-                .border_color(theme::border())
+                .border_color(theme::hairline_border())
                 .when_some(icon, |this, ic| {
                     this.child(Icon::new(ic).small().text_color(theme::accent()))
                 })
@@ -913,6 +913,48 @@ pub(super) fn sandbox_hint(mode: SandboxMode) -> &'static str {
 /// A muted placeholder line shown when a tab view has nothing to render.
 pub(super) fn empty_hint(text: &'static str) -> impl IntoElement {
     div().text_sm().text_color(theme::text_muted()).child(text)
+}
+
+/// Shared capsule tab bar container used across Chat, Roster, Inspector, Stats, and Settings.
+pub(super) fn capsule_tab_bar(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id(id)
+        .items_center()
+        .gap_1()
+        .p_1()
+        .rounded_full()
+        .bg(theme::tab_bar_bg())
+        .border_1()
+        .border_color(theme::glass_highlight())
+        .max_w_full()
+        .overflow_x_scroll()
+}
+
+/// Shared capsule tab pill with stable 1px border geometry, elevated active state, and hover wash.
+pub(super) fn capsule_tab_pill(
+    id: impl Into<gpui::ElementId>,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .text_xs()
+        .when(selected, |s| {
+            s.bg(theme::bg_elevated())
+                .text_color(theme::accent())
+                .font_weight(gpui::FontWeight::BOLD)
+                .border_color(theme::hairline_border())
+        })
+        .when(!selected, |s| {
+            s.border_color(gpui::transparent_black())
+                .text_color(theme::text_muted())
+                .hover(|h| h.text_color(theme::text()).bg(theme::surface_hover()))
+        })
 }
 
 /// A swarm task's state badge. Mirrors [`mode_tag`]/[`effort_tag`]'s outlined-chip
@@ -1466,7 +1508,7 @@ pub(super) fn session_card() -> gpui::Div {
 pub(super) fn progress_meter(frac: f32, fill: impl Into<gpui::Fill>) -> impl IntoElement {
     div()
         .w_full()
-        .h(px(6.0))
+        .h(px(3.0))
         .rounded_full()
         .bg(theme::bg_base())
         .child(
@@ -2063,5 +2105,48 @@ mod draft_tests {
             rename_menu_label(&explicit_events),
             "Rename \"Router Fix\"…"
         );
+    }
+
+    #[test]
+    fn chrome_modernisation_ssot_capsule_tabs_and_surfaces_stay_wired() {
+        let chat = include_str!("render/chat.rs");
+        let roster = include_str!("render/roster.rs");
+        let terminal = include_str!("render/terminal.rs");
+        let git = include_str!("render/git.rs");
+        let stats = include_str!("render/stats.rs");
+        let selector = include_str!("render/selector.rs");
+        let overlay = include_str!("settings/overlay.rs");
+        let providers = include_str!("settings/providers.rs");
+
+        for (name, src) in [
+            ("chat", chat),
+            ("roster", roster),
+            ("terminal", terminal),
+            ("git", git),
+            ("stats", stats),
+            ("providers", providers),
+        ] {
+            assert!(
+                src.contains("capsule_tab_bar(") && src.contains("capsule_tab_pill("),
+                "{name} must route capsule tabs through SSOT widgets::capsule_tab_bar/pill"
+            );
+        }
+
+        // Rail header alignment parity (px_3().py_2()) across chat, roster, and inspector.
+        assert!(roster.contains(".id(\"roster-header\")"));
+        assert!(roster.contains(".px_3()\n            .py_2()"));
+        assert!(terminal.contains(".id(\"inspector-header\")"));
+        assert!(terminal.contains(".px_3()\n            .py_2()"));
+
+        // Live speaking/active cards keep 100px height cap on glass_card + hairline_border.
+        assert!(chat.contains(".id(\"live-cards-list\")"));
+        assert!(chat.contains(".max_h(px(100.0))\n                .overflow_y_scroll()\n                .rounded_lg()\n                .bg(theme::glass_card())\n                .border_1()\n                .border_color(theme::hairline_border())"));
+
+        // Project selector paints root on canvas_base().
+        assert!(selector.contains(".bg(theme::canvas_base())"));
+
+        // Settings nav row uses bg_elevated() + stable 1px border geometry.
+        assert!(overlay.contains("theme::bg_elevated()"));
+        assert!(overlay.contains("gpui::transparent_black()"));
     }
 }

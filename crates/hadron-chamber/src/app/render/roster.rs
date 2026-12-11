@@ -56,45 +56,20 @@ impl super::Chamber {
         }
 
         // Roster filter capsule tabs
-        let tabs = h_flex()
-            .id("roster-capsule-tabs")
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .children(RosterTab::ALL.map(|t| {
-                let is_selected = t == selected_tab;
-                let ix = t.index();
-                let count = match t {
-                    RosterTab::Active => active_count,
-                    RosterTab::All => total_count,
-                };
-                let count_label = format!("{} ({count})", t.label());
-                div()
-                    .id(("roster-tab-pill", ix))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_selected, |s| {
-                        s.bg(theme::glass_highlight())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_selected, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
-                    .child(count_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_roster_tab(t, cx);
-                    }))
-            }));
+        let tabs = widgets::capsule_tab_bar("roster-capsule-tabs").children(RosterTab::ALL.map(|t| {
+            let is_selected = t == selected_tab;
+            let ix = t.index();
+            let count = match t {
+                RosterTab::Active => active_count,
+                RosterTab::All => total_count,
+            };
+            let count_label = format!("{} ({count})", t.label());
+            widgets::capsule_tab_pill(("roster-tab-pill", ix), is_selected)
+                .child(count_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_roster_tab(t, cx);
+                }))
+        }));
 
         let close_btn = div()
             .id("roster-toggle")
@@ -130,8 +105,8 @@ impl super::Chamber {
             .w_full()
             .justify_between()
             .items_center()
-            .px_1()
-            .py_0p5()
+            .px_3()
+            .py_2()
             .text_sm()
             .text_color(theme::text_muted())
             .child(tabs)
@@ -141,25 +116,32 @@ impl super::Chamber {
             .w_full()
             .h_full()
             .min_h_0()
-            .p_2()
-            .gap_2()
             .rounded(INNER_RADIUS)
+            .overflow_hidden()
             .bg(theme::glass_surface())
             .border_1()
             .border_color(theme::glass_highlight())
             .child(header)
             .child(
-                div()
-                    .id("roster-scroll")
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(rows),
-            )
-            .child(self.render_security_posture_pill(cx))
-            .child(self.processes_button(cx, false))
-            .child(self.settings_button(cx, false))
-            .child(self.startup_readiness_indicator(false));
+                    .px_2()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("roster-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(rows),
+                    )
+                    .child(self.render_security_posture_pill(cx))
+                    .child(self.processes_button(cx, false))
+                    .child(self.settings_button(cx, false))
+                    .child(self.startup_readiness_indicator(false)),
+            );
 
         v_flex().w_full().h_full().min_h_0().p_2().child(card)
     }
@@ -389,7 +371,7 @@ impl super::Chamber {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_base())
                     .border_1()
                     .border_color(badge_color.opacity(0.28))
                     .child(
@@ -426,7 +408,7 @@ impl super::Chamber {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_base())
                     .border_1()
                     .border_color(badge_color.opacity(0.28))
                     .child(
@@ -467,7 +449,7 @@ impl super::Chamber {
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_base())
                     .border_1()
                     .border_color(badge_color.opacity(0.28))
                     .child(
@@ -537,9 +519,9 @@ impl super::Chamber {
             .gap_1p5()
             .rounded_lg()
             .bg(if is_selected {
-                theme::bg_surface_raised()
+                identity.color.opacity(0.12)
             } else {
-                theme::term_bg()
+                theme::glass_card()
             })
             .border_1()
             .cursor_pointer()
@@ -548,17 +530,21 @@ impl super::Chamber {
                 cx.notify();
             }))
             .hover(|s| {
-                s.bg(theme::bg_surface_raised())
-                    .border_color(if is_selected {
-                        identity.color.opacity(0.6)
-                    } else {
-                        theme::glass_highlight()
-                    })
+                s.bg(if is_selected {
+                    identity.color.opacity(0.16)
+                } else {
+                    theme::surface_hover().into()
+                })
+                .border_color(if is_selected {
+                    identity.color.opacity(0.6)
+                } else {
+                    theme::glass_highlight()
+                })
             })
             .border_color(if is_selected {
                 identity.color.opacity(0.45)
             } else {
-                theme::glass_highlight()
+                theme::hairline_border()
             })
             .context_menu({
                 let qid_str = r.id.clone();

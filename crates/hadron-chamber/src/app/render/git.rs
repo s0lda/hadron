@@ -145,38 +145,12 @@ impl super::Chamber {
         }
 
         let selected = self.git_subtab;
-        let subtabs = h_flex()
-            .id("git-capsule-subtabs")
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .max_w_full()
-            .overflow_x_scroll()
-            .children(GitSubtab::ALL.map(|t| {
+        let subtabs = widgets::capsule_tab_bar("git-capsule-subtabs").children(
+            GitSubtab::ALL.map(|t| {
                 let is_selected = t.index() == selected.index();
                 let label = t.label();
                 let ix = t.index();
-                div()
-                    .id(("git-subtab-pill", ix))
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(is_selected, |s| {
-                        s.bg(theme::glass_highlight())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_selected, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
-                    .text_xs()
+                widgets::capsule_tab_pill(("git-subtab-pill", ix), is_selected)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.git_subtab = GitSubtab::from_index(ix);
@@ -479,15 +453,8 @@ impl super::Chamber {
         let selected_scope = self.git_branch_scope;
         let fetching = self.git_fetching_remotes;
 
-        let scope_pills = h_flex()
-            .id("git-branch-scope-pills")
-            .items_center()
-            .gap_1()
+        let scope_pills = widgets::capsule_tab_bar("git-branch-scope-pills")
             .p_0p5()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
             .children(BranchScope::ALL.map(|scope| {
                 let is_sel = scope == selected_scope;
                 let ix = scope.index();
@@ -497,22 +464,9 @@ impl super::Chamber {
                     BranchScope::Remote => remote_count,
                 };
                 let label = format!("{} ({count})", scope.label());
-                div()
-                    .id(("branch-scope-pill", ix))
+                widgets::capsule_tab_pill(("branch-scope-pill", ix), is_sel)
                     .px_2p5()
                     .py_0p5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .text_xs()
-                    .when(is_sel, |s| {
-                        s.bg(theme::glass_highlight())
-                            .text_color(theme::accent())
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .when(!is_sel, |s| {
-                        s.text_color(theme::text_muted())
-                            .hover(|h| h.text_color(theme::text()))
-                    })
                     .child(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.git_branch_scope = BranchScope::from_index(ix);
