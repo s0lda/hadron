@@ -98,7 +98,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/gate-status` | `/gate-status` | Show which branch the Merge Gate is currently testing and time remaining. | `/gate-status` |
 | `/gate-cancel` | `/gate-cancel` | Check active merge-gate runs and show how to `/stop` or `/abandon` them. | `/gate-cancel` |
 | `/rules` | `/rules [list\|add\|remove\|enable\|disable\|preset\|test\|settings]` | Manage declarative project merge-gate rules (`.hadron/rules.json`), apply starter presets (`rust`, `typescript`, `python`, `general`), test snippets live, or open `Settings > Gate Rules`. | `/rules preset typescript` |
-| `/audit-diff` | `/audit-diff [--working-tree\|--staged\|--base <ref>\|--commit <rev>] [--head <ref>] [--liveness] [--strict]` | Run the static RedTeamAuditor, InvariantLinter, `.hadron/rules.json`, and optional Rule 1 `--liveness` audit off-thread against branch, staged, working-tree, or commit diffs. | `/audit-diff --working-tree --strict` |
+| `/audit-diff` | `/audit-diff [--working-tree\|--staged\|--base <ref>\|--commit <rev>] [--head <ref>] [--liveness] [--strict]` | Run the static RedTeamAuditor, InvariantLinter, `.hadron/rules.json`, and optional Rule 1 `--liveness` audit off-thread against branch, staged, working-tree, or commit diffs (supports scoped non-secret `// hadron-allow(<rule-id>): <reason>` inline waivers). | `/audit-diff --working-tree --strict` |
 | `/hook` | `/hook [status\|install\|uninstall] [--pre-commit\|--pre-push\|--all] [--strict] [--force] [--json]` | Inspect, install, or uninstall marker-delimited Hadron Git audit hooks (`pre-commit` / `pre-push`) off-thread without clobbering existing user hooks. | `/hook install --all --strict` |
 | `/abandon` | `/abandon @Quark [confirm]` | Archive-tag then discard a quark's pending unmerged branch. | `/abandon @Quark confirm` |
 | `/unabandon` | `/unabandon <branch\|tag>` | Restore an archived `quark/*` branch from its `archive/*` tag without double-prefixing. | `/unabandon quark/<seat>/<id>` |
@@ -136,7 +136,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/health` | `/health` | Show daemon PID, process state, build stamp, repo root, and active worktree count. | `/health` |
 | `/status` | `/status [@Quark]` | Show status (permission mode, session tokens, quota, branch state). | `/status @Quark` |
 | `/stats` | `/stats` | Switch to telemetry and token spend statistics tab. | `/stats` |
-| `/eval` | `/eval [--recent <N> \| <N>]` | Run offline trajectory evaluation over the current field or active + up to `N` (`1..=50`) recent archived sessions and post a non-waking health & reliability summary. | `/eval --recent 5` |
+| `/eval` | `/eval [--recent <N> \| <N>]` | Run offline trajectory evaluation over the current field or active + up to `N` (`1..=50`) recent archived sessions and post a non-waking health, turn/gate latency (p50/p90/max), & reliability summary. | `/eval --recent 5` |
 | `/spend` | `/spend [@Quark] [window]` | Show spend per seat over window (`today`, `week`, `all`). | `/spend @Quark week` |
 | `/sessions` | `/sessions` | List archived sessions with explicit or deterministically inferred titles and timestamps. | `/sessions` |
 | `/rename` | `/rename <name>` | Explicitly name or rename the active session (takes precedence over automatic session naming). | `/rename router-refactor` |

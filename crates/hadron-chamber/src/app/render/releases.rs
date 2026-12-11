@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.90",
+        date: Some("2026-12-11"),
+        added: &[
+            "Modernised Dark-Theme Chamber UI & SSOT Chrome Primitives (hadron-chamber): Upgraded the Obsidian neutral surface ladder, text tiers, glass_card/hairline_border elevation, semantic chrome tokens, and zero Lavapipe shadows; unified capsule tabs, filter pills, chip buttons, empty states, and vector icons across every Chamber rail and overlay",
+            "Typed WorkerReceipt/GateVerdict, Turn & Gate Latency Telemetry, & Inline Surfacing (hadron-lattice, hadron-gluon, hadron-chamber): Added backwards-compatible WorkerReceipt/GateVerdict (with gate_secs), p50/p90/max turn & gate latency + audit_blocks_delta in eval, inline verdict+duration chat receipt badges, and Stats / /eval latency & audit-block views",
+            "SSOT Secret Patterns, is_test_path, & Scoped Non-Secret Inline Waivers (hadron-lattice, hadron-gatekeeper, hadron-forge): Unified SECRET_PATTERNS and is_test_path in hadron_lattice::secrets and added // hadron-allow(<rule-id>): <reason> waivers for non-secret rules while unconditionally forbidding SecretLeak waivers",
+            "Typed Activity::is_error_state Parity Across CLI & ACP (hadron-lattice, hadron-gluon): Routed CLI adapters, ACP LiveFeed::publish_error/emit, and liveness error-grace checks through Activity::is_error_state()",
+        ],
+        changed: &[
+            "Dead Code Pruning, Bounded Feature-Map Digest, & Drift Fixes (hadron-gluon, hadron-forge, hadron-lattice, hadron-gatekeeper): Pruned unwired DagBarrierScheduler and duplicate gate registration, capped features_index digest rows with DreamDaemon oversized_feature_rows alerts, fixed UTC dates in spec_compiler, and aligned skills/select headers",
+        ],
+        fixed: &[
+            "FieldWriteQueue Error Toasts, Eval Blocked-Turn Latency Isolation, & Test-Path Classification (hadron-chamber, hadron-gluon, hadron-lattice): Surfaced FieldWriteQueue disk failures via ToastKind::Error, handled QuarkState::Blocked in turn-latency FIFO pairing, refined legacy AuditUnavailable prose blocks, and fixed latest.rs test-path misclassification",
+        ],
+    },
+    Release {
         version: "0.33.89",
         date: Some("2026-12-10"),
         added: &[

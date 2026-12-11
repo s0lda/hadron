@@ -5,6 +5,33 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.90] - 2026-12-11
+
+### Added
+- **Modernised Dark-Theme Chamber UI & SSOT Chrome Primitives (`hadron-chamber`)**:
+  - Upgraded the pure-neutral Obsidian dark surface ladder (`#0F0F0F`..`#282828` with `#2C2C2C` border), split `text_secondary`/`text_muted`, separated `glass_card` from `glass_surface`, routed `halo_*`/`accent_secondary` through theme tokens, added semantic chrome tokens (`hairline_border`, `surface_hover`, `accent_soft`, `tab_bar_bg`), and removed software-rendered Lavapipe drop shadows across `crates/hadron-chamber/src/{theme.rs,mermaid/render.rs,app/render/,app/settings/}` (`THEME_SCHEMA_VERSION = 1`).
+  - Extracted SSOT `widgets::{capsule_tab_bar, capsule_tab_pill, filter_pill, chip_button, empty_state}` in `crates/hadron-chamber/src/app/widgets.rs` and unified tab bars, filter pills, refresh/action chips, empty states, `glass_card()`/`hairline_border()` elevation, and vector `Icon` replacements (`IconName::TriangleAlert`, `IconName::Redo`) across chat, composer, roster, selector, settings, overlays, artifacts, gate explorer, git, terminal, diff inspector, DAG visualizer, PTY grid, split canvas, visualizer, nucleus graph, and stats.
+- **Typed `WorkerReceipt` / `GateVerdict`, Turn & Gate Latency Telemetry, & Inline UI Surfacing (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Added typed `GateVerdict` and `WorkerReceipt` (with `gate_secs: Option<f64>`) in `crates/hadron-lattice/src/event/mod.rs` with backwards-compatible legacy-string and structured-JSON deserialization (`FIELD_SCHEMA_VERSION = 1`), replacing divergent substring parsing across `eval.rs`, `chat.rs`, `model/mod.rs`, `engine/{run,routing}.rs`, and `adapter/prompt/mod.rs`.
+  - Instrumented pre-gate `gate_secs` (`crates/hadron-gluon/src/engine/{merge,turn}.rs`) and added `#[serde(default)]` `LatencySummary` (`p50`/`p90`/`max`, `samples`) for turns and merge gates plus `EvalDelta::{turn_latency_p50_delta, gate_latency_p50_delta, audit_blocks_delta}` (`EVAL_SCHEMA_VERSION = 1`) in `crates/hadron-gluon/src/eval.rs`.
+  - Surfaced compact verdict + gate duration labels (`receipt_badge_label`) on chat receipt badges (`chat.rs`), `Turn p50` / `Gate p50` tiles, latency trend pills, and `gate.audit_blocks` alerts in `ChatTab::Stats` (`stats.rs`) and non-waking `/eval` summaries (`actions.rs`).
+- **SSOT Secret Patterns, `is_test_path`, & Scoped Non-Secret Inline Waivers (`hadron-lattice`, `hadron-gatekeeper`, `hadron-forge`)**:
+  - Consolidated `SECRET_PATTERNS`, `find_secret_matches`, `contains_secret`, and `is_test_path` into SSOT `crates/hadron-lattice/src/secrets.rs` and migrated `transport_scrubber.rs`, `red_team.rs`, `invariant_linter.rs`, `liveness.rs`, `secret_vault.rs`, and `security_audit.rs` onto them.
+  - Added `crates/hadron-gatekeeper/src/waiver.rs` supporting tightly scoped `// hadron-allow(<rule-id>): <non-empty reason>` inline waivers for non-secret `RedTeamAuditor` and `InvariantLinter` findings while structurally forbidding waivers for all `SecretLeak` / Critical secret rules, blank reasons, and wildcards.
+- **Typed `Activity::is_error_state` Parity Across CLI & ACP (`hadron-lattice`, `hadron-gluon`)**:
+  - Added `#[serde(default)] pub is_error: bool`, `Activity::with_error`, `Activity::is_error_detail_label`, and `Activity::is_error_state()` in `crates/hadron-lattice/src/live.rs`, wired across CLI adapters (`cli.rs`, `cli_stream.rs`), ACP `LiveFeed::{emit, publish_error}` (`adapter/acp/session.rs`), and `until_silent_with_error_grace` (`engine/run.rs`).
+
+### Changed
+- **Dead Code Pruning, Bounded Feature-Map Digest, & Drift Fixes (`hadron-gluon`, `hadron-forge`, `hadron-lattice`, `hadron-gatekeeper`)**:
+  - Pruned unwired `DagBarrierScheduler` (`engine/dag*.rs`) and dead duplicate `"One Font Family"` gate registration (`crates/hadron-gatekeeper/src/merge.rs`).
+  - Added per-row and total caps to `features_index` / `filter_nucleus_digest_for_task` (`engine.rs`, `engine/nucleus.rs`), `oversized_feature_rows` detection in `DreamDaemon` (`dream_daemon.rs`, `dream.rs`), live UTC dates in `spec_compiler.rs`, and truthful static prompt headers in `skills/select.rs`.
+
+### Fixed
+- **`FieldWriteQueue` Error Surfacing, Eval Latency/Audit Classification, & Test-Path Classification (`hadron-chamber`, `hadron-gluon`, `hadron-lattice`)**:
+  - Upgraded `FieldWriteQueue` (`crates/hadron-chamber/src/app/{reload,actions}.rs`) to capture background write failures into a poison-resilient queue drained to `ToastKind::Error` on `reload_if_changed` instead of silent `eprintln!`.
+  - Handled `QuarkState::Blocked` as a terminal state in `extract_turn_latency_samples` (`crates/hadron-gluon/src/eval.rs`) so red-gate turns do not desync per-quark `Excited` FIFO timestamps, and included `GateBlockReasonKind::AuditUnavailable` in legacy `conflicted` prose refinement.
+  - Fixed the `!file.contains("test")` false negative (e.g., `latest.rs`) by routing path classification through `hadron_lattice::secrets::is_test_path`.
+
 ## [0.33.89] - 2026-12-10
 
 ### Added
