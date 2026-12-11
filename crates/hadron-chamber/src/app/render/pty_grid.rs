@@ -41,7 +41,7 @@ impl Chamber {
         let (border, header_bg): (gpui::Hsla, gpui::Hsla) = if is_active {
             (theme::accent().into(), theme::bg_elevated().into())
         } else {
-            (theme::glass_highlight(), theme::bg_surface().into())
+            (theme::hairline_border(), theme::glass_card().into())
         };
         let bg: gpui::Hsla = theme::term_bg().into();
 
@@ -184,7 +184,7 @@ impl Chamber {
                     .py_1()
                     .bg(header_bg)
                     .border_b_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .child(
                         h_flex()
                             .gap_1p5()

@@ -2418,7 +2418,12 @@ impl super::Chamber {
                         .border_1()
                         .border_color(tint.opacity(0.35))
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .child(div().text_xs().text_color(tint).child("receipt")),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tint)
+                                .child(receipt_badge_label(receipt)),
+                        ),
                 );
             }
             let primary_commit = turn_commits.first().cloned();
@@ -3000,6 +3005,20 @@ impl super::Chamber {
 
 }
 
+/// Compact inline badge label for an engine receipt: verdict + optional gate duration,
+/// falling back to `"receipt"` when empty.
+fn receipt_badge_label(receipt: &hadron_lattice::WorkerReceipt) -> String {
+    let label = receipt.gate.display_label();
+    let verdict = label.trim();
+    let secs = receipt.gate_secs.filter(|s| s.is_finite() && *s >= 0.0);
+    match (verdict.is_empty(), secs) {
+        (false, Some(s)) => format!("{verdict} · {s:.1}s"),
+        (false, None) => verdict.to_string(),
+        (true, Some(s)) => format!("receipt · {s:.1}s"),
+        (true, None) => "receipt".to_string(),
+    }
+}
+
 /// Badge tint for an engine receipt: green when the gate passed or was already on base,
 /// red when it failed, conflicted, or was rejected, muted for everything else.
 fn receipt_gate_tint(receipt: &hadron_lattice::WorkerReceipt) -> gpui::Rgba {
@@ -3063,7 +3082,7 @@ fn promote_lesson_fields(text: &str, fallback_ts: i64) -> (String, String) {
 
 #[cfg(test)]
 mod receipt_badge_tests {
-    use super::{receipt_gate_tint, receipt_tooltip_text};
+    use super::{receipt_badge_label, receipt_gate_tint, receipt_tooltip_text};
     use hadron_lattice::{GateVerdict, WorkerReceipt};
 
     const PASSED: &str = "branch: `quark/a/01` | head: `abcdef12` | files (1): `a.rs` | gate: `passed`";
@@ -3149,6 +3168,64 @@ mod receipt_badge_tests {
             receipt_tooltip_text(&timed),
             "Engine Receipt\nbranch: quark/a/01\nhead: abcdef12\nfiles (1): a.rs\ngate: passed\ntime: 4.2s"
         );
+    }
+
+    #[test]
+    fn badge_label_formats_verdict_and_optional_gate_duration() {
+        let passed_timed = WorkerReceipt::from_parts(
+            "quark/a/01",
+            Some("abcdef12"),
+            &["a.rs".to_string()],
+            GateVerdict::Passed,
+            Some(3.42),
+        );
+        assert_eq!(receipt_badge_label(&passed_timed), "passed · 3.4s");
+
+        let failed_timed = WorkerReceipt::from_parts(
+            "quark/a/01",
+            Some("abcdef12"),
+            &["a.rs".to_string()],
+            GateVerdict::Red,
+            Some(12.14),
+        );
+        assert_eq!(receipt_badge_label(&failed_timed), "FAILED · 12.1s");
+
+        let on_base_timed = WorkerReceipt::from_parts(
+            "quark/a/01",
+            None,
+            &[],
+            GateVerdict::AlreadyOnBase,
+            Some(1.2),
+        );
+        assert_eq!(receipt_badge_label(&on_base_timed), "already on base · 1.2s");
+
+        let no_commits =
+            WorkerReceipt::from_parts("quark/a/01", None, &[], GateVerdict::NoCommits, None);
+        assert_eq!(receipt_badge_label(&no_commits), "no commits");
+
+        let rejected = WorkerReceipt::from_parts(
+            "quark/a/01",
+            Some("abcdef12"),
+            &["a.rs".to_string()],
+            GateVerdict::Rejected {
+                reason: "audit".to_string(),
+            },
+            Some(0.45),
+        );
+        assert_eq!(receipt_badge_label(&rejected), "rejected (audit) · 0.5s");
+
+        let empty = WorkerReceipt::parse_legacy("branch: `b`");
+        assert_eq!(receipt_badge_label(&empty), "receipt");
+
+        let only_secs = WorkerReceipt {
+            branch: String::new(),
+            head: None,
+            files: vec![],
+            extra_files: 0,
+            gate: GateVerdict::Other(String::new()),
+            gate_secs: Some(2.0),
+        };
+        assert_eq!(receipt_badge_label(&only_secs), "receipt · 2.0s");
     }
 }
 

@@ -79,15 +79,15 @@ impl Chamber {
                             .p_2()
                             .rounded_md()
                             .bg(if is_focused {
-                                theme::bg_elevated()
+                                theme::bg_elevated().into()
                             } else {
-                                theme::bg_surface()
+                                theme::glass_card()
                             })
                             .border_1()
                             .border_color(if is_focused {
                                 theme::accent().into()
                             } else {
-                                theme::glass_highlight()
+                                theme::hairline_border()
                             })
                             .gap_1()
                             .child(
@@ -143,9 +143,9 @@ impl Chamber {
             .w_full()
             .p_3()
             .gap_2()
-            .bg(theme::bg_surface())
+            .bg(theme::glass_card())
             .border_t_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(
                 h_flex()
                     .justify_between()
@@ -171,18 +171,7 @@ impl Chamber {
                             .gap_1p5()
                             .items_center()
                             .child(
-                                div()
-                                    .id("split-canvas-sync-btn")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(theme::tab_bar_bg())
-                                    .border_1()
-                                    .border_color(theme::glass_highlight())
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .hover(|s| s.text_color(theme::text()))
+                                widgets::chip_button("split-canvas-sync-btn")
                                     .child("Sync Roster")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let ids: Vec<String> = this
@@ -199,18 +188,7 @@ impl Chamber {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("split-canvas-cycle-focus")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(theme::tab_bar_bg())
-                                    .border_1()
-                                    .border_color(theme::glass_highlight())
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .hover(|s| s.text_color(theme::text()))
+                                widgets::chip_button("split-canvas-cycle-focus")
                                     .child("Cycle Focus")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.split_canvas.cycle_focus();

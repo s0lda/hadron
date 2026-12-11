@@ -259,7 +259,7 @@ impl super::Chamber {
                         .px_4()
                         .py_2()
                         .border_b_1()
-                        .border_color(theme::glass_highlight())
+                        .border_color(theme::hairline_border())
                         .child(mode_switcher),
                 )
                 .child(
@@ -301,7 +301,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .hover(|s| s.text_color(theme::text()))
@@ -337,7 +337,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .hover(|s| s.text_color(theme::text()))
@@ -365,7 +365,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .hover(|s| s.text_color(theme::text()))
@@ -386,26 +386,20 @@ impl super::Chamber {
             .items_center()
             .child(zoom_controls)
             .child(
-                div()
-                    .id("nucleus-hud-refresh")
+                widgets::chip_button("nucleus-hud-refresh")
+                    .rounded_full()
                     .px_2p5()
                     .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_xs()
                     .text_color(if is_revalidating {
                         theme::text_muted()
                     } else {
                         theme::text_secondary()
                     })
-                    .hover(|s| s.text_color(theme::text()))
+                    .child(Icon::new(IconName::Redo).xsmall())
                     .child(if is_revalidating {
                         "Refreshing…"
                     } else {
-                        "↻ Refresh"
+                        "Refresh"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_nucleus_graph(cx);
@@ -441,7 +435,7 @@ impl super::Chamber {
                     .rounded_full()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::accent())
                     .child(format!("{} Notes", cached.nodes.len())),
@@ -453,7 +447,7 @@ impl super::Chamber {
                     .rounded_full()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_secondary())
                     .child(format!("{} Links", cached.force_graph.edges.len())),
@@ -562,7 +556,7 @@ impl super::Chamber {
             .px_4()
             .py_2()
             .border_b_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(top_row)
             .child(
                 h_flex()
@@ -915,9 +909,9 @@ impl super::Chamber {
             .px_2p5()
             .py_1()
             .rounded_md()
-            .bg(theme::bg_surface().opacity(0.85))
+            .bg(theme::glass_card().opacity(0.90))
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .text_xs()
             .text_color(if hud_focus_node.is_some() {
                 theme::text()
@@ -1058,8 +1052,8 @@ impl super::Chamber {
             .px_3()
             .py_1p5()
             .border_t_1()
-            .border_color(theme::glass_highlight())
-            .bg(theme::bg_surface().opacity(0.60))
+            .border_color(theme::hairline_border())
+            .bg(theme::glass_card().opacity(0.60))
             .child(
                 h_flex()
                     .gap_1p5()
@@ -1207,7 +1201,7 @@ impl super::Chamber {
                     .px_3()
                     .py_2()
                     .gap_1p5()
-                    .bg(theme::bg_surface().opacity(0.40))
+                    .bg(theme::glass_card().opacity(0.40))
                     .children(filtered_notes.iter().map(|n| {
                         let slug = n.slug.clone();
                         let is_sel = selected_note.as_deref() == Some(&slug);
@@ -1232,7 +1226,7 @@ impl super::Chamber {
                         } else if is_orphan {
                             theme::warning().opacity(0.40)
                         } else {
-                            theme::glass_highlight().into()
+                            theme::hairline_border().into()
                         };
 
                         h_flex()
@@ -1317,9 +1311,9 @@ impl super::Chamber {
                 .w_full()
                 .p_3()
                 .gap_2()
-                .bg(theme::term_bg())
+                .bg(theme::glass_card())
                 .border_t_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .child(
                     h_flex()
                         .w_full()
@@ -1401,9 +1395,9 @@ impl super::Chamber {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(theme::bg_surface())
+                                    .bg(theme::glass_card())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .child(
                                         div()
                                             .text_xs()
@@ -1489,9 +1483,9 @@ impl super::Chamber {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(theme::bg_surface())
+                                    .bg(theme::glass_card())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .child(
                                         div()
                                             .text_xs()
@@ -1553,9 +1547,9 @@ impl super::Chamber {
                         .overflow_y_scroll()
                         .p_2()
                         .rounded_md()
-                        .bg(theme::bg_surface())
+                        .bg(theme::glass_card())
                         .border_1()
-                        .border_color(theme::glass_highlight())
+                        .border_color(theme::hairline_border())
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .child(content_preview),
@@ -1895,5 +1889,34 @@ mod tests {
             );
         }
         assert!(victim.exists(), "traversal attempt must not delete sibling file");
+    }
+
+    #[test]
+    fn swept_render_modules_contain_no_raw_warning_or_refresh_glyphs() {
+        let sources = [
+            ("nucleus_graph.rs", include_str!("nucleus_graph.rs")),
+            ("visualizer.rs", include_str!("visualizer.rs")),
+            ("pty_grid.rs", include_str!("pty_grid.rs")),
+            ("split_canvas.rs", include_str!("split_canvas.rs")),
+            ("stats.rs", include_str!("stats.rs")),
+            ("chat.rs", include_str!("chat.rs")),
+            ("artifacts.rs", include_str!("artifacts.rs")),
+            ("gate_explorer.rs", include_str!("gate_explorer.rs")),
+            ("git.rs", include_str!("git.rs")),
+            ("terminal.rs", include_str!("terminal.rs")),
+            ("diff_inspector.rs", include_str!("diff_inspector.rs")),
+            ("dag_visualizer.rs", include_str!("dag_visualizer.rs")),
+            ("overlays.rs", include_str!("overlays.rs")),
+        ];
+        for (name, src) in sources {
+            assert!(
+                !src.contains('\u{26A0}'),
+                "{name} must use vector IconName::TriangleAlert instead of raw warning glyph"
+            );
+            assert!(
+                !src.contains('\u{21BB}'),
+                "{name} must use vector IconName::Redo instead of raw refresh glyph"
+            );
+        }
     }
 }

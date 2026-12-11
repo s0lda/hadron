@@ -227,20 +227,12 @@ impl super::Chamber {
                     .text_sm()
                     .child(div().flex_none().text_color(theme::text_muted()).child("Session"))
                     .child(
-                        h_flex()
-                            .id("info-restart")
-                            .cursor_pointer()
-                            .items_center()
-                            .gap_1p5()
+                        widgets::chip_button("info-restart")
                             .px_2p5()
                             .py_1()
-                            .rounded_md()
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border())
+                            .text_sm()
                             .text_color(theme::text())
-                            .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-                            .child("⟳")
+                            .child(Icon::new(IconName::Redo).xsmall())
                             .child("Restart agent")
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.reboot_quark(&rid, cx)),
@@ -570,7 +562,7 @@ impl super::Chamber {
                     // background.
                     .bg(theme::glass_card())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .rounded(INNER_RADIUS)
                     .p_5()
                     .gap_4()
@@ -769,9 +761,9 @@ impl super::Chamber {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(theme::term_bg())
+                    .bg(theme::glass_card())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .child(
                         div()
                             .text_xs()
@@ -1187,6 +1179,18 @@ impl super::Chamber {
                 format!("{severe} err · {soft} adv")
             };
 
+            let gate_audit_note = (report.gate.audit_blocks > 0)
+                .then(|| format!("{} audit", report.gate.audit_blocks));
+            let gate_audit_tooltip = (report.gate.audit_blocks > 0).then_some(
+                "Fail-closed diff audit blocks (red-team, invariant linter, project rules, or audit unavailable).",
+            );
+            let turn_lat_value = eval_latency_p50_label(&report.turn_latency);
+            let (turn_lat_note, turn_lat_tip) =
+                eval_latency_note_and_tooltip("Turn", &report.turn_latency);
+            let gate_lat_value = eval_latency_p50_label(&report.gate_latency);
+            let (gate_lat_note, gate_lat_tip) =
+                eval_latency_note_and_tooltip("Gate", &report.gate_latency);
+
             card = card
                 .child(
                     h_flex()
@@ -1213,19 +1217,45 @@ impl super::Chamber {
                             Some(&format!("{} prevented", report.legacy_misfires_prevented)),
                             Some("Legacy broadcast skill misfires prevented by the current router/selector."),
                         ))
-                        .child(stat_tile(
+                        .child(stat_tile_with_note(
                             "Gate Pass Rate",
                             gate_label,
-                            if report.gate.blocked == 0 {
+                            if report.gate.audit_blocks > 0 {
+                                theme::error()
+                            } else if report.gate.blocked == 0 {
                                 theme::accent()
                             } else {
                                 theme::warning()
                             },
+                            gate_audit_note.as_deref(),
+                            gate_audit_tooltip,
                         ))
                         .child(stat_tile(
                             "Eval Cache Hit",
                             cache_label,
                             theme::accent_secondary(),
+                        ))
+                        .child(stat_tile_with_note(
+                            "Turn p50",
+                            turn_lat_value,
+                            if report.turn_latency.samples == 0 {
+                                theme::text_muted()
+                            } else {
+                                theme::info()
+                            },
+                            turn_lat_note.as_deref(),
+                            turn_lat_tip.as_deref(),
+                        ))
+                        .child(stat_tile_with_note(
+                            "Gate p50",
+                            gate_lat_value,
+                            if report.gate_latency.samples == 0 {
+                                theme::text_muted()
+                            } else {
+                                theme::accent_secondary()
+                            },
+                            gate_lat_note.as_deref(),
+                            gate_lat_tip.as_deref(),
                         ))
                         .child(stat_tile_with_note(
                             "Reliability",
@@ -1302,6 +1332,18 @@ impl super::Chamber {
                         .child(reliability_display.summary),
                 );
 
+            if report.gate.audit_blocks > 0 {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::error())
+                        .child(format!(
+                            "• Gate audit blocks (fail-closed): {}",
+                            report.gate.audit_blocks
+                        )),
+                );
+            }
+
             for (level, line) in reliability_display.items {
                 let item_color = eval_health_level_color(level);
                 card = card.child(div().text_xs().text_color(item_color).child(line));
@@ -1351,9 +1393,9 @@ impl super::Chamber {
             .p_2p5()
             .gap_1()
             .rounded_md()
-            .bg(theme::term_bg())
+            .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(
                 div()
                     .text_xs()
@@ -1566,7 +1608,80 @@ fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPi
     };
     pills.push(rel_pill);
 
+    if let Some(turn_lat_delta) = baseline.rate_delta.turn_latency_p50_delta {
+        if let Some(pill) = format_latency_trend_pill("Turn p50", turn_lat_delta) {
+            pills.push(pill);
+        }
+    }
+
+    if let Some(gate_lat_delta) = baseline.rate_delta.gate_latency_p50_delta {
+        if let Some(pill) = format_latency_trend_pill("Gate p50", gate_lat_delta) {
+            pills.push(pill);
+        }
+    }
+
     pills
+}
+
+fn format_latency_trend_pill(metric: &str, secs_delta: f64) -> Option<EvalTrendPill> {
+    if !secs_delta.is_finite() {
+        return None;
+    }
+    if secs_delta.abs() < 0.05 {
+        return Some(EvalTrendPill {
+            label: format!("{metric} 0.0s"),
+            tone: EvalTrendTone::Neutral,
+        });
+    }
+    if secs_delta < 0.0 {
+        Some(EvalTrendPill {
+            label: format!("{metric} {secs_delta:.1}s"),
+            tone: EvalTrendTone::Improved,
+        })
+    } else if secs_delta >= 5.0 {
+        Some(EvalTrendPill {
+            label: format!("{metric} +{secs_delta:.1}s"),
+            tone: EvalTrendTone::Regressed,
+        })
+    } else {
+        Some(EvalTrendPill {
+            label: format!("{metric} +{secs_delta:.1}s"),
+            tone: EvalTrendTone::Warning,
+        })
+    }
+}
+
+fn eval_latency_p50_label(lat: &hadron_gluon::eval::LatencySummary) -> String {
+    match lat.p50_secs {
+        Some(p50) if lat.samples > 0 && p50.is_finite() && p50 >= 0.0 => format!("{p50:.1}s"),
+        _ => "n/a".to_string(),
+    }
+}
+
+fn eval_latency_note_and_tooltip(
+    kind: &str,
+    lat: &hadron_gluon::eval::LatencySummary,
+) -> (Option<String>, Option<String>) {
+    match (lat.p50_secs, lat.p90_secs, lat.max_secs) {
+        (Some(p50), Some(p90), Some(max))
+            if lat.samples > 0
+                && p50.is_finite()
+                && p90.is_finite()
+                && max.is_finite()
+                && p50 >= 0.0
+                && p90 >= 0.0
+                && max >= 0.0 =>
+        {
+            (
+                Some(format!("p90 {p90:.1}s / {max:.1}s ({})", lat.samples)),
+                Some(format!(
+                    "{kind} latency — p50: {p50:.1}s · p90: {p90:.1}s · max: {max:.1}s (n = {})",
+                    lat.samples
+                )),
+            )
+        }
+        _ => (None, None),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2845,5 +2960,111 @@ mod tests {
             ],
             "Gate rate must not be diluted by active session, and Reliability must compare 3 against 5/5=1.0 (+2 Regressed), never 3-(5+3)=-5"
         );
+    }
+
+    #[test]
+    fn eval_latency_tiles_and_trend_pills_format_correctly() {
+        use super::{
+            eval_latency_note_and_tooltip, eval_latency_p50_label, eval_trend_pills,
+            EvalTrendPill, EvalTrendTone,
+        };
+        use hadron_gluon::eval::{
+            EvalDelta, GateSummary, LatencySummary, RuntimeReliabilitySummary, SpendTotals,
+            TrajectoryEvalReport, EVAL_SCHEMA_VERSION,
+        };
+
+        let empty = LatencySummary::default();
+        assert_eq!(eval_latency_p50_label(&empty), "n/a");
+        assert_eq!(eval_latency_note_and_tooltip("Turn", &empty), (None, None));
+
+        let non_finite = LatencySummary {
+            samples: 2,
+            p50_secs: Some(f64::NAN),
+            p90_secs: Some(1.0),
+            max_secs: Some(2.0),
+        };
+        assert_eq!(eval_latency_p50_label(&non_finite), "n/a");
+        assert_eq!(eval_latency_note_and_tooltip("Gate", &non_finite), (None, None));
+
+        let sample = LatencySummary {
+            samples: 6,
+            p50_secs: Some(3.42),
+            p90_secs: Some(8.25),
+            max_secs: Some(12.1),
+        };
+        assert_eq!(eval_latency_p50_label(&sample), "3.4s");
+        let (note, tip) = eval_latency_note_and_tooltip("Turn", &sample);
+        assert_eq!(note.as_deref(), Some("p90 8.2s / 12.1s (6)"));
+        assert_eq!(
+            tip.as_deref(),
+            Some("Turn latency — p50: 3.4s · p90: 8.2s · max: 12.1s (n = 6)")
+        );
+
+        let arch = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 10,
+            total_turns: 3,
+            human_messages: 1,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            selector_version_drift: vec![],
+            legacy_misfires_prevented: 0,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: None,
+            gate: GateSummary::default(),
+            reliability: RuntimeReliabilitySummary::default(),
+            turn_latency: LatencySummary {
+                samples: 4,
+                p50_secs: Some(10.0),
+                p90_secs: Some(15.0),
+                max_secs: Some(20.0),
+            },
+            gate_latency: LatencySummary {
+                samples: 3,
+                p50_secs: Some(2.0),
+                p90_secs: Some(4.0),
+                max_secs: Some(6.0),
+            },
+        };
+        let mut cur = arch.clone();
+        cur.turn_latency.p50_secs = Some(7.5); // -2.5s Improved
+        cur.gate_latency.p50_secs = Some(7.5); // +5.5s Regressed
+        let mut rate_delta = EvalDelta::diff(&arch, &cur);
+        rate_delta.turn_latency_p50_delta = Some(-2.5);
+        rate_delta.gate_latency_p50_delta = Some(5.5);
+
+        let baseline = super::super::EvalBaselineComparison {
+            archived_sessions: std::num::NonZeroUsize::new(1).unwrap(),
+            rate_delta,
+            misfires_per_session_delta: 0.0,
+            reliability_per_session_delta: 0.0,
+            turn_errors_per_session_delta: 0.0,
+            worktree_errors_per_session_delta: 0.0,
+        };
+        let pills = eval_trend_pills(&baseline);
+        assert!(pills.contains(&EvalTrendPill {
+            label: "Turn p50 -2.5s".into(),
+            tone: EvalTrendTone::Improved,
+        }));
+        assert!(pills.contains(&EvalTrendPill {
+            label: "Gate p50 +5.5s".into(),
+            tone: EvalTrendTone::Regressed,
+        }));
+
+        let mut deadband = baseline.clone();
+        deadband.rate_delta.turn_latency_p50_delta = Some(-0.02);
+        deadband.rate_delta.gate_latency_p50_delta = Some(1.4);
+        let deadband_pills = eval_trend_pills(&deadband);
+        assert!(deadband_pills.contains(&EvalTrendPill {
+            label: "Turn p50 0.0s".into(),
+            tone: EvalTrendTone::Neutral,
+        }));
+        assert!(deadband_pills.contains(&EvalTrendPill {
+            label: "Gate p50 +1.4s".into(),
+            tone: EvalTrendTone::Warning,
+        }));
     }
 }

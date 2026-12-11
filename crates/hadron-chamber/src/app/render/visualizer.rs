@@ -490,7 +490,7 @@ impl super::Chamber {
                     .rounded_full()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::accent())
                     .child(format!("{active_count} Seated")),
@@ -527,7 +527,7 @@ impl super::Chamber {
                         .rounded_full()
                         .bg(theme::tab_bar_bg())
                         .border_1()
-                        .border_color(theme::glass_highlight())
+                        .border_color(theme::hairline_border())
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child(
@@ -553,7 +553,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .hover(|s| s.text_color(theme::text()))
@@ -580,7 +580,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .hover(|s| s.text_color(theme::text()))
@@ -599,7 +599,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(if auto_spin { theme::accent() } else { theme::text_muted() })
                     .hover(|s| s.text_color(theme::text()))
@@ -619,7 +619,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .hover(|s| s.text_color(theme::text()))
@@ -648,7 +648,7 @@ impl super::Chamber {
             .px_4()
             .py_2()
             .border_b_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(mode_switcher)
             .child(hud_summary)
             .child(
@@ -676,8 +676,8 @@ impl super::Chamber {
                     .py_2()
                     .gap_1p5()
                     .border_b_1()
-                    .border_color(theme::glass_highlight())
-                    .bg(theme::bg_surface().opacity(0.40))
+                    .border_color(theme::hairline_border())
+                    .bg(theme::glass_card().opacity(0.40))
                     .children(seated_nodes.iter().map(|node| {
                         let qid = node.id.clone();
                         let th = node.theta;
@@ -699,7 +699,7 @@ impl super::Chamber {
                         } else if node.is_excited {
                             p_rgba.opacity(0.40)
                         } else {
-                            theme::glass_highlight().into()
+                            theme::hairline_border().into()
                         };
 
                         h_flex()
@@ -827,9 +827,9 @@ impl super::Chamber {
                 .justify_between()
                 .items_center()
                 .p_3()
-                .bg(theme::term_bg())
+                .bg(theme::glass_card())
                 .border_t_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .child(
                     h_flex()
                         .flex_1()
@@ -887,7 +887,7 @@ impl super::Chamber {
                                                 .rounded_sm()
                                                 .bg(if node.is_excited { phase_rgba.opacity(0.18) } else { theme::tab_bar_bg() })
                                                 .border_1()
-                                                .border_color(if node.is_excited { phase_rgba.opacity(0.4) } else { theme::glass_highlight().into() })
+                                                .border_color(if node.is_excited { phase_rgba.opacity(0.4) } else { theme::hairline_border().into() })
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(if node.is_excited { phase_rgba } else { theme::text_muted() })
@@ -1565,7 +1565,7 @@ impl super::Chamber {
             .rounded_full()
             .bg(theme::tab_bar_bg())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .children(VisualizerMode::ALL.map(|mode| {
                 let is_active = current_mode == mode;
                 let mode_label = mode.label();
@@ -1722,7 +1722,7 @@ impl super::Chamber {
                         .px_4()
                         .py_2()
                         .border_b_1()
-                        .border_color(theme::glass_highlight())
+                        .border_color(theme::hairline_border())
                         .child(mode_switcher),
                 )
                 .child(
@@ -1755,7 +1755,7 @@ impl super::Chamber {
                         .rounded_full()
                         .bg(theme::tab_bar_bg())
                         .border_1()
-                        .border_color(theme::glass_highlight())
+                        .border_color(theme::hairline_border())
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child("Checking changes…"),
@@ -1768,7 +1768,7 @@ impl super::Chamber {
                     .rounded_full()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::accent())
                     .child(format!("{} Packages", cached.crate_positions.len())),
@@ -1780,7 +1780,7 @@ impl super::Chamber {
                     .rounded_full()
                     .bg(theme::tab_bar_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_secondary())
                     .child(format!("{} Dependencies", cached.topology.edges.len())),
@@ -1825,7 +1825,7 @@ impl super::Chamber {
             .px_4()
             .py_2()
             .border_b_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(mode_switcher)
             .child(hud_stats);
 
@@ -1934,14 +1934,14 @@ impl super::Chamber {
             let is_direct = cached.direct_modified_crates.contains(&c_name);
             let is_impacted = cached.downstream_impacted_crates.contains(&c_name);
 
-            let card_bg = if is_sel {
-                theme::tab_bar_bg()
+            let card_bg: Hsla = if is_sel {
+                theme::tab_bar_bg().into()
             } else if is_direct {
-                theme::warning().opacity(0.18)
+                theme::warning().opacity(0.18).into()
             } else if is_impacted {
-                theme::info().opacity(0.18)
+                theme::info().opacity(0.18).into()
             } else {
-                theme::bg_surface()
+                theme::glass_card()
             };
 
             let border_col: Hsla = if is_sel {
@@ -1951,7 +1951,7 @@ impl super::Chamber {
             } else if is_impacted {
                 theme::info().opacity(0.55).into()
             } else {
-                theme::glass_highlight().into()
+                theme::hairline_border().into()
             };
 
             let click_name = c_name.clone();
@@ -2060,8 +2060,8 @@ impl super::Chamber {
             .py_2()
             .gap_1p5()
             .border_b_1()
-            .border_color(theme::glass_highlight())
-            .bg(theme::bg_surface().opacity(0.40))
+            .border_color(theme::hairline_border())
+            .bg(theme::glass_card().opacity(0.40))
             .children(cached.crate_positions.keys().map(|c_name| {
                 let name = c_name.clone();
                 let is_sel = selected_crate.as_deref() == Some(&name);
@@ -2088,7 +2088,7 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(chip_bg)
                     .border_1()
-                    .border_color(if is_sel { theme::accent() } else { theme::glass_highlight().into() })
+                    .border_color(if is_sel { theme::accent() } else { theme::hairline_border().into() })
                     .child(
                         div()
                             .text_xs()
@@ -2162,9 +2162,9 @@ impl super::Chamber {
                 .overflow_y_scroll()
                 .p_3()
                 .gap_2()
-                .bg(theme::bg_surface().opacity(0.65))
+                .bg(theme::glass_card())
                 .border_t_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .child(
                     h_flex()
                         .w_full()
@@ -2237,7 +2237,9 @@ impl super::Chamber {
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .bg(theme::bg_surface())
+                                        .bg(theme::glass_card())
+                                        .border_1()
+                                        .border_color(theme::hairline_border())
                                         .text_color(theme::text())
                                         .cursor_pointer()
                                         .child(dep_name.clone())
@@ -2259,7 +2261,9 @@ impl super::Chamber {
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .bg(theme::bg_surface())
+                                        .bg(theme::glass_card())
+                                        .border_1()
+                                        .border_color(theme::hairline_border())
                                         .text_color(theme::text())
                                         .cursor_pointer()
                                         .child(dep_name.clone())
@@ -2290,9 +2294,9 @@ impl super::Chamber {
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(theme::bg_surface())
+                                            .bg(theme::glass_card())
                                             .border_1()
-                                            .border_color(theme::glass_highlight())
+                                            .border_color(theme::hairline_border())
                                             .text_xs()
                                             .text_color(theme::text())
                                             .child(format!("{} ({} imports)", m.name, m.imports.len()))
