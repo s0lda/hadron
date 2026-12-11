@@ -241,12 +241,15 @@ impl WorkspaceScan {
     }
 }
 
+type FieldWriteJob = Box<dyn FnOnce() -> Result<(), String> + Send + 'static>;
+
 #[derive(Clone, Default)]
 pub(super) struct FieldWriteQueue {
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>>>,
+    queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<FieldWriteJob>>>,
     draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl std::fmt::Debug for FieldWriteQueue {
@@ -275,20 +278,17 @@ impl FieldWriteQueue {
         self.pending.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
-    /// Enqueue a local field disk mutation in strict FIFO order on the background executor.
-    /// Increments `epoch` immediately on the UI thread so any already-in-flight `FieldPoll`
-    /// carrying an older epoch cannot overwrite the optimistic in-memory `self.events`.
-    pub(super) fn enqueue<F>(&self, cx: &mut Context<super::Chamber>, op: F)
+    fn push_job<F>(&self, op: F) -> bool
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce() -> Result<(), String> + Send + 'static,
     {
         self.bump_epoch();
         self.pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut q) = self.queue.lock() {
-            q.push_back(Box::new(op));
-        }
-        if self
-            .draining
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(Box::new(op));
+        self.draining
             .compare_exchange(
                 false,
                 true,
@@ -296,34 +296,72 @@ impl FieldWriteQueue {
                 std::sync::atomic::Ordering::SeqCst,
             )
             .is_ok()
-        {
+    }
+
+    /// Drain any background field write failures recorded since the previous poll.
+    pub(super) fn drain_errors(&self) -> Vec<String> {
+        let mut guard = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_sync_for_test<F>(&self, op: F)
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        if self.push_job(op) {
+            Self::drain_loop(&self.queue, &self.pending, &self.draining, &self.errors);
+        }
+    }
+
+    /// Enqueue a local field disk mutation in strict FIFO order on the background executor.
+    /// Increments `epoch` immediately on the UI thread so any already-in-flight `FieldPoll`
+    /// carrying an older epoch cannot overwrite the optimistic in-memory `self.events`.
+    pub(super) fn enqueue<F>(&self, cx: &mut Context<super::Chamber>, op: F)
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        if self.push_job(op) {
             let queue = self.queue.clone();
             let pending = self.pending.clone();
             let draining = self.draining.clone();
+            let errors = self.errors.clone();
             cx.background_executor()
                 .spawn(async move {
-                    Self::drain_loop(&queue, &pending, &draining);
+                    Self::drain_loop(&queue, &pending, &draining, &errors);
                 })
                 .detach();
         }
     }
 
     fn drain_loop(
-        queue: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>>>,
+        queue: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<FieldWriteJob>>>,
         pending: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         draining: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        errors: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
         loop {
             loop {
-                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let next = queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front();
                 let Some(job) = next else {
                     break;
                 };
-                job();
+                if let Err(err) = job() {
+                    errors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(err);
+                }
                 pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
             draining.store(false, std::sync::atomic::Ordering::SeqCst);
-            let still_has_items = queue.lock().ok().is_some_and(|q| !q.is_empty());
+            let still_has_items = !queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
             if !still_has_items
                 || draining
                     .compare_exchange(
@@ -1284,6 +1322,11 @@ impl super::Chamber {
             }
             if poll.rpc_endpoint != self.rpc_endpoint {
                 self.rpc_endpoint = poll.rpc_endpoint;
+                changed = true;
+            }
+
+            for err in self.field_write_queue.drain_errors() {
+                self.toast_manager.push(ToastKind::Error, err, Some(6));
                 changed = true;
             }
 
@@ -2652,5 +2695,35 @@ mod tests {
             ),
             "project switch must drop plan read from previous repo"
         );
+    }
+
+    #[test]
+    fn field_write_queue_records_and_drains_errors_poison_resiliently() {
+        let q = FieldWriteQueue::new();
+        q.run_sync_for_test(|| Ok(()));
+        assert!(q.drain_errors().is_empty());
+
+        q.run_sync_for_test(|| Err("disk full".to_string()));
+        q.run_sync_for_test(|| Err("permission denied".to_string()));
+        assert!(!q.has_pending_writes());
+        assert_eq!(q.current_epoch(), 3);
+
+        // Poison the error mutex and ensure drain/push still recover cleanly.
+        let errs_arc = q.errors.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = errs_arc.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        let drained = q.drain_errors();
+        assert_eq!(
+            drained,
+            vec!["disk full".to_string(), "permission denied".to_string()]
+        );
+        assert!(q.drain_errors().is_empty());
+
+        q.run_sync_for_test(|| Err("after poison".to_string()));
+        assert_eq!(q.drain_errors(), vec!["after poison".to_string()]);
     }
 }

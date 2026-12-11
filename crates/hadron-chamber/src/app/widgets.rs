@@ -915,6 +915,99 @@ pub(super) fn empty_hint(text: &'static str) -> impl IntoElement {
     div().text_sm().text_color(theme::text_muted()).child(text)
 }
 
+/// Shared empty-state card with optional vector icon, title, and muted detail copy.
+pub(super) fn empty_state(
+    icon: Option<IconName>,
+    title: impl Into<gpui::SharedString>,
+    detail: impl Into<gpui::SharedString>,
+) -> gpui::Div {
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_1p5()
+        .items_center()
+        .justify_center()
+        .rounded_lg()
+        .bg(theme::glass_card())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .when_some(icon, |this, ic| {
+            this.child(
+                div()
+                    .p_2()
+                    .rounded_full()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .child(Icon::new(ic).small().text_color(theme::text_muted())),
+            )
+        })
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::text())
+                .text_center()
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .text_center()
+                .child(detail.into()),
+        )
+}
+
+/// Shared filter pill with stable 1px border geometry, soft accent selection, and hover wash.
+pub(super) fn filter_pill(
+    id: impl Into<gpui::ElementId>,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .text_xs()
+        .when(selected, |s| {
+            s.bg(theme::accent_soft())
+                .border_color(theme::accent().opacity(0.6))
+                .text_color(theme::accent())
+                .font_weight(gpui::FontWeight::BOLD)
+        })
+        .when(!selected, |s| {
+            s.bg(theme::bg_elevated())
+                .border_color(theme::hairline_border())
+                .text_color(theme::text_muted())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .hover(|h| h.text_color(theme::text()).bg(theme::surface_hover()))
+        })
+}
+
+/// Shared compact action chip button (refresh, fetch, copy, retry) with stable 1px border geometry.
+pub(super) fn chip_button(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id(id)
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::text_secondary())
+        .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+}
+
 /// Shared capsule tab bar container used across Chat, Roster, Inspector, Stats, and Settings.
 pub(super) fn capsule_tab_bar(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
     h_flex()
@@ -2148,5 +2241,81 @@ mod draft_tests {
         // Settings nav row uses bg_elevated() + stable 1px border geometry.
         assert!(overlay.contains("theme::bg_elevated()"));
         assert!(overlay.contains("gpui::transparent_black()"));
+    }
+
+    #[test]
+    fn round2_inspector_modernisation_ssot_pills_chips_empty_states_and_icons_stay_wired() {
+        let artifacts = include_str!("render/artifacts.rs");
+        let gate_explorer = include_str!("render/gate_explorer.rs");
+        let git = include_str!("render/git.rs");
+        let terminal = include_str!("render/terminal.rs");
+        let diff_inspector = include_str!("render/diff_inspector.rs");
+        let dag_visualizer = include_str!("render/dag_visualizer.rs");
+        let overlays = include_str!("render/overlays.rs");
+
+        // Filter pills unified through SSOT widgets::filter_pill.
+        for (name, src) in [
+            ("artifacts", artifacts),
+            ("gate_explorer", gate_explorer),
+        ] {
+            assert!(
+                src.contains("filter_pill("),
+                "{name} must route filter pills through SSOT widgets::filter_pill"
+            );
+        }
+
+        // Refresh and action chips unified through SSOT widgets::chip_button.
+        for (name, src) in [
+            ("artifacts", artifacts),
+            ("gate_explorer", gate_explorer),
+            ("git", git),
+            ("terminal", terminal),
+            ("diff_inspector", diff_inspector),
+        ] {
+            assert!(
+                src.contains("chip_button("),
+                "{name} must route action/refresh chips through SSOT widgets::chip_button"
+            );
+        }
+
+        // Empty states unified through SSOT widgets::empty_state.
+        for (name, src) in [
+            ("artifacts", artifacts),
+            ("gate_explorer", gate_explorer),
+            ("diff_inspector", diff_inspector),
+            ("git", git),
+        ] {
+            assert!(
+                src.contains("empty_state("),
+                "{name} must route empty states through SSOT widgets::empty_state"
+            );
+        }
+
+        // Raw warning and refresh glyphs replaced with vector Icons.
+        for (name, src) in [
+            ("overlays", overlays),
+            ("git", git),
+            ("terminal", terminal),
+        ] {
+            assert!(
+                !src.contains('⚠') && !src.contains('↻'),
+                "{name} must use vector Icon primitives instead of raw ⚠ / ↻ glyphs"
+            );
+        }
+
+        // Remaining inspector & overlay surfaces upgraded to glass_card() + hairline_border().
+        for (name, src) in [
+            ("diff_inspector", diff_inspector),
+            ("dag_visualizer", dag_visualizer),
+            ("gate_explorer", gate_explorer),
+            ("artifacts", artifacts),
+            ("overlays", overlays),
+            ("terminal", terminal),
+        ] {
+            assert!(
+                src.contains("theme::glass_card()") && src.contains("theme::hairline_border()"),
+                "{name} must use glass_card() and hairline_border()"
+            );
+        }
     }
 }

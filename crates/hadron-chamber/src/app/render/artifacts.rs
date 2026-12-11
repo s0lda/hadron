@@ -165,31 +165,7 @@ impl Chamber {
             let is_active = self.artifact_kind_filter.as_deref() == *kind_opt;
             let next_filter = kind_opt.map(str::to_string);
             filter_bar = filter_bar.child(
-                div()
-                    .id(("artifact-kind-filter", ix))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .text_xs()
-                    .border_1()
-                    .border_color(if is_active {
-                        theme::accent().opacity(0.6).into()
-                    } else {
-                        theme::glass_highlight()
-                    })
-                    .bg(if is_active {
-                        theme::accent_soft()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .text_color(if is_active {
-                        theme::accent()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .when(is_active, |s| s.font_weight(gpui::FontWeight::BOLD))
-                    .when(!is_active, |s| s.hover(|h| h.text_color(theme::text())))
+                widgets::filter_pill(("artifact-kind-filter", ix), is_active)
                     .child(*label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.artifact_kind_filter = next_filter.clone();
@@ -199,55 +175,40 @@ impl Chamber {
         }
 
         let list_section: gpui::AnyElement = if all_artifacts.is_empty() {
-            v_flex()
+            div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .flex()
                 .justify_center()
                 .items_center()
-                .p_4()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .text_center()
-                        .child("No typed artifacts published yet. Quarks can publish diagrams, markdown, OpenAPI contracts, and diffs via `hadron_forge_artifact_publish`."),
-                )
+                .p_2()
+                .child(widgets::empty_state(
+                    Some(IconName::Inbox),
+                    "No Shared Artifacts",
+                    "No typed artifacts published yet. Quarks can publish diagrams, markdown, OpenAPI contracts, and diffs via `hadron_forge_artifact_publish`.",
+                ))
                 .into_any_element()
         } else if filtered.is_empty() {
-            v_flex()
-                .flex_shrink_0()
-                .w_full()
-                .p_3()
-                .gap_2()
-                .items_center()
-                .rounded_md()
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::glass_highlight())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("No artifacts match this filter."),
-                )
-                .child(
-                    div()
-                        .id("artifact-filter-reset-btn")
-                        .px_2p5()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(theme::accent_soft())
-                        .text_xs()
-                        .text_color(theme::accent())
-                        .child("Show All")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.artifact_kind_filter = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
+            widgets::empty_state(
+                None,
+                "No Matching Artifacts",
+                "No artifacts match this filter.",
+            )
+            .flex_shrink_0()
+            .child(
+                widgets::chip_button("artifact-filter-reset-btn")
+                    .mt_1()
+                    .bg(theme::accent_soft())
+                    .border_color(theme::accent().opacity(0.45))
+                    .text_color(theme::accent())
+                    .child("Show All")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.artifact_kind_filter = None;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
         } else {
             let cards = v_flex()
                 .w_full()
@@ -324,17 +285,17 @@ impl Chamber {
             .rounded_md()
             .cursor_pointer()
             .bg(if is_selected {
-                theme::bg_surface_raised()
+                Hsla::from(theme::bg_elevated())
             } else {
-                theme::bg_surface()
+                theme::glass_card()
             })
             .border_1()
             .border_color(if is_selected {
                 theme::accent().into()
             } else {
-                gpui::transparent_black()
+                theme::hairline_border()
             })
-            .hover(|s| s.bg(theme::bg_surface_raised()))
+            .hover(|s| s.bg(theme::surface_hover()))
             .justify_between()
             .items_center()
             .gap_2()
@@ -428,7 +389,7 @@ impl Chamber {
             .gap_2()
             .bg(theme::bg_elevated())
             .border_b_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(
                 v_flex()
                     .flex_1()
@@ -476,18 +437,9 @@ impl Chamber {
         let mut actions = h_flex().flex_shrink_0().items_center().gap_1p5();
         if let Some(raw_text) = copy_payload {
             actions = actions.child(
-                div()
-                    .id("artifact-copy-btn")
-                    .px_2()
+                widgets::chip_button("artifact-copy-btn")
                     .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_xs()
-                    .text_color(theme::text())
-                    .hover(|s| s.bg(theme::bg_surface_raised()))
+                    .child(Icon::new(IconName::Copy).xsmall())
                     .child("Copy")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         crate::sys::copy_to_system_clipboard(&raw_text);
@@ -624,7 +576,7 @@ impl Chamber {
                         .rounded_md()
                         .bg(theme::input_bg())
                         .border_1()
-                        .border_color(theme::border())
+                        .border_color(theme::hairline_border())
                         .py_1()
                         .font_family(mono_font.clone());
                     for (line_ix, line) in diff_text.lines().enumerate() {
@@ -665,7 +617,7 @@ impl Chamber {
                         .rounded_md()
                         .bg(theme::input_bg())
                         .border_1()
-                        .border_color(theme::border())
+                        .border_color(theme::hairline_border())
                         .font_family(mono_font);
                     for (line_ix, line) in pretty.lines().enumerate() {
                         col = col.child(
@@ -690,9 +642,9 @@ impl Chamber {
             .min_h_0()
             .w_full()
             .rounded_lg()
-            .bg(theme::bg_surface())
+            .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .overflow_hidden()
             .child(header)
             .child(

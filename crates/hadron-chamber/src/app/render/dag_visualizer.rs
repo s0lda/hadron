@@ -171,9 +171,9 @@ impl Chamber {
             .overflow_hidden()
             .p_2p5()
             .rounded_lg()
-            .bg(theme::bg_surface())
+            .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .cursor_pointer()
             .hover(|s| s.bg(theme::bg_elevated()))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -226,9 +226,9 @@ impl Chamber {
                     .px_2()
                     .py_0p5()
                     .rounded_md()
-                    .bg(theme::bg_base())
+                    .bg(theme::bg_elevated())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::accent())
@@ -270,9 +270,9 @@ impl Chamber {
                 .gap_1p5()
                 .p_2()
                 .rounded_lg()
-                .bg(theme::bg_surface())
+                .bg(theme::glass_card())
                 .border_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .w(px(210.0))
                 .flex_none()
                 .min_w(px(180.0))
@@ -286,7 +286,7 @@ impl Chamber {
                 .gap_1()
                 .pb_1()
                 .border_b_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .child(
                     h_flex()
                         .justify_between()
@@ -353,7 +353,7 @@ impl Chamber {
                 let (border_col, bg_col, status_icon, status_label, text_col) = if is_landed {
                     (
                         theme::halo_idle().opacity(0.45),
-                        theme::bg_elevated(),
+                        Hsla::from(theme::bg_elevated()),
                         "✓",
                         task.commit_hash.as_deref().unwrap_or("landed"),
                         theme::halo_idle(),
@@ -361,7 +361,7 @@ impl Chamber {
                 } else if task.completed {
                     (
                         theme::info().opacity(0.45).into(),
-                        theme::bg_elevated(),
+                        Hsla::from(theme::bg_elevated()),
                         "✓",
                         task.commit_hash.as_deref().unwrap_or("in-branch"),
                         theme::info().into(),
@@ -369,15 +369,15 @@ impl Chamber {
                 } else if is_ready {
                     (
                         theme::halo_active().opacity(0.45),
-                        theme::bg_elevated(),
+                        Hsla::from(theme::bg_elevated()),
                         "▶",
                         "ready",
                         theme::halo_active(),
                     )
                 } else {
                     (
-                        theme::glass_highlight(),
-                        theme::bg_surface(),
+                        theme::hairline_border(),
+                        theme::glass_card(),
                         "⏸",
                         "blocked",
                         theme::text_muted().into(),
@@ -448,14 +448,14 @@ impl Chamber {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(theme::bg_base())
+                                    .bg(theme::bg_elevated())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme::accent())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_surface()))
+                                    .hover(|s| s.bg(theme::surface_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.post_chat_message(
                                             hadron_lattice::Actor::Human,
@@ -485,7 +485,7 @@ impl Chamber {
                     .rounded_lg()
                     .bg(theme::term_bg())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .w_full()
                     .child(waves_row)
                     .child(Scrollbar::both(&self.dag_waves_scroll)),

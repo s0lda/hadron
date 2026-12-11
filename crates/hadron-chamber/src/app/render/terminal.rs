@@ -440,8 +440,8 @@ impl super::Chamber {
                         .gap_1p5()
                         .items_center()
                         .border_b_1()
-                        .border_color(theme::border())
-                        .bg(theme::bg_surface())
+                        .border_color(theme::hairline_border())
+                        .bg(theme::glass_card())
                         .child(
                             div()
                                 .flex_1()
@@ -1033,9 +1033,9 @@ impl super::Chamber {
                             .w_full()
                             .p_3()
                             .rounded_lg()
-                            .bg(theme::bg_surface())
+                            .bg(theme::glass_card())
                             .border_1()
-                            .border_color(theme::glass_highlight())
+                            .border_color(theme::hairline_border())
                             .gap_2p5();
 
                         let progress_badge_text = if branch_count > 0 {
@@ -1088,25 +1088,13 @@ impl super::Chamber {
                                             .child(progress_badge_text),
                                     )
                                     .child(
-                                        div()
-                                            .id("mission-plan-refresh-btn")
+                                        widgets::chip_button("mission-plan-refresh-btn")
                                             .px_1p5()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(theme::bg_base())
-                                            .border_1()
-                                            .border_color(theme::glass_highlight())
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(theme::bg_elevated())
-                                                    .text_color(theme::text())
-                                            })
+                                            .py_1()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.refresh_mission_plan(cx);
                                             }))
-                                            .child("↻"),
+                                            .child(Icon::new(IconName::Redo).xsmall()),
                                     ),
                             );
 
@@ -1120,7 +1108,7 @@ impl super::Chamber {
                                     .rounded_md()
                                     .bg(theme::bg_base())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(theme::text_muted())
@@ -1405,7 +1393,7 @@ impl super::Chamber {
                                     .rounded_full()
                                     .bg(theme::bg_base())
                                     .border_1()
-                                    .border_color(theme::glass_highlight())
+                                    .border_color(theme::hairline_border())
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme::accent())
@@ -1708,9 +1696,9 @@ impl super::Chamber {
                             .p_2p5()
                             .gap_2()
                             .rounded_lg()
-                            .bg(theme::bg_surface())
+                            .bg(theme::glass_card())
                             .border_1()
-                            .border_color(theme::glass_highlight())
+                            .border_color(theme::hairline_border())
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1739,16 +1727,10 @@ impl super::Chamber {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .id("mission-manage-schedules-btn")
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
+                                        widgets::chip_button("mission-manage-schedules-btn")
                                             .bg(theme::accent_soft())
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .border_color(theme::accent().opacity(0.45))
                                             .text_color(theme::accent())
-                                            .cursor_pointer()
                                             .hover(|s| s.opacity(0.85))
                                             .child(if total_schedules == 0 { "+ Add Schedule" } else { "Manage" })
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1809,9 +1791,9 @@ impl super::Chamber {
                                         .gap_1()
                                         .p_2()
                                         .rounded_md()
-                                        .bg(theme::bg_surface_raised())
+                                        .bg(theme::bg_elevated())
                                         .border_1()
-                                        .border_color(theme::border())
+                                        .border_color(theme::hairline_border())
                                         .child(
                                             h_flex()
                                                 .w_full()

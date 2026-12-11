@@ -1176,11 +1176,10 @@ impl Chamber {
                     self.resync_lists_to_projection();
                     cx.notify();
                     self.field_write_queue.enqueue(cx, move || {
-                        if let Err(e) = io::replace_events(&field_path, &post_events_bg) {
-                            eprintln!("chamber: failed to soft-clear session: {e}");
-                        } else {
-                            crate::rpc_client::notify_daemon_wake(&field_path);
-                        }
+                        io::replace_events(&field_path, &post_events_bg)
+                            .map_err(|e| format!("Failed to soft-clear session: {e}"))?;
+                        crate::rpc_client::notify_daemon_wake(&field_path);
+                        Ok(())
                     });
                     return true;
                 }
@@ -1234,6 +1233,7 @@ impl Chamber {
                         },
                     );
                     let _ = done_tx.send(ok);
+                    Ok(())
                 });
 
                 let sessions_dir = self.sessions_dir();
@@ -2041,6 +2041,7 @@ impl Chamber {
                         crate::rpc_client::notify_daemon_wake(&enqueue_field_path);
                     }
                     let _ = done_tx.send(result);
+                    Ok(())
                 });
 
                 cx.spawn(async move |this, cx| {
@@ -5201,11 +5202,10 @@ impl Chamber {
         let path = self.path.clone();
         let ev_bg = ev.clone();
         self.field_write_queue.enqueue(cx, move || {
-            if let Err(e) = io::append_event(&path, &ev_bg) {
-                eprintln!("chamber: failed to append event: {e}");
-            } else {
-                crate::rpc_client::notify_daemon_wake(&path);
-            }
+            io::append_event(&path, &ev_bg)
+                .map_err(|e| format!("Failed to persist chat event: {e}"))?;
+            crate::rpc_client::notify_daemon_wake(&path);
+            Ok(())
         });
         let mut next = self.events.clone();
         next.push(ev);
@@ -5222,11 +5222,10 @@ impl Chamber {
         let path = self.path.clone();
         let evs_bg = evs.clone();
         self.field_write_queue.enqueue(cx, move || {
-            if let Err(e) = io::append_events(&path, &evs_bg) {
-                eprintln!("chamber: failed to append events: {e}");
-            } else {
-                crate::rpc_client::notify_daemon_wake(&path);
-            }
+            io::append_events(&path, &evs_bg)
+                .map_err(|e| format!("Failed to persist chat events: {e}"))?;
+            crate::rpc_client::notify_daemon_wake(&path);
+            Ok(())
         });
         let mut next = self.events.clone();
         next.extend(evs);

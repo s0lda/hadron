@@ -39,16 +39,21 @@ impl super::Chamber {
                         .p_4()
                         .gap_3()
                         .rounded_lg()
-                        .bg(theme::bg_surface())
+                        .bg(theme::glass_card())
                         .border_1()
-                        .border_color(theme::border())
+                        .border_color(theme::hairline_border())
                         .child(
                             h_flex()
                                 .gap_2()
                                 .items_center()
                                 .text_color(theme::accent())
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .child(div().child("⚠ Git Workspace Required")),
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(theme::accent()),
+                                )
+                                .child(div().child("Git Workspace Required")),
                         )
                         .child(
                             div()
@@ -227,11 +232,12 @@ impl super::Chamber {
                     }
                     col.into_any_element()
                 } else if self.working_diff.is_some() {
-                    div()
-                        .p_4()
-                        .text_color(theme::text_muted())
-                        .child("No changes in working tree.")
-                        .into_any_element()
+                    widgets::empty_state(
+                        Some(IconName::CircleCheck),
+                        "Working Tree Clean",
+                        "No changes in working tree.",
+                    )
+                    .into_any_element()
                 } else {
                     div()
                         .p_4()
@@ -475,25 +481,14 @@ impl super::Chamber {
                     }))
             }));
 
-        let fetch_btn = div()
-            .id("git-branches-fetch-btn")
-            .flex_none()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
+        let fetch_btn = widgets::chip_button("git-branches-fetch-btn")
             .text_color(if fetching {
                 theme::accent()
             } else {
-                theme::text_muted()
+                theme::text_secondary()
             })
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-            .child(if fetching { "Fetching…" } else { "↻ Fetch" })
+            .child(Icon::new(IconName::Redo).xsmall())
+            .child(if fetching { "Fetching…" } else { "Fetch" })
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.git_fetching_remotes {
                     return;
@@ -565,7 +560,8 @@ impl super::Chamber {
             match selected_scope {
                 BranchScope::Local => {
                     if local.is_empty() {
-                        Self::muted("No local branches.").into_any_element()
+                        widgets::empty_state(None, "No Local Branches", "No local branches found.")
+                            .into_any_element()
                     } else {
                         let mut list = v_flex().w_full();
                         for (ix, branch) in local.iter().enumerate() {
@@ -582,7 +578,12 @@ impl super::Chamber {
                 }
                 BranchScope::Remote => {
                     if remote.is_empty() {
-                        Self::muted("No remote-tracking branches found.").into_any_element()
+                        widgets::empty_state(
+                            None,
+                            "No Remote Branches",
+                            "No remote-tracking branches found.",
+                        )
+                        .into_any_element()
                     } else {
                         let mut list = v_flex().w_full();
                         for (ix, branch) in remote.iter().enumerate() {
@@ -599,7 +600,12 @@ impl super::Chamber {
                 }
                 BranchScope::All => {
                     if local.is_empty() && remote.is_empty() {
-                        Self::muted("No local or remote branches.").into_any_element()
+                        widgets::empty_state(
+                            None,
+                            "No Branches",
+                            "No local or remote branches found.",
+                        )
+                        .into_any_element()
                     } else {
                         let mut list = v_flex().w_full().gap_2();
                         let mut local_sec = v_flex().w_full();
@@ -1158,8 +1164,8 @@ impl super::Chamber {
     ) -> Option<String> {
         match collisions.len() {
             0 => None,
-            1 => Some("⚠ 1 file overlap".to_string()),
-            n => Some(format!("⚠ {n} file overlaps")),
+            1 => Some("1 file overlap".to_string()),
+            n => Some(format!("{n} file overlaps")),
         }
     }
 
@@ -1195,7 +1201,7 @@ impl super::Chamber {
             "files"
         };
         let summary = format!(
-            "⚠ Collision radar: {} {} touched across {} worktrees",
+            "Collision radar: {} {} touched across {} worktrees",
             unique_files.len(),
             file_word,
             affected_worktrees
@@ -1204,20 +1210,11 @@ impl super::Chamber {
     }
 
     fn git_worktrees_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let refresh_btn = div()
-            .id("git-worktrees-refresh-btn")
-            .px_2p5()
-            .py_0p5()
+        let refresh_btn = widgets::chip_button("git-worktrees-refresh-btn")
             .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::glass_highlight())
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme::text_muted())
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-            .child("↻ Refresh")
+            .px_2p5()
+            .child(Icon::new(IconName::Redo).xsmall())
+            .child("Refresh")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.refresh_git_worktrees(cx);
             }));
@@ -1232,7 +1229,8 @@ impl super::Chamber {
         let rows: gpui::AnyElement = match &self.git_worktrees {
             None => Self::muted("Loading worktrees...").into_any_element(),
             Some(worktrees) if worktrees.is_empty() => {
-                Self::muted("No worktrees.").into_any_element()
+                widgets::empty_state(None, "No Worktrees", "No active git worktrees found.")
+                    .into_any_element()
             }
             Some(worktrees) => {
                 let mono_font = cx.theme().mono_font_family.clone();
@@ -1255,10 +1253,17 @@ impl super::Chamber {
                         .border_1()
                         .border_color(theme::warning().opacity(0.45))
                         .child(
-                            div()
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::warning())
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .xsmall()
+                                        .text_color(theme::warning()),
+                                )
                                 .child(banner_summary),
                         );
                     let preview_limit = 4usize;
@@ -1337,8 +1342,10 @@ impl super::Chamber {
                                 .child(Self::commit_token(&wt.head, color, &mono_font))
                                 .when_some(collision_badge, |row, badge| {
                                     row.child(
-                                        div()
+                                        h_flex()
                                             .flex_shrink_0()
+                                            .items_center()
+                                            .gap_1()
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
@@ -1348,6 +1355,11 @@ impl super::Chamber {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::warning())
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .xsmall()
+                                                    .text_color(theme::warning()),
+                                            )
                                             .child(badge),
                                     )
                                 })
@@ -2136,23 +2148,11 @@ impl super::Chamber {
                     ),
             )
             .child(
-                div()
-                    .id("refresh-remote-btn")
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                widgets::chip_button("refresh-remote-btn")
                     .px_2p5()
                     .py_1()
-                    .rounded_md()
-                    .bg(theme::bg_surface_raised())
-                    .border_1()
-                    .border_color(theme::border())
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::accent_soft()))
-                    .child(Icon::new(IconName::Globe).small())
+                    .child(Icon::new(IconName::Globe).xsmall())
                     .child("Refresh")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_remote_and_github(cx);
@@ -3125,7 +3125,7 @@ mod tests {
         };
         assert_eq!(
             Chamber::format_worktree_collision_badge(std::slice::from_ref(&one)),
-            Some("⚠ 1 file overlap".to_string())
+            Some("1 file overlap".to_string())
         );
         assert_eq!(
             Chamber::format_worktree_collision_detail(&one),
@@ -3138,7 +3138,7 @@ mod tests {
         };
         assert_eq!(
             Chamber::format_worktree_collision_badge(&[one.clone(), two.clone()]),
-            Some("⚠ 2 file overlaps".to_string())
+            Some("2 file overlaps".to_string())
         );
 
         assert_eq!(
@@ -3153,7 +3153,7 @@ mod tests {
             Chamber::format_worktree_collision_banner(&[wt1, wt2]).expect("banner expected");
         assert_eq!(
             summary,
-            "⚠ Collision radar: 2 files touched across 2 worktrees"
+            "Collision radar: 2 files touched across 2 worktrees"
         );
         assert_eq!(
             paths,

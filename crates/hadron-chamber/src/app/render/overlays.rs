@@ -143,7 +143,7 @@ impl super::Chamber {
     pub(super) fn permission_toast(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let pending = self.view.pending_permission.as_ref()?;
         let text = format!(
-            "⚠️ {} wants to: {} ({:?})",
+            "{} wants to: {} ({:?})",
             pending.quark.as_str(),
             pending.description,
             pending.risk,
@@ -159,10 +159,15 @@ impl super::Chamber {
                 .rounded_lg()
                 .bg(theme::bg_surface_raised())
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::text())
-                        .child(text),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(theme::warning()),
+                        )
+                        .child(div().text_sm().text_color(theme::text()).child(text)),
                 )
                 // Buttons on their own row, right-aligned — the question and the
                 // choices no longer fight for the same line.
@@ -232,10 +237,20 @@ impl super::Chamber {
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::text())
-                                .child("⚠️ Gluon stopped — no quark can take a turn until it's restarted."),
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(theme::error()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text())
+                                        .child("Gluon stopped — no quark can take a turn until it's restarted."),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -1030,9 +1045,9 @@ impl super::Chamber {
                     .py_2p5()
                     .rounded_lg()
                     .border_1()
-                    .border_color(theme::glass_highlight())
-                    .bg(theme::bg_surface())
-                    .hover(|s| s.bg(theme::bg_surface_raised()))
+                    .border_color(theme::hairline_border())
+                    .bg(theme::glass_card())
+                    .hover(|s| s.bg(theme::bg_elevated()))
                     .child(
                         h_flex()
                             .items_center()

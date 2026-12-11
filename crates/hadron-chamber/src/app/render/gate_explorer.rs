@@ -288,29 +288,11 @@ impl Chamber {
         let mut root = v_flex().flex_1().min_h_0().w_full().gap_3().p_3();
 
         if self.gate_streams.is_empty() {
-            return root.child(
-                v_flex()
-                    .w_full()
-                    .p_4()
-                    .gap_2()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child("Merge Gate Test Explorer"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("No merge-gate runs streamed yet. Live cargo test progress, failing tests, and streaming build output appear here automatically when a quark enters the merge gate."),
-                    ),
-            );
+            return root.child(widgets::empty_state(
+                Some(IconName::CircleCheck),
+                "Merge Gate Test Explorer",
+                "No merge-gate runs streamed yet. Live cargo test progress, failing tests, and streaming build output appear here automatically when a quark enters the merge gate.",
+            ));
         }
 
         // Quark selector pills
@@ -342,15 +324,15 @@ impl Chamber {
                     .rounded_full()
                     .cursor_pointer()
                     .bg(if is_sel {
-                        theme::glass_highlight()
+                        Hsla::from(theme::bg_elevated())
                     } else {
-                        theme::bg_surface().into()
+                        theme::glass_card()
                     })
                     .border_1()
                     .border_color(if is_sel {
                         status_color.opacity(0.6).into()
                     } else {
-                        theme::glass_highlight()
+                        theme::hairline_border()
                     })
                     .child(div().size(px(7.0)).rounded_full().bg(status_color))
                     .child(
@@ -400,28 +382,7 @@ impl Chamber {
         for filter in GateTestFilter::ALL {
             let is_sel = self.gate_test_filter == filter;
             filter_pills = filter_pills.child(
-                div()
-                    .id(("gate-filter-pill", filter as usize))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(if is_sel {
-                        gpui::FontWeight::BOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .bg(if is_sel {
-                        theme::accent_soft()
-                    } else {
-                        theme::bg_base()
-                    })
-                    .text_color(if is_sel {
-                        theme::accent()
-                    } else {
-                        theme::text_muted()
-                    })
+                widgets::filter_pill(("gate-filter-pill", filter as usize), is_sel)
                     .child(filter.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.gate_test_filter = filter;
@@ -435,9 +396,9 @@ impl Chamber {
             .p_2p5()
             .gap_2()
             .rounded_lg()
-            .bg(theme::bg_surface())
+            .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .child(
                 h_flex()
                     .w_full()
@@ -472,17 +433,10 @@ impl Chamber {
                             ),
                     )
                     .child(
-                        div()
-                            .id("gate-explorer-retry-btn")
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
+                        widgets::chip_button("gate-explorer-retry-btn")
                             .bg(theme::accent_soft())
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .border_color(theme::accent().opacity(0.45))
                             .text_color(theme::accent())
-                            .cursor_pointer()
                             .hover(|s| s.opacity(0.85))
                             .child("Retry Gate")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -511,13 +465,11 @@ impl Chamber {
 
         let mut test_list = v_flex().w_full().gap_1();
         if filtered_tests.is_empty() {
-            test_list = test_list.child(
-                div()
-                    .p_2()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("No matching test cases recorded yet."),
-            );
+            test_list = test_list.child(widgets::empty_state(
+                None,
+                "No Matching Test Cases",
+                "No matching test cases recorded yet.",
+            ));
         } else {
             for (ix, row) in filtered_tests.iter().enumerate() {
                 let (tag, tag_color) = match row.status {
@@ -536,7 +488,9 @@ impl Chamber {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(theme::bg_surface_raised())
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::hairline_border())
                     .child(
                         div()
                             .flex_shrink_0()
@@ -626,7 +580,7 @@ impl Chamber {
             .rounded_md()
             .bg(theme::bg_base())
             .border_1()
-            .border_color(theme::border())
+            .border_color(theme::hairline_border())
             .child(
                 div()
                     .id("gate-output-tail")

@@ -93,28 +93,19 @@ impl Chamber {
         };
 
         if files_to_check.is_empty() {
-            return v_flex()
+            return div()
                 .size_full()
-                .p_6()
+                .flex()
+                .p_4()
                 .items_center()
                 .justify_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::text())
-                        .child("No 3-Way Differences"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .text_center()
-                        .child(format!(
-                            "The working tree is clean relative to base `{base_branch}`.\nSelect a branch in the Branches tab to compare 3-way alignment."
-                        )),
-                )
+                .child(widgets::empty_state(
+                    Some(IconName::File),
+                    "No 3-Way Differences",
+                    format!(
+                        "The working tree is clean relative to base `{base_branch}`.\nSelect a branch in the Branches tab to compare 3-way alignment."
+                    ),
+                ))
                 .into_any_element();
         }
 
@@ -140,7 +131,7 @@ impl Chamber {
                     .rounded_md()
                     .bg(theme::bg_elevated())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
                     .child(
                         div()
@@ -182,17 +173,9 @@ impl Chamber {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("diff-steer-clear-btn")
-                                    .px_2()
-                                    .py_0p5()
+                                widgets::chip_button("diff-steer-clear-btn")
                                     .rounded_sm()
-                                    .cursor_pointer()
-                                    .bg(theme::bg_surface())
-                                    .border_1()
-                                    .border_color(theme::glass_highlight())
                                     .text_color(theme::text_muted())
-                                    .hover(|s| s.text_color(theme::text()))
                                     .child("Clear")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.diff_steering.clear();
@@ -211,9 +194,9 @@ impl Chamber {
                 .px_2()
                 .py_1p5()
                 .rounded_md()
-                .bg(theme::bg_surface())
+                .bg(theme::glass_card())
                 .border_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .text_xs()
                 .font_weight(gpui::FontWeight::BOLD)
                 .child(div().w(px(35.0)).text_color(theme::syntax_comment()).child("Line"))
@@ -322,9 +305,9 @@ impl Chamber {
                 .w_full()
                 .p_2()
                 .rounded_lg()
-                .bg(theme::bg_surface())
+                .bg(theme::glass_card())
                 .border_1()
-                .border_color(theme::glass_highlight())
+                .border_color(theme::hairline_border())
                 .gap_1p5();
 
             file_card = file_card.child(
@@ -400,7 +383,7 @@ impl Chamber {
                             .border_color(if is_staged {
                                 theme::success().into()
                             } else {
-                                theme::glass_highlight()
+                                theme::hairline_border()
                             })
                             .text_color(if is_staged {
                                 theme::success()
@@ -435,7 +418,7 @@ impl Chamber {
                             .border_color(if is_rejected {
                                 theme::error().into()
                             } else {
-                                theme::glass_highlight()
+                                theme::hairline_border()
                             })
                             .text_color(if is_rejected {
                                 theme::error()
