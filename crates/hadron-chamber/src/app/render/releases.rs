@@ -23,6 +23,16 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.91",
+        date: Some("2026-12-11"),
+        added: &[],
+        changed: &[],
+        fixed: &[
+            "Windows CI Git Hooks Path-Containment Portability (hadron-gluon): Canonicalized the relative hooks repo base via hadron_lattice::sys::paths::canonicalize and added shallowest-first anchor_hooks_dir_under_allowed_roots so Windows 8.3 short paths (RUNNER~1) resolve cleanly without weakening in-repo symlink detection",
+            "Roster Quark Card Wrapping Badges & Containment (hadron-chamber): Split render_quark_card into an identity row and a wrapping second badges row (transport, 160px truncating model pill, BENCHED tooltip pill, gating/+branch) with min_w_0/overflow_hidden containment and vector IconName::TriangleAlert for #nucleus-over-budget-warning",
+        ],
+    },
+    Release {
         version: "0.33.90",
         date: Some("2026-12-11"),
         added: &[

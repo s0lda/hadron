@@ -5,6 +5,16 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.91] - 2026-12-11
+
+### Fixed
+- **Windows CI Git Hooks Path-Containment Portability (`hadron-gluon`)**:
+  - Kept `--git-path hooks` before `--path-format=absolute` in `crates/hadron-gluon/src/hooks.rs` (avoiding `git` `realpath()` symlink resolution that could hide in-repo symlinks) while canonicalizing the relative `repo` base via `hadron_lattice::sys::paths::canonicalize` so Windows 8.3 short paths (`C:\Users\RUNNER~1\...`) match canonical `--show-toplevel` (`C:\Users\runneradmin\...`).
+  - Added shallowest-first `anchor_hooks_dir_under_allowed_roots` (skipping bare Windows `Component::Prefix(_)`) to anchor aliased parent paths above the repo root while preserving inner symlink detection for `reject_symlink_components_under` and `symlink_metadata`.
+- **Roster Quark Card Wrapping Badges & Containment (`hadron-chamber`)**:
+  - Refactored `render_quark_card` in `crates/hadron-chamber/src/app/render/roster.rs` into an identity row (avatar, halo dot, truncating `.flex_1().min_w_0()` name, optional orchestrator badge) and a wrapping second row (`h_flex().w_full().min_w_0().flex_wrap().items_center().gap_1()`) for `transport`, capped/truncating model label (`160px`), `BENCHED <rem>` (preserving tooltip), and `gating`/`+branch` pills so badges never overflow narrow roster cards.
+  - Added `.min_w_0().overflow_hidden()` containment on the card, roster list, and telemetry row, and replaced the residual raw `⚠` glyph in `#nucleus-over-budget-warning` with vector `IconName::TriangleAlert`.
+
 ## [0.33.90] - 2026-12-11
 
 ### Added
