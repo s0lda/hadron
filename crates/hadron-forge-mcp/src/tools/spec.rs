@@ -110,13 +110,14 @@ mod tests {
         assert!(blocks.contains("websocket-server-core-design.md"));
         assert!(blocks.contains("websocket-server-core.md"));
 
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         assert!(temp
             .path()
-            .join(".hadron/docs/specs/2026-08-15-websocket-server-core-design.md")
+            .join(format!(".hadron/docs/specs/{today}-websocket-server-core-design.md"))
             .exists());
         assert!(temp
             .path()
-            .join(".hadron/docs/plans/2026-08-15-websocket-server-core.md")
+            .join(format!(".hadron/docs/plans/{today}-websocket-server-core.md"))
             .exists());
     }
 }

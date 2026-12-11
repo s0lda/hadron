@@ -533,7 +533,7 @@ fn index_snapshot_pins_the_exact_line_format() {
         },
     ];
 
-    let expected = "\n# Your skills\n\nThese are your built-in procedures. The engine hands you a starting one below; invoke any of the others yourself as the work crosses into its kind (a bug while you execute → systematic-debugging; work done → requesting-code-review).\n\n- **alpha** — does alpha things\n- **beta** — \n";
+    let expected = "\n# Your skills\n\nThese are your built-in procedures. If this prompt has a `# Skill for this turn` section, that is your starting one; if it has none, the engine selected none — pick the one that fits from this index. Invoke any of the others yourself as the work crosses into its kind (a bug while you execute → systematic-debugging; work done → requesting-code-review).\n\n- **alpha** — does alpha things\n- **beta** — \n";
 
     assert_eq!(index(&skills), expected);
 }
@@ -1189,4 +1189,24 @@ fn non_worktree_turn_suppresses_using_git_worktrees_unless_explicit() {
         .as_deref(),
         Some("using-git-worktrees")
     );
+}
+
+/// The index must be true on both kinds of turn: it rides the cache-stable prefix, so
+/// it cannot change with the selection — instead it names the section a selected skill
+/// arrives in (`render`'s header) and says what its absence means.
+#[test]
+fn index_header_is_truthful_whether_or_not_a_skill_is_selected() {
+    let skills = builtins();
+    let idx = index(&skills);
+    assert!(!idx.contains("hands you a starting one below"), "{idx}");
+    assert!(idx.contains("if it has none, the engine selected none"), "{idx}");
+
+    // None: a task with no trigger selects nothing, so no section appears.
+    assert!(select("say hello to the team", &skills).is_none());
+
+    // Some: the selected skill arrives under exactly the heading the index names.
+    let m = select("write a plan for the parser", &skills).expect("writing-plans triggers");
+    let rendered = render(&m, &QuarkId::new("me"), &Handoff::default(), false);
+    assert!(idx.contains("`# Skill for this turn`"));
+    assert!(rendered.contains(&format!("# Skill for this turn: {}", m.id)), "{rendered}");
 }

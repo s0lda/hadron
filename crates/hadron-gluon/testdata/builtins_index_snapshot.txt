@@ -1,7 +1,7 @@
 
 # Your skills
 
-These are your built-in procedures. The engine hands you a starting one below; invoke any of the others yourself as the work crosses into its kind (a bug while you execute → systematic-debugging; work done → requesting-code-review).
+These are your built-in procedures. If this prompt has a `# Skill for this turn` section, that is your starting one; if it has none, the engine selected none — pick the one that fits from this index. Invoke any of the others yourself as the work crosses into its kind (a bug while you execute → systematic-debugging; work done → requesting-code-review).
 
 - **writing-plans** — Use when you have a spec or requirements for a multi-step task, before touching code
 - **executing-plans** — Use when you have a written implementation plan to execute in a separate session with review checkpoints

@@ -30,16 +30,20 @@ pub struct DreamSummary {
     pub duplicate_index_slugs: Vec<String>,
     #[serde(default)]
     pub cold_notes: Vec<String>,
+    /// `features.md` lines over the prompt's per-row cap, as `<label> (<chars> chars)`.
+    #[serde(default)]
+    pub oversized_feature_rows: Vec<String>,
     pub timestamp: u64,
 }
 
 impl DreamSummary {
     /// Returns `true` when the cycle found actionable integrity issues that warrant
     /// a non-waking field advisory (`dead_index_links`, `duplicate_index_slugs`,
-    /// or `stale_worktrees_found`).
+    /// `oversized_feature_rows`, or `stale_worktrees_found`).
     pub fn has_actionable_issues(&self) -> bool {
         !self.dead_index_links.is_empty()
             || !self.duplicate_index_slugs.is_empty()
+            || !self.oversized_feature_rows.is_empty()
             || self.stale_worktrees_found > 0
     }
 }
@@ -91,6 +95,7 @@ mod tests {
             dead_index_links: vec!["missing-b".to_string()],
             duplicate_index_slugs: vec!["dup-c".to_string()],
             cold_notes: vec!["old-d".to_string()],
+            oversized_feature_rows: vec!["Gluon Engine (18589 chars)".to_string()],
             timestamp: 1_700_000_000,
         }
     }

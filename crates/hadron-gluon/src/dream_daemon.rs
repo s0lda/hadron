@@ -2,8 +2,8 @@
 //!
 //! Executes low-priority background maintenance during workspace idle periods:
 //! empty-note cleanup, nucleus index integrity checks (orphan notes, dead index
-//! links, duplicate index slugs), cold-note detection from `usage.json`, and
-//! stale worktree detection without interrupting active quark turns.
+//! links, duplicate index slugs), cold-note detection from `usage.json`, oversized
+//! `features.md` rows (over the prompt's per-row cap), and stale worktree detection without interrupting active quark turns.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -82,6 +82,12 @@ pub fn format_dream_advisory(summary: &DreamSummary) -> Option<String> {
         lines.push(line);
     }
     if let Some(line) = preview("Duplicate index slugs", &summary.duplicate_index_slugs) {
+        lines.push(line);
+    }
+    if let Some(line) = preview(
+        "Oversized features.md rows (truncated in prompts — trim to routing info)",
+        &summary.oversized_feature_rows,
+    ) {
         lines.push(line);
     }
     if summary.stale_worktrees_found > 0 {
@@ -271,6 +277,10 @@ impl DreamDaemon {
             }
         };
 
+        let oversized_feature_rows = std::fs::read_to_string(nucleus_root.join("features.md"))
+            .map(|md| oversized_feature_rows(&md))
+            .unwrap_or_default();
+
         // 4. Inspect worktrees directory
         let trees_dir = repo_root.join(".hadron/trees");
         if let Ok(entries) = fs::read_dir(&trees_dir) {
@@ -291,6 +301,7 @@ impl DreamDaemon {
             dead_index_links,
             duplicate_index_slugs,
             cold_notes,
+            oversized_feature_rows,
             timestamp: now_epoch_secs,
         };
         if let Err(e) = hadron_lattice::dream::save_dream_summary(&nucleus_root, &summary) {
@@ -301,6 +312,27 @@ impl DreamDaemon {
         }
         summary
     }
+}
+
+/// `features.md` table rows and `Status` lines over the prompt's per-row cap
+/// ([`crate::engine::is_oversized_feature_row`]), labelled `<feature> (<chars> chars)`.
+fn oversized_feature_rows(features_md: &str) -> Vec<String> {
+    features_md
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('|') || l.starts_with("- **Status**:") || l.starts_with("**Status**:"))
+        .filter(|l| crate::engine::is_oversized_feature_row(l))
+        .map(|l| {
+            let label = l
+                .trim_start_matches('|')
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .replace("**", "");
+            let label: String = label.trim().chars().take(60).collect();
+            format!("{label} ({} chars)", l.chars().count())
+        })
+        .collect()
 }
 
 /// Extract all `notes/<slug>.md` link targets from markdown text in document order.
@@ -558,6 +590,31 @@ mod tests {
         assert!(zero_opens_summary.cold_notes.is_empty());
     }
 
+    #[test]
+    fn test_dream_daemon_flags_oversized_feature_rows() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron/nucleus");
+        fs::create_dir_all(nucleus.join("notes")).unwrap();
+        let big = "ü".repeat(crate::engine::FEATURE_ROW_MAX_CHARS);
+        fs::write(
+            nucleus.join("features.md"),
+            format!("| Feature | Status |\n|---|---|\n| **Gluon Engine** | {big} |\n| **Small** | Live |\n### PTY\n- **Status**: {big}\n- **Logic**: {big}{big}\n"),
+        )
+        .unwrap();
+        let summary = DreamDaemon::run_cycle_at(root, 1_700_000_000, DEFAULT_COLD_NOTE_DAYS);
+        assert_eq!(summary.oversized_feature_rows.len(), 2, "{:?}", summary.oversized_feature_rows);
+        assert!(summary.oversized_feature_rows[0].starts_with("Gluon Engine ("), "{:?}", summary.oversized_feature_rows);
+        assert!(summary.has_actionable_issues());
+        let advisory = format_dream_advisory(&summary).expect("oversized rows are actionable");
+        assert!(advisory.contains("Oversized features.md rows"), "{advisory}");
+        assert!(advisory.contains("Gluon Engine"), "{advisory}");
+
+        fs::write(nucleus.join("features.md"), "| **Small** | Live |\n").unwrap();
+        let clean = DreamDaemon::run_cycle_at(root, 1_700_000_000, DEFAULT_COLD_NOTE_DAYS);
+        assert!(clean.oversized_feature_rows.is_empty());
+    }
+
     #[tokio::test]
     async fn test_maybe_emit_dream_advisory_appends_non_waking_and_dedups_across_field() {
         let tmp = tempdir().unwrap();
@@ -572,6 +629,7 @@ mod tests {
             dead_index_links: vec!["broken-link".into()],
             duplicate_index_slugs: vec![],
             cold_notes: vec![],
+            oversized_feature_rows: vec![],
             timestamp: chrono::Utc::now().timestamp().max(0) as u64,
         };
         let mut limiter = DreamAdvisoryLimiter::default();

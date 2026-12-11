@@ -339,21 +339,21 @@ pub fn compile_spec_and_plan(
         return Err(ForgeError::Rejected(format!("invalid task DAG: {e}")));
     }
 
-    let date_str = "2026-08-15"; // Canonical execution timestamp
+    // Real UTC date: a frozen constant stamped every spec/plan with one day, so a
+    // reused slug silently overwrote last month's plan of the same name.
+    let date_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let spec_rel = format!(".hadron/docs/specs/{date_str}-{}-design.md", input.slug);
     let plan_rel = format!(".hadron/docs/plans/{date_str}-{}.md", input.slug);
 
-    let spec_content = render_design_spec(date_str, input, &tasks);
+    let spec_content = render_design_spec(&date_str, input, &tasks);
     let plan_content = render_implementation_plan(input, &tasks);
 
     let spec_abs = root.path().join(&spec_rel);
     let plan_abs = root.path().join(&plan_rel);
 
-    if let Some(p) = spec_abs.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    if let Some(p) = plan_abs.parent() {
-        let _ = fs::create_dir_all(p);
+    for dir in [spec_abs.parent(), plan_abs.parent()].into_iter().flatten() {
+        fs::create_dir_all(dir)
+            .map_err(|e| ForgeError::Io(format!("failed to create {}: {e}", dir.display())))?;
     }
 
     fs::write(&spec_abs, &spec_content)
@@ -457,6 +457,17 @@ mod tests {
         assert!(output.plan_content.contains("# in-memory-lru-cache Implementation Plan"));
         assert!(output.plan_content.contains("### Task 1:"));
         assert!(output.plan_content.contains("- [ ] **Step 1: Write failing test**"));
+
+        // Dated with the real UTC day, not a frozen constant (either side of midnight).
+        let before = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let after = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        assert!(!output.spec_path.contains("2026-08-15"), "{}", output.spec_path);
+        let dated = |d: &str| {
+            output.spec_path == format!(".hadron/docs/specs/{d}-in-memory-lru-cache-design.md")
+                && output.plan_path == format!(".hadron/docs/plans/{d}-in-memory-lru-cache.md")
+                && output.spec_content.contains(d)
+        };
+        assert!(dated(&before) || dated(&after), "{} / {}", output.spec_path, output.plan_path);
 
         // Verify files on disk
         assert!(root.path().join(&output.spec_path).exists());

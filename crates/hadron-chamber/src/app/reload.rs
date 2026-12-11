@@ -2394,6 +2394,7 @@ mod tests {
             dead_index_links: vec!["dead-link".to_string()],
             duplicate_index_slugs: vec![],
             cold_notes: vec!["cold-note".to_string()],
+            oversized_feature_rows: vec![],
             timestamp: 1_700_000_000,
         };
         hadron_lattice::dream::save_dream_summary(&nucleus_dir, &summary).unwrap();

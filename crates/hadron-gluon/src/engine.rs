@@ -19,12 +19,8 @@ use crate::quark::Quark;
 // `Engine::nucleus_index_budget_bytes`.
 pub mod nucleus;
 pub use nucleus::*;
-pub mod dag;
-pub mod dag_auto;
 pub mod speculative_gate;
 pub use speculative_gate::*;
-pub mod dag_scheduler;
-pub use dag_scheduler::*;
 pub mod shadow_gate;
 pub use shadow_gate::*;
 mod routing;
@@ -243,45 +239,62 @@ pub fn build_nucleus_digest(workspace_root: &Path) -> String {
 /// Rule 9's text tells a quark to open the file before touching a feature, which
 /// is where that prose is paid for.
 pub fn features_index(features_md: &str) -> String {
-    let mut out = String::new();
     // A `###` section's name is emitted immediately; its `- **Status**:` line
     // arrives a line or two later, so the section stays "open" until the next
-    // heading and the status is appended to the line already written.
+    // heading and the status is appended to the line already collected.
+    let mut lines: Vec<String> = Vec::new();
     let mut open_section = false;
     for line in features_md.lines() {
         let trimmed = line.trim();
         if let Some(name) = trimmed.strip_prefix("### ") {
-            out.push_str(&format!("- {name}"));
+            lines.push(format!("- {name}"));
             open_section = true;
-        } else if trimmed.starts_with('#') {
-            if open_section {
-                out.push('\n');
-                open_section = false;
-            }
-            out.push_str(trimmed);
-            out.push('\n');
-        } else if trimmed.starts_with('|') {
-            if open_section {
-                out.push('\n');
-                open_section = false;
-            }
-            out.push_str(trimmed);
-            out.push('\n');
+        } else if trimmed.starts_with('#') || trimmed.starts_with('|') {
+            lines.push(trimmed.to_string());
+            open_section = false;
         } else if open_section {
             if let Some(status) = trimmed
                 .strip_prefix("- **Status**:")
                 .or_else(|| trimmed.strip_prefix("**Status**:"))
             {
-                out.push_str(&format!(" — {}", status.trim()));
-                out.push('\n');
+                if let Some(last) = lines.last_mut() {
+                    last.push_str(&format!(" — {}", status.trim()));
+                }
                 open_section = false;
             }
         }
     }
-    if open_section {
+    let mut out = String::new();
+    for line in &lines {
+        out.push_str(&cap_feature_row(line));
         out.push('\n');
     }
     out
+}
+
+/// Per-line cap (in chars) for the force-loaded feature map. A map row is routing
+/// information — name, status, entrypoints — not a changelog; rows had grown to
+/// 18 KB each, putting ~68 KB (half the prompt) into every turn.
+pub const FEATURE_ROW_MAX_CHARS: usize = 600;
+
+/// Whether one `features.md` line exceeds [`FEATURE_ROW_MAX_CHARS`] — the single
+/// definition shared by the prompt cap and the `DreamDaemon` bloat check.
+pub fn is_oversized_feature_row(line: &str) -> bool {
+    line.trim().chars().count() > FEATURE_ROW_MAX_CHARS
+}
+
+/// Cap one digest line at [`FEATURE_ROW_MAX_CHARS`] on a char boundary, marking the
+/// cut with `…` (and re-closing a table row so the table stays a table).
+fn cap_feature_row(line: &str) -> String {
+    if !is_oversized_feature_row(line) {
+        return line.to_string();
+    }
+    let capped = hadron_lattice::promoter::truncate_hook(line, FEATURE_ROW_MAX_CHARS);
+    if line.trim_start().starts_with('|') {
+        format!("{capped} |")
+    } else {
+        capped
+    }
 }
 
 /// One-time, idempotent migration of the legacy `.hadron/memory/` lessons
@@ -360,6 +373,26 @@ mod nucleus_tests {
     #[test]
     fn a_section_without_a_status_still_appears() {
         assert_eq!(features_index("### Orphan\n- **Files**: x.rs\n"), "- Orphan\n");
+    }
+
+    /// An oversized row is cut on a char boundary (never mid-UTF-8) with `…`, and a
+    /// table row is re-closed; short rows pass through untouched.
+    #[test]
+    fn the_features_index_caps_oversized_rows_utf8_safely() {
+        let bloated = format!("| **Gluon** | {} | `engine.rs` |", "é→".repeat(FEATURE_ROW_MAX_CHARS));
+        let md = format!("| Feature | Status |\n|---|---|\n{bloated}\n| **Small** | Live |\n### Big\n- **Status**: {}\n", "ß".repeat(2 * FEATURE_ROW_MAX_CHARS));
+        let index = features_index(&md);
+        let rows: Vec<&str> = index.lines().collect();
+        assert_eq!(rows.len(), 5, "{index}");
+        let gluon = rows[2];
+        assert!(gluon.starts_with("| **Gluon** |"), "{gluon}");
+        assert!(gluon.ends_with("… |"), "{gluon}");
+        assert_eq!(gluon.chars().count(), FEATURE_ROW_MAX_CHARS + 3);
+        assert_eq!(rows[3], "| **Small** | Live |");
+        let big = rows[4];
+        assert!(big.starts_with("- Big — ß") && big.ends_with('…'), "{big}");
+        assert_eq!(big.chars().count(), FEATURE_ROW_MAX_CHARS + 1);
+        assert!(index.lines().all(|l| l.chars().count() <= FEATURE_ROW_MAX_CHARS + 3));
     }
 
     #[test]
@@ -518,8 +551,6 @@ pub struct Engine {
     cancel_slots: HashMap<(QuarkId, Lane), crate::quark::CancelSlot>,
     /// Speculative merge pre-testing cache and shadow gate execution queue.
     shadow_gate: Arc<AsyncMutex<ShadowGate>>,
-    /// Barrier task scheduler managing dependency DAG wave execution and merge barriers.
-    pub dag_scheduler: Arc<AsyncMutex<DagBarrierScheduler>>,
     /// Serializes active merge-gate `sync -> tests -> land` pipelines across
     /// concurrent quarks so 50+ finishing branches queue cleanly without stampeding
     /// `.cargo-lock`, ticking `GATE_TEST_DEADLINE` while waiting, or testing against
@@ -630,7 +661,6 @@ impl Engine {
             global_preons_dir: None,
             cancel_slots,
             shadow_gate: Arc::new(AsyncMutex::new(ShadowGate::new("main"))),
-            dag_scheduler: Arc::new(AsyncMutex::new(DagBarrierScheduler::new())),
             gate_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             rpc_bus: {
                 let bus = hadron_lattice::MicroRpcBus::new();
@@ -704,57 +734,6 @@ impl Engine {
     pub fn with_fast_path_docs_only(mut self, enabled: bool) -> Self {
         self.fast_path_docs_only = enabled;
         self
-    }
-
-    /// Access the DAG barrier task scheduler.
-    pub fn dag_scheduler(&self) -> Arc<AsyncMutex<DagBarrierScheduler>> {
-        self.dag_scheduler.clone()
-    }
-
-    /// Set an explicit DAG barrier scheduler instance.
-    pub fn with_dag_scheduler(mut self, scheduler: Arc<AsyncMutex<DagBarrierScheduler>>) -> Self {
-        self.dag_scheduler = scheduler;
-        self
-    }
-
-    /// Sync active implementation plans from `<repo_root>/.hadron/docs/plans/` into `dag_scheduler`.
-    pub async fn sync_dag_scheduler_from_plans(&self) {
-        let Some(repo_root) = &self.repo_root else { return };
-        let plans_dir = repo_root.join(".hadron").join("docs").join("plans");
-        if !plans_dir.is_dir() {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(&plans_dir) else { return };
-        let mut newest_plan: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("md") {
-                if let Ok(meta) = entry.metadata() {
-                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    if newest_plan.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                        newest_plan = Some((mtime, path));
-                    }
-                }
-            }
-        }
-        if let Some((_, plan_path)) = newest_plan {
-            if let Ok(content) = std::fs::read_to_string(&plan_path) {
-                if let Ok(parsed) = DagBarrierScheduler::from_plan_markdown(&content) {
-                    let mut sched = self.dag_scheduler.lock().await;
-                    for (id, task) in parsed.tasks {
-                        if !sched.tasks.contains_key(&id) {
-                            sched.tasks.insert(id, task);
-                        } else if matches!(task.state, BarrierState::GatePassed { .. }) {
-                            if let Some(existing) = sched.tasks.get_mut(&id) {
-                                if !matches!(existing.state, BarrierState::GatePassed { .. }) {
-                                    existing.state = task.state;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Micro-RPC bus for synchronous inter-quark communication.

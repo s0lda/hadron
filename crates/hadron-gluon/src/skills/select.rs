@@ -464,12 +464,18 @@ pub fn description(body: &str) -> Option<&str> {
 /// knows the full set of procedures available to it and can invoke the right one as the
 /// work crosses phases. This is hadron's analog of the Superpowers `using-superpowers`
 /// bootstrap (the SessionStart hook), which does not exist over ACP.
+///
+/// The header is static on purpose — it rides the cache-stable prefix, so it must not
+/// vary with whether [`select`] matched. It therefore states the rule both ways
+/// instead of claiming a starting skill is always handed over (most turns get none).
 pub fn index(skills: &[ResolvedSkill]) -> String {
     let mut out = String::from(
         "\n# Your skills\n\n\
-         These are your built-in procedures. The engine hands you a starting one below; \
-         invoke any of the others yourself as the work crosses into its kind (a bug while \
-         you execute → systematic-debugging; work done → requesting-code-review).\n\n",
+         These are your built-in procedures. If this prompt has a `# Skill for this turn` \
+         section, that is your starting one; if it has none, the engine selected none — \
+         pick the one that fits from this index. Invoke any of the others yourself as the \
+         work crosses into its kind (a bug while you execute → systematic-debugging; work \
+         done → requesting-code-review).\n\n",
     );
     for s in skills {
         out.push_str(&format!("- **{}** — {}\n", s.id, s.description.as_deref().unwrap_or("")));

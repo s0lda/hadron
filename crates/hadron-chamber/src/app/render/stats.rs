@@ -2235,6 +2235,7 @@ mod tests {
             dead_index_links: vec![],
             duplicate_index_slugs: vec![],
             cold_notes: vec![],
+            oversized_feature_rows: vec![],
             timestamp: 1_700_000_000,
         };
         let clean_display = dream_health_advisories(Some(&clean_dream));

@@ -288,6 +288,38 @@ pub(super) fn compact_invariants_for_task(always_body: &str, task: &str, slim: b
 /// - On coding turns above `DIGEST_COMPACT_THRESHOLD_BYTES`, keeps matching table rows plus
 ///   the compact `## Component Logic & Details` list and notes any omitted rows.
 pub(super) fn filter_nucleus_digest_for_task(digest: &str, task: &str, slim: bool) -> String {
+    cap_digest_total(filter_digest_rows(digest, task, slim), DIGEST_MAX_BYTES)
+}
+
+/// Hard ceiling on the injected feature-map digest, whatever the keyword filter kept:
+/// a task naming many crates matches every row, and the digest must never again crowd
+/// the field transcript out of a CLI prompt.
+const DIGEST_MAX_BYTES: usize = 12 * 1024;
+
+/// Keep whole lines of `digest` up to `max_bytes`, then name the cut. Line-granular,
+/// so a table row or UTF-8 char is never split.
+fn cap_digest_total(digest: String, max_bytes: usize) -> String {
+    if digest.len() <= max_bytes {
+        return digest;
+    }
+    let mut out = String::new();
+    let mut dropped = 0usize;
+    for line in digest.lines() {
+        if dropped == 0 && out.len() + line.len() + 1 <= max_bytes {
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            dropped += 1;
+        }
+    }
+    out.push_str(&format!(
+        "_({dropped} more feature-map line(s) omitted at the {} KiB digest cap — open `.hadron/nucleus/features.md` to inspect all)_",
+        max_bytes / 1024
+    ));
+    out
+}
+
+fn filter_digest_rows(digest: &str, task: &str, slim: bool) -> String {
     let trimmed = digest.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1494,6 +1526,25 @@ mod tests {
         assert!(!scoped.contains("**Chamber GUI**"));
         assert!(scoped.contains("1 other feature row(s) omitted"));
         assert!(scoped.contains("## Component Logic & Details"));
+    }
+
+    #[test]
+    fn filter_nucleus_digest_for_task_enforces_total_byte_cap_on_line_boundaries() {
+        let row = |i: usize| format!("| **Gluon Feature {i}** | gluon daemon {} | Active |", "ü".repeat(200));
+        let rows: Vec<String> = (0..120).map(row).collect();
+        let digest = format!("| Feature | Description | Status |\n|---|---|---|\n{}\n", rows.join("\n"));
+        assert!(digest.len() > 3 * super::DIGEST_MAX_BYTES);
+        // Every row matches the task keyword, so the row filter keeps them all.
+        let out = super::filter_nucleus_digest_for_task(&digest, "gluon daemon work", false);
+        assert!(out.len() <= super::DIGEST_MAX_BYTES + 200, "len {}", out.len());
+        assert!(out.contains("feature-map line(s) omitted at the 12 KiB digest cap"), "{out}");
+        for line in out.lines() {
+            assert!(line.starts_with('|') || line.starts_with("_("), "split line: {line}");
+            assert!(!line.starts_with('|') || line.ends_with('|'), "row cut mid-way: {line}");
+        }
+        // Under the cap, output is unchanged by the total cap.
+        let small = "| **A** | Live |".to_string();
+        assert_eq!(super::cap_digest_total(small.clone(), super::DIGEST_MAX_BYTES), small);
     }
 
     #[test]

@@ -6566,6 +6566,7 @@ mod tests {
             dead_index_links: vec!["missing-note".into()],
             duplicate_index_slugs: vec![],
             cold_notes: vec![],
+            oversized_feature_rows: vec![],
             timestamp: 1_700_000_000,
         };
         let with_dream = format_eval_command_summary_with_scope(&report, Some(&dream), None);

@@ -2229,7 +2229,8 @@ async fn an_ordinary_task_gets_no_skill_and_no_extra_prompt() {
         }
         async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
             assert!(
-                !turn.invariants.contains("Skill for this turn"),
+                // The section heading, not the always-on index's mention of it.
+                !turn.invariants.contains("# Skill for this turn:"),
                 "no trigger, no skill — the no-match path must be a true no-op"
             );
             assert!(turn.invariants.contains("Prove it runs"), "protocol still arrives");
