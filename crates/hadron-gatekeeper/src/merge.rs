@@ -88,7 +88,6 @@ pub fn lint_candidate_diff(
     diff: &str,
 ) -> Vec<crate::invariant_linter::InvariantViolation> {
     let mut linter = crate::invariant_linter::InvariantLinter::new();
-    linter.add_forbidden_pattern("One Font Family", r#"font_family\s*=\s*.*,"#);
     linter.add_forbidden_pattern("No Raw HTML Font Tags", r#"<\x66ont[^>]*>"#);
     linter.lint_diff(diff)
 }
@@ -107,7 +106,6 @@ fn lint_candidate_diff_with_rules_in_repo(
     repo_root: Option<&std::path::Path>,
 ) -> Result<crate::invariant_linter::CustomRuleEvaluation, String> {
     let mut linter = crate::invariant_linter::InvariantLinter::new();
-    linter.add_forbidden_pattern("One Font Family", r#"font_family\s*=\s*.*,"#);
     linter.add_forbidden_pattern("No Raw HTML Font Tags", r#"<\x66ont[^>]*>"#);
     linter.add_project_rules(rules)?;
     Ok(linter.lint_diff_split_in_repo(diff, repo_root))

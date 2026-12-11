@@ -38,44 +38,26 @@ pub struct InvariantLinter {
     project_rules: Vec<CompiledProjectRule>,
 }
 
-fn is_common_test_path(path: &str) -> bool {
-    if is_test_or_build_path(path)
-        && !path.ends_with("/build.rs")
-        && path != "build.rs"
-        && !path.contains("/examples/")
+fn push_unless_waived(
+    out: &mut Vec<InvariantViolation>,
+    source_line: &str,
+    alt_rule_id: Option<&str>,
+    violation: InvariantViolation,
+) {
+    if crate::waiver::line_waives_rule(source_line, &violation.rule_name)
+        || alt_rule_id.is_some_and(|id| crate::waiver::line_waives_rule(source_line, id))
     {
+        return;
+    }
+    out.push(violation);
+}
+
+fn is_common_test_path(path: &str) -> bool {
+    if hadron_lattice::secrets::is_test_path(path) {
         return true;
     }
     let norm = path.replace('\\', "/").to_ascii_lowercase();
-    if norm.contains("/test/")
-        || norm.starts_with("test/")
-        || norm.contains("/__tests__/")
-        || norm.starts_with("__tests__/")
-        || norm.contains("/spec/")
-        || norm.starts_with("spec/")
-    {
-        return true;
-    }
-    const TEST_SUFFIXES: [&str; 13] = [
-        "_test.rs",
-        ".test.ts",
-        ".test.tsx",
-        ".test.js",
-        ".test.jsx",
-        ".test.mjs",
-        ".test.cjs",
-        ".spec.ts",
-        ".spec.tsx",
-        ".spec.js",
-        ".spec.jsx",
-        "_test.go",
-        "_test.py",
-    ];
-    if TEST_SUFFIXES.iter().any(|s| norm.ends_with(s)) {
-        return true;
-    }
-    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
-    file_name.starts_with("test_") && file_name.ends_with(".py")
+    norm.contains("/benches/") || norm.starts_with("benches/")
 }
 
 fn rule_applies_to_file(
@@ -101,16 +83,16 @@ fn rule_applies_to_file(
 }
 
 fn is_test_or_build_path(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.starts_with("tests/")
-        || path.ends_with("/tests.rs")
-        || path == "tests.rs"
-        || path.ends_with("_tests.rs")
-        || path.contains("/benches/")
-        || path.starts_with("benches/")
-        || path.contains("/examples/")
-        || path.ends_with("/build.rs")
-        || path == "build.rs"
+    if hadron_lattice::secrets::is_test_path(path) {
+        return true;
+    }
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/benches/")
+        || norm.starts_with("benches/")
+        || norm.contains("/examples/")
+        || norm.starts_with("examples/")
+        || norm.ends_with("/build.rs")
+        || norm == "build.rs"
 }
 
 fn is_wsl_command_exempt_path(path: &str) -> bool {
@@ -1215,12 +1197,17 @@ impl InvariantLinter {
                     if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
                         && trimmed.contains("dead_code")
                     {
-                        violations.push(InvariantViolation {
-                            rule_name: "Ban Allow Dead Code".to_string(),
-                            file_path: current_file.clone(),
-                            line_number: current_line,
-                            snippet: trimmed.to_string(),
-                        });
+                        push_unless_waived(
+                            &mut violations,
+                            trimmed,
+                            None,
+                            InvariantViolation {
+                                rule_name: "Ban Allow Dead Code".to_string(),
+                                file_path: current_file.clone(),
+                                line_number: current_line,
+                                snippet: trimmed.to_string(),
+                            },
+                        );
                     }
                 }
 
@@ -1232,12 +1219,17 @@ impl InvariantLinter {
                         && trimmed.contains(',')
                         && !is_comment_or_string_line(trimmed)
                     {
-                        violations.push(InvariantViolation {
-                            rule_name: "One Font Family".to_string(),
-                            file_path: current_file.clone(),
-                            line_number: current_line,
-                            snippet: trimmed.to_string(),
-                        });
+                        push_unless_waived(
+                            &mut violations,
+                            trimmed,
+                            None,
+                            InvariantViolation {
+                                rule_name: "One Font Family".to_string(),
+                                file_path: current_file.clone(),
+                                line_number: current_line,
+                                snippet: trimmed.to_string(),
+                            },
+                        );
                     }
                 }
 
@@ -1248,12 +1240,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_raw_git_or_gh_command(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "WSL-Wrapped Git/GH".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "WSL-Wrapped Git/GH".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 4. UI Render-Thread I/O Guard (`always.md`): Chamber UI paths (`app/render/`,
@@ -1278,23 +1275,33 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && (is_strict_ui_sync_io || is_ui_path_process_or_parallelism || is_ui_method_io)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "UI Render-Thread I/O Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "UI Render-Thread I/O Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 5. GPUI Absolute-Overridden-By-Relative Guard: calling `.relative()` after
                 // `.absolute()` on the same element resets positioning back to relative.
                 if absolute_overridden_by_relative {
-                    violations.push(InvariantViolation {
-                        rule_name: "GPUI Absolute-Overridden-By-Relative Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "GPUI Absolute-Overridden-By-Relative Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 6. Hidden PowerShell Wrapper Guard: production Chamber code outside `sys.rs`
@@ -1305,12 +1312,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_raw_powershell_command(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Hidden PowerShell Wrapper Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Hidden PowerShell Wrapper Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 5. State Hooks Outside Render (`always.md`): `window.use_state` /
@@ -1321,12 +1333,17 @@ impl InvariantLinter {
                     && in_event_handler
                     && has_window_state_hook(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "State Hooks Outside Render".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "State Hooks Outside Render".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 6. SSOT Atomic Write Guard: ad-hoc `.tmp` write/rename patterns outside
@@ -1339,12 +1356,17 @@ impl InvariantLinter {
                         && (seen_tmp_path_in_fn || has_adhoc_tmp_marker(trimmed)))
                         || (has_fs_write(trimmed) && has_adhoc_tmp_marker(trimmed)))
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "SSOT Atomic Write Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "SSOT Atomic Write Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 7. Silent Persistence Error Drop Guard (Rule 8): do not discard `Result`
@@ -1353,12 +1375,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_silent_persistence_error_drop(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Silent Persistence Error Drop Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Silent Persistence Error Drop Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 8. Danger Color Token Guard: `theme::danger()` (#ef4444) is reserved strictly
@@ -1370,12 +1397,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_prod_danger_token_call(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Danger Color Token Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: format!("{trimmed} // use theme::error() instead of theme::danger()"),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Danger Color Token Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!("{trimmed} // use theme::error() instead of theme::danger()"),
+                        },
+                    );
                 }
 
                 // 9. Production Lock Unwrap/Expect Guard: production mutex/rwlock calls must
@@ -1385,12 +1417,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_prod_lock_unwrap_or_expect(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Production Lock Unwrap/Expect Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Production Lock Unwrap/Expect Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 10. MCP Tool Root Jail Guard: `hadron-forge-mcp/src/tools/` must route paths
@@ -1401,12 +1438,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_unjailed_mcp_root_join(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "MCP Tool Root Jail Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "MCP Tool Root Jail Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 11. Unguarded Git Diff Separator Guard: dynamic `git diff` invocations must
@@ -1415,12 +1457,17 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_unguarded_git_diff(trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Unguarded Git Diff Separator Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Unguarded Git Diff Separator Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 12. Backend Unbounded Subprocess Guard (`always.md`): production backend
@@ -1432,14 +1479,19 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && has_backend_unbounded_subprocess_call(&current_file, trimmed)
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Backend Unbounded Subprocess Guard".to_string(),
-                        file_path: current_file.clone(),
-                        line_number: current_line,
-                        snippet: format!(
-                            "{trimmed} // use hadron_lattice::sys::process::run_bounded (or hadron_forge::exec::run_bounded)"
-                        ),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Backend Unbounded Subprocess Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // use hadron_lattice::sys::process::run_bounded (or hadron_forge::exec::run_bounded)"
+                            ),
+                        },
+                    );
                 }
 
                 // 12. Any additional custom regex rules registered in self.rules
@@ -1448,12 +1500,17 @@ impl InvariantLinter {
                         continue;
                     }
                     if re.is_match(trimmed) {
-                        violations.push(InvariantViolation {
-                            rule_name: name.clone(),
-                            file_path: current_file.clone(),
-                            line_number: current_line,
-                            snippet: trimmed.to_string(),
-                        });
+                        push_unless_waived(
+                            &mut violations,
+                            trimmed,
+                            None,
+                            InvariantViolation {
+                                rule_name: name.clone(),
+                                file_path: current_file.clone(),
+                                line_number: current_line,
+                                snippet: trimmed.to_string(),
+                            },
+                        );
                     }
                 }
 
@@ -1484,8 +1541,18 @@ impl InvariantLinter {
                                 snippet,
                             };
                             match rule.severity {
-                                RuleSeverity::Block => violations.push(violation),
-                                RuleSeverity::Warn => warnings.push(violation),
+                                RuleSeverity::Block => push_unless_waived(
+                                    &mut violations,
+                                    raw_line,
+                                    Some(&rule.id),
+                                    violation,
+                                ),
+                                RuleSeverity::Warn => push_unless_waived(
+                                    &mut warnings,
+                                    raw_line,
+                                    Some(&rule.id),
+                                    violation,
+                                ),
                             }
                         }
                     }
@@ -1518,16 +1585,21 @@ impl InvariantLinter {
             let trimmed = line.trim();
             let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(line);
 
-            if path.ends_with(".rs") && !path.contains("tests/") && !path.contains("benches/") {
+            if path.ends_with(".rs") && !is_test_or_build_path(path) {
                 if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
                     && trimmed.contains("dead_code")
                 {
-                    violations.push(InvariantViolation {
-                        rule_name: "Ban Allow Dead Code".to_string(),
-                        file_path: path.to_string(),
-                        line_number: idx + 1,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Ban Allow Dead Code".to_string(),
+                            file_path: path.to_string(),
+                            line_number: idx + 1,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
             }
 
@@ -1536,12 +1608,17 @@ impl InvariantLinter {
                     continue;
                 }
                 if re.is_match(line) {
-                    violations.push(InvariantViolation {
-                        rule_name: name.clone(),
-                        file_path: path.to_string(),
-                        line_number: idx + 1,
-                        snippet: trimmed.to_string(),
-                    });
+                    push_unless_waived(
+                        &mut violations,
+                        line,
+                        None,
+                        InvariantViolation {
+                            rule_name: name.clone(),
+                            file_path: path.to_string(),
+                            line_number: idx + 1,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
             }
 
@@ -1556,20 +1633,25 @@ impl InvariantLinter {
                         continue;
                     }
                     if rule.regex.is_match(raw_line) {
-                        violations.push(InvariantViolation {
-                            rule_name: if rule.name.trim().is_empty() {
-                                rule.id.clone()
-                            } else {
-                                rule.name.clone()
+                        push_unless_waived(
+                            &mut violations,
+                            raw_line,
+                            Some(&rule.id),
+                            InvariantViolation {
+                                rule_name: if rule.name.trim().is_empty() {
+                                    rule.id.clone()
+                                } else {
+                                    rule.name.clone()
+                                },
+                                file_path: path.to_string(),
+                                line_number: idx + 1,
+                                snippet: if rule.message.trim().is_empty() {
+                                    trimmed.to_string()
+                                } else {
+                                    format!("{trimmed} — {}", rule.message.trim())
+                                },
                             },
-                            file_path: path.to_string(),
-                            line_number: idx + 1,
-                            snippet: if rule.message.trim().is_empty() {
-                                trimmed.to_string()
-                            } else {
-                                format!("{trimmed} — {}", rule.message.trim())
-                            },
-                        });
+                        );
                     }
                 }
             }
@@ -2935,5 +3017,51 @@ diff --git a/crates/hadron-chamber/src/launcher.rs b/crates/hadron-chamber/src/l
         assert!(backend_violations[0].snippet.contains("child.wait()"));
         assert_eq!(backend_violations[1].file_path, "crates/hadron-chamber/src/launcher.rs");
         assert!(backend_violations[1].snippet.contains(".output()"));
+    }
+
+    #[test]
+    fn test_inline_waivers_for_builtin_and_project_rules_and_one_font_family_preserved() {
+        let mut linter = InvariantLinter::new();
+        linter
+            .add_project_rules(&[hadron_lattice::gate_rules::ProjectGateRule {
+                id: "no-todo-macro".to_string(),
+                name: "No Todo Macro".to_string(),
+                pattern: r"todo!\(".to_string(),
+                severity: hadron_lattice::gate_rules::RuleSeverity::Block,
+                path_globs: vec!["**/*.rs".to_string()],
+                exclude_globs: vec![],
+                skip_tests: true,
+                enabled: true,
+                message: "Remove todo! before merge".to_string(),
+            }])
+            .unwrap();
+
+        let diff = "\
+diff --git a/crates/hadron-gluon/src/latest.rs b/crates/hadron-gluon/src/latest.rs
++++ b/crates/hadron-gluon/src/latest.rs
+@@ -1,0 +1,5 @@
++#[allow(dead_code)] // hadron-allow(ban-allow-dead-code): FFI layout stub
++#[allow(dead_code)] // hadron-allow(ban-allow-dead-code):
++fn a() { todo!(); } // hadron-allow(no-todo-macro): tracked in issue 123
++fn b() { todo!(); }
+diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs
++++ b/crates/hadron-chamber/src/theme.rs
+@@ -1,0 +1,2 @@
++let font_family = \"Inter, sans-serif\";
+";
+        let eval = linter.lint_diff_split(diff);
+        let rules: Vec<&str> = eval.blocks.iter().map(|v| v.rule_name.as_str()).collect();
+        assert_eq!(
+            rules,
+            vec!["Ban Allow Dead Code", "No Todo Macro", "One Font Family"],
+            "got: {:?}",
+            eval.blocks
+        );
+        // Built-in One Font Family still fires via lint_candidate_diff without duplicate registration.
+        let candidate = crate::lint_candidate_diff(
+            "+++ b/crates/hadron-chamber/src/theme.rs\n@@ -1,0 +1,1 @@\n+let font_family = \"Inter, sans-serif\";\n",
+        );
+        assert_eq!(candidate.len(), 1);
+        assert_eq!(candidate[0].rule_name, "One Font Family");
     }
 }

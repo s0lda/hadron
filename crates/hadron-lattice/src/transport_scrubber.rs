@@ -8,64 +8,39 @@ use serde_json::Value;
 pub struct TransportScrubber;
 
 impl TransportScrubber {
-    /// Mask potential secrets from a text string.
+    /// Mask potential secrets from a text string using the SSOT
+    /// [`crate::secrets::SECRET_PATTERNS`] registry.
     pub fn scrub_string(input: &str) -> String {
-        let mut result = input.to_string();
-
-        // 1. GitHub tokens: ghp_..., github_pat_...
-        result = Self::mask_prefix_pattern(&result, "ghp_", 36);
-        result = Self::mask_prefix_pattern(&result, "github_pat_", 82);
-
-        // 2. OpenAI / Anthropic keys: sk-..., sk-ant-...
-        result = Self::mask_prefix_pattern(&result, "sk-ant-", 40);
-        result = Self::mask_prefix_pattern(&result, "sk-", 48);
-
-        // 3. AWS Access Keys: AKIA...
-        result = Self::mask_prefix_pattern(&result, "AKIA", 16);
-
-        // 4. Private keys
-        if result.contains("-----BEGIN PRIVATE KEY-----") {
-            result = result.replace("-----BEGIN PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY_HEADER]");
-        }
-        if result.contains("-----BEGIN RSA PRIVATE KEY-----") {
-            result = result.replace("-----BEGIN RSA PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY_HEADER]");
+        let matches = crate::secrets::find_secret_matches(input);
+        if matches.is_empty() {
+            return input.to_string();
         }
 
-        result
-    }
-
-    fn mask_prefix_pattern(text: &str, prefix: &str, expected_len: usize) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(input.len());
         let mut cursor = 0;
-        let min_token_len = expected_len.min(20).max(prefix.len() + 8);
-
-        while let Some(pos) = text[cursor..].find(prefix) {
-            let abs_pos = cursor + pos;
-            out.push_str(&text[cursor..abs_pos]);
-
-            let at_word_boundary =
-                abs_pos == 0 || !text.as_bytes()[abs_pos - 1].is_ascii_alphanumeric();
-
-            let start = abs_pos;
-            let mut end = start + prefix.len();
-            while end < text.len()
-                && (text.as_bytes()[end].is_ascii_alphanumeric()
-                    || text.as_bytes()[end] == b'_'
-                    || text.as_bytes()[end] == b'-')
-            {
-                end += 1;
+        for m in matches {
+            if !m.pattern.scrub_in_transport {
+                continue;
             }
-
-            let token = &text[start..end];
-            if at_word_boundary && token.len() >= min_token_len {
-                out.push_str("[REDACTED_SECRET]");
-            } else {
-                out.push_str(token);
+            if m.start < cursor {
+                continue;
             }
-            cursor = end;
+            out.push_str(&input[cursor..m.start]);
+            match m.pattern.kind {
+                crate::secrets::SecretPatternKind::PrivateKeyHeader => {
+                    out.push_str("[REDACTED_PRIVATE_KEY_HEADER]");
+                }
+                crate::secrets::SecretPatternKind::ApiToken
+                | crate::secrets::SecretPatternKind::AwsKey => {
+                    out.push_str("[REDACTED_SECRET]");
+                }
+                crate::secrets::SecretPatternKind::EnvVarName => {
+                    out.push_str(&input[m.start..m.end]);
+                }
+            }
+            cursor = m.end;
         }
-
-        out.push_str(&text[cursor..]);
+        out.push_str(&input[cursor..]);
         out
     }
 

@@ -31,66 +31,64 @@ pub struct SecretVaultReport {
     pub summary: String,
 }
 
-/// Known regex-like patterns for common secret keys.
-const SECRET_PREFIXES: &[(&str, &str)] = &[
-    ("sk-ant-", "Anthropic API Key"),
-    ("sk-proj-", "OpenAI Project Key"),
-    ("AIzaSy", "Google Gemini API Key"),
-    ("ghp_", "GitHub Personal Access Token"),
-    ("gho_", "GitHub OAuth Token"),
-    ("AKIA", "AWS Access Key ID"),
-    ("ASIA", "AWS Temporary Access Key"),
-    ("xoxb-", "Slack Bot Token"),
-    ("xoxp-", "Slack User Token"),
-    ("-----BEGIN PRIVATE KEY-----", "RSA/Ed25519 Private Key"),
-    ("-----BEGIN OPENSSH PRIVATE KEY-----", "OpenSSH Private Key"),
-];
+use hadron_lattice::secrets::{find_secret_matches, SecretPatternKind};
 
-/// Mask potential secrets inside a string.
+/// Mask potential secrets inside a string using the SSOT
+/// [`hadron_lattice::secrets::SECRET_PATTERNS`] registry.
 pub fn mask_secrets(input: &str) -> String {
-    let mut result = input.to_string();
-
-    for (prefix, _) in SECRET_PREFIXES {
-        let mut start_idx = 0;
-        while let Some(pos) = result[start_idx..].find(prefix) {
-            let actual_pos = start_idx + pos;
-            // Find end of token (whitespace, quote, newline)
-            let end_pos = result[actual_pos..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ';')
-                .map(|e| actual_pos + e)
-                .unwrap_or(result.len());
-
-            let token_len = end_pos - actual_pos;
-            if token_len > prefix.len() {
-                let mask = format!("{}[REDACTED_SECRET_{}B]", prefix, token_len - prefix.len());
-                result.replace_range(actual_pos..end_pos, &mask);
-                start_idx = actual_pos + mask.len();
-            } else {
-                start_idx = actual_pos + prefix.len();
-            }
-
-            if start_idx >= result.len() {
-                break;
-            }
-        }
+    let matches = find_secret_matches(input);
+    if matches.is_empty() {
+        return input.to_string();
     }
 
-    result
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    for m in matches {
+        if m.start < cursor {
+            continue;
+        }
+        match m.pattern.kind {
+            SecretPatternKind::ApiToken | SecretPatternKind::AwsKey => {
+                out.push_str(&input[cursor..m.start]);
+                let token_len = m.end - m.start;
+                if token_len > m.pattern.prefix.len() {
+                    out.push_str(&format!(
+                        "{}[REDACTED_SECRET_{}B]",
+                        m.pattern.prefix,
+                        token_len - m.pattern.prefix.len()
+                    ));
+                } else {
+                    out.push_str(&input[m.start..m.end]);
+                }
+                cursor = m.end;
+            }
+            SecretPatternKind::PrivateKeyHeader => {
+                out.push_str(&input[cursor..m.start]);
+                out.push_str("[REDACTED_PRIVATE_KEY]");
+                cursor = m.end;
+            }
+            SecretPatternKind::EnvVarName => {}
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
-/// Scan a single string or file lines for leaked secrets.
+/// Scan a single string or file lines for leaked secrets using the SSOT
+/// [`hadron_lattice::secrets::SECRET_PATTERNS`] registry.
 pub fn scan_for_secrets(file_rel: &str, content: &str) -> Vec<SecretFinding> {
     let mut findings = Vec::new();
     for (line_no, line) in content.lines().enumerate() {
-        for (prefix, secret_type) in SECRET_PREFIXES {
-            if line.contains(prefix) {
-                findings.push(SecretFinding {
-                    file: file_rel.to_string(),
-                    line: line_no + 1,
-                    secret_type: secret_type.to_string(),
-                    masked_snippet: mask_secrets(line.trim()),
-                });
+        for m in find_secret_matches(line) {
+            if matches!(m.pattern.kind, SecretPatternKind::EnvVarName) {
+                continue;
             }
+            findings.push(SecretFinding {
+                file: file_rel.to_string(),
+                line: line_no + 1,
+                secret_type: m.pattern.label.to_string(),
+                masked_snippet: mask_secrets(line.trim()),
+            });
         }
     }
     findings

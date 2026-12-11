@@ -38,6 +38,8 @@ pub use distiller::*;
 pub use windows::*;
 pub mod red_team;
 pub use red_team::*;
+pub mod waiver;
+pub use waiver::{is_waiver_forbidden_rule, line_waives_rule, normalize_rule_id, parse_inline_waiver, InlineWaiver};
 pub mod invariant_linter;
 pub use invariant_linter::*;
 pub mod baseline;

@@ -94,8 +94,11 @@ const INERT_ATTRS: [&str; 10] =
     ["derive", "inline", "must_use", "allow", "warn", "deny", "doc", "serde", "cfg_attr", "deprecated"];
 
 fn is_test_path(path: &str) -> bool {
+    if hadron_lattice::secrets::is_test_path(path) {
+        return true;
+    }
     let p = format!("/{}", path.replace('\\', "/"));
-    ["/tests/", "/benches/", "/examples/"].iter().any(|d| p.contains(d)) || p.ends_with("/tests.rs")
+    ["/benches/", "/examples/"].iter().any(|d| p.contains(d))
 }
 
 /// New `pub` items in the `+` lines of production `.rs` files of a unified diff.

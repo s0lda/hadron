@@ -206,52 +206,51 @@ fn scan_file_content(
         let line_no = idx + 1;
         let trimmed = line.trim();
 
-        // 1. Secrets Scanning
+        // 1. Secrets Scanning (SSOT hadron_lattice::secrets::SECRET_PATTERNS)
         if config.check_secrets {
-            // Private Keys
-            if trimmed.contains("BEGIN RSA PRIVATE KEY")
-                || trimmed.contains("BEGIN OPENSSH PRIVATE KEY")
-                || trimmed.contains("BEGIN PRIVATE KEY")
-            {
-                findings.push(SecurityFinding {
-                    rule_id: "SEC001_HARDCODED_PRIVATE_KEY".into(),
-                    severity: SecuritySeverity::Critical,
-                    file: rel_file.into(),
-                    line: line_no,
-                    message: "Hardcoded cryptographic private key detected".into(),
-                    snippet: sanitize_snippet(trimmed),
-                    recommendation: "Store private keys in environment variables or secrets manager".into(),
-                });
-            }
-
-            // OpenAI / Anthropic / GitHub tokens
-            if trimmed.contains("sk-proj-")
-                || (trimmed.contains("sk-") && trimmed.len() > 30 && !trimmed.contains("test"))
-                || trimmed.contains("ghp_")
-                || trimmed.contains("github_pat_")
-            {
-                findings.push(SecurityFinding {
-                    rule_id: "SEC002_HARDCODED_API_TOKEN".into(),
-                    severity: SecuritySeverity::Critical,
-                    file: rel_file.into(),
-                    line: line_no,
-                    message: "Hardcoded API Token / Service secret credential detected".into(),
-                    snippet: sanitize_snippet(trimmed),
-                    recommendation: "Inject credentials via environment variables (e.g. process.env or std::env::var)".into(),
-                });
-            }
-
-            // AWS Keys
-            if trimmed.contains("AKIA") && trimmed.chars().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).count() >= 20 {
-                findings.push(SecurityFinding {
-                    rule_id: "SEC003_HARDCODED_AWS_KEY".into(),
-                    severity: SecuritySeverity::Critical,
-                    file: rel_file.into(),
-                    line: line_no,
-                    message: "Hardcoded AWS Access Key detected".into(),
-                    snippet: sanitize_snippet(trimmed),
-                    recommendation: "Load AWS credentials from ~/.aws or IAM roles".into(),
-                });
+            let mut reported_pk = false;
+            let mut reported_api = false;
+            let mut reported_aws = false;
+            for m in hadron_lattice::secrets::find_secret_matches(trimmed) {
+                match m.pattern.kind {
+                    hadron_lattice::secrets::SecretPatternKind::PrivateKeyHeader if !reported_pk => {
+                        reported_pk = true;
+                        findings.push(SecurityFinding {
+                            rule_id: "SEC001_HARDCODED_PRIVATE_KEY".into(),
+                            severity: SecuritySeverity::Critical,
+                            file: rel_file.into(),
+                            line: line_no,
+                            message: "Hardcoded cryptographic private key detected".into(),
+                            snippet: sanitize_snippet(trimmed),
+                            recommendation: "Store private keys in environment variables or secrets manager".into(),
+                        });
+                    }
+                    hadron_lattice::secrets::SecretPatternKind::ApiToken if !reported_api => {
+                        reported_api = true;
+                        findings.push(SecurityFinding {
+                            rule_id: "SEC002_HARDCODED_API_TOKEN".into(),
+                            severity: SecuritySeverity::Critical,
+                            file: rel_file.into(),
+                            line: line_no,
+                            message: "Hardcoded API Token / Service secret credential detected".into(),
+                            snippet: sanitize_snippet(trimmed),
+                            recommendation: "Inject credentials via environment variables (e.g. process.env or std::env::var)".into(),
+                        });
+                    }
+                    hadron_lattice::secrets::SecretPatternKind::AwsKey if !reported_aws => {
+                        reported_aws = true;
+                        findings.push(SecurityFinding {
+                            rule_id: "SEC003_HARDCODED_AWS_KEY".into(),
+                            severity: SecuritySeverity::Critical,
+                            file: rel_file.into(),
+                            line: line_no,
+                            message: "Hardcoded AWS Access Key detected".into(),
+                            snippet: sanitize_snippet(trimmed),
+                            recommendation: "Load AWS credentials from ~/.aws or IAM roles".into(),
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
 

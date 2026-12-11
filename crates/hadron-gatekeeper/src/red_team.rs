@@ -5,6 +5,7 @@
 //! for the Merge Gate.
 
 use crate::cfg_test::{hunk_context_after_at, load_repo_rs_cfg_test_mask, CfgTestTracker};
+use crate::waiver::line_waives_rule;
 use serde::{Deserialize, Serialize};
 
 /// Severity level of an audit finding.
@@ -122,18 +123,8 @@ pub struct RedTeamAuditor;
 const REDACTED_SECRET_SNIPPET: &str = "[REDACTED potential secret]";
 
 fn is_exempt_from_code_heuristics(file: &str) -> bool {
-    let norm = file.replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    if lower.ends_with(".md") {
-        return true;
-    }
-    if norm.starts_with("tests/") || norm.contains("/tests/") {
-        return true;
-    }
-    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
-    file_name == "tests.rs"
-        || file_name.ends_with("_test.rs")
-        || file_name.ends_with("_tests.rs")
+    let lower = file.replace('\\', "/").to_ascii_lowercase();
+    lower.ends_with(".md") || hadron_lattice::secrets::is_test_path(file)
 }
 
 impl RedTeamAuditor {
@@ -264,18 +255,8 @@ impl RedTeamAuditor {
     ) {
         let trimmed = text.trim();
 
-        // 1. Secret & Key Leakage
-        if trimmed.contains("sk-ant-")
-            || trimmed.contains("sk-proj-")
-            || trimmed.contains("ghp_")
-            || trimmed.contains("gho_")
-            || trimmed.contains("xoxb-")
-            || trimmed.contains("glpat-")
-            || (trimmed.contains("AKIA") && trimmed.len() >= 20)
-            || trimmed.contains("AWS_SECRET_ACCESS_KEY")
-            || trimmed.contains("-----BEGIN RSA PRIVATE KEY-----")
-            || trimmed.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-        {
+        // 1. Secret & Key Leakage (SSOT hadron_lattice::secrets; NEVER waivable)
+        if hadron_lattice::secrets::contains_secret(trimmed) {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::Critical,
                 category: FindingCategory::SecretLeak,
@@ -287,9 +268,8 @@ impl RedTeamAuditor {
             });
         }
 
-        // Documentation (.md), test paths (tests/, *_test.rs, *_tests.rs, tests.rs), and
-        // inline `#[cfg(test)]` items/modules undergo secret scanning only; non-secret Rust
-        // code heuristics apply exclusively to production code.
+        // Documentation (.md), SSOT test paths, and inline `#[cfg(test)]` items/modules
+        // undergo secret scanning only; non-secret code heuristics apply strictly to production code.
         if is_exempt_from_code_heuristics(file) || in_cfg_test {
             return;
         }
@@ -298,6 +278,7 @@ impl RedTeamAuditor {
         if (trimmed.contains("Command::new(\"sh\").arg(\"-c\")")
             || trimmed.contains("Command::new(\"bash\").arg(\"-c\")"))
             && (trimmed.contains("format!(") || trimmed.contains("+"))
+            && !line_waives_rule(trimmed, "command-injection")
         {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::Critical,
@@ -310,9 +291,9 @@ impl RedTeamAuditor {
             });
         }
 
-        // 3. Dangerous Path Traversal
+        // 3. Dangerous Path Traversal (test paths already exempted above via SSOT `is_test_path`)
         if (trimmed.contains(".join(\"..\")") || trimmed.contains(".join(\"../") || trimmed.contains("Path::new(\"../"))
-            && !file.contains("test")
+            && !line_waives_rule(trimmed, "path-traversal")
         {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::High,
@@ -330,6 +311,7 @@ impl RedTeamAuditor {
             && (trimmed.contains(".lock().unwrap()")
                 || trimmed.contains("fs::remove_dir_all")
                 || trimmed.contains("fs::remove_file"))
+            && !line_waives_rule(trimmed, "error-suppression")
         {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::High,
@@ -343,7 +325,11 @@ impl RedTeamAuditor {
         }
 
         // 5. Invariant Violations: GPUI Font Family Comma Stack
-        if trimmed.contains("font_family") && trimmed.contains(',') && !trimmed.contains("//") {
+        if trimmed.contains("font_family")
+            && trimmed.contains(',')
+            && !trimmed.contains("//")
+            && !line_waives_rule(trimmed, "invariant-violation")
+        {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::Medium,
                 category: FindingCategory::InvariantViolation,
@@ -356,7 +342,10 @@ impl RedTeamAuditor {
         }
 
         // 6. Invariant Violations: Absolute coordinate conflicts
-        if trimmed.contains(".absolute()") && trimmed.contains(".left_0()") {
+        if trimmed.contains(".absolute()")
+            && trimmed.contains(".left_0()")
+            && !line_waives_rule(trimmed, "invariant-violation")
+        {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::Medium,
                 category: FindingCategory::InvariantViolation,
@@ -369,7 +358,9 @@ impl RedTeamAuditor {
         }
 
         // 7. Memory Leak Pattern
-        if trimmed.contains("std::mem::forget(") || trimmed.contains("Box::leak(") {
+        if (trimmed.contains("std::mem::forget(") || trimmed.contains("Box::leak("))
+            && !line_waives_rule(trimmed, "unsafe-pattern")
+        {
             findings.push(RedTeamFinding {
                 severity: FindingSeverity::Low,
                 category: FindingCategory::UnsafePattern,
@@ -595,5 +586,49 @@ mod tests {
         assert!(!traversal_report.passed);
         assert_eq!(traversal_report.findings.len(), 1);
         assert_eq!(traversal_report.findings[0].category, FindingCategory::ErrorSuppression);
+    }
+
+    #[test]
+    fn test_red_team_flags_path_traversal_in_latest_rs_and_handles_waivers() {
+        // Production filename containing substring "test" (`latest.rs`) MUST NOT be exempted.
+        let latest_diff = concat!(
+            "+++ b/crates/hadron-gluon/src/latest.rs\n",
+            "@@ -1,0 +1,2 @@\n",
+            "+let p = base.join(\"../escape\");\n",
+        );
+        let report = RedTeamAuditor::new().audit_diff(latest_diff);
+        assert!(!report.passed);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].category, FindingCategory::PathTraversal);
+
+        // Non-secret finding with valid scoped waiver + reason is waived.
+        let waived_diff = concat!(
+            "+++ b/crates/hadron-gluon/src/latest.rs\n",
+            "@@ -1,0 +1,2 @@\n",
+            "+let p = base.join(\"../sibling\"); // hadron-allow(path-traversal): canonicalized against root\n",
+        );
+        let waived_report = RedTeamAuditor::new().audit_diff(waived_diff);
+        assert!(waived_report.passed, "expected waived path-traversal to pass: {waived_report:?}");
+        assert!(waived_report.findings.is_empty());
+
+        // Blank reason MUST NOT waive the finding.
+        let blank_reason_diff = concat!(
+            "+++ b/crates/hadron-gluon/src/latest.rs\n",
+            "@@ -1,0 +1,2 @@\n",
+            "+let p = base.join(\"../sibling\"); // hadron-allow(path-traversal):   \n",
+        );
+        let blank_report = RedTeamAuditor::new().audit_diff(blank_reason_diff);
+        assert!(!blank_report.passed);
+        assert_eq!(blank_report.findings.len(), 1);
+
+        // SecretLeak can NEVER be waived, even with a well-formed waiver comment and reason.
+        let fake_secret = concat!("sk-", "ant-neverwaivablesecret1234567890");
+        let secret_waive_diff = format!(
+            "+++ b/crates/hadron-gluon/src/latest.rs\n@@ -1,0 +1,1 @@\n+let key = \"{fake_secret}\"; // hadron-allow(secret-leak): intentional fixture\n"
+        );
+        let secret_report = RedTeamAuditor::new().audit_diff(&secret_waive_diff);
+        assert!(!secret_report.passed, "SecretLeak must NEVER be waivable");
+        assert_eq!(secret_report.findings.len(), 1);
+        assert_eq!(secret_report.findings[0].category, FindingCategory::SecretLeak);
     }
 }
