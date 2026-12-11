@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    actions, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, App, Context,
+    actions, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Context,
     Decorations, Entity,
     FocusHandle, Focusable, Hsla, KeyBinding, MouseButton, Pixels, Render, Rgba, ScrollHandle,
     SharedString, Subscription, Window, WindowBackgroundAppearance, WindowBounds,
@@ -2934,7 +2934,7 @@ impl Chamber {
         t.selection = theme::selection_bg().into();
         t.list_active = acc.opacity(0.2).into();
         t.list_active_border = acc.into();
-        t.accent = gpui::rgba(0xffffff20).into();
+        t.accent = theme::surface_active().into();
         t.tokens.tab_bar_segmented = gpui::Hsla::from(bg_surf_raised).into();
         t.danger = theme::error().into();
         t.danger_foreground = theme::text().into();
@@ -2943,10 +2943,10 @@ impl Chamber {
         t.link_active = theme::file_link().into();
         t.scrollbar_show = ScrollbarShow::Hover;
         t.scrollbar = gpui::rgba(0x00000000).into();
-        t.scrollbar_thumb = gpui::rgba(0xffffff40).into();
-        t.scrollbar_thumb_hover = gpui::rgba(0xffffffa0).into();
-        t.tokens.scrollbar_thumb = gpui::Hsla::from(gpui::rgba(0xffffff40)).into();
-        t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(gpui::rgba(0xffffffa0)).into();
+        t.scrollbar_thumb = theme::scrollbar_thumb().into();
+        t.scrollbar_thumb_hover = theme::scrollbar_thumb_hover().into();
+        t.tokens.scrollbar_thumb = gpui::Hsla::from(theme::scrollbar_thumb()).into();
+        t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(theme::scrollbar_thumb_hover()).into();
         t.window_border = theme::window_border().into();
         t.tokens.background = gpui::Hsla::from(bg_surf).into();
         t.mode = gpui_component::ThemeMode::Dark;

@@ -988,11 +988,10 @@ impl super::Chamber {
                             .bg(theme::input_bg())
                             .border_1()
                             .border_color(if is_focused {
-                                gpui::rgba(0xffffff38).into()
+                                theme::border_focus()
                             } else {
                                 theme::glass_highlight()
                             })
-                            .shadow_lg()
                             .when(self.composer_preview_mode, |el| {
                                 let draft_text = self.input.read(cx).value().to_string();
                                 if draft_text.trim().is_empty() {
@@ -1306,7 +1305,6 @@ impl super::Chamber {
                 .bg(theme::bg_elevated())
                 .border_1()
                 .border_color(theme::warning().opacity(0.35))
-                .shadow_sm()
                 .child(
                     h_flex()
                         .items_center()

@@ -14,18 +14,6 @@ use gpui_component::{h_flex, v_flex};
 use std::hash::{Hash, Hasher};
 
 
-#[cfg(feature = "gui")]
-const DIAGRAM_PALETTE: [u32; 8] = [
-    0xc778dd, // Muted Orchid
-    0x62c073, // Emerald-Mint
-    0xe5c07b, // Warm Amber
-    0xa87ffb, // Warm Violet
-    0xe06c75, // Coral Red
-    0x2dd4bf, // Teal
-    0x8e8e8e, // Neutral Pewter Gray
-    0xf472b6, // Warm Rose
-];
-
 /// Interactive Mermaid Diagram Card Component
 #[cfg(feature = "gui")]
 #[derive(IntoElement)]
@@ -315,8 +303,8 @@ fn render_flowchart_canvas(layout: FlowchartLayout) -> impl IntoElement {
                         .h(px(sub.bounds.height))
                         .rounded_lg()
                         .border_1()
-                        .border_color(gpui::rgba(0xffffff15))
-                        .bg(gpui::rgba(0xffffff05))
+                        .border_color(crate::theme::hairline_border())
+                        .bg(crate::theme::surface_hover())
                         .child(
                             div()
                                 .px_2()
@@ -349,8 +337,7 @@ fn render_flowchart_canvas(layout: FlowchartLayout) -> impl IntoElement {
                         .rounded(radius)
                         .bg(crate::theme::bg_surface())
                         .border_1()
-                        .border_color(crate::theme::border())
-                        .shadow_sm()
+                        .border_color(crate::theme::glass_highlight())
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
@@ -436,7 +423,7 @@ fn render_sequence_canvas(layout: SequenceLayout) -> impl IntoElement {
                                         origin: gpui::point(lx - px(0.75), cur_y),
                                         size: gpui::size(px(1.5), segment_h),
                                     };
-                                    window.paint_quad(gpui::fill(line_bounds, gpui::rgba(0xffffff20)));
+                                    window.paint_quad(gpui::fill(line_bounds, crate::theme::surface_active()));
                                     cur_y += px(12.0);
                                 }
                             }
@@ -564,7 +551,8 @@ fn render_pie_canvas(layout: PieLayout) -> impl IntoElement {
                 .rounded_md()
                 .overflow_hidden()
                 .children(layout.slices.iter().map(|s| {
-                    let color = gpui::rgb(DIAGRAM_PALETTE[s.color_index % DIAGRAM_PALETTE.len()]);
+                    let palette = crate::theme::diagram_palette();
+                    let color = palette[s.color_index % palette.len()];
                     div()
                         .h_full()
                         .w(gpui::relative(s.percentage as f32 / 100.0))
@@ -576,7 +564,8 @@ fn render_pie_canvas(layout: PieLayout) -> impl IntoElement {
             v_flex()
                 .gap_1p5()
                 .children(layout.slices.into_iter().map(|s| {
-                    let color = gpui::rgb(DIAGRAM_PALETTE[s.color_index % DIAGRAM_PALETTE.len()]);
+                    let palette = crate::theme::diagram_palette();
+                    let color = palette[s.color_index % palette.len()];
                     h_flex()
                         .gap_2()
                         .items_center()

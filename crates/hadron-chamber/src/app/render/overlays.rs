@@ -129,11 +129,10 @@ impl super::Chamber {
             .mb_2()
             .occlude()
             .max_h(px(280.0))
-            .bg(theme::term_bg())
+            .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::glass_highlight())
             .rounded_xl()
-            .shadow_lg()
             .overflow_hidden()
             .child(list)
             .vertical_scrollbar(&self.completion_scroll)
@@ -298,7 +297,6 @@ impl super::Chamber {
                         .bg(theme::bg_surface_raised())
                         .border_1()
                         .border_color(border_color.opacity(0.4))
-                        .shadow_lg()
                         .child(
                             h_flex()
                                 .items_center()
@@ -354,9 +352,9 @@ impl super::Chamber {
         // Signature brand motif: the four quark energies as a small constellation of dots,
         // echoing the field's corner glows.
         let quark_dots = h_flex().gap_1p5().items_center().children(
-            [0xc778ddu32, 0xa87ffb, 0x62c073, 0xe5c07b]
+            theme::quark_constellation_colors()
                 .into_iter()
-                .map(|c| div().size(px(9.0)).rounded_full().bg(rgb(c)).into_any_element()),
+                .map(|c| div().size(px(9.0)).rounded_full().bg(c).into_any_element()),
         );
 
         div()
@@ -365,7 +363,7 @@ impl super::Chamber {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -553,7 +551,7 @@ impl super::Chamber {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1321,7 +1319,7 @@ impl super::Chamber {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.toggle_process_manager(cx)),
@@ -1533,7 +1531,7 @@ impl super::Chamber {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1708,7 +1706,7 @@ impl super::Chamber {
                                                     .p_1()
                                                     .rounded_sm()
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(rgba(0xff000033)))
+                                                    .hover(|s| s.bg(theme::danger_soft()))
                                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                     .on_click(cx.listener({
                                                         let path_to_del = path_for_delete.clone();

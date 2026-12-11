@@ -534,9 +534,9 @@ impl super::Chamber {
             let current_color = config::parse_hex_color(&current_hex).unwrap_or_else(|| rgb(0x888888));
 
             let quick_colors: [&'static str; 20] = [
-                "#000000", "#0f0f0f", "#171717", "#1f1f1f", "#262626", "#2e2e2e", "#8e8e8e",
-                "#a8a8a8", "#ededed", "#ffffff", "#62c073", "#a87ffb", "#c778dd", "#e5c07b",
-                "#e06c75", "#f97583", "#79b8ff", "#b392f0", "#c084fc", "#f472b6",
+                "#000000", "#0f0f0f", "#141414", "#191919", "#1c1c1c", "#202020", "#282828",
+                "#2c2c2c", "#7a7a7a", "#b4b4b4", "#ededed", "#ffffff", "#62c073", "#a87ffb",
+                "#c778dd", "#e5c07b", "#e06c75", "#f97583", "#79b8ff", "#b392f0",
             ];
 
             let quick_swatches = h_flex()

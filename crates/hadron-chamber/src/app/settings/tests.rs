@@ -394,7 +394,8 @@ fn test_theme_token_get_and_set_hex() {
     // Verify initial values from default preset
     assert_eq!(ThemeTokenKey::CanvasBase.get_hex(&theme), "#0f0f0f");
     assert_eq!(ThemeTokenKey::TextPrimary.get_hex(&theme), "#ededed");
-    assert_eq!(ThemeTokenKey::TextMuted.get_hex(&theme), "#8e8e8e");
+    assert_eq!(ThemeTokenKey::TextSecondary.get_hex(&theme), "#b4b4b4");
+    assert_eq!(ThemeTokenKey::TextMuted.get_hex(&theme), "#7a7a7a");
     assert_eq!(ThemeTokenKey::SyntaxKeyword.get_hex(&theme), "#f97583");
     assert_eq!(ThemeTokenKey::TermBg.get_hex(&theme), "#0f0f0f");
 

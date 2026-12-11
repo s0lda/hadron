@@ -24,7 +24,7 @@ impl Chamber {
             .items_start()
             .justify_center()
             .pt(px(60.0))
-            .bg(rgba(0x00000099))
+            .bg(theme::backdrop_scrim())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -40,8 +40,7 @@ impl Chamber {
                     .rounded_xl()
                     .bg(theme::bg_elevated())
                     .border_1()
-                    .border_color(theme::accent())
-                    .shadow_lg()
+                    .border_color(theme::glass_highlight())
                     .p_4()
                     .gap_3()
                     .child(

@@ -697,7 +697,7 @@ pub struct ThemeDefinition {
 pub struct SurfacePalette {
     #[serde(default = "default_canvas_base_hex")]
     pub canvas_base: String,
-    #[serde(default = "default_surface_bg_hex")]
+    #[serde(default = "default_bg_base_hex")]
     pub bg_base: String,
     #[serde(default = "default_surface_bg_hex")]
     pub bg_surface: String,
@@ -705,7 +705,7 @@ pub struct SurfacePalette {
     pub bg_surface_raised: String,
     #[serde(default = "default_surface_elevated_hex")]
     pub bg_elevated: String,
-    #[serde(default = "default_surface_elevated_hex")]
+    #[serde(default = "default_input_bg_hex")]
     pub input_bg: String,
     #[serde(default = "default_surface_border_hex")]
     pub border: String,
@@ -714,20 +714,22 @@ pub struct SurfacePalette {
 }
 
 fn default_canvas_base_hex() -> String { "#0f0f0f".to_string() }
-fn default_surface_bg_hex() -> String { "#171717".to_string() }
-fn default_surface_raised_hex() -> String { "#262626".to_string() }
-fn default_surface_elevated_hex() -> String { "#1f1f1f".to_string() }
-fn default_surface_border_hex() -> String { "#2e2e2e".to_string() }
+fn default_bg_base_hex() -> String { "#141414".to_string() }
+fn default_surface_bg_hex() -> String { "#191919".to_string() }
+fn default_input_bg_hex() -> String { "#1c1c1c".to_string() }
+fn default_surface_elevated_hex() -> String { "#202020".to_string() }
+fn default_surface_raised_hex() -> String { "#282828".to_string() }
+fn default_surface_border_hex() -> String { "#2c2c2c".to_string() }
 
 impl Default for SurfacePalette {
     fn default() -> Self {
         Self {
             canvas_base: default_canvas_base_hex(),
-            bg_base: default_surface_bg_hex(),
+            bg_base: default_bg_base_hex(),
             bg_surface: default_surface_bg_hex(),
             bg_surface_raised: default_surface_raised_hex(),
             bg_elevated: default_surface_elevated_hex(),
-            input_bg: default_surface_elevated_hex(),
+            input_bg: default_input_bg_hex(),
             border: default_surface_border_hex(),
             popover: default_surface_bg_hex(),
         }
@@ -779,19 +781,20 @@ pub struct TextPalette {
     pub primary: String,
     #[serde(default = "default_text_secondary_hex")]
     pub secondary: String,
-    #[serde(default = "default_text_secondary_hex")]
+    #[serde(default = "default_text_muted_hex")]
     pub muted: String,
 }
 
 fn default_text_primary_hex() -> String { "#ededed".to_string() }
-fn default_text_secondary_hex() -> String { "#8e8e8e".to_string() }
+fn default_text_secondary_hex() -> String { "#b4b4b4".to_string() }
+fn default_text_muted_hex() -> String { "#7a7a7a".to_string() }
 
 impl Default for TextPalette {
     fn default() -> Self {
         Self {
             primary: default_text_primary_hex(),
             secondary: default_text_secondary_hex(),
-            muted: default_text_secondary_hex(),
+            muted: default_text_muted_hex(),
         }
     }
 }
@@ -944,13 +947,13 @@ impl ThemeDefinition {
             is_dark: true,
             surfaces: SurfacePalette {
                 canvas_base: "#0f0f0f".into(),
-                bg_base: "#171717".into(),
-                bg_surface: "#171717".into(),
-                bg_surface_raised: "#262626".into(),
-                bg_elevated: "#1f1f1f".into(),
-                input_bg: "#1f1f1f".into(),
-                border: "#2e2e2e".into(),
-                popover: "#171717".into(),
+                bg_base: "#141414".into(),
+                bg_surface: "#191919".into(),
+                bg_surface_raised: "#282828".into(),
+                bg_elevated: "#202020".into(),
+                input_bg: "#1c1c1c".into(),
+                border: "#2c2c2c".into(),
+                popover: "#191919".into(),
             },
             accents: AccentPalette {
                 primary: "#a87ffb".into(),
@@ -963,8 +966,8 @@ impl ThemeDefinition {
             },
             text: TextPalette {
                 primary: "#ededed".into(),
-                secondary: "#8e8e8e".into(),
-                muted: "#8e8e8e".into(),
+                secondary: "#b4b4b4".into(),
+                muted: "#7a7a7a".into(),
             },
             syntax: SyntaxPalette::default_dark(),
             terminal: TerminalPalette {
@@ -1003,8 +1006,8 @@ impl ThemeDefinition {
             },
             text: TextPalette {
                 primary: "#ededed".into(),
-                secondary: "#8e8e8e".into(),
-                muted: "#8e8e8e".into(),
+                secondary: "#b4b4b4".into(),
+                muted: "#7a7a7a".into(),
             },
             syntax: SyntaxPalette::default_dark(),
             terminal: TerminalPalette {
@@ -1527,10 +1530,10 @@ impl ChamberPrefs {
                     custom.text.primary = "#ededed".into();
                 }
                 if custom.text.secondary.eq_ignore_ascii_case("#8a93a6") {
-                    custom.text.secondary = "#8e8e8e".into();
+                    custom.text.secondary = "#b4b4b4".into();
                 }
                 if custom.text.muted.eq_ignore_ascii_case("#8a93a6") {
-                    custom.text.muted = "#8e8e8e".into();
+                    custom.text.muted = "#7a7a7a".into();
                 }
             }
         }
@@ -2215,6 +2218,32 @@ mod tests {
         };
         save_to(&path, &newest).unwrap();
         assert_eq!(load_from(&path).last_seen_changelog_version.as_deref(), Some("0.41.0"));
+    }
+
+    #[test]
+    fn obsidian_surface_ladder_and_text_tiers_match_schema_v1_defaults() {
+        let def = ThemeDefinition::preset_obsidian();
+        assert_eq!(def.schema_version, THEME_SCHEMA_VERSION);
+        assert_eq!(def.surfaces.canvas_base, "#0f0f0f");
+        assert_eq!(def.surfaces.bg_base, "#141414");
+        assert_eq!(def.surfaces.bg_surface, "#191919");
+        assert_eq!(def.surfaces.input_bg, "#1c1c1c");
+        assert_eq!(def.surfaces.bg_elevated, "#202020");
+        assert_eq!(def.surfaces.bg_surface_raised, "#282828");
+        assert_eq!(def.surfaces.border, "#2c2c2c");
+        assert_eq!(def.surfaces.popover, "#191919");
+        assert_eq!(def.text.secondary, "#b4b4b4");
+        assert_eq!(def.text.muted, "#7a7a7a");
+        assert_ne!(def.text.secondary, def.text.muted);
+
+        // Partial v1 JSON omits surface/text fields and receives updated v1 defaults cleanly.
+        let (parsed, migrated) = ThemeDefinition::from_versioned_json(
+            r#"{"schema_version":1,"id":"partial","name":"Partial"}"#,
+        )
+        .unwrap();
+        assert!(!migrated);
+        assert_eq!(parsed.surfaces, SurfacePalette::default());
+        assert_eq!(parsed.text, TextPalette::default());
     }
 }
 

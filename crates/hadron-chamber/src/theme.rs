@@ -142,13 +142,13 @@ impl ResolvedTheme {
     pub fn from_definition(def: &crate::config::ThemeDefinition) -> Self {
         use crate::config::parse_hex_color;
         let c_base = parse_hex_color(&def.surfaces.canvas_base).unwrap_or_else(|| rgb(0x0f0f0f));
-        let b_base = parse_hex_color(&def.surfaces.bg_base).unwrap_or_else(|| rgb(0x171717));
-        let b_surf = parse_hex_color(&def.surfaces.bg_surface).unwrap_or_else(|| rgb(0x171717));
-        let b_raised = parse_hex_color(&def.surfaces.bg_surface_raised).unwrap_or_else(|| rgb(0x262626));
-        let b_elevated = parse_hex_color(&def.surfaces.bg_elevated).unwrap_or_else(|| rgb(0x1f1f1f));
-        let in_bg = parse_hex_color(&def.surfaces.input_bg).unwrap_or_else(|| rgb(0x1f1f1f));
-        let brd = parse_hex_color(&def.surfaces.border).unwrap_or_else(|| rgb(0x2e2e2e));
-        let pop = parse_hex_color(&def.surfaces.popover).unwrap_or_else(|| rgb(0x171717));
+        let b_base = parse_hex_color(&def.surfaces.bg_base).unwrap_or_else(|| rgb(0x141414));
+        let b_surf = parse_hex_color(&def.surfaces.bg_surface).unwrap_or_else(|| rgb(0x191919));
+        let b_raised = parse_hex_color(&def.surfaces.bg_surface_raised).unwrap_or_else(|| rgb(0x282828));
+        let b_elevated = parse_hex_color(&def.surfaces.bg_elevated).unwrap_or_else(|| rgb(0x202020));
+        let in_bg = parse_hex_color(&def.surfaces.input_bg).unwrap_or_else(|| rgb(0x1c1c1c));
+        let brd = parse_hex_color(&def.surfaces.border).unwrap_or_else(|| rgb(0x2c2c2c));
+        let pop = parse_hex_color(&def.surfaces.popover).unwrap_or_else(|| rgb(0x191919));
 
         let t_bg = parse_hex_color(&def.terminal.bg).unwrap_or_else(|| rgb(0x0f0f0f));
         let t_fg = parse_hex_color(&def.terminal.fg).unwrap_or_else(|| rgb(0xededed));
@@ -163,8 +163,8 @@ impl ResolvedTheme {
         let f_lnk = parse_hex_color(&def.accents.file_link).unwrap_or_else(|| rgb(0xe5c07b));
 
         let txt_pri = parse_hex_color(&def.text.primary).unwrap_or_else(|| rgb(0xededed));
-        let txt_sec = parse_hex_color(&def.text.secondary).unwrap_or_else(|| rgb(0x8e8e8e));
-        let txt_mut = parse_hex_color(&def.text.muted).unwrap_or_else(|| rgb(0x8e8e8e));
+        let txt_sec = parse_hex_color(&def.text.secondary).unwrap_or_else(|| rgb(0xb4b4b4));
+        let txt_mut = parse_hex_color(&def.text.muted).unwrap_or_else(|| rgb(0x7a7a7a));
 
         let syn_kw = parse_hex_color(&def.syntax.keyword).unwrap_or_else(|| rgb(0xf97583));
         let syn_fn = parse_hex_color(&def.syntax.function).unwrap_or_else(|| rgb(0xb392f0));
@@ -563,7 +563,7 @@ pub fn glow_green() -> Rgba {
 }
 
 // --- surfaces (recessed → raised) --- borderless glass surface hierarchy over cosmic obsidian base.
-/// Recessed inner surface (deepest wells), the neutral panel tone (`#171717`).
+/// Recessed inner surface (deepest wells), the neutral panel tone (`#141414`).
 pub fn bg_base() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.bg_base
@@ -577,7 +577,7 @@ pub fn bg_base() -> Rgba {
 pub fn window_glint() -> Rgba {
     field_base()
 }
-/// A step-lighter neutral tone for lifted chrome and selected controls (`#1f1f1f`).
+/// A step-lighter neutral tone for lifted chrome and selected controls (`#202020`).
 pub fn bg_elevated() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.bg_elevated
@@ -586,16 +586,19 @@ pub fn bg_elevated() -> Rgba {
     }
 }
 
-/// Layer 1 (Panels & Rails): Neutral dark panel layer (`#171717f2`).
-pub fn glass_surface() -> Hsla {
-    let base = bg_base();
+fn with_alpha_byte(base: Rgba, alpha: u8) -> Hsla {
     rgba(
         ((base.r * 255.0).round() as u32) << 24
             | ((base.g * 255.0).round() as u32) << 16
             | ((base.b * 255.0).round() as u32) << 8
-            | 0xf2,
+            | (alpha as u32),
     )
     .into()
+}
+
+/// Layer 1 (Panels & Rails): Neutral dark panel layer (`#141414f2`).
+pub fn glass_surface() -> Hsla {
+    with_alpha_byte(bg_base(), 0xf2)
 }
 
 /// Tab bar background token matching main obsidian field (`#0f0f0f`).
@@ -603,16 +606,9 @@ pub fn tab_bar_bg() -> Rgba {
     canvas_base().into()
 }
 
-/// Layer 2 (Floating Cards & Modals): Elevated neutral dark cards (`#171717f8`).
+/// Layer 2 (Floating Cards & Modals): Elevated neutral dark cards (`#191919f8`).
 pub fn glass_card() -> Hsla {
-    let base = bg_base();
-    rgba(
-        ((base.r * 255.0).round() as u32) << 24
-            | ((base.g * 255.0).round() as u32) << 16
-            | ((base.b * 255.0).round() as u32) << 8
-            | 0xf8,
-    )
-    .into()
+    with_alpha_byte(bg_surface(), 0xf8)
 }
 
 /// Highlights / rims: Neutral border sheen (`rgba(96, 96, 96, 0.22)`).
@@ -626,24 +622,24 @@ pub fn hairline_border() -> Hsla {
 }
 
 // --- vector status halo indicators ---
-/// Active status halo (Muted Orchid `#c778dd`) for tool execution / active state.
+/// Active status halo (theme info hue, Obsidian `#c778dd`) for tool execution / active state.
 pub fn halo_active() -> Hsla {
-    rgb(0xc778dd).into()
+    info().into()
 }
 
-/// Reasoning status halo (Warm Violet `#a87ffb`) for reasoning / thinking state.
+/// Reasoning status halo (theme secondary accent, Obsidian `#a87ffb`) for reasoning / thinking state.
 pub fn halo_reasoning() -> Hsla {
-    rgb(0xa87ffb).into()
+    accent_secondary().into()
 }
 
-/// Idle status halo (Emerald-Mint `#62c073`) for ground / waiting / available state.
+/// Idle status halo (theme success hue, Obsidian `#62c073`) for ground / waiting / available state.
 pub fn halo_idle() -> Hsla {
-    rgb(0x62c073).into()
+    success().into()
 }
 
-/// Error status halo (Coral Red `#e06c75`) for blocked / error state.
+/// Error status halo (theme error hue, Obsidian `#e06c75`) for blocked / error state.
 pub fn halo_error() -> Hsla {
-    rgb(0xe06c75).into()
+    error().into()
 }
 
 /// Resolves the 8px GPU-native vector status halo indicator color for a given `QuarkState`.
@@ -758,14 +754,14 @@ pub fn text_secondary() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.text_secondary
     } else {
-        rgb(0x8e8e8e)
+        rgb(0xb4b4b4)
     }
 }
 pub fn text_muted() -> Rgba {
     if let Some(custom) = active_custom_theme() {
         custom.text_muted
     } else {
-        rgb(0x8e8e8e)
+        rgb(0x7a7a7a)
     }
 }
 
@@ -853,23 +849,25 @@ pub struct PresetPalette {
     pub warning: Rgba,
     pub error: Rgba,
     pub info: Rgba,
+    pub accent_secondary: Rgba,
 }
 
 pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
     match preset {
         crate::config::ThemePreset::Obsidian => PresetPalette {
             canvas_base: rgb(0x0f0f0f),
-            bg_base: rgb(0x171717),
-            bg_surface: rgb(0x171717),
-            bg_surface_raised: rgb(0x262626),
-            bg_elevated: rgb(0x1f1f1f),
-            input_bg: rgb(0x1f1f1f),
+            bg_base: rgb(0x141414),
+            bg_surface: rgb(0x191919),
+            bg_surface_raised: rgb(0x282828),
+            bg_elevated: rgb(0x202020),
+            input_bg: rgb(0x1c1c1c),
             term_bg: rgb(0x0f0f0f),
-            border: rgb(0x2e2e2e),
+            border: rgb(0x2c2c2c),
             success: rgb(0x62c073),
             warning: rgb(0xe5c07b),
             error: rgb(0xe06c75),
             info: rgb(0xc778dd),
+            accent_secondary: rgb(0xa87ffb),
         },
         crate::config::ThemePreset::Oled => PresetPalette {
             canvas_base: rgb(0x000000),
@@ -884,6 +882,7 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             warning: rgb(0xe5c07b),
             error: rgb(0xe06c75),
             info: rgb(0xc778dd),
+            accent_secondary: rgb(0xa87ffb),
         },
         crate::config::ThemePreset::Midnight => PresetPalette {
             canvas_base: rgb(0x090d16),
@@ -898,6 +897,7 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             warning: rgb(0xe5c07b),
             error: rgb(0xe06c75),
             info: rgb(0x38bdf8),
+            accent_secondary: rgb(0x9d7cd8),
         },
         crate::config::ThemePreset::Tokyo => PresetPalette {
             canvas_base: rgb(0x0d0f18),
@@ -912,6 +912,7 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             warning: rgb(0xe0af68),
             error: rgb(0xf7768e),
             info: rgb(0x7aa2f7),
+            accent_secondary: rgb(0xbb9af7),
         },
         crate::config::ThemePreset::Nord => PresetPalette {
             canvas_base: rgb(0x242933),
@@ -926,6 +927,7 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             warning: rgb(0xebcb8b),
             error: rgb(0xbf616a),
             info: rgb(0x81a1c1),
+            accent_secondary: rgb(0xb48ead),
         },
         crate::config::ThemePreset::Catppuccin => PresetPalette {
             canvas_base: rgb(0x11111b),
@@ -940,6 +942,7 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             warning: rgb(0xf9e2af),
             error: rgb(0xf38ba8),
             info: rgb(0x89b4fa),
+            accent_secondary: rgb(0xf5c2e7),
         },
         crate::config::ThemePreset::Gruvbox => PresetPalette {
             canvas_base: rgb(0x1d2021),
@@ -954,6 +957,7 @@ pub fn palette_for_preset(preset: crate::config::ThemePreset) -> PresetPalette {
             warning: rgb(0xfabd2f),
             error: rgb(0xfb4934),
             info: rgb(0x83a598),
+            accent_secondary: rgb(0xd3869b),
         },
     }
 }
@@ -1026,7 +1030,56 @@ pub fn accent_soft() -> Rgba {
     active_accent().opacity(0.40)
 }
 pub fn accent_secondary() -> Rgba {
-    rgb(0xa87ffb) // warm violet — thinking
+    if let Some(custom) = active_custom_theme() {
+        Rgba { a: 1.0, ..custom.glow_pink }
+    } else {
+        palette_for_preset(active_preset()).accent_secondary
+    }
+}
+/// Modal backdrop scrim (`rgba(0, 0, 0, 0.60)`).
+pub fn backdrop_scrim() -> Rgba {
+    rgba(0x00000099)
+}
+/// Focused input/composer rim derived from the active theme text hue.
+pub fn border_focus() -> Hsla {
+    text().opacity(0.22).into()
+}
+/// Subtle destructive hover/badge wash derived from the active theme error token.
+pub fn danger_soft() -> Rgba {
+    error().opacity(0.20)
+}
+/// Subtle hover wash over neutral dark surfaces.
+pub fn surface_hover() -> Rgba {
+    text().opacity(0.06)
+}
+/// Active/selected chrome wash over neutral dark surfaces.
+pub fn surface_active() -> Rgba {
+    text().opacity(0.12)
+}
+/// Theme-derived scrollbar thumb fill.
+pub fn scrollbar_thumb() -> Rgba {
+    text().opacity(0.25)
+}
+/// Theme-derived scrollbar thumb hover fill.
+pub fn scrollbar_thumb_hover() -> Rgba {
+    text().opacity(0.62)
+}
+/// Four-dot brand constellation palette derived from active theme semantic hues.
+pub fn quark_constellation_colors() -> [Rgba; 4] {
+    [info(), accent_secondary(), success(), warning()]
+}
+/// Eight-hue diagram/chart palette led by the active theme's semantic tokens.
+pub fn diagram_palette() -> [Rgba; 8] {
+    [
+        info(),
+        success(),
+        warning(),
+        accent_secondary(),
+        error(),
+        rgb(0x2dd4bf),
+        text_secondary(),
+        rgb(0xf472b6),
+    ]
 }
 pub fn danger() -> Rgba {
     rgb(0xef4444) // standard red — window close-button hover
@@ -1174,7 +1227,7 @@ mod tests {
     fn test_glass_surface_token() {
         let _guard = lock_obsidian_theme();
         let surface = glass_surface();
-        let expected: Hsla = rgba(0x171717f2).into();
+        let expected: Hsla = rgba(0x141414f2).into();
         assert_eq!(surface, expected);
     }
 
@@ -1190,23 +1243,120 @@ mod tests {
     fn test_glass_card_token() {
         let _guard = lock_obsidian_theme();
         let card = glass_card();
-        let expected: Hsla = rgba(0x171717f8).into();
+        let expected: Hsla = rgba(0x191919f8).into();
         assert_eq!(card, expected);
     }
 
     #[test]
     fn test_neutral_palette_tokens() {
         let _guard = lock_obsidian_theme();
-        assert_eq!(modal_surface(), rgb(0x171717));
-        assert_eq!(bg_surface(), rgb(0x171717));
-        assert_eq!(popover(), rgb(0x171717));
-        assert_eq!(input_bg(), rgb(0x1f1f1f));
-        assert_eq!(bg_surface_raised(), rgb(0x262626));
-        assert_eq!(border(), rgb(0x2e2e2e));
+        assert_eq!(canvas_base(), rgb(0x0f0f0f).into());
+        assert_eq!(bg_base(), rgb(0x141414));
+        assert_eq!(modal_surface(), rgb(0x191919));
+        assert_eq!(bg_surface(), rgb(0x191919));
+        assert_eq!(popover(), rgb(0x191919));
+        assert_eq!(input_bg(), rgb(0x1c1c1c));
+        assert_eq!(bg_elevated(), rgb(0x202020));
+        assert_eq!(bg_surface_raised(), rgb(0x282828));
+        assert_eq!(border(), rgb(0x2c2c2c));
         assert_eq!(text(), rgb(0xededed));
         assert_eq!(term_fg(), rgb(0xededed));
-        assert_eq!(text_secondary(), rgb(0x8e8e8e));
-        assert_eq!(text_muted(), rgb(0x8e8e8e));
+        assert_eq!(text_secondary(), rgb(0xb4b4b4));
+        assert_eq!(text_muted(), rgb(0x7a7a7a));
+        assert_ne!(text_secondary(), text_muted());
+    }
+
+    #[test]
+    fn test_obsidian_five_step_elevation_ramp() {
+        let _guard = lock_obsidian_theme();
+        let ramp = [
+            field_base(),
+            bg_base(),
+            bg_surface(),
+            input_bg(),
+            bg_elevated(),
+            bg_surface_raised(),
+            border(),
+        ];
+        let mut prev_luma: Option<u8> = None;
+        for surface in ramp {
+            let r = (surface.r * 255.0).round() as u8;
+            let g = (surface.g * 255.0).round() as u8;
+            let b = (surface.b * 255.0).round() as u8;
+            assert_eq!(r, g);
+            assert_eq!(g, b);
+            if let Some(prev) = prev_luma {
+                assert!(r > prev, "elevation step {r:#x} must exceed {prev:#x}");
+            }
+            prev_luma = Some(r);
+        }
+        assert_ne!(glass_card(), glass_surface());
+    }
+
+    #[test]
+    fn test_halo_and_accent_secondary_track_active_theme() {
+        let _guard = lock_obsidian_theme();
+        set_active_preset(crate::config::ThemePreset::Tokyo);
+        assert_eq!(accent_secondary(), rgb(0xbb9af7));
+        assert_eq!(halo_active(), Hsla::from(rgb(0x7aa2f7)));
+        assert_eq!(halo_reasoning(), Hsla::from(rgb(0xbb9af7)));
+        assert_eq!(halo_idle(), Hsla::from(rgb(0x73daca)));
+        assert_eq!(halo_error(), Hsla::from(rgb(0xf7768e)));
+
+        let mut custom = crate::config::ThemeDefinition::preset_obsidian();
+        custom.accents.glow_pink = "#123456".into();
+        custom.status.info = "#224466".into();
+        custom.status.success = "#335577".into();
+        custom.status.error = "#446688".into();
+        set_active_custom_theme(Some(custom));
+        assert_eq!(accent_secondary(), rgb(0x123456));
+        assert_eq!(halo_reasoning(), Hsla::from(rgb(0x123456)));
+        assert_eq!(halo_active(), Hsla::from(rgb(0x224466)));
+        assert_eq!(halo_idle(), Hsla::from(rgb(0x335577)));
+        assert_eq!(halo_error(), Hsla::from(rgb(0x446688)));
+    }
+
+    #[test]
+    fn test_semantic_chrome_tokens_and_zero_banned_shadows() {
+        let _guard = lock_obsidian_theme();
+        assert_eq!(backdrop_scrim(), rgba(0x00000099));
+        assert_eq!(border_focus(), Hsla::from(text().opacity(0.22)));
+        assert_eq!(danger_soft(), error().opacity(0.20));
+        assert_eq!(surface_hover(), text().opacity(0.06));
+        assert_eq!(surface_active(), text().opacity(0.12));
+        assert_eq!(
+            quark_constellation_colors(),
+            [info(), accent_secondary(), success(), warning()]
+        );
+
+        // Enforce zero Lavapipe-banned drop-shadow calls across hadron-chamber/src.
+        fn walk_rs(dir: &std::path::Path, hits: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, hits);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        for (idx, line) in content.lines().enumerate() {
+                            let trimmed = line.trim_start();
+                            if trimmed.starts_with("//") {
+                                continue;
+                            }
+                            if trimmed.contains(concat!(".shadow_", "lg("))
+                                || trimmed.contains(concat!(".shadow_", "sm("))
+                            {
+                                hits.push(format!("{}:{}", p.display(), idx + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        walk_rs(&src_dir, &mut hits);
+        assert!(hits.is_empty(), "banned Lavapipe shadow calls remain: {hits:?}");
     }
 
     #[test]
@@ -1580,7 +1730,14 @@ mod tests {
         assert_eq!(migrated_theme.id, "custom-100");
         assert_eq!(migrated_theme.name, "Legacy Neon");
         assert_eq!(migrated_theme.surfaces.canvas_base, "#010203");
-        assert_eq!(migrated_theme.surfaces.bg_base, "#171717");
+        assert_eq!(migrated_theme.surfaces.bg_base, "#141414");
+        assert_eq!(migrated_theme.surfaces.bg_surface, "#191919");
+        assert_eq!(migrated_theme.surfaces.input_bg, "#1c1c1c");
+        assert_eq!(migrated_theme.surfaces.bg_elevated, "#202020");
+        assert_eq!(migrated_theme.surfaces.bg_surface_raised, "#282828");
+        assert_eq!(migrated_theme.surfaces.border, "#2c2c2c");
+        assert_eq!(migrated_theme.text.secondary, "#b4b4b4");
+        assert_eq!(migrated_theme.text.muted, "#7a7a7a");
         assert_eq!(migrated_theme.accents.primary, "#ff00aa");
         assert_eq!(migrated_theme.syntax.keyword, "#f97583");
 
