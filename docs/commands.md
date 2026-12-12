@@ -144,10 +144,10 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/fork-field` | `/fork-field <event_id>` | Fork a resumable archived session from a historical event ULID (or unique prefix) under `.hadron/sessions/<fork_id>/` with an explicit session name. | `/fork-field 01J8...` |
 | `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Time Travel` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
 | `/export` | `/export [id]` | Export the current session transcript as Markdown. | `/export` |
-| `/find` (alias `/search`) | `/find <query>` | Filter chat messages live in place from the composer (or press `Ctrl+F` / `Cmd+F`; `Esc` or **Clear** resets without writing a field event). | `/find merge gate` |
+| `/find` (alias `/search`) | `/find <query>` | Filter chat messages live in place via the non-clobbering inline Chat Find bar (`Ctrl+F` / `Cmd+F`) with role filter chips (`All`, `Human`, `Quarks`, `Errors`) and one-click **Clear filters** recovery (`Esc` resets without writing a field event). | `/find merge gate` |
 | `/clear` | `/clear [--soft \| --keep-context]` | Stamp/refine an inferred session title if not manually named, archive, and clear the current chat history (supports `--soft` and `--keep-context`). | `/clear` |
 | `/clear-history` | `/clear-history` | Delete all archived sessions while preserving token usage ledger. | `/clear-history` |
-| `/theme` | `/theme <preset \| custom>` | Switch color theme preset (`obsidian`, `oled`, `midnight`, `tokyo`, `nord`, `catppuccin`, `gruvbox`) or custom theme ID. | `/theme nord` |
+| `/theme` | `/theme <preset \| custom>` | Switch color theme preset (`obsidian`, `oled`, `midnight`, `tokyo`, `nord`, `catppuccin`, `gruvbox`, `daylight`) or custom theme ID; press `Ctrl+Shift+L` / `Cmd+Shift+L` (or click the titlebar Sun/Moon toggle) to flip between `Daylight Paper` and your last dark preset. | `/theme daylight` |
 | `/toggle-roster` | `/toggle-roster` | Toggle visibility of the left Roster sidebar. | `/toggle-roster` |
 | `/toggle-inspector` | `/toggle-inspector` | Toggle visibility of the right Inspector sidebar. | `/toggle-inspector` |
 | `/projects` | `/projects` | Open the in-app Quick Project Switcher modal (`Ctrl+O`). | `/projects` |
@@ -171,4 +171,10 @@ The Chamber Event Log (`ChatTab::Log`) provides dense, console-like audit record
   - `Copy Event Line`: Copies `[HH:MM:SS] @author [➜ @target] [kind] body`.
   - `Copy Log Message`: Copies the event body verbatim.
   - `Copy Event as JSON`: Copies the event row serialized as formatted JSON.
+
+---
+
+## ⌨️ Keyboard Shortcuts
+
+Press `Ctrl+/` (`Cmd+/` on macOS) or click the titlebar Shortcuts quick-button to open the live in-app **Keyboard Shortcuts** legend (`SHORTCUT_GROUPS`). Key highlights include `Ctrl+F` / `Cmd+F` (Chat Find), `Ctrl+Shift+L` / `Cmd+Shift+L` (Light/Dark theme polarity toggle), `Ctrl+O` / `Cmd+O` (Project Switcher), and `Esc` (dismiss active modal or filter).
 

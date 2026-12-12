@@ -5,6 +5,32 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.92] - 2026-12-12
+
+### Added
+- **Built-In `Daylight Paper` Light Theme, Polarity Toggle, Visual Swatch Grid & Complete WCAG Light Palettes (`hadron-chamber`)**:
+  - Added `ThemePreset::Daylight` (`"daylight"` / `"Daylight Paper"`, `is_dark: false`, `ThemePreset::ALL` = 8 presets) with `SyntaxPalette::default_light()`, polarity-aware `widgets::github_syntax_theme()` / `gpui_component::ThemeMode` (`apply_theme_and_typography`), light-mode file icon colors, and WCAG `>= 4.5:1` light palettes across `hairline_border`, `quark_state`, `presence`, `actor_hue` (`"human"`, `"gluon"`, `AUTO_PALETTE_LIGHT`), `diagram_palette` slots `[5]`/`[7]`, and Git Graph `LANE_COLORS_LIGHT` (`lane_color_rgb`) while preserving Obsidian dark parity (`crates/hadron-chamber/src/{config,theme,text}.rs`, `crates/hadron-chamber/src/app/{widgets,render/git}.rs`).
+  - Added the interactive 8-preset 3-swatch preview grid (`theme_preset_swatch_grid`) in `Settings > Appearance` synced with `last_dark_preset`, plus a one-click Sun/Moon polarity toggle in the titlebar (`titlebar-theme-toggle`) and `ToggleThemePolarity` hotkey (`Ctrl+Shift+L` / `Cmd+Shift+L`) that remembers the last selected dark preset across `Daylight Paper` switches (`crates/hadron-chamber/src/app/{mod,actions,settings/providers,render/mod,render/titlebar}.rs`).
+- **Keyboard Shortcuts Modal (`Ctrl+/`), Titlebar Quick-Actions & Folded-Rail Discoverability (`hadron-chamber`)**:
+  - Defined SSOT `SHORTCUT_GROUPS` matching live `default_key_bindings()`, bound `ToggleShortcuts` (`Ctrl+/` / `Cmd+/`), mounted the scrollable `shortcuts_overlay` modal with `Escape` dismissal (`close_open_modal_overlays`), and exposed it in the App Menu and a new `26px` titlebar Shortcuts quick-button (`titlebar-shortcuts-btn`) (`crates/hadron-chamber/src/app/{mod,actions,widgets,render/mod,render/overlays,render/titlebar,render/terminal}.rs`).
+  - Added an in-memory titlebar workspace/branch + active-working-quark context pill (`titlebar-workspace-pill`, `titlebar_workspace_pill_parts`, tooltip `"Switch project (Ctrl+O)"`) opening the Project Switcher, hover status tooltips and click-to-inspect (`open_quark_info`) on folded Roster rail avatars, and discoverability tooltips across rail controls, terminal controls, composer pickers, and turn badges (`crates/hadron-chamber/src/app/render/{titlebar,roster,terminal,chat}.rs`).
+- **Inline Chat Find, Role Filter Chips, Empty-Filter Recovery & Jump-to-Latest Counters (`hadron-chamber`)**:
+  - Added a non-clobbering inline Chat Find bar (`Ctrl+F` / `Cmd+F`, `Esc` dismissal, preserving unsent composer drafts) with typed `ChatRoleFilter` (`All`, `Human`, `Quarks`, `Errors`) pills encapsulated inside `FieldListCaches` and an SSOT `widgets::empty_state` filtered empty-chat recovery view (`chat_empty_filter_message`) with a one-click `"Clear filters"` chip (`crates/hadron-chamber/src/{model/mod,app/list_caches,app/actions,app/render/chat}.rs`).
+  - Added pointer-safe floating **Jump to latest** pills (omitting `left_0`) with `O(visible)` below-viewport item counts (`list_items_below_viewport`) and `window.on_next_frame`-deferred scrolling across both Chat and Event Log views (`crates/hadron-chamber/src/app/{actions,render/chat}.rs`).
+- **Git Diff Line-Number Gutters, Bulk Expand/Collapse, File Actions & Inspector Live Badges (`hadron-chamber`)**:
+  - Added aligned old/new diff line-number gutters (`parse_hunk_start_lines`, `compute_hunk_line_numbers`), **Expand All / Collapse All** controls, and pointer-safe **Copy Path** / **Open File** file-header actions across `Changes`, `Branch`, and `Commit` diffs (`crates/hadron-chamber/src/app/render/git.rs`).
+  - Added strictly in-memory Inspector right-rail tab count badges and tooltips (`right_rail_tab_badge`, `right_rail_tab_tooltip` for `Terminal` count `> 1`, `Git` dirty file count, and `Mission` cached `done/total` progress) and replaced the hardcoded `"32 KiB"` Roster over-budget tooltip with dynamic `nucleus_budget_kb` / `nucleus_over_budget_tooltip` synced via SSOT `providers::nucleus_budget_kb_for` (`crates/hadron-chamber/src/app/{mod,reload,render/terminal,render/roster}.rs`).
+
+### Changed
+- **Off-Thread WSL Distro Cache & Gatekeeper Liveness/Red-Team Precision (`hadron-chamber`, `hadron-gatekeeper`)**:
+  - Offloaded `list_installed_wsl_distros()` onto `background_executor` in `crates/hadron-chamber/src/app/reload.rs`, removed render-thread probes from `selector.rs` and `overlays.rs`, and promoted `list_installed_wsl_distros(` into `InvariantLinter::has_ui_subprocess_call` (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Scoped `RedTeamAuditor`'s GPUI `font_family` comma-stack check to quoted string literals (`crates/hadron-gatekeeper/src/red_team.rs`), refined `liveness::added_candidates` to skip in-file refactored `pub` symbols while tracking `old_cfg_test` on `-`/context lines so `pub` items moved out of `#[cfg(test)]` into production remain audited (`crates/hadron-gatekeeper/src/liveness.rs`), and removed the unwired `filter_chat_message_indices` wrapper (`crates/hadron-chamber/src/model/mod.rs`).
+
+### Fixed
+- **Eval Turn-Latency Pairing & Parallel `flock` Test Race (`hadron-gluon`, `hadron-chamber`)**:
+  - Paired `Status::Excited` to terminal statuses by `(quark, turn_id)` first in `eval::extract_turn_latency_samples` (`crates/hadron-gluon/src/eval.rs`), replacing the FIFO `VecDeque` with a `latest_untagged_excited` slot cleared on `Kind::Reboot` so orphaned `Excited` events never shift later turn latencies.
+  - Explicitly unlocked `libc::flock(..., LOCK_UN)` before `drop(lock_file)` in `app::reload::tests::probe_gluon_running_detects_missing_stale_and_flocked_lock_file` (`crates/hadron-chamber/src/app/reload.rs`) so parallel `fork()`ing tests cannot hold the lock across `close(fd)` prior to `execve()`.
+
 ## [0.33.91] - 2026-12-11
 
 ### Fixed

@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.92",
+        date: Some("2026-12-12"),
+        added: &[
+            "Daylight Paper Light Theme, Polarity Toggle & Visual Swatch Grid (hadron-chamber): Added built-in Daylight Paper light preset (ThemePreset::ALL = 8), SyntaxPalette::default_light, polarity-aware syntax/ThemeMode/file icons, complete WCAG >=4.5:1 light palettes (hairline_border, quark_state, presence, actor_hue, diagram_palette, Git Graph LANE_COLORS_LIGHT), Settings 3-swatch preset grid, and titlebar + Ctrl+Shift+L light/dark polarity toggle preserving last_dark_preset",
+            "Keyboard Shortcuts Modal (Ctrl+/), Titlebar Quick-Actions & Folded-Rail Discoverability (hadron-chamber): Added SSOT SHORTCUT_GROUPS modal (Ctrl+/ + titlebar button + App Menu + Esc dismissal), clickable in-memory titlebar workspace/branch + active-quark context pill (Ctrl+O), folded Roster avatar status tooltips & click-to-inspect, and chrome hover tooltips",
+            "Inline Chat Find, Role Filter Chips, Empty-Filter Recovery & Jump-to-Latest Counters (hadron-chamber): Added non-clobbering inline Chat Find (Ctrl+F), typed ChatRoleFilter (All/Human/Quarks/Errors) inside FieldListCaches, SSOT empty-state recovery with one-click Clear filters, and floating Chat & Event Log Jump-to-Latest pills with O(visible) below-viewport counts",
+            "Git Diff Gutters, Bulk Expand/Collapse, File Actions & Inspector Live Badges (hadron-chamber): Added old/new diff line-number gutters, Expand/Collapse All, Copy Path & Open File actions, strictly in-memory Inspector tab count badges/tooltips (Terminal, Git, Mission), and dynamic configured nucleus_budget_kb tooltip in Roster",
+        ],
+        changed: &[
+            "Off-Thread WSL Distro Cache & Gatekeeper Precision (hadron-chamber, hadron-gatekeeper): Cached WSL distros off-thread in FieldPoll/reload and promoted list_installed_wsl_distros( into InvariantLinter; scoped RedTeamAuditor font_family comma checks to quoted strings, updated liveness to skip refactored pub symbols while tracking old_cfg_test on - lines, and removed unwired filter_chat_message_indices",
+        ],
+        fixed: &[
+            "Eval Turn-Latency Pairing & Parallel flock Test Race (hadron-gluon, hadron-chamber): Paired eval turn latencies by (quark, turn_id) with reboot-cleared untagged fallback, and unlocked libc::flock(LOCK_UN) before drop in probe_gluon_running test to eliminate parallel fork() races",
+        ],
+    },
+    Release {
         version: "0.33.91",
         date: Some("2026-12-11"),
         added: &[],
