@@ -10,7 +10,8 @@
 use gpui::{px, ListAlignment, ListState};
 
 use crate::model::{
-    filter_chat_message_indices, filter_log_message_indices, LogKindFilter, MessageRow,
+    filter_chat_message_indices_with_role, filter_log_message_indices, ChatRoleFilter,
+    LogKindFilter, MessageRow,
 };
 
 /// Outcome of syncing [`FieldListCaches`] against a newly projected `messages` slice.
@@ -30,6 +31,7 @@ pub(super) struct FieldListCaches {
     chat_ixs: Vec<usize>,
     log_ixs: Vec<usize>,
     chat_query: String,
+    chat_role: ChatRoleFilter,
     log_query: String,
     log_kind: LogKindFilter,
 }
@@ -37,7 +39,7 @@ pub(super) struct FieldListCaches {
 impl FieldListCaches {
     /// Build initial unfiltered Chat and Log list caches from an initial projection.
     pub(super) fn new(messages: &[MessageRow]) -> Self {
-        let chat_ixs = filter_chat_message_indices(messages, "");
+        let chat_ixs = filter_chat_message_indices_with_role(messages, "", ChatRoleFilter::All);
         let chat_state = ListState::new(chat_ixs.len(), ListAlignment::Bottom, px(1000.));
         let log_ixs = filter_log_message_indices(messages, "", LogKindFilter::All);
         let log_state = ListState::new(log_ixs.len(), ListAlignment::Bottom, px(1000.));
@@ -47,6 +49,7 @@ impl FieldListCaches {
             chat_ixs,
             log_ixs,
             chat_query: String::new(),
+            chat_role: ChatRoleFilter::All,
             log_query: String::new(),
             log_kind: LogKindFilter::All,
         }
@@ -55,7 +58,8 @@ impl FieldListCaches {
     /// Rebuild both index vectors from `messages` under the active filters and
     /// `reset` both `ListState`s to match.
     pub(super) fn resync(&mut self, messages: &[MessageRow]) {
-        self.chat_ixs = filter_chat_message_indices(messages, &self.chat_query);
+        self.chat_ixs =
+            filter_chat_message_indices_with_role(messages, &self.chat_query, self.chat_role);
         self.chat_state.reset(self.chat_ixs.len());
         self.log_ixs = filter_log_message_indices(messages, &self.log_query, self.log_kind);
         self.log_state.reset(self.log_ixs.len());
@@ -77,7 +81,8 @@ impl FieldListCaches {
         }
 
         let old_chat_count = self.chat_ixs.len();
-        self.chat_ixs = filter_chat_message_indices(messages, &self.chat_query);
+        self.chat_ixs =
+            filter_chat_message_indices_with_role(messages, &self.chat_query, self.chat_role);
         let new_chat_count = self.chat_ixs.len();
         if new_chat_count > old_chat_count {
             self.chat_state
@@ -106,7 +111,22 @@ impl FieldListCaches {
             return false;
         }
         self.chat_query = query.to_string();
-        self.chat_ixs = filter_chat_message_indices(messages, &self.chat_query);
+        self.chat_ixs =
+            filter_chat_message_indices_with_role(messages, &self.chat_query, self.chat_role);
+        self.chat_state.reset(self.chat_ixs.len());
+        self.scroll_chat_to_end();
+        true
+    }
+
+    /// Update the Chat tab's role/severity filter pill (`All` / `Human` / `Quarks` / `Errors`).
+    /// Returns `true` when changed.
+    pub(super) fn set_chat_role(&mut self, role: ChatRoleFilter, messages: &[MessageRow]) -> bool {
+        if self.chat_role == role {
+            return false;
+        }
+        self.chat_role = role;
+        self.chat_ixs =
+            filter_chat_message_indices_with_role(messages, &self.chat_query, self.chat_role);
         self.chat_state.reset(self.chat_ixs.len());
         self.scroll_chat_to_end();
         true
@@ -169,6 +189,14 @@ impl FieldListCaches {
 
     pub(super) fn chat_query(&self) -> &str {
         &self.chat_query
+    }
+
+    pub(super) fn chat_role(&self) -> ChatRoleFilter {
+        self.chat_role
+    }
+
+    pub(super) fn has_chat_filter(&self) -> bool {
+        !self.chat_query.is_empty() || self.chat_role != ChatRoleFilter::All
     }
 
     pub(super) fn log_query(&self) -> &str {
@@ -321,6 +349,23 @@ mod tests {
         assert!(!caches.has_log_filter());
         assert_eq!(caches.chat_ixs().len(), 3);
         assert_eq!(caches.log_ixs().len(), 5);
+        assert_invariants(&caches);
+
+        // Chat role filter updates chat_ixs and chat_state atomically.
+        assert!(!caches.has_chat_filter());
+        assert!(caches.set_chat_role(ChatRoleFilter::Human, &rows));
+        assert!(caches.has_chat_filter());
+        assert_eq!(caches.chat_role(), ChatRoleFilter::Human);
+        assert_eq!(caches.chat_ixs(), &[0]);
+        assert_invariants(&caches);
+
+        assert!(caches.set_chat_role(ChatRoleFilter::Quarks, &rows));
+        assert_eq!(caches.chat_ixs(), &[2, 3]);
+        assert_invariants(&caches);
+
+        assert!(caches.set_chat_role(ChatRoleFilter::All, &rows));
+        assert!(!caches.has_chat_filter());
+        assert_eq!(caches.chat_ixs().len(), 3);
         assert_invariants(&caches);
     }
 }

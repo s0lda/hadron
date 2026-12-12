@@ -39,6 +39,66 @@ pub(super) fn is_list_scrolled_up(state: &gpui::ListState) -> bool {
     )
 }
 
+/// Returns `Some(items_below_viewport)` when a bottom-aligned virtual list is
+/// scrolled away from the bottom tail, or `None` when already at the latest tail.
+///
+/// Walks only the currently visible rows starting at `logical_scroll_top().item_ix`
+/// (`O(visible)`), avoiding full-list scans even for thousands of messages.
+pub(super) fn list_items_below_viewport(state: &gpui::ListState) -> Option<usize> {
+    if !is_list_scrolled_up(state) {
+        return None;
+    }
+    let total = state.item_count();
+    let viewport_bottom = state.viewport_bounds().bottom();
+    let start = state.logical_scroll_top().item_ix.min(total);
+    let mut last_visible: Option<usize> = None;
+    for ix in start..total {
+        let Some(bounds) = state.bounds_for_item(ix) else {
+            break;
+        };
+        if bounds.top() >= viewport_bottom {
+            break;
+        }
+        last_visible = Some(ix);
+    }
+    let below = last_visible
+        .map(|last| total.saturating_sub(last + 1))
+        .unwrap_or(0);
+    Some(below)
+}
+
+/// Human-readable label for the floating "Jump to latest" pill.
+pub(super) fn format_jump_to_latest_label(items_below: usize) -> String {
+    if items_below == 0 {
+        "Jump to latest".to_string()
+    } else {
+        format!("Jump to latest · {items_below} below")
+    }
+}
+
+/// Human-readable summary for the compact chat-filter banner above the composer.
+pub(super) fn format_chat_filter_summary(
+    shown: usize,
+    total: usize,
+    query: &str,
+    role: crate::model::ChatRoleFilter,
+) -> String {
+    match (role != crate::model::ChatRoleFilter::All, !query.is_empty()) {
+        (true, true) => format!(
+            "Filtering chat ({}): {shown} of {total} messages — \u{201c}{query}\u{201d}",
+            role.label()
+        ),
+        (true, false) => format!(
+            "Filtering chat ({}): {shown} of {total} messages",
+            role.label()
+        ),
+        (false, true) => format!(
+            "Filtering chat: {shown} of {total} messages — \u{201c}{query}\u{201d}"
+        ),
+        (false, false) => format!("Filtering chat: {shown} of {total} messages"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SkillBlockReason {
     ModeMismatch {
@@ -975,7 +1035,7 @@ impl super::Chamber {
                     .children(self.overdue_schedule_banners(cx))
                     .when_some(draft_card, |el, card| el.child(card))
                     .when_some(live_card, |el, card| el.child(card))
-                    .when(!self.chat_search_open && !self.list_caches.chat_query().is_empty(), |el| {
+                    .when(!self.chat_search_open && self.list_caches.has_chat_filter(), |el| {
                         el.child(self.chat_filter_pill(cx))
                     })
                     .child({
@@ -1849,7 +1909,7 @@ impl super::Chamber {
         if self.list_caches.chat_ixs().is_empty() {
             // An active find that matches nothing is not an empty session: keep the
             // onboarding card for sessions that really have no chat yet.
-            if !self.list_caches.chat_query().is_empty()
+            if self.list_caches.has_chat_filter()
                 && self.view.messages.iter().any(|m| m.is_chat())
             {
                 return v_flex()
@@ -1873,7 +1933,7 @@ impl super::Chamber {
         let weak_view = cx.entity().downgrade();
         let local_offset = *chrono::Local::now().offset();
         let today = chrono::Local::now().date_naive();
-        let show_jump_to_latest = is_list_scrolled_up(self.list_caches.chat_state());
+        let chat_items_below = list_items_below_viewport(self.list_caches.chat_state());
 
         // Wrap the virtual list with padding and an optional inline find bar + floating jump pill
         v_flex()
@@ -1939,10 +1999,11 @@ impl super::Chamber {
                         })
                         .size_full(),
                     )
-                    .when(show_jump_to_latest, |el| {
+                    .when_some(chat_items_below, |el, items_below| {
                         el.child(self.jump_to_latest_pill(
                             "chat-jump-to-latest",
                             "Scroll to the latest chat message",
+                            items_below,
                             |this, window, cx| this.scroll_chat_to_latest(window, cx),
                             cx,
                         ))
@@ -1956,14 +2017,14 @@ impl super::Chamber {
     fn chat_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.list_caches.chat_ixs().len();
         let total = self.view.messages.iter().filter(|m| m.is_chat()).count();
-        let has_query = !self.list_caches.chat_query().is_empty()
+        let selected_role = self.list_caches.chat_role();
+        let has_active_filter = self.list_caches.has_chat_filter()
             || !self.chat_search_input.read(cx).value().is_empty();
-        h_flex()
+        v_flex()
             .id("chat-find-bar")
             .flex_none()
             .w_full()
-            .items_center()
-            .gap_2()
+            .gap_1p5()
             .px_2p5()
             .py_1p5()
             .mb_3()
@@ -1971,45 +2032,75 @@ impl super::Chamber {
             .bg(theme::glass_card())
             .border_1()
             .border_color(theme::hairline_border())
-            .child(Icon::new(IconName::Search).xsmall().text_color(theme::text_muted()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        this.clear_chat_filter(window, cx);
-                        window.focus(&this.input.focus_handle(cx), cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(Input::new(&self.chat_search_input).xsmall()),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::Search).xsmall().text_color(theme::text_muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                this.clear_chat_filter(window, cx);
+                                window.focus(&this.input.focus_handle(cx), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(Input::new(&self.chat_search_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("{shown} / {total}")),
+                    )
+                    .when(has_active_filter, |el| {
+                        el.child(
+                            widgets::chip_button("chat-search-clear")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear search query & role filter").build(window, cx)
+                                })
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_chat_search_query_keep_open(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        widgets::chip_button("chat-search-close")
+                            .px_1p5()
+                            .tooltip(|window, cx| Tooltip::new("Close search (Esc)").build(window, cx))
+                            .child(Icon::new(IconName::Close).xsmall())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_chat_filter(window, cx);
+                                window.focus(&this.input.focus_handle(cx), cx);
+                            })),
+                    ),
             )
             .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(format!("{shown} / {total}")),
-            )
-            .when(has_query, |el| {
-                el.child(
-                    widgets::chip_button("chat-search-clear")
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Clear search query").build(window, cx)
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(crate::model::ChatRoleFilter::ALL.map(|role| {
+                        let is_selected = role == selected_role;
+                        widgets::chip_button(SharedString::from(format!(
+                            "chat-role-pill-{}",
+                            role.label().to_lowercase()
+                        )))
+                        .rounded_full()
+                        .when(is_selected, |s| {
+                            s.bg(theme::bg_elevated())
+                                .text_color(theme::accent())
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .border_color(theme::accent().opacity(0.45))
                         })
-                        .child("Clear")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.clear_chat_search_query_keep_open(window, cx);
-                        })),
-                )
-            })
-            .child(
-                widgets::chip_button("chat-search-close")
-                    .px_1p5()
-                    .tooltip(|window, cx| Tooltip::new("Close search (Esc)").build(window, cx))
-                    .child(Icon::new(IconName::Close).xsmall())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_chat_filter(window, cx);
-                        window.focus(&this.input.focus_handle(cx), cx);
+                        .child(role.label())
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.set_chat_role_filter(role, cx);
+                        }))
                     })),
             )
     }
@@ -2020,9 +2111,11 @@ impl super::Chamber {
         &self,
         id: &'static str,
         tooltip_text: &'static str,
+        items_below: usize,
         on_jump: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let label = format_jump_to_latest_label(items_below);
         div()
             .absolute()
             .bottom_2()
@@ -2037,7 +2130,7 @@ impl super::Chamber {
                     .text_color(theme::text())
                     .hover(|s| s.bg(theme::surface_hover()).border_color(theme::accent()))
                     .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
-                    .child("Jump to latest")
+                    .child(label)
                     .child(Icon::new(IconName::ArrowDown).xsmall().text_color(theme::accent()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_jump(this, window, cx);
@@ -2067,7 +2160,7 @@ impl super::Chamber {
                 .into_any_element();
         }
 
-        let show_jump_to_latest = is_list_scrolled_up(self.list_caches.log_state());
+        let log_items_below = list_items_below_viewport(self.list_caches.log_state());
 
         v_flex()
             .size_full()
@@ -2263,10 +2356,11 @@ impl super::Chamber {
                 })
                 .size_full(),
                     )
-                    .when(show_jump_to_latest, |el| {
+                    .when_some(log_items_below, |el, items_below| {
                         el.child(self.jump_to_latest_pill(
                             "log-jump-to-latest",
                             "Scroll to the latest event",
+                            items_below,
                             |this, window, cx| this.scroll_log_to_latest(window, cx),
                             cx,
                         ))
@@ -2395,9 +2489,11 @@ impl super::Chamber {
                     .min_w_0()
                     .truncate()
                     .text_color(theme::text_secondary())
-                    .child(format!(
-                        "Filtering chat: {shown} of {total} messages — \u{201c}{}\u{201d}",
-                        self.list_caches.chat_query()
+                    .child(format_chat_filter_summary(
+                        shown,
+                        total,
+                        self.list_caches.chat_query(),
+                        self.list_caches.chat_role(),
                     )),
             )
             .child(
@@ -4138,6 +4234,33 @@ mod milestone_3_tests {
         // Fresh bottom-aligned ListState (used by both Chat and Event Log) starts at the tail.
         let state = gpui::ListState::new(15, gpui::ListAlignment::Bottom, gpui::px(1000.0));
         assert!(!super::is_list_scrolled_up(&state));
+        assert_eq!(super::list_items_below_viewport(&state), None);
+    }
+
+    #[test]
+    fn jump_to_latest_label_and_chat_filter_summary_format_cleanly() {
+        assert_eq!(super::format_jump_to_latest_label(0), "Jump to latest");
+        assert_eq!(
+            super::format_jump_to_latest_label(4),
+            "Jump to latest · 4 below"
+        );
+        assert_eq!(
+            super::format_chat_filter_summary(2, 10, "", crate::model::ChatRoleFilter::Errors),
+            "Filtering chat (Errors): 2 of 10 messages"
+        );
+        assert_eq!(
+            super::format_chat_filter_summary(
+                1,
+                10,
+                "panic",
+                crate::model::ChatRoleFilter::Quarks
+            ),
+            "Filtering chat (Quarks): 1 of 10 messages — \u{201c}panic\u{201d}"
+        );
+        assert_eq!(
+            super::format_chat_filter_summary(3, 10, "todo", crate::model::ChatRoleFilter::All),
+            "Filtering chat: 3 of 10 messages — \u{201c}todo\u{201d}"
+        );
     }
 }
 

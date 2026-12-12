@@ -484,6 +484,8 @@ struct Chamber {
     chat_search_input: Entity<InputState>,
     /// Whether the inline Chat Find bar is currently open above the chat list.
     chat_search_open: bool,
+    /// Last dark built-in preset selected by the user, restored when toggling out of Daylight light mode.
+    pub(super) last_dark_preset: config::ThemePreset,
     /// The Log tab's search box input entity.
     log_search_input: Entity<InputState>,
     /// Scroll position for the Stats tab.
@@ -1456,6 +1458,9 @@ impl Chamber {
                     .detach();
                     return;
                 } else if let Some(preset) = config::ThemePreset::from_str(val) {
+                    if preset.is_dark() {
+                        this.last_dark_preset = preset;
+                    }
                     this.prefs.theme_preset = Some(preset);
                     this.prefs.custom_theme = None;
                 }
@@ -2133,6 +2138,10 @@ impl Chamber {
         });
 
         let sync_startup_ready = workspace_mode != WorkspaceMode::Selector && !is_wsl;
+        let last_dark_preset = prefs
+            .theme_preset
+            .filter(|p| p.is_dark())
+            .unwrap_or_default();
 
         let mut chamber = Chamber {
             view,
@@ -2256,6 +2265,7 @@ impl Chamber {
             log_expanded: std::collections::HashSet::new(),
             chat_search_input,
             chat_search_open: false,
+            last_dark_preset,
             log_search_input,
             stats_scroll,
             parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),

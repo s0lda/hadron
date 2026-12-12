@@ -244,16 +244,68 @@ pub fn matches_search_query(m: &MessageRow, query: &str) -> bool {
     true
 }
 
-/// Filtered indices into `messages` for the virtualized Chat list (`is_chat()` + `query`).
-pub fn filter_chat_message_indices(messages: &[MessageRow], query: &str) -> Vec<usize> {
-    if query.trim().is_empty() {
+/// Role/severity filter pills for the Chat tab's inline Find bar (`All` / `Human` / `Quarks` / `Errors`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatRoleFilter {
+    #[default]
+    All,
+    Human,
+    Quarks,
+    Errors,
+}
+
+impl ChatRoleFilter {
+    pub const ALL: [ChatRoleFilter; 4] = [
+        ChatRoleFilter::All,
+        ChatRoleFilter::Human,
+        ChatRoleFilter::Quarks,
+        ChatRoleFilter::Errors,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Human => "Human",
+            Self::Quarks => "Quarks",
+            Self::Errors => "Errors",
+        }
+    }
+
+    pub fn matches_row(self, m: &MessageRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Human => m.from == "human",
+            Self::Quarks => m.from != "human" && m.from != "gluon",
+            Self::Errors => {
+                m.severity == Some(hadron_lattice::Severity::Error)
+                    || m.receipt.as_ref().is_some_and(|r| r.gate.is_blocked())
+            }
+        }
+    }
+}
+
+/// Filtered indices into `messages` for the virtualized Chat list (`is_chat()` + `role_filter` + `query`).
+pub fn filter_chat_message_indices_with_role(
+    messages: &[MessageRow],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> Vec<usize> {
+    if query.trim().is_empty() && role_filter == ChatRoleFilter::All {
         return chat_message_indices(messages);
     }
     messages
         .iter()
         .enumerate()
-        .filter_map(|(ix, m)| (m.is_chat() && matches_search_query(m, query)).then_some(ix))
+        .filter_map(|(ix, m)| {
+            (m.is_chat() && role_filter.matches_row(m) && matches_search_query(m, query))
+                .then_some(ix)
+        })
         .collect()
+}
+
+/// Filtered indices into `messages` for the virtualized Chat list (`is_chat()` + `query`).
+pub fn filter_chat_message_indices(messages: &[MessageRow], query: &str) -> Vec<usize> {
+    filter_chat_message_indices_with_role(messages, query, ChatRoleFilter::All)
 }
 
 /// Filtered indices into `messages` for the virtualized Event Log list (`kind_filter` + `query`).
@@ -1546,6 +1598,63 @@ mod cache_tests {
             .flatten()
             .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
         assert!(!has_tmp, "no .tmp files should remain after atomic cache save");
+    }
+
+    #[test]
+    fn chat_role_filter_matches_human_quarks_and_errors() {
+        use chrono::TimeZone;
+        let ts = chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let make = |from: &str,
+                    kind_label: &'static str,
+                    body: &str,
+                    severity,
+                    gate: Option<hadron_lattice::GateVerdict>| MessageRow {
+            from: from.to_string(),
+            to: None,
+            body: body.to_string(),
+            kind_label,
+            usage: None,
+            ts,
+            legacy_used_tokens: None,
+            turn: None,
+            severity,
+            receipt: gate.map(|g| hadron_lattice::WorkerReceipt {
+                branch: "quark/a/1".into(),
+                head: Some("deadbeef".into()),
+                files: vec![],
+                extra_files: 0,
+                gate: g,
+                gate_secs: None,
+            }),
+        };
+        let rows = vec![
+            make("human", "message", "hello team", None, None),
+            make("agy", "message", "hello back", None, Some(hadron_lattice::GateVerdict::Passed)),
+            make("gluon", "message", "gate failed", Some(hadron_lattice::Severity::Error), None),
+            make("antigravity", "message", "blocked push", None, Some(hadron_lattice::GateVerdict::Red)),
+            make("gluon", "status", "thinking", Some(hadron_lattice::Severity::Error), None),
+        ];
+
+        assert_eq!(
+            filter_chat_message_indices_with_role(&rows, "", ChatRoleFilter::All),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            filter_chat_message_indices_with_role(&rows, "", ChatRoleFilter::Human),
+            vec![0]
+        );
+        assert_eq!(
+            filter_chat_message_indices_with_role(&rows, "", ChatRoleFilter::Quarks),
+            vec![1, 3]
+        );
+        assert_eq!(
+            filter_chat_message_indices_with_role(&rows, "", ChatRoleFilter::Errors),
+            vec![2, 3]
+        );
+        assert_eq!(
+            filter_chat_message_indices_with_role(&rows, "hello", ChatRoleFilter::Quarks),
+            vec![1]
+        );
     }
 }
 

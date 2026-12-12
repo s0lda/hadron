@@ -19,6 +19,32 @@ impl super::Chamber {
             ))
             .child(control_button("close", IconName::WindowClose, true));
 
+        let is_dark = theme::is_dark();
+        let theme_toggle_icon = if is_dark {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        let theme_toggle_tip = theme_polarity_toggle_tooltip(is_dark, self.last_dark_preset);
+        let theme_toggle = div()
+            .id("titlebar-theme-toggle")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.0))
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(theme::text_muted())
+            .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text()))
+            .active(|s| s.opacity(0.65))
+            .tooltip(move |window, cx| {
+                Tooltip::new(SharedString::from(theme_toggle_tip.clone())).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_theme_polarity(cx);
+            }))
+            .child(Icon::new(theme_toggle_icon).xsmall());
+
         h_flex()
             .id("titlebar")
             .h(px(40.0))
@@ -48,6 +74,8 @@ impl super::Chamber {
                     .h_full()
                     .items_center()
                     .justify_end()
+                    .gap_1()
+                    .child(theme_toggle)
                     .child(controls),
             )
     }
@@ -139,10 +167,26 @@ impl super::Chamber {
                     .bg(dot_color)
                     .border_2()
                     .border_color(theme::bg_elevated());
+                let avatar_tip = folded_rail_avatar_tooltip(
+                    &id.name,
+                    effective_state,
+                    r.adopted,
+                    r.enabled,
+                );
+                let quark_id_click = r.id.clone();
                 avatars = avatars.child(
                     div()
                         .id(SharedString::from(format!("rail-avatar-{}", r.id)))
                         .relative()
+                        .cursor_pointer()
+                        .rounded_full()
+                        .hover(|s| s.opacity(0.85))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(avatar_tip.clone())).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.open_quark_info(quark_id_click.clone(), InfoTab::Home, cx);
+                        }))
                         .child(
                             identity_avatar_with_state(&id, 20.0, Some(effective_state), r.enabled),
                         )
@@ -560,6 +604,50 @@ fn update_pill_spec(
     })
 }
 
+/// Tooltip copy for the titlebar one-click light/dark theme polarity toggle.
+pub(super) fn theme_polarity_toggle_tooltip(
+    is_dark: bool,
+    last_dark_preset: config::ThemePreset,
+) -> String {
+    if is_dark {
+        format!(
+            "Switch to {} (light theme)",
+            config::ThemePreset::Daylight.label()
+        )
+    } else {
+        let dark = if last_dark_preset.is_dark() {
+            last_dark_preset
+        } else {
+            config::ThemePreset::Obsidian
+        };
+        format!("Switch to {} (dark theme)", dark.label())
+    }
+}
+
+/// Tooltip copy for folded Roster rail quark avatars (`<Name> · <Status>`).
+pub(super) fn folded_rail_avatar_tooltip(
+    display_name: &str,
+    state: QuarkState,
+    adopted: bool,
+    enabled: bool,
+) -> String {
+    let status = if !adopted {
+        "Catalogue"
+    } else if !enabled {
+        "Disabled"
+    } else {
+        match state {
+            QuarkState::Ground => "Available",
+            QuarkState::Excited => "Working",
+            QuarkState::Thinking => "Thinking",
+            QuarkState::Waiting => "Waiting",
+            QuarkState::Blocked => "Blocked",
+            QuarkState::Error => "Error",
+        }
+    };
+    format!("{display_name} · {status} (click for details)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +662,35 @@ mod tests {
         assert!(tip.contains("0.33.59"));
         assert!(tip.contains("building"));
         assert!(update_pill_spec(&UpdateState::Idle).is_none());
+    }
+
+    #[test]
+    fn theme_polarity_toggle_tooltip_names_destination_preset() {
+        let to_light = theme_polarity_toggle_tooltip(true, config::ThemePreset::Nord);
+        assert!(to_light.contains("Daylight Paper"));
+        assert!(to_light.contains("light"));
+
+        let to_dark = theme_polarity_toggle_tooltip(false, config::ThemePreset::Nord);
+        assert!(to_dark.contains("Nord Frost"));
+        assert!(to_dark.contains("dark"));
+
+        let fallback = theme_polarity_toggle_tooltip(false, config::ThemePreset::Daylight);
+        assert!(fallback.contains("Obsidian Neutral"));
+    }
+
+    #[test]
+    fn folded_rail_avatar_tooltip_surfaces_name_and_state() {
+        assert_eq!(
+            folded_rail_avatar_tooltip("Agy", QuarkState::Excited, true, true),
+            "Agy · Working (click for details)"
+        );
+        assert_eq!(
+            folded_rail_avatar_tooltip("Opus", QuarkState::Ground, true, false),
+            "Opus · Disabled (click for details)"
+        );
+        assert_eq!(
+            folded_rail_avatar_tooltip("Codex", QuarkState::Ground, false, true),
+            "Codex · Catalogue (click for details)"
+        );
     }
 }

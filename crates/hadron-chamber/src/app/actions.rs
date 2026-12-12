@@ -289,6 +289,17 @@ impl Chamber {
         }
     }
 
+    /// Change the Chat tab's role/severity quick-filter pill (`All` / `Human` / `Quarks` / `Errors`).
+    pub(super) fn set_chat_role_filter(
+        &mut self,
+        role: crate::model::ChatRoleFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.list_caches.set_chat_role(role, &self.view.messages) {
+            cx.notify();
+        }
+    }
+
     /// Change the Log tab's text query and/or kind pill. In memory only.
     pub(super) fn set_log_filter(
         &mut self,
@@ -352,10 +363,10 @@ impl Chamber {
     }
 
     /// Whether a chat search is active — the inline Chat Find bar is open, a non-empty
-    /// chat query is applied, or a legacy `/find`/`/search` prefix sits in the composer.
+    /// chat query or role filter is applied, or a legacy `/find`/`/search` prefix sits in the composer.
     pub(super) fn has_active_chat_find(&self, cx: &App) -> bool {
         self.chat_search_open
-            || !self.list_caches.chat_query().is_empty()
+            || self.list_caches.has_chat_filter()
             || !self.chat_search_input.read(cx).value().is_empty()
             || should_clear_composer_on_chat_find_dismiss(&self.input.read(cx).value())
     }
@@ -383,12 +394,13 @@ impl Chamber {
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.set_chat_filter("", cx);
+        self.set_chat_role_filter(crate::model::ChatRoleFilter::All, cx);
         if was_open || had_search_value || cleared_prefix {
             cx.notify();
         }
     }
 
-    /// Clear the inline Chat Find query while keeping the search bar open and focused.
+    /// Clear the inline Chat Find query & role filter while keeping the search bar open and focused.
     pub(super) fn clear_chat_search_query_keep_open(
         &mut self,
         window: &mut Window,
@@ -397,7 +409,33 @@ impl Chamber {
         self.chat_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.set_chat_filter("", cx);
+        self.set_chat_role_filter(crate::model::ChatRoleFilter::All, cx);
         window.focus(&self.chat_search_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// One-click titlebar light/dark toggle: switches from any dark theme into
+    /// `ThemePreset::Daylight` (`Daylight Paper`), or restores `self.last_dark_preset`
+    /// when currently in a light theme.
+    pub(super) fn toggle_theme_polarity(&mut self, cx: &mut Context<Self>) {
+        let currently_dark = theme::is_dark();
+        if currently_dark && self.prefs.custom_theme.is_none() {
+            if let Some(active) = self.prefs.theme_preset.filter(|p| p.is_dark()) {
+                self.last_dark_preset = active;
+            }
+        }
+        let next = next_theme_polarity_preset(currently_dark, self.last_dark_preset);
+        self.prefs.theme_preset = Some(next);
+        self.prefs.custom_theme = None;
+        Self::apply_theme_and_typography(cx, &self.prefs);
+        self.save_prefs_in_background(cx);
+        self.show_toast(
+            toasts::ToastKind::Success,
+            format!("Theme set to {}", next.label()),
+            Some(3),
+            cx,
+        );
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -2557,6 +2595,9 @@ impl Chamber {
                         cx,
                     );
                 } else if let Some(preset) = crate::config::ThemePreset::from_str(trimmed) {
+                    if preset.is_dark() {
+                        self.last_dark_preset = preset;
+                    }
                     self.prefs.theme_preset = Some(preset);
                     self.prefs.custom_theme = None;
                     Self::apply_theme_and_typography(cx, &self.prefs);
@@ -8582,4 +8623,41 @@ pub(super) fn chat_search_toggle_action(
 /// ensuring dismissing Chat Find never clobbers an unsent user draft in `self.input`.
 pub(super) fn should_clear_composer_on_chat_find_dismiss(composer_text: &str) -> bool {
     crate::text::find_query(composer_text).is_some()
+}
+
+/// Pure polarity toggle target: dark -> `Daylight`, light -> remembered dark preset
+/// (falling back to `Obsidian` if `last_dark_preset` was somehow non-dark).
+pub(super) fn next_theme_polarity_preset(
+    is_currently_dark: bool,
+    last_dark_preset: crate::config::ThemePreset,
+) -> crate::config::ThemePreset {
+    if is_currently_dark {
+        crate::config::ThemePreset::Daylight
+    } else if last_dark_preset.is_dark() {
+        last_dark_preset
+    } else {
+        crate::config::ThemePreset::Obsidian
+    }
+}
+
+#[cfg(test)]
+mod theme_polarity_tests {
+    use super::*;
+    use crate::config::ThemePreset;
+
+    #[test]
+    fn next_theme_polarity_preset_toggles_between_daylight_and_last_dark() {
+        assert_eq!(
+            next_theme_polarity_preset(true, ThemePreset::Tokyo),
+            ThemePreset::Daylight
+        );
+        assert_eq!(
+            next_theme_polarity_preset(false, ThemePreset::Tokyo),
+            ThemePreset::Tokyo
+        );
+        assert_eq!(
+            next_theme_polarity_preset(false, ThemePreset::Daylight),
+            ThemePreset::Obsidian
+        );
+    }
 }
