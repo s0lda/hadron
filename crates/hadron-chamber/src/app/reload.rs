@@ -2501,6 +2501,15 @@ mod tests {
                 probe_gluon_running(&field_path),
                 "exclusively flocked gluon.lock must report running"
             );
+            // Explicitly unlock before closing: parallel tests (e.g. PTY spawns)
+            // fork() in the same process, and a pre-exec child momentarily inherits
+            // a duplicate fd to this open file description, keeping flock held
+            // across close(fd) until execve(). LOCK_UN releases it immediately.
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) },
+                0,
+                "test should release exclusive flock on gluon.lock"
+            );
             drop(lock_file);
             assert!(
                 !probe_gluon_running(&field_path),
