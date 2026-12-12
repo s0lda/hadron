@@ -77,6 +77,27 @@ where
 
 
 
+const COLOR_THEME_PRESET_DESCRIPTION: &str =
+    "8 curated presets (7 dark surfaces + Daylight Paper light) or custom themes.";
+
+fn theme_preset_polarity_label(preset: config::ThemePreset) -> &'static str {
+    if preset.is_dark() {
+        "Dark"
+    } else {
+        "Light"
+    }
+}
+
+fn theme_preset_swatch_colors(preset: config::ThemePreset) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+    let palette = theme::palette_for_preset(preset);
+    (palette.canvas_base, palette.bg_surface, palette.accent_secondary)
+}
+
+fn apply_theme_preset_to_prefs(prefs: &mut config::ChamberPrefs, preset: config::ThemePreset) {
+    prefs.theme_preset = Some(preset);
+    prefs.custom_theme = None;
+}
+
 impl super::Chamber {
     /// Connect = GET the vendor's model-list endpoint, off the UI thread — a slow
     /// or unreachable local server must not freeze the window. Mirrors
@@ -431,9 +452,10 @@ impl super::Chamber {
                 .gap_3()
                 .child(settings_field(
                     "Color theme preset",
-                    Some("Curated dark surfaces (Obsidian Neutral, OLED True Black, Midnight Slate, Tokyo Dark) or custom themes."),
+                    Some(COLOR_THEME_PRESET_DESCRIPTION),
                     self.theme_preset_select(window, cx),
                 ))
+                .child(self.theme_preset_swatch_grid(cx))
                 .child(settings_field(
                     "Primary accent color",
                     Some("Accent hue for active indicators, focus outlines, and badges."),
@@ -2187,6 +2209,150 @@ impl super::Chamber {
             .into_any_element()
     }
 
+    /// Apply a built-in curated theme preset from the Settings swatch grid.
+    pub(super) fn select_theme_preset(
+        &mut self,
+        preset: config::ThemePreset,
+        cx: &mut Context<Self>,
+    ) {
+        apply_theme_preset_to_prefs(&mut self.prefs, preset);
+        self.theme_preset_select_key = None;
+        Self::apply_theme_and_typography(cx, &self.prefs);
+        self.save_prefs_in_background(cx);
+        self.show_toast(
+            toasts::ToastKind::Success,
+            format!("Theme set to {}", preset.label()),
+            Some(3),
+            cx,
+        );
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Interactive visual grid of all 8 curated theme presets with 3-swatch
+    /// previews (`canvas_base`, `bg_surface`, `accent_secondary`), polarity badges,
+    /// and one-click selection.
+    fn theme_preset_swatch_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_custom_active = self.prefs.custom_theme.is_some();
+        let active_preset = self.prefs.theme_preset.unwrap_or_default();
+
+        v_flex()
+            .id("theme-preset-swatch-grid")
+            .w_full()
+            .gap_2()
+            .py_2p5()
+            .border_b_1()
+            .border_color(theme::hairline_border())
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(config::ThemePreset::ALL.iter().copied().map(|preset| {
+                        let is_active = !is_custom_active && active_preset == preset;
+                        let (canvas, surface, accent) = theme_preset_swatch_colors(preset);
+                        let polarity = theme_preset_polarity_label(preset);
+                        let label = preset.label();
+
+                        v_flex()
+                            .id(SharedString::from(format!("theme-preset-card-{}", preset.id())))
+                            .w(px(168.0))
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if is_active {
+                                gpui::Hsla::from(theme::accent())
+                            } else {
+                                theme::hairline_border()
+                            })
+                            .bg(if is_active {
+                                theme::bg_elevated()
+                            } else {
+                                theme::bg_surface_raised()
+                            })
+                            .hover(move |s| {
+                                s.border_color(if is_active {
+                                    theme::accent()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .bg(theme::bg_elevated())
+                            })
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("Apply {label} ({polarity})"))
+                                    .build(window, cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(theme::hairline_border())
+                                            .child(div().w(px(12.0)).h(px(14.0)).bg(canvas))
+                                            .child(div().w(px(12.0)).h(px(14.0)).bg(surface))
+                                            .child(div().w(px(12.0)).h(px(14.0)).bg(accent)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(theme::bg_surface())
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(if preset.is_dark() {
+                                                        theme::text_muted()
+                                                    } else {
+                                                        theme::accent()
+                                                    })
+                                                    .child(polarity),
+                                            )
+                                            .when(is_active, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::CircleCheck)
+                                                        .xsmall()
+                                                        .text_color(theme::accent()),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .font_weight(if is_active {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        theme::accent()
+                                    } else {
+                                        theme::text()
+                                    })
+                                    .child(label),
+                            )
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.select_theme_preset(preset, cx);
+                            }))
+                    })),
+            )
+    }
+
     /// The color theme preset picker supporting both built-in presets and custom themes.
     pub(super) fn theme_preset_select(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let current_pref = self.prefs.theme_preset;
@@ -3820,5 +3986,37 @@ mod tests {
         assert_eq!(errs.len(), 2);
         assert!(errs[0].contains("API_KEY") && errs[0].contains("write failed"));
         assert!(errs[1].contains("BROKEN_READ") && errs[1].contains("read failed"));
+    }
+
+    #[test]
+    fn theme_preset_swatch_grid_helpers_cover_all_eight_presets_and_clear_custom_theme() {
+        assert!(COLOR_THEME_PRESET_DESCRIPTION.contains("8 curated presets"));
+        assert!(COLOR_THEME_PRESET_DESCRIPTION.contains("Daylight Paper"));
+        assert!(COLOR_THEME_PRESET_DESCRIPTION.contains("custom themes"));
+
+        for &preset in &config::ThemePreset::ALL {
+            let (canvas, surface, accent) = theme_preset_swatch_colors(preset);
+            let expected = theme::palette_for_preset(preset);
+            assert_eq!(canvas, expected.canvas_base);
+            assert_eq!(surface, expected.bg_surface);
+            assert_eq!(accent, expected.accent_secondary);
+
+            let polarity = theme_preset_polarity_label(preset);
+            if preset == config::ThemePreset::Daylight {
+                assert_eq!(polarity, "Light");
+            } else {
+                assert_eq!(polarity, "Dark");
+            }
+        }
+
+        let mut prefs = config::ChamberPrefs::default();
+        prefs.custom_theme = Some(config::ThemeDefinition::preset_daylight());
+        apply_theme_preset_to_prefs(&mut prefs, config::ThemePreset::Daylight);
+        assert_eq!(prefs.theme_preset, Some(config::ThemePreset::Daylight));
+        assert!(prefs.custom_theme.is_none());
+
+        apply_theme_preset_to_prefs(&mut prefs, config::ThemePreset::Tokyo);
+        assert_eq!(prefs.theme_preset, Some(config::ThemePreset::Tokyo));
+        assert!(prefs.custom_theme.is_none());
     }
 }
