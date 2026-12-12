@@ -207,7 +207,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "revert", detail: "Revert the last landed commit on main via git revert", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "unabandon", detail: "Restore an archived branch from its archive tag", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "preview-rebase", detail: "Dry-run rebase inspection of a quark branch onto main to preview incoming conflicts", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
-    Command { name: "theme", detail: "Switch color theme preset (e.g. /theme oled, /theme tokyo, /theme obsidian, /theme midnight)", arity: Arity::Line, arg: ArgSource::Theme, listed: true },
+    Command { name: "theme", detail: "Switch color theme preset (e.g. /theme daylight, /theme oled, /theme tokyo, /theme obsidian)", arity: Arity::Line, arg: ArgSource::Theme, listed: true },
     Command { name: "stats", detail: "Switch to telemetry and token spend statistics tab", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "eval", detail: "Run offline trajectory evaluation over the current field or N recent archives (/eval [--recent <N>|<N>])", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "team", detail: "Display active swarm roster, models, and seats, or broadcast a prompt to @team", arity: Arity::Body, arg: ArgSource::None, listed: true },
@@ -2372,17 +2372,13 @@ pub fn completion_candidates_with_skills(
             }
         }
         CompletionTrigger::Arg(ArgSource::Theme) => {
-            let presets = [
-                ("obsidian", "Obsidian Neutral (Default dark obsidian palette)"),
-                ("oled", "OLED True Black (Pure black contrast)"),
-                ("midnight", "Midnight Slate (Subtle cool slate)"),
-                ("tokyo", "Tokyo Dark (Deep indigo-tinted dark)"),
-            ];
-            for (name, detail) in presets {
+            for preset in crate::config::ThemePreset::ALL {
+                let name = preset.id();
                 if query_lower.is_empty() || name.contains(&query_lower) {
+                    let polarity = if preset.is_dark() { "dark" } else { "light" };
                     out.push(Candidate {
                         label: name.to_string(),
-                        detail: detail.into(),
+                        detail: format!("{} ({polarity})", preset.label()),
                         new_text: format!("{name} "),
                         is_ignored: false,
                     });
@@ -3850,9 +3846,20 @@ mod tests {
         let set_gruv = theme_body("gruvbox", crate::config::ThemePreset::Obsidian);
         assert!(set_gruv.contains("Gruvbox Dark"));
 
+        assert!(body.contains("daylight"));
+        assert!(body.contains("Daylight Paper"));
+        let set_daylight = theme_body("daylight", crate::config::ThemePreset::Obsidian);
+        assert!(set_daylight.contains("Daylight Paper"));
+        assert!(set_daylight.contains("`daylight`"));
+        let set_light_alias = theme_body("light", crate::config::ThemePreset::Obsidian);
+        assert!(set_light_alias.contains("Daylight Paper"));
+        let set_paper_alias = theme_body("paper", crate::config::ThemePreset::Obsidian);
+        assert!(set_paper_alias.contains("Daylight Paper"));
+
         let unknown = theme_body("neon", crate::config::ThemePreset::Obsidian);
         assert!(unknown.contains("Unknown theme preset"));
         assert!(unknown.contains("gruvbox"));
+        assert!(unknown.contains("daylight"));
     }
 
     #[test]
@@ -4112,11 +4119,17 @@ mod tests {
         assert!(labels.contains(&"oled".to_string()));
         assert!(labels.contains(&"midnight".to_string()));
         assert!(labels.contains(&"tokyo".to_string()));
+        assert!(labels.contains(&"daylight".to_string()));
 
         let comp_oled = completion_candidates("/theme ol", 9, &[], &[], &[]).expect("filtered candidates");
         assert_eq!(comp_oled.candidates.len(), 1);
         assert_eq!(comp_oled.candidates[0].label, "oled");
         assert_eq!(comp_oled.candidates[0].new_text, "oled ");
+
+        let comp_daylight = completion_candidates("/theme day", 10, &[], &[], &[]).expect("daylight candidate");
+        assert_eq!(comp_daylight.candidates.len(), 1);
+        assert_eq!(comp_daylight.candidates[0].label, "daylight");
+        assert_eq!(comp_daylight.candidates[0].new_text, "daylight ");
     }
 
     #[test]

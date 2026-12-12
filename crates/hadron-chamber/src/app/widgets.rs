@@ -1472,16 +1472,27 @@ fn rgba_hex(c: gpui::Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
 }
 
-/// Syntax highlight theme dynamically synchronized with Chamber's active `theme::syntax_*()` tokens.
+/// Syntax highlight theme dynamically synchronized with Chamber's active `theme::syntax_*()` tokens
+/// and `theme::is_dark()` polarity.
 pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighter::HighlightTheme> {
+    let is_dark = theme::is_dark();
+    let theme_name = if is_dark {
+        "GitHub Dark (Custom)"
+    } else {
+        "GitHub Light (Custom)"
+    };
+    let appearance = if is_dark { "dark" } else { "light" };
     let att = rgba_hex(theme::syntax_attribute());
     let boolean = rgba_hex(theme::syntax_boolean());
     let cmt = rgba_hex(theme::syntax_comment());
     let cst = rgba_hex(theme::syntax_constant());
+    let embedded = rgba_hex(theme::text());
     let func = rgba_hex(theme::syntax_function());
     let kw = rgba_hex(theme::syntax_keyword());
+    let link_text = rgba_hex(theme::info());
     let num = rgba_hex(theme::syntax_number());
     let op = rgba_hex(theme::syntax_operator());
+    let predictive = rgba_hex(theme::text_muted());
     let punc = rgba_hex(theme::syntax_punctuation());
     let del = rgba_hex(theme::syntax_delimiter());
     let str_col = rgba_hex(theme::syntax_string());
@@ -1492,8 +1503,8 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
 
     let json = format!(
         r##"{{
-            "name": "GitHub Dark (Custom)",
-            "appearance": "dark",
+            "name": "{theme_name}",
+            "appearance": "{appearance}",
             "style": {{
                 "syntax": {{
                     "attribute": {{ "color": "{att}" }},
@@ -1502,7 +1513,7 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                     "comment.doc": {{ "color": "{cmt}" }},
                     "constant": {{ "color": "{cst}" }},
                     "constructor": {{ "color": "{func}" }},
-                    "embedded": {{ "color": "#edededff" }},
+                    "embedded": {{ "color": "{embedded}" }},
                     "emphasis": {{ "color": "{var}", "font_style": "italic" }},
                     "emphasis.strong": {{ "color": "{var}", "font_weight": 700 }},
                     "enum": {{ "color": "{ty}" }},
@@ -1510,11 +1521,11 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                     "hint": {{ "color": "{cmt}" }},
                     "keyword": {{ "color": "{kw}" }},
                     "label": {{ "color": "{func}" }},
-                    "link_text": {{ "color": "#48a0c7ff" }},
+                    "link_text": {{ "color": "{link_text}" }},
                     "link_uri": {{ "color": "{str_col}" }},
                     "number": {{ "color": "{num}" }},
                     "operator": {{ "color": "{op}" }},
-                    "predictive": {{ "color": "#555555ff" }},
+                    "predictive": {{ "color": "{predictive}" }},
                     "preproc": {{ "color": "{kw}" }},
                     "primary": {{ "color": "{punc}" }},
                     "property": {{ "color": "{ty}" }},
@@ -1525,7 +1536,7 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                     "punctuation.special": {{ "color": "{kw}" }},
                     "string": {{ "color": "{str_col}" }},
                     "string.escape": {{ "color": "{tag}", "font_weight": 700 }},
-                    "string.regex": {{ "color": "#dbedffff" }},
+                    "string.regex": {{ "color": "{str_col}" }},
                     "string.special": {{ "color": "{ty}" }},
                     "string.special.symbol": {{ "color": "{ty}" }},
                     "tag": {{ "color": "{tag}" }},
@@ -1547,7 +1558,11 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                 hadron_lattice::term::Source::Chamber,
                 &format!("widgets: failed to parse GitHub syntax theme: {err}"),
             );
-            gpui_component::highlighter::HighlightTheme::default_dark()
+            if is_dark {
+                gpui_component::highlighter::HighlightTheme::default_dark()
+            } else {
+                gpui_component::highlighter::HighlightTheme::default_light()
+            }
         }
     }
 }
@@ -1713,8 +1728,10 @@ mod tests {
 
     #[test]
     fn test_github_syntax_theme_loads_correctly() {
+        let _guard = theme::lock_obsidian_theme();
         let theme = github_syntax_theme();
         assert_eq!(theme.name, "GitHub Dark (Custom)");
+        assert_eq!(theme.appearance, gpui_component::ThemeMode::Dark);
         assert!(theme.style.syntax.function.is_some());
         assert!(theme.style.syntax.keyword.is_some());
         assert!(theme.style.syntax.string.is_some());
@@ -1723,6 +1740,7 @@ mod tests {
 
     #[test]
     fn test_rust_syntax_highlighting_with_github_theme() {
+        let _guard = theme::lock_obsidian_theme();
         use gpui_component::highlighter::SyntaxHighlighter;
         use gpui_component::input::Rope;
         let theme = github_syntax_theme();
@@ -1756,6 +1774,50 @@ mod tests {
         let comment_span = styles.iter().find(|(range, _)| range.start >= 18 && range.end <= 37);
         assert!(comment_span.is_some(), "Expected style span for comment");
         assert_eq!(comment_span.unwrap().1.color, comment_style.color);
+    }
+
+    #[test]
+    fn test_github_syntax_theme_adapts_to_daylight_polarity() {
+        let _guard = theme::lock_obsidian_theme();
+
+        // Dark Obsidian defaults.
+        let dark = github_syntax_theme();
+        assert_eq!(dark.appearance, gpui_component::ThemeMode::Dark);
+        assert_eq!(dark.name, "GitHub Dark (Custom)");
+
+        // Switch to Daylight preset: polarity flips to Light and tokens resolve to Daylight ink.
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light = github_syntax_theme();
+        assert_eq!(light.appearance, gpui_component::ThemeMode::Light);
+        assert_eq!(light.name, "GitHub Light (Custom)");
+        assert_eq!(
+            light.style("keyword").unwrap().color,
+            Some(gpui::Hsla::from(theme::syntax_keyword()))
+        );
+        assert_eq!(
+            light.style("string").unwrap().color,
+            Some(gpui::Hsla::from(theme::syntax_string()))
+        );
+        assert_eq!(
+            light.style("string.regex").unwrap().color,
+            Some(gpui::Hsla::from(theme::syntax_string()))
+        );
+        assert_eq!(
+            light.style("embedded").unwrap().color,
+            Some(gpui::Hsla::from(theme::text()))
+        );
+        assert_eq!(
+            light.style("link_text").unwrap().color,
+            Some(gpui::Hsla::from(theme::info()))
+        );
+        assert_eq!(
+            light.style("predictive").unwrap().color,
+            Some(gpui::Hsla::from(theme::text_muted()))
+        );
+        assert_ne!(
+            light.style("keyword").unwrap().color,
+            dark.style("keyword").unwrap().color
+        );
     }
 
     #[test]

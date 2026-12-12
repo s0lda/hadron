@@ -549,10 +549,11 @@ pub enum ThemePreset {
     Nord,
     Catppuccin,
     Gruvbox,
+    Daylight,
 }
 
 impl ThemePreset {
-    pub const ALL: [ThemePreset; 7] = [
+    pub const ALL: [ThemePreset; 8] = [
         ThemePreset::Obsidian,
         ThemePreset::Oled,
         ThemePreset::Midnight,
@@ -560,6 +561,7 @@ impl ThemePreset {
         ThemePreset::Nord,
         ThemePreset::Catppuccin,
         ThemePreset::Gruvbox,
+        ThemePreset::Daylight,
     ];
 
     pub fn label(self) -> &'static str {
@@ -571,6 +573,7 @@ impl ThemePreset {
             ThemePreset::Nord => "Nord Frost",
             ThemePreset::Catppuccin => "Catppuccin Mocha",
             ThemePreset::Gruvbox => "Gruvbox Dark",
+            ThemePreset::Daylight => "Daylight Paper",
         }
     }
 
@@ -583,7 +586,13 @@ impl ThemePreset {
             ThemePreset::Nord => "nord",
             ThemePreset::Catppuccin => "catppuccin",
             ThemePreset::Gruvbox => "gruvbox",
+            ThemePreset::Daylight => "daylight",
         }
+    }
+
+    /// Whether this curated preset uses a dark background polarity.
+    pub fn is_dark(self) -> bool {
+        !matches!(self, ThemePreset::Daylight)
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
@@ -595,6 +604,7 @@ impl ThemePreset {
             "nord" | "nord frost" | "nord-frost" | "arctic" => Some(ThemePreset::Nord),
             "catppuccin" | "catppuccin mocha" | "catppuccin-mocha" | "mocha" => Some(ThemePreset::Catppuccin),
             "gruvbox" | "gruvbox dark" | "gruvbox-dark" | "retro" => Some(ThemePreset::Gruvbox),
+            "daylight" | "daylight paper" | "daylight-paper" | "light" | "paper" => Some(ThemePreset::Daylight),
             _ => None,
         }
     }
@@ -1244,6 +1254,51 @@ impl ThemeDefinition {
         }
     }
 
+    pub fn preset_daylight() -> Self {
+        Self {
+            schema_version: THEME_SCHEMA_VERSION,
+            id: "daylight".into(),
+            name: "Daylight Paper".into(),
+            is_dark: false,
+            surfaces: SurfacePalette {
+                canvas_base: "#eef0f4".into(),
+                bg_base: "#f6f7f9".into(),
+                bg_surface: "#ffffff".into(),
+                bg_surface_raised: "#eaeef2".into(),
+                bg_elevated: "#f0f3f6".into(),
+                input_bg: "#ffffff".into(),
+                border: "#d0d7de".into(),
+                popover: "#ffffff".into(),
+            },
+            accents: AccentPalette {
+                primary: "#7c3aed".into(),
+                glow_blue: "#0284c7".into(),
+                glow_pink: "#7c3aed".into(),
+                glow_green: "#16a34a".into(),
+                glow_amber: "#d97706".into(),
+                link: "#0969da".into(),
+                file_link: "#9a6700".into(),
+            },
+            text: TextPalette {
+                primary: "#1f2328".into(),
+                secondary: "#4b5563".into(),
+                muted: "#656d76".into(),
+            },
+            syntax: SyntaxPalette::default_light(),
+            terminal: TerminalPalette {
+                bg: "#f8fafc".into(),
+                fg: "#1f2328".into(),
+                prompt: "#1a7f37".into(),
+            },
+            status: StatusPalette {
+                success: "#1a7f37".into(),
+                warning: "#9a6700".into(),
+                error: "#cf222e".into(),
+                info: "#0969da".into(),
+            },
+        }
+    }
+
     pub fn from_preset(preset: ThemePreset) -> Self {
         match preset {
             ThemePreset::Obsidian => Self::preset_obsidian(),
@@ -1253,6 +1308,7 @@ impl ThemeDefinition {
             ThemePreset::Nord => Self::preset_nord(),
             ThemePreset::Catppuccin => Self::preset_catppuccin(),
             ThemePreset::Gruvbox => Self::preset_gruvbox(),
+            ThemePreset::Daylight => Self::preset_daylight(),
         }
     }
 }
@@ -1274,6 +1330,25 @@ impl SyntaxPalette {
             boolean: "#79b8ff".into(),
             delimiter: "#f97583".into(),
             punctuation: "#bbbebf".into(),
+        }
+    }
+
+    pub fn default_light() -> Self {
+        Self {
+            keyword: "#cf222e".into(),
+            function: "#8250df".into(),
+            r#type: "#0550ae".into(),
+            string: "#0a3069".into(),
+            number: "#0550ae".into(),
+            comment: "#6e7781".into(),
+            operator: "#cf222e".into(),
+            variable: "#24292f".into(),
+            constant: "#0550ae".into(),
+            attribute: "#8250df".into(),
+            tag: "#116329".into(),
+            boolean: "#0550ae".into(),
+            delimiter: "#cf222e".into(),
+            punctuation: "#24292f".into(),
         }
     }
 }
@@ -1867,6 +1942,32 @@ mod tests {
         assert_eq!(ThemePreset::from_str("Catppuccin Mocha"), Some(ThemePreset::Catppuccin));
         assert_eq!(ThemePreset::from_str("gruvbox"), Some(ThemePreset::Gruvbox));
         assert_eq!(ThemePreset::from_str("Gruvbox Dark"), Some(ThemePreset::Gruvbox));
+        assert_eq!(ThemePreset::ALL.len(), 8);
+        assert_eq!(ThemePreset::Daylight.id(), "daylight");
+        assert_eq!(ThemePreset::Daylight.label(), "Daylight Paper");
+        assert!(!ThemePreset::Daylight.is_dark());
+        assert!(ThemePreset::Obsidian.is_dark());
+        assert_eq!(ThemePreset::from_str("daylight"), Some(ThemePreset::Daylight));
+        assert_eq!(ThemePreset::from_str("Daylight Paper"), Some(ThemePreset::Daylight));
+        assert_eq!(ThemePreset::from_str("daylight-paper"), Some(ThemePreset::Daylight));
+        assert_eq!(ThemePreset::from_str("light"), Some(ThemePreset::Daylight));
+        assert_eq!(ThemePreset::from_str("paper"), Some(ThemePreset::Daylight));
+
+        let daylight_prefs = ChamberPrefs {
+            theme_preset: Some(ThemePreset::Daylight),
+            ..Default::default()
+        };
+        let daylight_json = serde_json::to_string(&daylight_prefs).unwrap();
+        let daylight_loaded: ChamberPrefs = serde_json::from_str(&daylight_json).unwrap();
+        assert_eq!(daylight_loaded.theme_preset, Some(ThemePreset::Daylight));
+
+        let daylight_def = ThemeDefinition::from_preset(ThemePreset::Daylight);
+        assert!(!daylight_def.is_dark);
+        assert_eq!(daylight_def.id, "daylight");
+        assert_eq!(daylight_def.name, "Daylight Paper");
+        assert_eq!(daylight_def.surfaces.bg_surface, "#ffffff");
+        assert_eq!(daylight_def.text.primary, "#1f2328");
+        assert_eq!(daylight_def.syntax.keyword, "#cf222e");
         assert_eq!(AccentChoice::from_str("blue"), Some(AccentChoice::Sapphire));
         assert_eq!(AccentChoice::from_str("Sapphire"), Some(AccentChoice::Sapphire));
         assert_eq!(AccentChoice::from_str("emerald"), Some(AccentChoice::Emerald));
