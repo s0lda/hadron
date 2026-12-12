@@ -53,6 +53,216 @@ static NUCLEUS_REMEDIATION_SEQ: std::sync::atomic::AtomicU64 =
 
 pub const NUCLEUS_ZOOM_MIN: f32 = 0.5;
 pub const NUCLEUS_ZOOM_MAX: f32 = 24.0;
+pub const NUCLEUS_DEFAULT_YAW: f32 = 0.4;
+pub const NUCLEUS_DEFAULT_PITCH: f32 = 0.25;
+pub const NUCLEUS_PREVIEW_MIN_HEIGHT: f32 = 72.0;
+pub const NUCLEUS_HUD_IDLE_HINT: &str = "Scroll to zoom · Drag to orbit · Click node to inspect";
+
+/// Polarity-aware canvas palette for the 3D Nucleus Knowledge Sphere.
+///
+/// Derived strictly from [`theme::is_dark`] and active semantic tokens so wireframe rings,
+/// links, back-hemisphere nodes, and orb specular glints stay legible across both dark
+/// presets (`Obsidian`, `Oled`) and `Daylight Paper` light mode without hardcoded hex colors.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NucleusCanvasPalette {
+    pub core_outer_glow: gpui::Hsla,
+    pub core_mid_glow: gpui::Hsla,
+    pub core_center: gpui::Hsla,
+    pub lat_ring: gpui::Hsla,
+    pub meridian_ring: gpui::Hsla,
+    pub link_selected: gpui::Hsla,
+    pub link_dead: gpui::Hsla,
+    pub link_front: gpui::Hsla,
+    pub link_back: gpui::Hsla,
+    pub core_tether: gpui::Hsla,
+    pub orb_rim: gpui::Hsla,
+    pub specular_glint: gpui::Hsla,
+    pub selected_glow_alpha: f32,
+    pub hovered_glow_alpha: f32,
+    pub invariant_halo_alpha: f32,
+    pub front_node_alpha: f32,
+    pub back_node_alpha: f32,
+}
+
+impl NucleusCanvasPalette {
+    pub(crate) fn for_theme() -> Self {
+        let is_dark = theme::is_dark();
+        if is_dark {
+            Self {
+                core_outer_glow: theme::accent().opacity(0.12).into(),
+                core_mid_glow: theme::info().opacity(0.22).into(),
+                core_center: theme::accent().opacity(0.85).into(),
+                lat_ring: theme::text_muted().opacity(0.20).into(),
+                meridian_ring: theme::text_muted().opacity(0.14).into(),
+                link_selected: theme::accent().opacity(0.85).into(),
+                link_dead: theme::error().opacity(0.65).into(),
+                link_front: theme::accent().opacity(0.35).into(),
+                link_back: theme::accent().opacity(0.16).into(),
+                core_tether: theme::accent().opacity(0.75).into(),
+                orb_rim: theme::bg_surface().into(),
+                specular_glint: theme::text().into(),
+                selected_glow_alpha: 0.35,
+                hovered_glow_alpha: 0.22,
+                invariant_halo_alpha: 0.35,
+                front_node_alpha: 0.95,
+                back_node_alpha: 0.42,
+            }
+        } else {
+            Self {
+                core_outer_glow: theme::accent().opacity(0.14).into(),
+                core_mid_glow: theme::info().opacity(0.24).into(),
+                core_center: theme::accent().opacity(0.92).into(),
+                lat_ring: theme::accent().opacity(0.24).into(),
+                meridian_ring: theme::accent().opacity(0.17).into(),
+                link_selected: theme::accent().opacity(0.92).into(),
+                link_dead: theme::error().opacity(0.80).into(),
+                link_front: theme::accent().opacity(0.48).into(),
+                link_back: theme::accent().opacity(0.26).into(),
+                core_tether: theme::accent().opacity(0.85).into(),
+                orb_rim: theme::canvas_base().into(),
+                // Paper-white surface token produces a crisp luminous glint on saturated orbs.
+                specular_glint: theme::bg_surface().into(),
+                selected_glow_alpha: 0.30,
+                hovered_glow_alpha: 0.20,
+                invariant_halo_alpha: 0.42,
+                front_node_alpha: 0.98,
+                back_node_alpha: 0.56,
+            }
+        }
+    }
+}
+
+/// Formats the canvas HUD overlay label for a hovered or selected Nucleus note, including
+/// title, slug, shell placement, and health status.
+pub(crate) fn nucleus_hud_focus_label(
+    node: &hadron_forge::nucleus_graph::NucleusNode,
+    is_orphan: bool,
+    has_dead_link: bool,
+    is_invariant_linked: bool,
+) -> String {
+    let shell = if is_orphan || has_dead_link {
+        "Drift 1.28x"
+    } else {
+        "Knowledge 1.0x"
+    };
+    let mut tags = Vec::new();
+    if is_orphan {
+        tags.push("orphan");
+    }
+    if has_dead_link {
+        tags.push("dead link");
+    }
+    if is_invariant_linked {
+        tags.push("invariant");
+    }
+    let health = if tags.is_empty() {
+        "healthy".to_string()
+    } else {
+        tags.join(", ")
+    };
+    if node.title.trim().is_empty() || node.title == node.slug {
+        format!("{} · {} ({})", node.slug, shell, health)
+    } else {
+        format!("{} · {} · {} ({})", node.title, node.slug, shell, health)
+    }
+}
+
+/// Formats full hover tooltip text for a truncated note chip in `#nucleus-notes-dock`.
+pub(crate) fn nucleus_note_chip_tooltip(
+    node: &hadron_forge::nucleus_graph::NucleusNode,
+    is_orphan: bool,
+    has_dead_link: bool,
+) -> String {
+    let mut status = Vec::new();
+    if is_orphan {
+        status.push("Orphan (unindexed)");
+    }
+    if has_dead_link {
+        status.push("Contains dead link");
+    }
+    let health = if status.is_empty() {
+        "Healthy".to_string()
+    } else {
+        status.join(" · ")
+    };
+    format!(
+        "{}\nSlug: {} · {} in / {} out · {}",
+        node.title,
+        node.slug,
+        node.incoming_links.len(),
+        node.outgoing_links.len(),
+        health
+    )
+}
+
+/// Builds the selected-note inspector layout with a pinned header, scrollable body chrome
+/// (title, links, orphan/dead-link remediation banners), and a collapse-guarded preview box
+/// (`min_h(NUCLEUS_PREVIEW_MIN_HEIGHT)`) with its own vertical scrollbar so stacked banners
+/// inside `v_resizable(min_size = 100px)` never squeeze `#nucleus-preview-*` to `0px`.
+pub(crate) fn nucleus_selected_note_panel_layout(
+    inspector_scroll: &ScrollHandle,
+    preview_scroll: &ScrollHandle,
+    header: impl IntoElement,
+    body_chrome: impl IntoElement,
+    preview_id: impl Into<gpui::ElementId>,
+    preview_text: String,
+) -> gpui::Div {
+    let preview_viewport = div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h(px(NUCLEUS_PREVIEW_MIN_HEIGHT))
+        .rounded_md()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .overflow_hidden()
+        .child(
+            div()
+                .id(preview_id)
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(preview_scroll)
+                .p_2()
+                .pr_3()
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .child(preview_text),
+        )
+        .vertical_scrollbar(preview_scroll);
+
+    let inspector_body = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(
+            v_flex()
+                .id("nucleus-inspector-body-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(inspector_scroll)
+                .pr_2()
+                .gap_2()
+                .child(body_chrome)
+                .child(preview_viewport),
+        )
+        .vertical_scrollbar(inspector_scroll);
+
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .p_3()
+        .gap_2()
+        .bg(theme::glass_card())
+        .border_t_1()
+        .border_color(theme::hairline_border())
+        .child(header)
+        .child(inspector_body)
+}
 
 /// Applies a zoom delta anchored at `cursor_pos` relative to `canvas_center` so the graph point
 /// directly under the mouse cursor stays stationary on screen while zooming in or out.
@@ -88,7 +298,7 @@ pub(crate) fn filter_nucleus_nodes(
     let filter_str = filter.unwrap_or("").trim().to_lowercase();
     let dead_sources: HashSet<&str> = cached.dead_links.iter().map(|(s, _)| s.as_str()).collect();
 
-    cached
+    let mut out: Vec<hadron_forge::nucleus_graph::NucleusNode> = cached
         .nodes
         .values()
         .filter(|n| {
@@ -105,7 +315,9 @@ pub(crate) fn filter_nucleus_nodes(
             }
         })
         .cloned()
-        .collect()
+        .collect();
+    out.sort_by(|a, b| a.slug.cmp(&b.slug));
+    out
 }
 
 /// Deterministic 3D spherical layout entry for a Nucleus note in the 3D Knowledge Sphere.
@@ -134,7 +346,11 @@ pub(crate) fn compute_nucleus_sphere_layout(
     let mut inner_entries = Vec::new();
     let mut outer_entries = Vec::new();
 
-    for (slug, node) in &cached.nodes {
+    let mut sorted_entries: Vec<(&String, &hadron_forge::nucleus_graph::NucleusNode)> =
+        cached.nodes.iter().collect();
+    sorted_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    for (slug, node) in sorted_entries {
         let is_orphan = orphan_set.contains(slug.as_str());
         let has_dead_link = dead_sources.contains(slug.as_str());
         let is_invariant_linked = node.incoming_links.iter().any(|l| l == "invariants");
@@ -265,14 +481,20 @@ impl super::Chamber {
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p_4()
                         .items_center()
                         .justify_center()
-                        .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(theme::text_muted())
-                                .child("Simulating Nucleus knowledge graph layout..."),
+                                .w_full()
+                                .max_w(px(360.0))
+                                .child(widgets::empty_state(
+                                    Some(IconName::Bot),
+                                    "Simulating Nucleus Knowledge Graph",
+                                    "Indexing notes, wiki-links, and 3D spherical topology…",
+                                )),
                         ),
                 )
                 .into_any_element();
@@ -293,19 +515,10 @@ impl super::Chamber {
             .gap_1()
             .items_center()
             .child(
-                div()
-                    .id("nucleus-zoom-out")
+                widgets::chip_button("nucleus-zoom-out")
                     .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
                     .child("−")
+                    .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let center = this.nucleus_graph_canvas_center.get();
                         let (nz, np) = apply_nucleus_zoom_at_cursor(
@@ -329,19 +542,10 @@ impl super::Chamber {
                     .child(format!("{:.0}%", zoom * 100.0)),
             )
             .child(
-                div()
-                    .id("nucleus-zoom-in")
+                widgets::chip_button("nucleus-zoom-in")
                     .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
                     .child("+")
+                    .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let center = this.nucleus_graph_canvas_center.get();
                         let (nz, np) = apply_nucleus_zoom_at_cursor(
@@ -357,22 +561,19 @@ impl super::Chamber {
                     })),
             )
             .child(
-                div()
-                    .id("nucleus-zoom-reset")
+                widgets::chip_button("nucleus-zoom-reset")
                     .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
                     .child("Reset")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Reset orbit, zoom, pan, and selection").build(window, cx)
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.nucleus_graph_zoom = 1.0;
                         this.nucleus_graph_pan = (0.0, 0.0);
+                        this.nucleus_graph_yaw = NUCLEUS_DEFAULT_YAW;
+                        this.nucleus_graph_pitch = NUCLEUS_DEFAULT_PITCH;
+                        this.visualizer_selected_note = None;
+                        this.nucleus_graph_hovered_note = None;
                         cx.notify();
                     })),
             );
@@ -380,7 +581,8 @@ impl super::Chamber {
         let is_revalidating = self.cached_nucleus_graph_loading.get();
 
         let stats_hud = h_flex()
-            .gap_2()
+            .min_w_0()
+            .gap_1p5()
             .flex_wrap()
             .justify_end()
             .items_center()
@@ -400,6 +602,9 @@ impl super::Chamber {
                         "Refreshing…"
                     } else {
                         "Refresh"
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Rescan Nucleus notes and repository health").build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.refresh_nucleus_graph(cx);
@@ -433,7 +638,7 @@ impl super::Chamber {
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(theme::tab_bar_bg())
+                    .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::hairline_border())
                     .text_xs()
@@ -445,7 +650,7 @@ impl super::Chamber {
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(theme::tab_bar_bg())
+                    .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::hairline_border())
                     .text_xs()
@@ -454,7 +659,7 @@ impl super::Chamber {
             );
 
         let health_state = nucleus_health_badge_state(cached.orphaned_notes.len(), cached.dead_links.len());
-        let nucleus_health_summary = h_flex().gap_2().items_center();
+        let nucleus_health_summary = h_flex().min_w_0().flex_wrap().gap_1p5().items_center();
         let nucleus_health_summary = match health_state {
             NucleusHealthBadgeState::BothBad { orphans, dead_links } => nucleus_health_summary
                 .child(
@@ -470,6 +675,9 @@ impl super::Chamber {
                         .text_xs()
                         .text_color(theme::warning())
                         .child(format!("{orphans} Orphans"))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Filter to orphaned (unindexed) notes").build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.visualizer_nucleus_filter = Some("orphans".to_string());
                             cx.notify();
@@ -488,6 +696,10 @@ impl super::Chamber {
                         .text_xs()
                         .text_color(theme::error())
                         .child(format!("{dead_links} Dead Links"))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Filter to notes with broken [[wiki-links]]")
+                                .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.visualizer_nucleus_filter = Some("dead_links".to_string());
                             cx.notify();
@@ -506,6 +718,9 @@ impl super::Chamber {
                     .text_xs()
                     .text_color(theme::warning())
                     .child(format!("{orphans} Orphans"))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Filter to orphaned (unindexed) notes").build(window, cx)
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.visualizer_nucleus_filter = Some("orphans".to_string());
                         cx.notify();
@@ -524,6 +739,9 @@ impl super::Chamber {
                     .text_xs()
                     .text_color(theme::error())
                     .child(format!("{dead_links} Dead Links"))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Filter to notes with broken [[wiki-links]]").build(window, cx)
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.visualizer_nucleus_filter = Some("dead_links".to_string());
                         cx.notify();
@@ -546,6 +764,10 @@ impl super::Chamber {
 
         let top_row = h_flex()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex_wrap()
+            .gap_2()
             .justify_between()
             .items_center()
             .child(mode_switcher)
@@ -612,6 +834,7 @@ impl super::Chamber {
                 let cy_pt = origin_y + h * 0.5 + pan_y;
                 canvas_center_for_paint.set((cx_pt, cy_pt));
 
+                let palette = NucleusCanvasPalette::for_theme();
                 let base_radius = (w.min(h) * 0.36).clamp(110.0, 260.0);
                 let camera_dist = 600.0;
                 let rot = Rotation3D::new(yaw, pitch);
@@ -624,7 +847,7 @@ impl super::Chamber {
                             origin: point(px(cx_pt) - core_glow_r, px(cy_pt) - core_glow_r),
                             size: size(core_glow_r * 2.0, core_glow_r * 2.0),
                         },
-                        theme::accent().opacity(0.12),
+                        palette.core_outer_glow,
                     )
                     .corner_radii(core_glow_r),
                 );
@@ -636,7 +859,7 @@ impl super::Chamber {
                             origin: point(px(cx_pt) - core_mid_r, px(cy_pt) - core_mid_r),
                             size: size(core_mid_r * 2.0, core_mid_r * 2.0),
                         },
-                        theme::info().opacity(0.22),
+                        palette.core_mid_glow,
                     )
                     .corner_radii(core_mid_r),
                 );
@@ -648,7 +871,7 @@ impl super::Chamber {
                             origin: point(px(cx_pt) - core_r, px(cy_pt) - core_r),
                             size: size(core_r * 2.0, core_r * 2.0),
                         },
-                        theme::accent().opacity(0.85),
+                        palette.core_center,
                     )
                     .corner_radii(core_r),
                 );
@@ -672,7 +895,7 @@ impl super::Chamber {
                         }
                     }
                     if let Ok(path) = builder.build() {
-                        window.paint_path(path, theme::glass_highlight().opacity(0.18));
+                        window.paint_path(path, palette.lat_ring);
                     }
                 }
 
@@ -693,7 +916,7 @@ impl super::Chamber {
                         }
                     }
                     if let Ok(path) = builder.build() {
-                        window.paint_path(path, theme::glass_highlight().opacity(0.14));
+                        window.paint_path(path, palette.meridian_ring);
                     }
                 }
 
@@ -761,12 +984,13 @@ impl super::Chamber {
 
                         if let Ok(path) = builder.build() {
                             let color = if is_selected_link {
-                                theme::accent().opacity(0.85)
+                                palette.link_selected
                             } else if is_dead {
-                                theme::error().opacity(0.60)
+                                palette.link_dead
+                            } else if (n1.z + n2.z) < 0.0 {
+                                palette.link_back
                             } else {
-                                let depth_alpha = if (n1.z + n2.z) < 0.0 { 0.16 } else { 0.35 };
-                                theme::accent().opacity(depth_alpha)
+                                palette.link_front
                             };
                             window.paint_path(path, color);
                         }
@@ -780,12 +1004,12 @@ impl super::Chamber {
                         builder.move_to(point(px(cx_pt), px(cy_pt)));
                         builder.line_to(point(px(tnode.sx), px(tnode.sy)));
                         if let Ok(path) = builder.build() {
-                            window.paint_path(path, theme::accent().opacity(0.75));
+                            window.paint_path(path, palette.core_tether);
                         }
                     }
                 }
 
-                // 5. Depth-Sorted 3D Note Orbs with Metallic Specular Pinpoint and Rims
+                // 5. Depth-Sorted 3D Note Orbs with Polarity-Aware Specular Pinpoint and Rims
                 let mut sorted_nodes: Vec<&ProjNode> = proj_map.values().collect();
                 sorted_nodes.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -806,7 +1030,11 @@ impl super::Chamber {
                     };
                     let radius = px(base_r * node.scale);
                     let center = point(px(node.sx), px(node.sy));
-                    let alpha = if node.z < 0.0 { 0.40 } else { 0.95 };
+                    let alpha = if node.z < 0.0 {
+                        palette.back_node_alpha
+                    } else {
+                        palette.front_node_alpha
+                    };
 
                     // Outer Selection / Hover Glow
                     if is_selected || is_hovered {
@@ -818,7 +1046,11 @@ impl super::Chamber {
                         window.paint_quad(
                             fill(
                                 glow_bounds,
-                                theme::accent().opacity(if is_selected { 0.35 } else { 0.22 }),
+                                theme::accent().opacity(if is_selected {
+                                    palette.selected_glow_alpha
+                                } else {
+                                    palette.hovered_glow_alpha
+                                }),
                             )
                             .corner_radii(glow_r),
                         );
@@ -832,19 +1064,22 @@ impl super::Chamber {
                             size: size(inv_r * 2.0, inv_r * 2.0),
                         };
                         window.paint_quad(
-                            fill(inv_bounds, theme::halo_reasoning().opacity(0.35 * alpha))
-                                .corner_radii(inv_r),
+                            fill(
+                                inv_bounds,
+                                theme::halo_reasoning().opacity(palette.invariant_halo_alpha * alpha),
+                            )
+                            .corner_radii(inv_r),
                         );
                     }
 
-                    // Obsidian Rim
+                    // Polarity-aware contrast rim
                     let rim_r = radius + px(1.2);
                     let rim_bounds = Bounds {
                         origin: point(center.x - rim_r, center.y - rim_r),
                         size: size(rim_r * 2.0, rim_r * 2.0),
                     };
                     window.paint_quad(
-                        fill(rim_bounds, theme::bg_surface().opacity(0.85 * alpha)).corner_radii(rim_r),
+                        fill(rim_bounds, palette.orb_rim.opacity(0.88 * alpha)).corner_radii(rim_r),
                     );
 
                     // Node Core Orb Quad
@@ -874,14 +1109,15 @@ impl super::Chamber {
 
                     window.paint_quad(fill(node_bounds, node_bg).corner_radii(radius));
 
-                    // Specular Center Pinpoint
+                    // Polarity-aware specular glint (never hardcoded hex)
                     let spec_r = radius * 0.35;
                     let spec_bounds = Bounds {
                         origin: point(center.x - radius * 0.25, center.y - radius * 0.25),
                         size: size(spec_r, spec_r),
                     };
                     window.paint_quad(
-                        fill(spec_bounds, gpui::rgb(0xffffff).opacity(0.60 * alpha)).corner_radii(spec_r),
+                        fill(spec_bounds, palette.specular_glint.opacity(0.60 * alpha))
+                            .corner_radii(spec_r),
                     );
                 }
 
@@ -896,34 +1132,43 @@ impl super::Chamber {
         let hit_positions_for_move = hit_positions_cell.clone();
         let canvas_center_for_scroll = canvas_center_cell.clone();
 
-        let hud_focus_node = hovered_note
+        let hud_focus_text = hovered_note
             .as_ref()
             .or(selected_note.as_ref())
-            .and_then(|slug| cached.nodes.get(slug));
+            .and_then(|slug| cached.nodes.get(slug))
+            .map(|node| {
+                let is_orphan = cached.orphaned_notes.contains(&node.slug);
+                let has_dead = dead_sources.contains(&node.slug);
+                let is_inv = node.incoming_links.iter().any(|l| l == "invariants");
+                nucleus_hud_focus_label(node, is_orphan, has_dead, is_inv)
+            });
 
         let canvas_hud_overlay = h_flex()
             .absolute()
             .top_2()
             .right_3()
-            .max_w(px(360.0))
+            .max_w(gpui::relative(0.92))
+            .min_w_0()
             .px_2p5()
             .py_1()
             .rounded_md()
-            .bg(theme::glass_card().opacity(0.90))
+            .bg(theme::glass_card().opacity(0.92))
             .border_1()
             .border_color(theme::hairline_border())
             .text_xs()
-            .text_color(if hud_focus_node.is_some() {
+            .text_color(if hud_focus_text.is_some() {
                 theme::text()
             } else {
                 theme::text_muted()
             })
-            .truncate()
-            .child(if let Some(node) = hud_focus_node {
-                node.title.clone()
-            } else {
-                "Scroll to zoom · Drag to pan · Click node to inspect".to_string()
-            });
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(
+                        hud_focus_text.unwrap_or_else(|| NUCLEUS_HUD_IDLE_HINT.to_string()),
+                    ),
+            );
 
         let canvas_container = div()
             .id("nucleus-graph-canvas-viewport")
@@ -1004,6 +1249,9 @@ impl super::Chamber {
                             this.nucleus_graph_yaw = yaw;
                             this.nucleus_graph_pitch = pitch;
                             cx.notify();
+                        } else if this.visualizer_selected_note.is_some() {
+                            this.visualizer_selected_note = None;
+                            cx.notify();
                         }
                     }
                     this.nucleus_graph_drag_moved = false;
@@ -1045,6 +1293,7 @@ impl super::Chamber {
 
         let filter_pills = h_flex()
             .w_full()
+            .min_w_0()
             .justify_between()
             .items_center()
             .flex_wrap()
@@ -1056,54 +1305,49 @@ impl super::Chamber {
             .bg(theme::glass_card().opacity(0.60))
             .child(
                 h_flex()
+                    .min_w_0()
+                    .flex_wrap()
                     .gap_1p5()
                     .items_center()
                     .child(
-                        div()
-                            .id("nucleus-filter-all")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(if is_all_filter { theme::glass_highlight().into() } else { theme::tab_bar_bg() })
-                            .text_xs()
-                            .font_weight(if is_all_filter { gpui::FontWeight::BOLD } else { gpui::FontWeight::MEDIUM })
-                            .text_color(if is_all_filter { theme::accent() } else { theme::text_muted() })
-                            .child("All Notes")
+                        widgets::filter_pill("nucleus-filter-all", is_all_filter)
+                            .child(format!("All Notes ({})", cached.nodes.len()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Show all Nucleus notes").build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.visualizer_nucleus_filter = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        div()
-                            .id("nucleus-filter-orphans")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(if is_orphan_filter { theme::glass_highlight().into() } else { theme::tab_bar_bg() })
-                            .text_xs()
-                            .font_weight(if is_orphan_filter { gpui::FontWeight::BOLD } else { gpui::FontWeight::MEDIUM })
-                            .text_color(if is_orphan_filter { theme::warning() } else { theme::text_muted() })
+                        widgets::filter_pill("nucleus-filter-orphans", is_orphan_filter)
+                            .when(is_orphan_filter, |s| {
+                                s.bg(theme::warning().opacity(0.18))
+                                    .border_color(theme::warning().opacity(0.55))
+                                    .text_color(theme::warning())
+                            })
                             .child(format!("Orphans ({})", cached.orphaned_notes.len()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Show unindexed orphan notes").build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.visualizer_nucleus_filter = Some("orphans".to_string());
                                 cx.notify();
                             })),
                     )
                     .child(
-                        div()
-                            .id("nucleus-filter-dead-links")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(if is_dead_link_filter { theme::glass_highlight().into() } else { theme::tab_bar_bg() })
-                            .text_xs()
-                            .font_weight(if is_dead_link_filter { gpui::FontWeight::BOLD } else { gpui::FontWeight::MEDIUM })
-                            .text_color(if is_dead_link_filter { theme::error() } else { theme::text_muted() })
+                        widgets::filter_pill("nucleus-filter-dead-links", is_dead_link_filter)
+                            .when(is_dead_link_filter, |s| {
+                                s.bg(theme::danger_soft())
+                                    .border_color(theme::error().opacity(0.55))
+                                    .text_color(theme::error())
+                            })
                             .child(format!("Dead Links ({})", cached.dead_links.len()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Show notes with broken [[wiki-links]]")
+                                    .build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.visualizer_nucleus_filter = Some("dead_links".to_string());
                                 cx.notify();
@@ -1113,23 +1357,25 @@ impl super::Chamber {
             .when(is_orphan_filter && !orphans_for_bulk.is_empty(), |bar| {
                 let orphans_to_index = orphans_for_bulk.clone();
                 let orphans_to_delete = orphans_for_bulk.clone();
+                let bulk_count = orphans_for_bulk.len();
                 bar.child(
                     h_flex()
+                        .min_w_0()
+                        .flex_wrap()
                         .gap_1p5()
                         .items_center()
                         .child(
-                            div()
-                                .id("nucleus-index-all-orphans")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(theme::accent().opacity(0.15))
-                                .border_1()
-                                .border_color(theme::accent().opacity(0.4))
-                                .text_xs()
+                            widgets::chip_button("nucleus-index-all-orphans")
+                                .bg(theme::accent_soft())
+                                .border_color(theme::accent().opacity(0.45))
                                 .text_color(theme::accent())
                                 .child("+ Index All Orphans")
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(format!(
+                                        "Append all {bulk_count} orphan note(s) to index.md"
+                                    ))
+                                    .build(window, cx)
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.spawn_nucleus_remediation(
                                         repo_root_for_orphans.clone(),
@@ -1139,18 +1385,17 @@ impl super::Chamber {
                                 })),
                         )
                         .child(
-                            div()
-                                .id("nucleus-delete-all-orphans")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(theme::error().opacity(0.15))
-                                .border_1()
-                                .border_color(theme::error().opacity(0.4))
-                                .text_xs()
+                            widgets::chip_button("nucleus-delete-all-orphans")
+                                .bg(theme::danger_soft())
+                                .border_color(theme::error().opacity(0.45))
                                 .text_color(theme::error())
                                 .child("Delete All Orphans")
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(format!(
+                                        "Delete all {bulk_count} unindexed orphan note file(s)"
+                                    ))
+                                    .build(window, cx)
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.spawn_nucleus_remediation(
                                         repo_root_for_delete_orphans.clone(),
@@ -1162,19 +1407,19 @@ impl super::Chamber {
                 )
             })
             .when(is_dead_link_filter && !dead_links_for_bulk.is_empty(), |bar| {
+                let dead_count = dead_links_for_bulk.len();
                 bar.child(
-                    div()
-                        .id("nucleus-strip-all-dead-links")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(theme::error().opacity(0.15))
-                        .border_1()
-                        .border_color(theme::error().opacity(0.4))
-                        .text_xs()
+                    widgets::chip_button("nucleus-strip-all-dead-links")
+                        .bg(theme::danger_soft())
+                        .border_color(theme::error().opacity(0.45))
                         .text_color(theme::error())
                         .child("Unlink All Dead Links")
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(format!(
+                                "Rewrite all {dead_count} broken [[wiki-link]](s) into plain code text"
+                            ))
+                            .build(window, cx)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.spawn_nucleus_remediation(
                                 repo_root_for_dead.clone(),
@@ -1185,109 +1430,171 @@ impl super::Chamber {
                 )
             });
 
-        let note_chips_dock = v_flex()
-            .id("nucleus-notes-dock-scroll")
+        let note_chips_body: gpui::AnyElement = if filtered_notes.is_empty() {
+            let (empty_title, empty_detail) = if is_orphan_filter {
+                (
+                    "No Orphan Notes",
+                    "Every Nucleus note is indexed in index.md.",
+                )
+            } else if is_dead_link_filter {
+                (
+                    "No Dead Links",
+                    "All [[wiki-links]] resolve to existing Nucleus notes.",
+                )
+            } else {
+                (
+                    "No Matching Notes",
+                    "No Nucleus notes match the active filter.",
+                )
+            };
+            div()
+                .w_full()
+                .p_2()
+                .child(
+                    widgets::empty_state(Some(IconName::Search), empty_title, empty_detail)
+                        .when(!is_all_filter, |card| {
+                            card.child(
+                                widgets::chip_button("nucleus-reset-filter")
+                                    .mt_1()
+                                    .child("Show All Notes")
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Clear active filter and show all notes")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.visualizer_nucleus_filter = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("nucleus-notes-dock")
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex_wrap()
+                .px_3()
+                .py_2()
+                .pr_4()
+                .gap_1p5()
+                .bg(theme::glass_card().opacity(0.40))
+                .children(filtered_notes.iter().map(|n| {
+                    let slug = n.slug.clone();
+                    let is_sel = selected_note.as_deref() == Some(&slug);
+                    let is_orphan = cached.orphaned_notes.contains(&slug);
+                    let has_dead_link = dead_sources.contains(&slug);
+                    let sphere_node_opt = sphere_map_for_chips.get(&slug).cloned();
+                    let chip_tip = nucleus_note_chip_tooltip(n, is_orphan, has_dead_link);
+
+                    let chip_bg: gpui::Hsla = if is_sel {
+                        theme::accent_soft().into()
+                    } else if has_dead_link {
+                        theme::error().opacity(0.15).into()
+                    } else if is_orphan {
+                        theme::warning().opacity(0.15).into()
+                    } else {
+                        theme::bg_elevated().into()
+                    };
+
+                    let chip_border: gpui::Hsla = if is_sel {
+                        theme::accent().into()
+                    } else if has_dead_link {
+                        theme::error().opacity(0.40).into()
+                    } else if is_orphan {
+                        theme::warning().opacity(0.40).into()
+                    } else {
+                        theme::hairline_border()
+                    };
+
+                    h_flex()
+                        .id(SharedString::from(format!("nucleus-chip-{}", slug)))
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(chip_bg)
+                        .border_1()
+                        .border_color(chip_border)
+                        .hover(|s| s.border_color(theme::accent()))
+                        .tooltip(move |window, cx| Tooltip::new(chip_tip.clone()).build(window, cx))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_sel {
+                                    gpui::FontWeight::BOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(if is_sel {
+                                    theme::accent()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .truncate()
+                                .max_w(px(140.0))
+                                .child(n.slug.clone()),
+                        )
+                        .when(is_orphan, |chip| {
+                            chip.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme::warning().opacity(0.2))
+                                    .text_xs()
+                                    .text_color(theme::warning())
+                                    .child("orphan"),
+                            )
+                        })
+                        .when(has_dead_link, |chip| {
+                            chip.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme::error().opacity(0.2))
+                                    .text_xs()
+                                    .text_color(theme::error())
+                                    .child("dead link"),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.visualizer_selected_note = Some(slug.clone());
+                            if let Some(ref sp) = sphere_node_opt {
+                                let (yaw, pitch) = focus_angles_for_spherical(sp.theta, sp.phi);
+                                this.nucleus_graph_yaw = yaw;
+                                this.nucleus_graph_pitch = pitch;
+                            }
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        };
+
+        let note_chips_dock = div()
+            .relative()
             .w_full()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .child(
-                h_flex()
-                    .id("nucleus-notes-dock")
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex_wrap()
-                    .px_3()
-                    .py_2()
-                    .gap_1p5()
-                    .bg(theme::glass_card().opacity(0.40))
-                    .children(filtered_notes.iter().map(|n| {
-                        let slug = n.slug.clone();
-                        let is_sel = selected_note.as_deref() == Some(&slug);
-                        let is_orphan = cached.orphaned_notes.contains(&slug);
-                        let has_dead_link = dead_sources.contains(&slug);
-                        let sphere_node_opt = sphere_map_for_chips.get(&slug).cloned();
+                v_flex()
+                    .id("nucleus-notes-dock-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.nucleus_notes_scroll)
+                    .child(note_chips_body),
+            )
+            .vertical_scrollbar(&self.nucleus_notes_scroll);
 
-                        let chip_bg = if is_sel {
-                            theme::tab_bar_bg()
-                        } else if has_dead_link {
-                            theme::error().opacity(0.15)
-                        } else if is_orphan {
-                            theme::warning().opacity(0.15)
-                        } else {
-                            theme::tab_bar_bg().opacity(0.60)
-                        };
-
-                        let chip_border = if is_sel {
-                            theme::accent()
-                        } else if has_dead_link {
-                            theme::error().opacity(0.40)
-                        } else if is_orphan {
-                            theme::warning().opacity(0.40)
-                        } else {
-                            theme::hairline_border().into()
-                        };
-
-                        h_flex()
-                            .id(SharedString::from(format!("nucleus-chip-{}", slug)))
-                            .items_center()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(chip_bg)
-                            .border_1()
-                            .border_color(chip_border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if is_sel { theme::text() } else { theme::text_secondary() })
-                                    .truncate()
-                                    .max_w(px(140.0))
-                                    .child(n.slug.clone()),
-                            )
-                            .when(is_orphan, |chip| {
-                                chip.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::warning().opacity(0.2))
-                                        .text_xs()
-                                        .text_color(theme::warning())
-                                        .child("orphan"),
-                                )
-                            })
-                            .when(has_dead_link, |chip| {
-                                chip.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::error().opacity(0.2))
-                                        .text_xs()
-                                        .text_color(theme::error())
-                                        .child("dead link"),
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.visualizer_selected_note = Some(slug.clone());
-                                if let Some(ref sp) = sphere_node_opt {
-                                    let (yaw, pitch) = focus_angles_for_spherical(sp.theta, sp.phi);
-                                    this.nucleus_graph_yaw = yaw;
-                                    this.nucleus_graph_pitch = pitch;
-                                }
-                                cx.notify();
-                            }))
-                    }))
-            );
-
-        // Selected Note Inspector Panel
+        // Selected Note Inspector Panel (collapse-guarded so stacked banners never squeeze preview to 0px)
         let selected_note_panel = selected_note.as_ref().and_then(|slug| cached.nodes.get(slug)).map(|n| {
             let n_slug = n.slug.clone();
             let content_preview = cached
@@ -1306,62 +1613,72 @@ impl super::Chamber {
             let repo_for_delete = repo_root.clone();
             let slug_for_index = n_slug.clone();
             let slug_for_delete = n_slug.clone();
+            let full_path_tip = n.path.clone();
 
-            v_flex()
+            let inspector_header = h_flex()
                 .w_full()
-                .p_3()
+                .min_w_0()
                 .gap_2()
-                .bg(theme::glass_card())
-                .border_t_1()
-                .border_color(theme::hairline_border())
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::accent())
+                        .child(n.slug.clone()),
+                )
                 .child(
                     h_flex()
-                        .w_full()
-                        .justify_between()
+                        .min_w_0()
+                        .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::accent())
-                                .child(n.slug.clone()),
+                                .id("nucleus-inspector-path")
+                                .min_w_0()
+                                .max_w(px(180.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(full_path_tip.clone()).build(window, cx)
+                                })
+                                .child(n.path.clone()),
                         )
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(n.path.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id("close-nucleus-note-inspector")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .hover(|s| s.text_color(theme::text()))
-                                        .child("✕")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.visualizer_selected_note = None;
-                                            cx.notify();
-                                        })),
-                                ),
+                            widgets::chip_button("close-nucleus-note-inspector")
+                                .px_1p5()
+                                .py_0p5()
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Close note inspector").build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.visualizer_selected_note = None;
+                                    cx.notify();
+                                })),
                         ),
-                )
+                );
+
+            let body_chrome = v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap_2()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_xs()
                         .text_color(theme::text())
                         .child(n.title.clone()),
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_3()
                         .items_center()
                         .text_xs()
@@ -1370,9 +1687,12 @@ impl super::Chamber {
                         .child(format!("Outgoing: {} link(s)", n.outgoing_links.len())),
                 )
                 .when(is_orphan, |panel| {
+                    let index_slug_tip = slug_for_index.clone();
+                    let delete_slug_tip = slug_for_delete.clone();
                     panel.child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .flex_wrap()
                             .gap_2()
                             .items_center()
@@ -1390,6 +1710,7 @@ impl super::Chamber {
                             )
                             .child(
                                 h_flex()
+                                    .flex_wrap()
                                     .gap_1p5()
                                     .items_center()
                                     .px_2()
@@ -1405,16 +1726,17 @@ impl super::Chamber {
                                             .child(format!("[[{}]]", n_slug)),
                                     )
                                     .child(
-                                        div()
-                                            .id("nucleus-action-index-orphan")
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .bg(theme::accent().opacity(0.18))
-                                            .text_xs()
+                                        widgets::chip_button("nucleus-action-index-orphan")
+                                            .bg(theme::accent_soft())
+                                            .border_color(theme::accent().opacity(0.45))
                                             .text_color(theme::accent())
                                             .child("+ Add to Index")
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(format!(
+                                                    "Add [[{index_slug_tip}]] to .hadron/nucleus/index.md"
+                                                ))
+                                                .build(window, cx)
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.spawn_nucleus_remediation(
                                                     repo_for_index.clone(),
@@ -1426,16 +1748,17 @@ impl super::Chamber {
                                             })),
                                     )
                                     .child(
-                                        div()
-                                            .id("nucleus-action-delete-orphan")
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .bg(theme::error().opacity(0.18))
-                                            .text_xs()
+                                        widgets::chip_button("nucleus-action-delete-orphan")
+                                            .bg(theme::danger_soft())
+                                            .border_color(theme::error().opacity(0.45))
                                             .text_color(theme::error())
                                             .child("Delete Orphan")
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(format!(
+                                                    "Delete unindexed note {delete_slug_tip}.md"
+                                                ))
+                                                .build(window, cx)
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.spawn_nucleus_remediation(
                                                     repo_for_delete.clone(),
@@ -1455,6 +1778,7 @@ impl super::Chamber {
                     panel.child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .flex_wrap()
                             .gap_2()
                             .items_center()
@@ -1474,10 +1798,13 @@ impl super::Chamber {
                                 let src_for_unlink = src_slug.clone();
                                 let tgt_for_unlink = target.clone();
                                 let tgt_for_stub = target.clone();
+                                let unlink_tip = target.clone();
+                                let stub_tip = target.clone();
                                 let repo_unlink = repo_for_links.clone();
                                 let repo_stub = repo_for_links.clone();
 
                                 h_flex()
+                                    .flex_wrap()
                                     .gap_1p5()
                                     .items_center()
                                     .px_2()
@@ -1493,67 +1820,68 @@ impl super::Chamber {
                                             .child(format!("[[{}]]", target)),
                                     )
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!("nucleus-unlink-{}-{}", src_for_unlink, target)))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .bg(theme::error().opacity(0.18))
-                                            .text_xs()
-                                            .text_color(theme::error())
-                                            .child("Unlink")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.spawn_nucleus_remediation(
-                                                    repo_unlink.clone(),
-                                                    NucleusRemediationOp::UnlinkDeadLinks(vec![(
-                                                        src_for_unlink.clone(),
-                                                        tgt_for_unlink.clone(),
-                                                    )]),
-                                                    cx,
-                                                );
-                                            })),
+                                        widgets::chip_button(SharedString::from(format!(
+                                            "nucleus-unlink-{}-{}",
+                                            src_for_unlink, target
+                                        )))
+                                        .bg(theme::danger_soft())
+                                        .border_color(theme::error().opacity(0.45))
+                                        .text_color(theme::error())
+                                        .child("Unlink")
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(format!(
+                                                "Remove broken [[{unlink_tip}]] link from note"
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.spawn_nucleus_remediation(
+                                                repo_unlink.clone(),
+                                                NucleusRemediationOp::UnlinkDeadLinks(vec![(
+                                                    src_for_unlink.clone(),
+                                                    tgt_for_unlink.clone(),
+                                                )]),
+                                                cx,
+                                            );
+                                        })),
                                     )
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!("nucleus-stub-{}-{}", src_slug, target)))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .bg(theme::accent().opacity(0.18))
-                                            .text_xs()
-                                            .text_color(theme::accent())
-                                            .child("+ Create Stub")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.spawn_nucleus_remediation(
-                                                    repo_stub.clone(),
-                                                    NucleusRemediationOp::CreateStub(
-                                                        tgt_for_stub.clone(),
-                                                    ),
-                                                    cx,
-                                                );
-                                            })),
+                                        widgets::chip_button(SharedString::from(format!(
+                                            "nucleus-stub-{}-{}",
+                                            src_slug, target
+                                        )))
+                                        .bg(theme::accent_soft())
+                                        .border_color(theme::accent().opacity(0.45))
+                                        .text_color(theme::accent())
+                                        .child("+ Create Stub")
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(format!(
+                                                "Create stub note notes/{stub_tip}.md and index it"
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.spawn_nucleus_remediation(
+                                                repo_stub.clone(),
+                                                NucleusRemediationOp::CreateStub(
+                                                    tgt_for_stub.clone(),
+                                                ),
+                                                cx,
+                                            );
+                                        })),
                                     )
                             })),
                     )
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("nucleus-preview-{}", n.slug)))
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme::glass_card())
-                        .border_1()
-                        .border_color(theme::hairline_border())
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(content_preview),
-                )
+                });
+
+            nucleus_selected_note_panel_layout(
+                &self.nucleus_inspector_scroll,
+                &self.nucleus_preview_scroll,
+                inspector_header,
+                body_chrome,
+                SharedString::from(format!("nucleus-preview-{}", n.slug)),
+                content_preview,
+            )
         });
 
         let notes_dock_group = v_flex()
@@ -1918,5 +2246,198 @@ mod tests {
                 "{name} must use vector IconName::Redo instead of raw refresh glyph"
             );
         }
+    }
+
+    #[test]
+    fn test_nucleus_canvas_palette_dark_and_daylight_parity() {
+        let _guard = theme::lock_obsidian_theme();
+        assert!(theme::is_dark());
+        let dark = NucleusCanvasPalette::for_theme();
+        assert!(dark.lat_ring.a >= 0.18 && dark.meridian_ring.a >= 0.12);
+        assert!(dark.specular_glint.l > 0.75, "dark specular glint must stay luminous");
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        assert!(!theme::is_dark());
+        let light = NucleusCanvasPalette::for_theme();
+        assert!(
+            light.lat_ring.a > dark.lat_ring.a,
+            "Daylight Paper wireframe rings should boost opacity for light-canvas legibility"
+        );
+        assert!(
+            light.back_node_alpha > dark.back_node_alpha,
+            "Daylight Paper back-hemisphere nodes should keep higher alpha"
+        );
+        assert!(
+            light.specular_glint.l > 0.90,
+            "Daylight Paper specular glint must remain bright white (bg_surface), not dark text ink"
+        );
+    }
+
+    #[test]
+    fn test_nucleus_graph_production_source_ssot_and_no_hardcoded_white() {
+        let full = include_str!("nucleus_graph.rs");
+        let prod = full.split("#[cfg(test)]\nmod tests").next().unwrap_or(full);
+        assert!(
+            !prod.contains("0xffffff"),
+            "nucleus_graph.rs must derive specular highlights from theme tokens, not hardcoded 0xffffff"
+        );
+        assert!(
+            !prod.contains('\u{2715}'),
+            "nucleus_graph.rs must use vector IconName::Close instead of raw ✕ glyph"
+        );
+        assert!(
+            !prod.contains("glass_highlight().opacity("),
+            "nucleus_graph.rs must not double-attenuate glass_highlight() for wireframe strokes"
+        );
+        assert!(prod.contains("widgets::filter_pill("));
+        assert!(prod.contains("widgets::chip_button("));
+        assert!(prod.contains("widgets::empty_state("));
+        assert!(prod.contains("NucleusCanvasPalette::for_theme()"));
+        assert!(prod.contains(".vertical_scrollbar("));
+        assert!(prod.contains(".tooltip("));
+    }
+
+    #[test]
+    fn test_filter_nucleus_nodes_sorts_deterministically_by_slug() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nucleus_dir = tmp.path().join(".hadron/nucleus");
+        let notes_dir = nucleus_dir.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(
+            nucleus_dir.join("index.md"),
+            "- [zeta-note](notes/zeta-note.md) — Z\n- [alpha-note](notes/alpha-note.md) — A\n- [mid-note](notes/mid-note.md) — M\n",
+        )
+        .unwrap();
+        for slug in ["zeta-note", "alpha-note", "mid-note"] {
+            std::fs::write(
+                notes_dir.join(format!("{slug}.md")),
+                format!("---\nname: {slug}\ndescription: {slug}\n---\nBody.\n"),
+            )
+            .unwrap();
+        }
+
+        let cached = CachedNucleusGraph::build(tmp.path());
+        let slugs: Vec<String> = filter_nucleus_nodes(&cached, None)
+            .into_iter()
+            .map(|n| n.slug)
+            .collect();
+        assert_eq!(slugs, vec!["alpha-note", "mid-note", "zeta-note"]);
+    }
+
+    #[test]
+    fn test_nucleus_hud_focus_label_and_chip_tooltip_formatting() {
+        let node = hadron_forge::nucleus_graph::NucleusNode {
+            slug: "gate-race".to_string(),
+            title: "Shared target dir race".to_string(),
+            path: ".hadron/nucleus/notes/gate-race.md".to_string(),
+            incoming_links: vec!["index".to_string(), "invariants".to_string()],
+            outgoing_links: vec!["other-note".to_string()],
+        };
+
+        let healthy = nucleus_hud_focus_label(&node, false, false, true);
+        assert!(healthy.contains("Shared target dir race"));
+        assert!(healthy.contains("gate-race"));
+        assert!(healthy.contains("Knowledge 1.0x"));
+        assert!(healthy.contains("invariant"));
+
+        let drift = nucleus_hud_focus_label(&node, true, true, false);
+        assert!(drift.contains("Drift 1.28x"));
+        assert!(drift.contains("orphan, dead link"));
+
+        let tip = nucleus_note_chip_tooltip(&node, true, false);
+        assert!(tip.contains("Shared target dir race"));
+        assert!(tip.contains("2 in / 1 out"));
+        assert!(tip.contains("Orphan (unindexed)"));
+    }
+
+    #[test]
+    fn test_nucleus_selected_note_panel_preview_never_collapses_under_stacked_banners() {
+        use gpui::{Render, ScrollHandle, TestAppContext};
+
+        struct InspectorHarness {
+            inspector_scroll: ScrollHandle,
+            preview_scroll: ScrollHandle,
+            panel_height: f32,
+        }
+
+        impl Render for InspectorHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let header = h_flex().w_full().h(px(24.0)).child("orphan-dead-note");
+                let banners = v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(div().h(px(18.0)).child("Note Title"))
+                    .child(div().h(px(16.0)).child("Incoming: 0 · Outgoing: 2"))
+                    .child(div().h(px(48.0)).child("Orphan Note Banner"))
+                    .child(div().h(px(56.0)).child("Dead Links Banner"));
+
+                let panel = nucleus_selected_note_panel_layout(
+                    &self.inspector_scroll,
+                    &self.preview_scroll,
+                    header,
+                    banners,
+                    "nucleus-preview-orphan-dead-note",
+                    "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8".to_string(),
+                );
+
+                div()
+                    .w(px(360.0))
+                    .h(px(self.panel_height))
+                    .overflow_hidden()
+                    .child(panel)
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        // Worst-case squeezed height: v_resizable min_size (100px) at narrow 360px rail width.
+        let insp_min = ScrollHandle::new();
+        let prev_min = ScrollHandle::new();
+        let insp_min_check = insp_min.clone();
+        let prev_min_check = prev_min.clone();
+        let (_v1, vcx1) = cx.add_window_view(|_, _| InspectorHarness {
+            inspector_scroll: insp_min,
+            preview_scroll: prev_min,
+            panel_height: 100.0,
+        });
+        vcx1.refresh().expect("refresh squeezed inspector");
+
+        let prev_bounds = prev_min_check.bounds();
+        // Outer preview container enforces `min_h(NUCLEUS_PREVIEW_MIN_HEIGHT)` with 1px top+bottom border (2px inset).
+        let min_inner_h = px(NUCLEUS_PREVIEW_MIN_HEIGHT - 2.0);
+        assert!(
+            prev_bounds.size.height >= min_inner_h,
+            "preview must never collapse below min height even under stacked banners! bounds={prev_bounds:?}"
+        );
+        assert!(
+            prev_bounds.size.width <= px(360.0),
+            "preview must not overflow 360px narrow rail! bounds={prev_bounds:?}"
+        );
+        assert!(
+            insp_min_check.max_offset().y > px(0.0),
+            "outer inspector body must scroll when stacked banners exceed 100px panel height"
+        );
+
+        // Standard resizable height (260px): preview stays visible and contained.
+        let insp_std = ScrollHandle::new();
+        let prev_std = ScrollHandle::new();
+        let prev_std_check = prev_std.clone();
+        let (_v2, vcx2) = cx.add_window_view(|_, _| InspectorHarness {
+            inspector_scroll: insp_std,
+            preview_scroll: prev_std,
+            panel_height: 260.0,
+        });
+        vcx2.refresh().expect("refresh standard inspector");
+        let std_bounds = prev_std_check.bounds();
+        assert!(
+            std_bounds.size.height >= min_inner_h,
+            "standard inspector preview height unexpectedly small: {std_bounds:?}"
+        );
     }
 }
