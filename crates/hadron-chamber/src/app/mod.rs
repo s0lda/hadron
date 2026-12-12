@@ -218,6 +218,7 @@ actions!(
         ToggleReplOverlay,
         ToggleProjectSwitcher,
         ToggleShortcuts,
+        ToggleThemePolarity,
         TerminalCopy,
     ]
 );
@@ -2679,6 +2680,7 @@ pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry { keys: "Ctrl+O / Cmd+O", description: "Open Quick Project Switcher" },
             ShortcutEntry { keys: "F10 / Ctrl+M", description: "Open application menu" },
             ShortcutEntry { keys: "Ctrl+/ / Cmd+/", description: "Toggle Keyboard Shortcuts legend" },
+            ShortcutEntry { keys: "Ctrl+Shift+L / Cmd+Shift+L", description: "Toggle Light / Dark theme" },
             ShortcutEntry { keys: "Escape", description: "Dismiss completions, modals, or previews" },
         ],
     },
@@ -2769,6 +2771,9 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Keyboard Shortcuts legend (Ctrl+/ / Cmd+/)
         KeyBinding::new("ctrl-/", ToggleShortcuts, None),
         KeyBinding::new("cmd-/", ToggleShortcuts, None),
+        // Light / Dark theme polarity toggle (Ctrl+Shift+L / Cmd+Shift+L)
+        KeyBinding::new("ctrl-shift-l", ToggleThemePolarity, None),
+        KeyBinding::new("cmd-shift-l", ToggleThemePolarity, None),
         // Global keyboard dismiss (Escape) to drop completions, modals, overlays, or return focus.
         KeyBinding::new("escape", Dismiss, None),
         // Global text copy (Cmd+C / Ctrl+C / Ctrl+Shift+C) to copy selection from terminal or chat
@@ -3519,6 +3524,8 @@ mod tests {
         assert!(bindings.iter().any(|b| b.contains("ToggleProjectSwitcher") && b.contains(r#"key: "o""#)));
         // Keyboard Shortcuts legend: Ctrl+/ / Cmd+/ -> ToggleShortcuts
         assert!(bindings.iter().any(|b| b.contains("ToggleShortcuts") && b.contains(r#"key: "/""#)));
+        // Light / Dark theme polarity toggle: Ctrl+Shift+L / Cmd+Shift+L -> ToggleThemePolarity
+        assert!(bindings.iter().any(|b| b.contains("ToggleThemePolarity") && b.contains(r#"key: "l""#)));
         // Find in view: Ctrl+F / Cmd+F -> FindInView
         assert!(bindings.iter().any(|b| b.contains("FindInView") && b.contains(r#"key: "f""#)));
     }

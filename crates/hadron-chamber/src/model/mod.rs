@@ -303,11 +303,6 @@ pub fn filter_chat_message_indices_with_role(
         .collect()
 }
 
-/// Filtered indices into `messages` for the virtualized Chat list (`is_chat()` + `query`).
-pub fn filter_chat_message_indices(messages: &[MessageRow], query: &str) -> Vec<usize> {
-    filter_chat_message_indices_with_role(messages, query, ChatRoleFilter::All)
-}
-
 /// Filtered indices into `messages` for the virtualized Event Log list (`kind_filter` + `query`).
 pub fn filter_log_message_indices(
     messages: &[MessageRow],

@@ -1867,12 +1867,24 @@ fn test_filter_chat_and_log_message_indices_by_query_and_kind() {
     assert_eq!(rows.len(), 6);
 
     // Chat indices: rows 0 and 4 are `message`
-    assert_eq!(filter_chat_message_indices(&rows, ""), vec![0, 4]);
-    assert_eq!(filter_chat_message_indices(&rows, "merge gate"), vec![4]);
-    assert_eq!(filter_chat_message_indices(&rows, "to:@acp-claude"), vec![0]);
-    assert_eq!(filter_chat_message_indices(&rows, "to:@acp-agy"), vec![4]);
-    assert_eq!(filter_chat_message_indices(&rows, "@acp-claude feature"), vec![0]);
-    assert!(filter_chat_message_indices(&rows, "nonexistent").is_empty());
+    assert_eq!(filter_chat_message_indices_with_role(&rows, "", ChatRoleFilter::All), vec![0, 4]);
+    assert_eq!(
+        filter_chat_message_indices_with_role(&rows, "merge gate", ChatRoleFilter::All),
+        vec![4]
+    );
+    assert_eq!(
+        filter_chat_message_indices_with_role(&rows, "to:@acp-claude", ChatRoleFilter::All),
+        vec![0]
+    );
+    assert_eq!(
+        filter_chat_message_indices_with_role(&rows, "to:@acp-agy", ChatRoleFilter::All),
+        vec![4]
+    );
+    assert_eq!(
+        filter_chat_message_indices_with_role(&rows, "@acp-claude feature", ChatRoleFilter::All),
+        vec![0]
+    );
+    assert!(filter_chat_message_indices_with_role(&rows, "nonexistent", ChatRoleFilter::All).is_empty());
 
     // Log kind filters
     assert_eq!(
@@ -1938,9 +1950,11 @@ fn test_filtered_indices_of_a_pure_append_extend_the_old_prefix() {
 
     let (old_rows, all_rows) = (project(&old).messages, project(&all).messages);
     for query in ["", "gate", "@acp-agy", "nothing-matches"] {
-        let before = filter_chat_message_indices(&old_rows, query);
-        let after = filter_chat_message_indices(&all_rows, query);
-        assert_eq!(&after[..before.len()], &before[..], "chat query {query:?}");
+        for role in ChatRoleFilter::ALL {
+            let before = filter_chat_message_indices_with_role(&old_rows, query, role);
+            let after = filter_chat_message_indices_with_role(&all_rows, query, role);
+            assert_eq!(&after[..before.len()], &before[..], "chat query {query:?} role {role:?}");
+        }
         for kind in LogKindFilter::ALL {
             let before = filter_log_message_indices(&old_rows, query, kind);
             let after = filter_log_message_indices(&all_rows, query, kind);

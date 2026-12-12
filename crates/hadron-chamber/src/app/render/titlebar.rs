@@ -611,7 +611,7 @@ pub(super) fn theme_polarity_toggle_tooltip(
 ) -> String {
     if is_dark {
         format!(
-            "Switch to {} (light theme)",
+            "Switch to {} (light theme · Ctrl+Shift+L)",
             config::ThemePreset::Daylight.label()
         )
     } else {
@@ -620,7 +620,7 @@ pub(super) fn theme_polarity_toggle_tooltip(
         } else {
             config::ThemePreset::Obsidian
         };
-        format!("Switch to {} (dark theme)", dark.label())
+        format!("Switch to {} (dark theme · Ctrl+Shift+L)", dark.label())
     }
 }
 
@@ -669,10 +669,12 @@ mod tests {
         let to_light = theme_polarity_toggle_tooltip(true, config::ThemePreset::Nord);
         assert!(to_light.contains("Daylight Paper"));
         assert!(to_light.contains("light"));
+        assert!(to_light.contains("Ctrl+Shift+L"));
 
         let to_dark = theme_polarity_toggle_tooltip(false, config::ThemePreset::Nord);
         assert!(to_dark.contains("Nord Frost"));
         assert!(to_dark.contains("dark"));
+        assert!(to_dark.contains("Ctrl+Shift+L"));
 
         let fallback = theme_polarity_toggle_tooltip(false, config::ThemePreset::Daylight);
         assert!(fallback.contains("Obsidian Neutral"));
