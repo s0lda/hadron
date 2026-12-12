@@ -14,14 +14,15 @@ impl super::Chamber {
                 | SettingsTarget::Execution
                 | SettingsTarget::Environment
         );
+        let general_highlighted = is_general_active && !self.settings_general_expanded;
         let mut nav = v_flex()
             .gap_0p5()
             .child(
                 div()
-                    .px_1()
+                    .px_2()
                     .pt_2()
                     .pb_1()
-                    .text_xs()
+                    .text_size(px(10.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_muted())
                     .child("SETTINGS"),
@@ -35,24 +36,53 @@ impl super::Chamber {
                     .px_2()
                     .py_1p5()
                     .rounded_md()
-                    .bg(if is_general_active && !self.settings_general_expanded {
-                        theme::bg_surface_raised()
+                    .border_1()
+                    .border_color(if general_highlighted {
+                        theme::hairline_border()
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .bg(if general_highlighted {
+                        theme::bg_elevated()
                     } else if is_general_active {
                         theme::bg_surface()
                     } else {
                         theme::bg_base()
                     })
-                    .hover(|s| s.bg(theme::bg_surface()))
+                    .hover(|s| {
+                        s.bg(if general_highlighted {
+                            theme::bg_elevated()
+                        } else {
+                            theme::surface_hover()
+                        })
+                    })
                     .cursor_pointer()
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(3.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .flex_none()
+                                    .bg(if general_highlighted {
+                                        theme::accent().into()
+                                    } else if is_general_active {
+                                        theme::accent_soft().into()
+                                    } else {
+                                        gpui::transparent_black()
+                                    }),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .flex_none()
                                     .size(px(24.0))
                                     .text_color(if is_general_active {
                                         theme::accent()
@@ -63,8 +93,15 @@ impl super::Chamber {
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .truncate()
+                                    .font_weight(if is_general_active {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
                                     .text_color(if is_general_active {
                                         theme::text()
                                     } else {
@@ -98,9 +135,19 @@ impl super::Chamber {
                     })),
             )
             .when(self.settings_general_expanded, |nav| {
-                nav.child(self.settings_sub_nav_row(SettingsTarget::Appearance, &target, cx))
-                    .child(self.settings_sub_nav_row(SettingsTarget::Execution, &target, cx))
-                    .child(self.settings_sub_nav_row(SettingsTarget::Environment, &target, cx))
+                nav.child(
+                    v_flex()
+                        .id("settings-general-children")
+                        .ml(px(31.0))
+                        .pl_2()
+                        .py_0p5()
+                        .gap_0p5()
+                        .border_l_1()
+                        .border_color(theme::hairline_border())
+                        .child(self.settings_sub_nav_row(SettingsTarget::Appearance, &target, cx))
+                        .child(self.settings_sub_nav_row(SettingsTarget::Execution, &target, cx))
+                        .child(self.settings_sub_nav_row(SettingsTarget::Environment, &target, cx)),
+                )
             })
             .child(self.settings_nav_row(SettingsTarget::Providers, &target, cx))
             .child(self.settings_nav_row(SettingsTarget::Skills, &target, cx))
@@ -108,10 +155,10 @@ impl super::Chamber {
             .child(self.settings_nav_row(SettingsTarget::GateRules, &target, cx))
             .child(
                 div()
-                    .px_1()
+                    .px_2()
                     .pt_3()
                     .pb_1()
-                    .text_xs()
+                    .text_size(px(10.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_muted())
                     .child("ROSTER"),
@@ -126,14 +173,14 @@ impl super::Chamber {
         if !active_quark_ids.is_empty() {
             nav = nav.child(
                 h_flex()
-                    .px_1()
+                    .px_2()
                     .pt_2()
                     .pb_0p5()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::accent())
                             .child("ACTIVE"),
@@ -143,7 +190,7 @@ impl super::Chamber {
                             .px_1p5()
                             .rounded_full()
                             .bg(theme::bg_surface_raised())
-                            .text_xs()
+                            .text_size(px(10.0))
                             .text_color(theme::text_muted())
                             .child(format!("{}", active_quark_ids.len())),
                     ),
@@ -156,14 +203,14 @@ impl super::Chamber {
         if !catalogue_quark_ids.is_empty() {
             nav = nav.child(
                 h_flex()
-                    .px_1()
+                    .px_2()
                     .pt_2()
                     .pb_0p5()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_muted())
                             .child("CATALOGUE"),
@@ -173,7 +220,7 @@ impl super::Chamber {
                             .px_1p5()
                             .rounded_full()
                             .bg(theme::bg_surface_raised())
-                            .text_xs()
+                            .text_size(px(10.0))
                             .text_color(theme::text_muted())
                             .child(format!("{}", catalogue_quark_ids.len())),
                     ),
@@ -188,6 +235,7 @@ impl super::Chamber {
             h_flex()
                 .id("settings-add-quark-btn")
                 .items_center()
+                .justify_center()
                 .gap_2()
                 .w_full()
                 .px_2()
@@ -195,9 +243,9 @@ impl super::Chamber {
                 .mt_2()
                 .rounded_md()
                 .border_1()
-                .border_color(theme::border())
-                .bg(theme::bg_base())
-                .hover(|s| s.bg(theme::bg_surface_raised()))
+                .border_color(theme::hairline_border())
+                .bg(theme::bg_surface())
+                .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::accent()))
                 .cursor_pointer()
                 .child(Icon::new(IconName::Plus).small().text_color(theme::accent()))
                 .child(
@@ -252,22 +300,34 @@ impl super::Chamber {
         // Left sidebar: a recessed, scrollable nav column of identities.
         let sidebar = v_flex()
             .flex_none()
-            .w(px(220.0))
+            .w(px(228.0))
             .h_full()
             .p_3()
             .gap_2()
             .bg(theme::bg_base())
             .border_r(px(1.0))
-            .border_color(theme::border())
+            .border_color(theme::hairline_border())
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .px_1()
-                    .pb_2()
+                    .px_2()
+                    .pb_2p5()
                     .border_b_1()
                     .border_color(theme::hairline_border())
-                    .child(Icon::new(IconName::Settings).small().text_color(theme::accent()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.0))
+                            .rounded_md()
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .text_color(theme::accent())
+                            .child(Icon::new(IconName::Settings).xsmall()),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -285,35 +345,77 @@ impl super::Chamber {
                     .child(nav),
             );
 
-        // Right panel: header (who + close), the scrollable editor fields, and a
-        // pinned footer (Reset / Done).
+        // Right panel: structured header (icon/avatar + title + subtitle + close),
+        // the scrollable editor fields, and a pinned footer (for Human/Quark targets).
+        let (header_icon, header_title, header_subtitle) =
+            settings_header_meta(&target, &preview.name);
+        let header_badge = match header_icon {
+            Some(ic) => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .size(px(30.0))
+                .rounded_md()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::hairline_border())
+                .text_color(theme::accent())
+                .child(Icon::new(ic).small())
+                .into_any_element(),
+            None => identity_avatar(&preview, 30.0).into_any_element(),
+        };
         let header = h_flex()
+            .id("settings-panel-header")
             .flex_none()
             .items_center()
             .justify_between()
-            .child(div().text_color(theme::text_secondary()).child(
-                match target {
-                    SettingsTarget::General => "General Settings".to_string(),
-                    SettingsTarget::Appearance => "Appearance & Typography".to_string(),
-                    SettingsTarget::Execution => "Execution & Swarm Limits".to_string(),
-                    SettingsTarget::Environment => "Environment & Defaults".to_string(),
-                    SettingsTarget::Providers => "Providers".to_string(),
-                    SettingsTarget::Skills => "Skills".to_string(),
-                    SettingsTarget::Schedules => "Scheduled Tasks".to_string(),
-                    SettingsTarget::GateRules => "Gate Rules".to_string(),
-                    _ => format!("Editing {}", preview.name),
-                },
-            ))
+            .gap_3()
+            .pb_3()
+            .border_b_1()
+            .border_color(theme::hairline_border())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(header_badge)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .truncate()
+                                    .child(header_title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(header_subtitle),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .id("settings-close")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(24.0))
-                    .rounded_full()
+                    .flex_none()
+                    .size(px(26.0))
+                    .rounded_md()
+                    .cursor_pointer()
                     .text_color(theme::text_secondary())
                     .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
+                    .tooltip(|window, cx| Tooltip::new("Close Settings (Esc)").build(window, cx))
                     .child(Icon::new(IconName::WindowClose).small())
                     .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
             );
@@ -656,7 +758,9 @@ impl super::Chamber {
                 .flex_none()
                 .justify_end()
                 .gap_3()
-                .pt_1()
+                .pt_3()
+                .border_t_1()
+                .border_color(theme::hairline_border())
                 .when_some(quark_id_opt, |this, qid| {
                     let dup_id = qid.clone();
                     this.child(
@@ -756,16 +860,27 @@ impl super::Chamber {
             .id(id)
             .items_center()
             .w_full()
-            .pl(px(24.0))
-            .pr_2()
+            .px_2()
             .py_1()
             .rounded_md()
+            .border_1()
+            .border_color(if selected {
+                theme::hairline_border()
+            } else {
+                gpui::transparent_black()
+            })
             .bg(if selected {
-                theme::bg_surface_raised()
+                theme::bg_elevated()
             } else {
                 theme::bg_base()
             })
-            .hover(|s| s.bg(theme::bg_surface()))
+            .hover(|s| {
+                s.bg(if selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::surface_hover()
+                })
+            })
             .cursor_pointer()
             .child(
                 h_flex()
@@ -778,7 +893,8 @@ impl super::Chamber {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(18.0))
+                            .flex_none()
+                            .size(px(16.0))
                             .text_color(if selected {
                                 theme::accent()
                             } else {
@@ -821,6 +937,11 @@ impl super::Chamber {
         let resolved = self.resolve_identity(who.key());
         let selected = &who == current;
         let id = SharedString::from(format!("settings-id-{}", who.key()));
+        let icon_color = if selected {
+            theme::accent()
+        } else {
+            theme::text_muted()
+        };
 
         let (icon_or_avatar, status_dot) = match &who {
             SettingsTarget::General => (
@@ -828,8 +949,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::Settings).small())
                     .into_any_element(),
                 None,
@@ -839,8 +961,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::Palette).small())
                     .into_any_element(),
                 None,
@@ -850,8 +973,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::Cpu).small())
                     .into_any_element(),
                 None,
@@ -861,8 +985,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::Settings).small())
                     .into_any_element(),
                 None,
@@ -872,8 +997,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::Cpu).small())
                     .into_any_element(),
                 None,
@@ -883,8 +1009,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::Folder).small())
                     .into_any_element(),
                 None,
@@ -894,8 +1021,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::CircleCheck).small())
                     .into_any_element(),
                 None,
@@ -905,8 +1033,9 @@ impl super::Chamber {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_none()
                     .size(px(24.0))
-                    .text_color(theme::text_muted())
+                    .text_color(icon_color)
                     .child(Icon::new(IconName::TriangleAlert).small())
                     .into_any_element(),
                 None,
@@ -974,6 +1103,7 @@ impl super::Chamber {
                     theme::surface_hover()
                 })
             })
+            .cursor_pointer()
             .child(
                 h_flex()
                     .items_center()
@@ -998,6 +1128,11 @@ impl super::Chamber {
                             .flex_1()
                             .min_w_0()
                             .text_sm()
+                            .font_weight(if selected {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
                             .truncate()
                             .text_color(if selected {
                                 theme::text()
@@ -2929,6 +3064,66 @@ impl super::Chamber {
     }
 }
 
+/// Pure metadata for the Settings right-panel header: optional category icon (`None` for
+/// Human/Quark targets, which render their live avatar), title, and concise subtitle.
+pub(super) fn settings_header_meta(
+    target: &SettingsTarget,
+    preview_name: &str,
+) -> (Option<IconName>, String, &'static str) {
+    match target {
+        SettingsTarget::General => (
+            Some(IconName::Settings),
+            "General Settings".to_string(),
+            "Appearance, execution limits, and workspace environment",
+        ),
+        SettingsTarget::Appearance => (
+            Some(IconName::Palette),
+            "Appearance & Typography".to_string(),
+            "Theme presets, accent color, fonts, and layout density",
+        ),
+        SettingsTarget::Execution => (
+            Some(IconName::Cpu),
+            "Execution & Swarm Limits".to_string(),
+            "Concurrency bounds, watchdogs, merge strategy, and nucleus budget",
+        ),
+        SettingsTarget::Environment => (
+            Some(IconName::Settings),
+            "Environment & Defaults".to_string(),
+            "Default mode, editor, audio cues, notifications, and sandboxing",
+        ),
+        SettingsTarget::Providers => (
+            Some(IconName::Cpu),
+            "Providers".to_string(),
+            "Connect ACP agents, CLI tools, and HTTP model endpoints",
+        ),
+        SettingsTarget::Skills => (
+            Some(IconName::Folder),
+            "Skills".to_string(),
+            "Standard swarm procedures and custom repository or global skills",
+        ),
+        SettingsTarget::Schedules => (
+            Some(IconName::CircleCheck),
+            "Scheduled Tasks".to_string(),
+            "Recurring cron jobs and missed-run policies",
+        ),
+        SettingsTarget::GateRules => (
+            Some(IconName::TriangleAlert),
+            "Gate Rules".to_string(),
+            "Declarative pre-merge audit rules and local Git hooks",
+        ),
+        SettingsTarget::Human => (
+            None,
+            format!("Editing {preview_name}"),
+            "Display name, avatar, and accent color in the chamber",
+        ),
+        SettingsTarget::Quark(_) => (
+            None,
+            format!("Editing {preview_name}"),
+            "Identity, model, reasoning effort, permissions, and skill policy",
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HookBadgeTone {
     Success,
@@ -3197,5 +3392,75 @@ mod overlay_tests {
             state: HookInstallState::NotInstalled,
         };
         assert!(format_hook_indicators(&plain_uninstalled).is_empty());
+    }
+
+    #[test]
+    fn settings_header_meta_covers_all_targets_with_icon_and_subtitle() {
+        let categories = [
+            SettingsTarget::General,
+            SettingsTarget::Appearance,
+            SettingsTarget::Execution,
+            SettingsTarget::Environment,
+            SettingsTarget::Providers,
+            SettingsTarget::Skills,
+            SettingsTarget::Schedules,
+            SettingsTarget::GateRules,
+        ];
+        for target in &categories {
+            let (icon, title, subtitle) = settings_header_meta(target, "Jake");
+            assert!(icon.is_some(), "category {target:?} should expose a header icon");
+            assert!(!title.is_empty(), "category {target:?} needs a non-empty title");
+            assert!(
+                !subtitle.is_empty(),
+                "category {target:?} needs a non-empty subtitle"
+            );
+        }
+
+        let (human_icon, human_title, human_sub) =
+            settings_header_meta(&SettingsTarget::Human, "Jake");
+        assert!(human_icon.is_none());
+        assert_eq!(human_title, "Editing Jake");
+        assert!(!human_sub.is_empty());
+
+        let (quark_icon, quark_title, quark_sub) =
+            settings_header_meta(&SettingsTarget::Quark("cli-agy".into()), "Agy");
+        assert!(quark_icon.is_none());
+        assert_eq!(quark_title, "Editing Agy");
+        assert!(!quark_sub.is_empty());
+    }
+
+    #[test]
+    fn settings_sidebar_general_and_nav_rows_share_aligned_axis() {
+        let src = include_str!("overlay.rs");
+
+        let gen_start = src
+            .find(".id(\"settings-group-general\")")
+            .expect("settings-group-general exists");
+        let gen_end = src[gen_start..]
+            .find(".id(\"settings-general-children\")")
+            .expect("settings-general-children follows settings-group-general");
+        let general_block = &src[gen_start..gen_start + gen_end];
+        assert!(
+            general_block.contains(".border_1()")
+                && general_block.contains(".px_2()")
+                && general_block.contains(".w(px(3.0))")
+                && general_block.contains(".size(px(24.0))"),
+            "settings-group-general must match settings_nav_row horizontal geometry"
+        );
+
+        let nav_start = src
+            .find("pub(super) fn settings_nav_row(")
+            .expect("settings_nav_row exists");
+        let nav_end = src[nav_start..]
+            .find("pub(super) fn skills_settings_view(")
+            .expect("skills_settings_view follows settings_nav_row");
+        let nav_block = &src[nav_start..nav_start + nav_end];
+        assert!(
+            nav_block.contains(".border_1()")
+                && nav_block.contains(".px_2()")
+                && nav_block.contains(".w(px(3.0))")
+                && nav_block.contains(".cursor_pointer()"),
+            "settings_nav_row must match aligned geometry and cursor_pointer"
+        );
     }
 }

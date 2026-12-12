@@ -104,14 +104,34 @@ impl RenderOnce for AppMenuButton {
 }
 
 /// Pure in-memory label for the App Menu's `Rename` item, surfacing the live session's
-/// current name (explicit `/rename` or inferred) with zero disk I/O.
+/// current name (explicit `/rename` or inferred) with zero disk I/O and no trailing ellipsis.
 pub(super) fn rename_menu_label(events: &[hadron_lattice::Event]) -> String {
     match hadron_lattice::resolve_session_name(events) {
         Some(name) => {
             let display = hadron_lattice::truncate_title(&name, 32);
-            format!("Rename \"{display}\"…")
+            format!("Rename \"{display}\"")
         }
-        None => "Rename Session…".to_string(),
+        None => "Rename Session".to_string(),
+    }
+}
+
+/// Pure in-memory label for the App Menu's update item without trailing ellipsis dots.
+pub(super) fn update_menu_label(state: &crate::app::UpdateState) -> String {
+    match state {
+        crate::app::UpdateState::Available { version, .. } => {
+            format!("Update to v{version}")
+        }
+        crate::app::UpdateState::PendingBuild { version } => {
+            format!("Building v{version}")
+        }
+        crate::app::UpdateState::Installing { version } => {
+            format!("Installing v{version}")
+        }
+        crate::app::UpdateState::Installed { version } => {
+            format!("v{version} installed — restarting")
+        }
+        crate::app::UpdateState::Checking => "Checking for Updates".to_string(),
+        _ => "Check for Updates".to_string(),
     }
 }
 
@@ -133,26 +153,11 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
                 let chamber = view.read(cx);
                 let unread = chamber.has_unread_changelog();
                 let rename_label = rename_menu_label(&chamber.events);
-                let update_label = match &chamber.update_state {
-                    crate::app::UpdateState::Available { version, .. } => {
-                        format!("Update to v{}…", version)
-                    }
-                    crate::app::UpdateState::PendingBuild { version } => {
-                        format!("Building v{}…", version)
-                    }
-                    crate::app::UpdateState::Installing { version } => {
-                        format!("Installing v{}…", version)
-                    }
-                    crate::app::UpdateState::Installed { version } => {
-                        format!("v{} installed — restarting…", version)
-                    }
-                    crate::app::UpdateState::Checking => "Checking for Updates…".to_string(),
-                    _ => "Check for Updates…".to_string(),
-                };
+                let update_label = update_menu_label(&chamber.update_state);
                 (unread, rename_label, update_label)
             };
             menu.item(
-                PopupMenuItem::new("Open Workspace…").on_click(move |_, _, cx| {
+                PopupMenuItem::new("Open Workspace").on_click(move |_, _, cx| {
                     open_workspace.update(cx, |this, cx| this.toggle_project_switcher(cx));
                 }),
             )
@@ -239,7 +244,7 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
             })
             .separator()
             .item(
-                PopupMenuItem::new("Settings…").on_click(move |_, window, cx| {
+                PopupMenuItem::new("Settings").on_click(move |_, window, cx| {
                     settings.update(cx, |this, cx| this.open_settings(window, cx));
                 }),
             )
@@ -2241,7 +2246,7 @@ mod draft_tests {
     fn rename_menu_label_surfaces_live_session_name_or_default() {
         use hadron_lattice::{Actor, Event, Kind};
 
-        assert_eq!(rename_menu_label(&[]), "Rename Session…");
+        assert_eq!(rename_menu_label(&[]), "Rename Session");
 
         let inferred_events = vec![Event::new(
             Actor::Human,
@@ -2252,7 +2257,7 @@ mod draft_tests {
         )];
         assert_eq!(
             rename_menu_label(&inferred_events),
-            "Rename \"Fix session archive naming in…\"…"
+            "Rename \"Fix session archive naming in…\""
         );
 
         let explicit_events = vec![Event::new(
@@ -2264,7 +2269,61 @@ mod draft_tests {
         )];
         assert_eq!(
             rename_menu_label(&explicit_events),
-            "Rename \"Router Fix\"…"
+            "Rename \"Router Fix\""
+        );
+    }
+
+    #[test]
+    fn app_menu_labels_omit_trailing_ellipsis() {
+        use crate::app::UpdateState;
+
+        let states = [
+            UpdateState::Idle,
+            UpdateState::Checking,
+            UpdateState::UpToDate,
+            UpdateState::Available {
+                version: "0.33.93".to_string(),
+                commit: None,
+            },
+            UpdateState::PendingBuild {
+                version: "0.33.93".to_string(),
+            },
+            UpdateState::Installing {
+                version: "0.33.93".to_string(),
+            },
+            UpdateState::Installed {
+                version: "0.33.93".to_string(),
+            },
+            UpdateState::Failed("net".to_string()),
+        ];
+
+        for state in &states {
+            let label = update_menu_label(state);
+            assert!(
+                !label.ends_with('…') && !label.ends_with("..."),
+                "update menu label must not end with ellipsis: {label}"
+            );
+        }
+        assert_eq!(update_menu_label(&UpdateState::Idle), "Check for Updates");
+        assert_eq!(
+            update_menu_label(&UpdateState::Available {
+                version: "0.33.93".to_string(),
+                commit: None,
+            }),
+            "Update to v0.33.93"
+        );
+
+        let src = include_str!("widgets.rs");
+        let start = src.find("fn app_menu_dropdown(").expect("app_menu_dropdown exists");
+        let end = src[start..]
+            .find("pub(super) fn window_control_area_for_id(")
+            .expect("window_control_area_for_id follows app_menu_dropdown");
+        let body = &src[start..start + end];
+        assert!(
+            !body.contains("Settings…")
+                && !body.contains("Open Workspace…")
+                && !body.contains("Check for Updates…"),
+            "app_menu_dropdown must not contain trailing ellipsis dots"
         );
     }
 
