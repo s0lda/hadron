@@ -7,10 +7,13 @@
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use super::*;
 use gpui::{canvas, fill, point, px, size, Bounds, Hsla, MouseButton, PathBuilder};
 use crate::model::tasks::TaskState;
+
+static SWARM_3D_DRAG_MOVED: AtomicBool = AtomicBool::new(false);
 
 /// 3D point in virtual sphere coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -239,6 +242,332 @@ pub fn focus_angles_for_spherical(theta: f32, phi: f32) -> (f32, f32) {
     }
     let pitch = theta.clamp(-1.45, 1.45);
     (yaw, pitch)
+}
+
+/// Theme-polarity-aware palette for the `Swarm 3D` canvas and `Dependencies` graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SwarmCanvasPalette {
+    pub is_dark: bool,
+    pub star_primary: Hsla,
+    pub star_secondary: Hsla,
+    pub star_sparkle: Hsla,
+    pub core_nebula: Hsla,
+    pub core_corona: Hsla,
+    pub core_inner: Hsla,
+    pub core_center: Hsla,
+    pub lattice_back: Hsla,
+    pub lattice_front: Hsla,
+    pub lattice_node_halo: Hsla,
+    pub lattice_node_front: Hsla,
+    pub lattice_node_back: Hsla,
+    pub latitude_ring: Hsla,
+    pub meridian_ring: Hsla,
+    pub belt_ring: Hsla,
+    pub photon_halo: Hsla,
+    pub photon_core: Hsla,
+    pub delegation_stream: Hsla,
+    pub delegation_packet: Hsla,
+    pub node_rim: Hsla,
+    pub node_specular: Hsla,
+    pub selection_reticle: Hsla,
+    pub dep_edge_neutral: Hsla,
+    pub dep_edge_selected: Hsla,
+    pub dep_edge_modified: Hsla,
+    pub dep_edge_impacted: Hsla,
+    pub diagram_layers: [Hsla; 8],
+}
+
+impl SwarmCanvasPalette {
+    pub(crate) fn for_theme() -> Self {
+        let is_dark = theme::is_dark();
+        let diagram = theme::diagram_palette();
+        let diagram_layers = diagram.map(Hsla::from);
+        if is_dark {
+            Self {
+                is_dark: true,
+                star_primary: theme::accent().opacity(0.38).into(),
+                star_secondary: theme::info().opacity(0.30).into(),
+                star_sparkle: theme::text().opacity(0.45).into(),
+                core_nebula: theme::bg_surface_raised().opacity(0.24).into(),
+                core_corona: theme::accent().opacity(0.20).into(),
+                core_inner: theme::info().opacity(0.34).into(),
+                core_center: theme::text().opacity(0.70).into(),
+                lattice_back: theme::accent().opacity(0.10).into(),
+                lattice_front: theme::info().opacity(0.18).into(),
+                lattice_node_halo: theme::accent().opacity(0.24).into(),
+                lattice_node_front: theme::text().opacity(0.82).into(),
+                lattice_node_back: theme::text_muted().opacity(0.30).into(),
+                latitude_ring: theme::accent().opacity(0.13).into(),
+                meridian_ring: theme::accent().opacity(0.11).into(),
+                belt_ring: theme::info().opacity(0.22).into(),
+                photon_halo: theme::accent().opacity(0.28).into(),
+                photon_core: theme::text().opacity(0.92).into(),
+                delegation_stream: theme::accent().opacity(0.60).into(),
+                delegation_packet: theme::success().into(),
+                node_rim: theme::canvas_base(),
+                node_specular: theme::text().opacity(0.68).into(),
+                selection_reticle: theme::info().opacity(0.24).into(),
+                dep_edge_neutral: diagram[6].opacity(0.42).into(),
+                dep_edge_selected: theme::accent().opacity(0.92).into(),
+                dep_edge_modified: theme::warning().opacity(0.85).into(),
+                dep_edge_impacted: theme::info().opacity(0.78).into(),
+                diagram_layers,
+            }
+        } else {
+            Self {
+                is_dark: false,
+                star_primary: theme::accent().opacity(0.42).into(),
+                star_secondary: theme::info().opacity(0.38).into(),
+                star_sparkle: diagram[5].opacity(0.46).into(),
+                core_nebula: theme::accent().opacity(0.11).into(),
+                core_corona: theme::accent().opacity(0.18).into(),
+                core_inner: theme::info().opacity(0.30).into(),
+                core_center: theme::bg_surface().opacity(0.92).into(),
+                lattice_back: theme::accent().opacity(0.14).into(),
+                lattice_front: theme::info().opacity(0.26).into(),
+                lattice_node_halo: theme::info().opacity(0.28).into(),
+                lattice_node_front: theme::accent().opacity(0.78).into(),
+                lattice_node_back: theme::text_muted().opacity(0.32).into(),
+                latitude_ring: theme::accent().opacity(0.22).into(),
+                meridian_ring: theme::accent().opacity(0.18).into(),
+                belt_ring: theme::info().opacity(0.32).into(),
+                photon_halo: theme::accent().opacity(0.30).into(),
+                photon_core: theme::info().opacity(0.92).into(),
+                delegation_stream: theme::accent().opacity(0.72).into(),
+                delegation_packet: theme::success().into(),
+                node_rim: theme::canvas_base(),
+                node_specular: theme::bg_surface().opacity(0.88).into(),
+                selection_reticle: theme::accent().opacity(0.26).into(),
+                dep_edge_neutral: diagram[6].opacity(0.55).into(),
+                dep_edge_selected: theme::accent().opacity(0.94).into(),
+                dep_edge_modified: theme::warning().opacity(0.88).into(),
+                dep_edge_impacted: theme::info().opacity(0.85).into(),
+                diagram_layers,
+            }
+        }
+    }
+
+    pub(crate) fn layer_color(&self, layer_ix: usize) -> Hsla {
+        self.diagram_layers[layer_ix % self.diagram_layers.len()]
+    }
+}
+
+pub(crate) fn visualizer_mode_tooltip(mode: VisualizerMode) -> &'static str {
+    match mode {
+        VisualizerMode::Swarm3D => "Interactive 3D topology of seated and catalogue quarks",
+        VisualizerMode::CratesAndModules => {
+            "Workspace crate dependency layers and intra-crate module drill-down"
+        }
+        VisualizerMode::NucleusGraph => "Knowledge graph of Nucleus lessons, orphans, and links",
+    }
+}
+
+pub(crate) fn phase_status_icon_and_label(
+    is_excited: bool,
+    is_enabled: bool,
+    live_phase: Option<hadron_lattice::live::Doing>,
+) -> (Option<IconName>, &'static str) {
+    if is_excited {
+        match live_phase {
+            Some(hadron_lattice::live::Doing::Thinking) => {
+                (Some(IconName::Bot), "Thinking (Reasoning)")
+            }
+            Some(hadron_lattice::live::Doing::Working) => {
+                (Some(IconName::Cpu), "Working (Tool Execution)")
+            }
+            Some(hadron_lattice::live::Doing::Planning) => {
+                (Some(IconName::Folder), "Planning (Task Breakdown)")
+            }
+            Some(hadron_lattice::live::Doing::Speaking) => {
+                (Some(IconName::Bot), "Speaking (Field Reply)")
+            }
+            Some(hadron_lattice::live::Doing::Gating) => {
+                (Some(IconName::CircleCheck), "Gating (Merge Gate / Checks)")
+            }
+            None => (Some(IconName::Asterisk), "Excited (Active Turn / Task)"),
+        }
+    } else if is_enabled {
+        (None, "Idle · Ready")
+    } else {
+        (None, "Catalogue · Inactive")
+    }
+}
+
+pub(crate) fn quark_chip_tooltip(
+    name: &str,
+    id: &str,
+    model: &str,
+    phase: Option<hadron_lattice::live::Doing>,
+    detail: Option<&str>,
+) -> String {
+    let phase_str = match phase {
+        Some(p) => p.label(),
+        None => "Idle",
+    };
+    match detail.filter(|d| !d.trim().is_empty()) {
+        Some(d) => format!("{name} (@{id}) · {model} · {phase_str}: {d}"),
+        None => format!("{name} (@{id}) · {model} · {phase_str}"),
+    }
+}
+
+pub(crate) fn sorted_crate_names(crate_positions: &HashMap<String, (f32, f32)>) -> Vec<String> {
+    let mut names: Vec<String> = crate_positions.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+pub(crate) fn sorted_crate_edges(
+    edges: &[hadron_forge::topology::TopologyEdge],
+    crate_name: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut deps: Vec<String> = edges
+        .iter()
+        .filter(|e| e.relation == "depends_on" && e.source_id == crate_name)
+        .map(|e| e.target_id.clone())
+        .collect();
+    deps.sort();
+    deps.dedup();
+
+    let mut dependents: Vec<String> = edges
+        .iter()
+        .filter(|e| e.relation == "depends_on" && e.target_id == crate_name)
+        .map(|e| e.source_id.clone())
+        .collect();
+    dependents.sort();
+    dependents.dedup();
+
+    (deps, dependents)
+}
+
+pub(crate) fn crate_node_card_width(inspector_width: f32) -> f32 {
+    if inspector_width <= 0.0 {
+        168.0
+    } else {
+        (inspector_width * 0.28).clamp(112.0, 168.0)
+    }
+}
+
+pub(crate) fn crate_tooltip_text(
+    name: &str,
+    layer_ix: usize,
+    dep_count: usize,
+    rdep_count: usize,
+    is_direct: bool,
+    is_impacted: bool,
+) -> String {
+    let status = if is_direct {
+        " · Direct Modified"
+    } else if is_impacted {
+        " · Downstream Impacted"
+    } else {
+        ""
+    };
+    format!("{name} · Layer L{layer_ix} · {dep_count} deps · {rdep_count} rdeps{status}")
+}
+
+fn swarm_3d_header_bar(
+    mode_switcher: impl IntoElement,
+    hud_summary: impl IntoElement,
+    hud_controls: impl IntoElement,
+) -> gpui::Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex_wrap()
+        .gap_2()
+        .justify_between()
+        .items_center()
+        .px_4()
+        .py_2()
+        .border_b_1()
+        .border_color(theme::hairline_border())
+        .child(mode_switcher)
+        .child(hud_summary)
+        .child(hud_controls)
+}
+
+fn swarm_3d_legend_pill() -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id("swarm-3d-legend")
+        .absolute()
+        .left_3()
+        .bottom_3()
+        .max_w(gpui::relative(0.92))
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(theme::glass_card().opacity(0.88))
+        .border_1()
+        .border_color(theme::hairline_border())
+        .text_xs()
+        .text_color(theme::text_muted())
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().size_2().rounded_full().bg(theme::accent()))
+                .child("Inner 1.0x Seated"),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .size_2()
+                        .rounded_full()
+                        .bg(theme::text_muted().opacity(0.55)),
+                )
+                .child("Outer 1.28x Catalogue"),
+        )
+        .child(div().child("Drag orbit · Scroll zoom"))
+}
+
+fn crate_inspector_links_row(
+    deps_chips: Vec<gpui::AnyElement>,
+    dependents_chips: Vec<gpui::AnyElement>,
+) -> gpui::Div {
+    let deps_empty = deps_chips.is_empty();
+    let dependents_empty = dependents_chips.is_empty();
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_1p5()
+        .items_center()
+        .text_xs()
+        .child(
+            h_flex()
+                .min_w_0()
+                .max_w_full()
+                .flex_wrap()
+                .gap_1p5()
+                .items_center()
+                .child(div().flex_shrink_0().text_color(theme::text_muted()).child("Dependencies:"))
+                .children(deps_chips)
+                .when(deps_empty, |row| {
+                    row.child(div().text_color(theme::text_muted()).child("None"))
+                }),
+        )
+        .child(
+            h_flex()
+                .min_w_0()
+                .max_w_full()
+                .flex_wrap()
+                .gap_1p5()
+                .items_center()
+                .child(div().flex_shrink_0().text_color(theme::text_muted()).child("Dependents:"))
+                .children(dependents_chips)
+                .when(dependents_empty, |row| {
+                    row.child(div().text_color(theme::text_muted()).child("None"))
+                }),
+        )
 }
 
 /// A projected node ready for depth-sorted rendering and click hit-testing.
@@ -478,26 +807,35 @@ impl super::Chamber {
         let auto_spin = self.visualizer_auto_spin;
         let active_count = roster.iter().filter(|r| r.enabled && r.adopted).count();
         let excited_count = excited_quark_ids.len();
+        let palette = SwarmCanvasPalette::for_theme();
 
         // Top Status HUD with unambiguous stats and state chips
         let hud_summary = h_flex()
+            .flex_wrap()
+            .min_w_0()
+            .max_w_full()
             .gap_2()
             .items_center()
             .child(
                 div()
+                    .id("vis-seated-summary")
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(theme::tab_bar_bg())
+                    .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::accent())
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Seated quarks adopted in this workspace").build(window, cx)
+                    })
                     .child(format!("{active_count} Seated")),
             )
             .child(
                 if excited_count > 0 {
                     div()
+                        .id("vis-excited-summary")
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -510,6 +848,10 @@ impl super::Chamber {
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::success())
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Quarks currently thinking, working, or gating")
+                                .build(window, cx)
+                        })
                         .child(
                             div()
                                 .size_2()
@@ -519,22 +861,26 @@ impl super::Chamber {
                         .child(format!("{excited_count} Excited"))
                 } else {
                     div()
+                        .id("vis-idle-summary")
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .px_2p5()
                         .py_1()
                         .rounded_full()
-                        .bg(theme::tab_bar_bg())
+                        .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::hairline_border())
                         .text_xs()
                         .text_color(theme::text_muted())
+                        .tooltip(|window, cx| {
+                            Tooltip::new("All seated quarks are currently idle").build(window, cx)
+                        })
                         .child(
                             div()
                                 .size_2()
                                 .rounded_full()
-                                .bg(theme::info().opacity(0.4)),
+                                .bg(theme::info().opacity(0.45)),
                         )
                         .child("All Quarks Idle")
                 },
@@ -542,22 +888,15 @@ impl super::Chamber {
 
         // HUD Controls (Auto-Spin, Reset, Zoom In/Out)
         let hud_controls = h_flex()
+            .flex_wrap()
+            .min_w_0()
+            .max_w_full()
             .gap_1p5()
             .items_center()
             .child(
-                div()
-                    .id("vis-zoom-out")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
-                    .child("−")
+                widgets::chip_button("vis-zoom-out")
+                    .tooltip(|window, cx| Tooltip::new("Zoom out (scroll down)").build(window, cx))
+                    .child(Icon::new(IconName::Minus).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.visualizer_zoom = (this.visualizer_zoom - 0.15).clamp(0.5, 3.0);
                         cx.notify();
@@ -565,44 +904,44 @@ impl super::Chamber {
             )
             .child(
                 div()
-                    .px_2()
-                    .py_1()
+                    .px_1p5()
+                    .py_0p5()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format!("{:.0}%", zoom * 100.0)),
             )
             .child(
-                div()
-                    .id("vis-zoom-in")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
-                    .child("+")
+                widgets::chip_button("vis-zoom-in")
+                    .tooltip(|window, cx| Tooltip::new("Zoom in (scroll up)").build(window, cx))
+                    .child(Icon::new(IconName::Plus).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.visualizer_zoom = (this.visualizer_zoom + 0.15).clamp(0.5, 3.0);
                         cx.notify();
                     })),
             )
             .child(
-                div()
-                    .id("vis-toggle-spin")
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(if auto_spin { theme::accent() } else { theme::text_muted() })
-                    .hover(|s| s.text_color(theme::text()))
+                widgets::chip_button("vis-toggle-spin")
+                    .when(auto_spin, |btn| {
+                        btn.bg(theme::accent_soft())
+                            .border_color(theme::accent().opacity(0.55))
+                            .text_color(theme::accent())
+                    })
+                    .tooltip(move |window, cx| {
+                        let tip = if auto_spin {
+                            "Pause automatic sphere rotation"
+                        } else {
+                            "Resume automatic sphere rotation"
+                        };
+                        Tooltip::new(tip).build(window, cx)
+                    })
+                    .child(
+                        Icon::new(if auto_spin {
+                            IconName::Pause
+                        } else {
+                            IconName::Play
+                        })
+                        .xsmall(),
+                    )
                     .child(if auto_spin { "Auto-Spin: ON" } else { "Auto-Spin: OFF" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.visualizer_auto_spin = !this.visualizer_auto_spin;
@@ -611,18 +950,11 @@ impl super::Chamber {
                     })),
             )
             .child(
-                div()
-                    .id("vis-reset-cam")
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme::tab_bar_bg())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
+                widgets::chip_button("vis-reset-cam")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Reset camera orbit, zoom, and selection").build(window, cx)
+                    })
+                    .child(Icon::new(IconName::Redo).xsmall())
                     .child("Reset View")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.visualizer_yaw = 0.0;
@@ -637,27 +969,7 @@ impl super::Chamber {
         let mode_switcher = self.visualizer_mode_switcher_header(cx);
 
         // Header strip
-        let header = h_flex()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .flex_wrap()
-            .gap_2()
-            .justify_between()
-            .items_center()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(theme::hairline_border())
-            .child(mode_switcher)
-            .child(hud_summary)
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .items_center()
-                    .child(hud_controls),
-            );
+        let header = swarm_3d_header_bar(mode_switcher, hud_summary, hud_controls);
 
         // Interactive Live Swarm Activity & Seated Quarks Dock
         let seated_nodes: Vec<ProjectedQuarkNode> = nodes.iter().filter(|n| n.is_seated).cloned().collect();
@@ -686,21 +998,29 @@ impl super::Chamber {
                         let p_color: Hsla = phase_halo_color(node.live_phase);
                         let p_rgba: gpui::Rgba = p_color.into();
 
-                        let chip_bg = if is_sel {
-                            theme::tab_bar_bg()
+                        let chip_bg: Hsla = if is_sel {
+                            theme::accent_soft().into()
                         } else if node.is_excited {
-                            p_rgba.opacity(0.12)
+                            p_rgba.opacity(0.14).into()
                         } else {
-                            theme::tab_bar_bg().opacity(0.60)
+                            theme::bg_elevated().into()
                         };
 
-                        let chip_border = if is_sel {
-                            theme::accent()
+                        let chip_border: Hsla = if is_sel {
+                            theme::accent().into()
                         } else if node.is_excited {
-                            p_rgba.opacity(0.40)
+                            p_rgba.opacity(0.40).into()
                         } else {
-                            theme::hairline_border().into()
+                            theme::hairline_border()
                         };
+
+                        let chip_tip = quark_chip_tooltip(
+                            &node.name,
+                            &node.id,
+                            &node.model,
+                            node.live_phase,
+                            node.live_detail.as_deref(),
+                        );
 
                         h_flex()
                             .id(SharedString::from(format!("vis-dock-chip-{}", node.id)))
@@ -713,6 +1033,9 @@ impl super::Chamber {
                             .bg(chip_bg)
                             .border_1()
                             .border_color(chip_border)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(SharedString::from(chip_tip.clone())).build(window, cx)
+                            })
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -760,7 +1083,7 @@ impl super::Chamber {
                                         .child(super::chat::format_duration(secs as i64)),
                                 )
                             })
-                            .hover(|s| s.border_color(theme::accent()).bg(theme::tab_bar_bg()))
+                            .hover(|s| s.border_color(theme::accent()).bg(theme::surface_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.visualizer_selected_quark = Some(qid.clone());
                                 let (snap_yaw, snap_pitch) = focus_angles_for_spherical(th, ph);
@@ -780,20 +1103,8 @@ impl super::Chamber {
 
         let selected_hud = selected_node_info.map(|node| {
             let qid_for_info = node.id.clone();
-            let state_str = if node.is_excited {
-                match node.live_phase {
-                    Some(hadron_lattice::live::Doing::Thinking) => "⚡ Thinking (Reasoning)",
-                    Some(hadron_lattice::live::Doing::Working) => "⚡ Working (Tool Execution)",
-                    Some(hadron_lattice::live::Doing::Planning) => "⚡ Planning (Task Breakdown)",
-                    Some(hadron_lattice::live::Doing::Speaking) => "⚡ Speaking (Field Reply)",
-                    Some(hadron_lattice::live::Doing::Gating) => "⚡ Gating (Merge Gate / Checks)",
-                    None => "⚡ Excited (Active Turn / Task)",
-                }
-            } else if node.is_enabled {
-                "● Idle · Ready"
-            } else {
-                "○ Catalogue · Inactive"
-            };
+            let (state_icon, state_label) =
+                phase_status_icon_and_label(node.is_excited, node.is_enabled, node.live_phase);
 
             let ctx_opt = self.latest_context(&node.id);
             let telemetry_str = if let Some(ctx) = ctx_opt {
@@ -823,6 +1134,7 @@ impl super::Chamber {
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
+                .flex_wrap()
                 .gap_2()
                 .justify_between()
                 .items_center()
@@ -856,6 +1168,7 @@ impl super::Chamber {
                                     h_flex()
                                         .min_w_0()
                                         .overflow_hidden()
+                                        .flex_wrap()
                                         .gap_2()
                                         .items_center()
                                         .child(
@@ -880,18 +1193,39 @@ impl super::Chamber {
                                             )
                                         })
                                         .child(
-                                            div()
+                                            h_flex()
                                                 .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(if node.is_excited { phase_rgba.opacity(0.18) } else { theme::tab_bar_bg() })
+                                                .bg(if node.is_excited { phase_rgba.opacity(0.18).into() } else { theme::bg_elevated() })
                                                 .border_1()
-                                                .border_color(if node.is_excited { phase_rgba.opacity(0.4) } else { theme::hairline_border().into() })
+                                                .border_color(if node.is_excited { phase_rgba.opacity(0.4).into() } else { theme::hairline_border() })
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(if node.is_excited { phase_rgba } else { theme::text_muted() })
-                                                .child(state_str),
+                                                .text_color(if node.is_excited { phase_rgba.into() } else { theme::text_muted() })
+                                                .child(if let Some(icon) = state_icon {
+                                                    Icon::new(icon)
+                                                        .xsmall()
+                                                        .text_color(phase_rgba)
+                                                        .into_any_element()
+                                                } else if node.is_enabled {
+                                                    div()
+                                                        .size_2()
+                                                        .rounded_full()
+                                                        .bg(theme::success())
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .size_2()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(theme::text_muted())
+                                                        .into_any_element()
+                                                })
+                                                .child(state_label),
                                         ),
                                 )
                                 .child(
@@ -937,13 +1271,30 @@ impl super::Chamber {
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .items_center()
+                        .gap_1p5()
                         .child(
-                            text_button("vis-open-info", "View Details").on_click(cx.listener(
-                                move |this, _, _window, cx| {
+                            widgets::chip_button("vis-open-info")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Open quark details and configuration")
+                                        .build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Info).xsmall())
+                                .child("View Details")
+                                .on_click(cx.listener(move |this, _, _window, cx| {
                                     this.open_quark_info(qid_for_info.clone(), InfoTab::Home, cx);
-                                },
-                            )),
+                                })),
+                        )
+                        .child(
+                            widgets::chip_button("close-quark-inspector")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Dismiss quark selection").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.visualizer_selected_quark = None;
+                                    cx.notify();
+                                })),
                         ),
                 )
         });
@@ -984,9 +1335,9 @@ impl super::Chamber {
                     };
 
                     let star_color = match star.color_type {
-                        0 => theme::accent().opacity(0.35 * depth_a * shimmer),
-                        1 => theme::info().opacity(0.28 * depth_a * shimmer),
-                        _ => theme::text().opacity(0.45 * depth_a * shimmer),
+                        0 => palette.star_primary.opacity(depth_a * shimmer),
+                        1 => palette.star_secondary.opacity(depth_a * shimmer),
+                        _ => palette.star_sparkle.opacity(depth_a * shimmer),
                     };
 
                     window.paint_quad(fill(star_bounds, star_color).corner_radii(star_r));
@@ -1005,7 +1356,7 @@ impl super::Chamber {
                     size: size(r_nebula * 2.0, r_nebula * 2.0),
                 };
                 window.paint_quad(
-                    fill(nebula_bounds, theme::bg_surface_raised().opacity(0.22 * core_pulse)).corner_radii(r_nebula),
+                    fill(nebula_bounds, palette.core_nebula.opacity(core_pulse)).corner_radii(r_nebula),
                 );
 
                 // Layer B: Cosmic Energy Corona
@@ -1015,7 +1366,7 @@ impl super::Chamber {
                     size: size(r_corona * 2.0, r_corona * 2.0),
                 };
                 window.paint_quad(
-                    fill(corona_bounds, theme::accent().opacity(0.18 * core_pulse)).corner_radii(r_corona),
+                    fill(corona_bounds, palette.core_corona.opacity(core_pulse)).corner_radii(r_corona),
                 );
 
                 // Layer C: Inner Quantum Radiant Core
@@ -1025,17 +1376,17 @@ impl super::Chamber {
                     size: size(r_inner * 2.0, r_inner * 2.0),
                 };
                 window.paint_quad(
-                    fill(inner_bounds, theme::info().opacity(0.32 * core_pulse)).corner_radii(r_inner),
+                    fill(inner_bounds, palette.core_inner.opacity(core_pulse)).corner_radii(r_inner),
                 );
 
-                // Layer D: White Singularity Point
+                // Layer D: Singularity Point
                 let r_center = px(sphere_radius * 0.06 * core_pulse);
                 let center_bounds = Bounds {
                     origin: point(core_center.x - r_center, core_center.y - r_center),
                     size: size(r_center * 2.0, r_center * 2.0),
                 };
                 window.paint_quad(
-                    fill(center_bounds, theme::text().opacity(0.65 * core_pulse)).corner_radii(r_center),
+                    fill(center_bounds, palette.core_center.opacity(core_pulse)).corner_radii(r_center),
                 );
 
                 // -------------------------------------------------------------
@@ -1072,12 +1423,12 @@ impl super::Chamber {
 
                 if has_back {
                     if let Ok(path) = back_builder.build() {
-                        window.paint_path(path, theme::accent().opacity(0.06));
+                        window.paint_path(path, palette.lattice_back);
                     }
                 }
                 if has_front {
                     if let Ok(path) = front_builder.build() {
-                        window.paint_path(path, theme::info().opacity(0.14));
+                        window.paint_path(path, palette.lattice_front);
                     }
                 }
 
@@ -1101,17 +1452,17 @@ impl super::Chamber {
                             size: size(halo_r * 2.0, halo_r * 2.0),
                         };
                         window.paint_quad(
-                            fill(halo_bounds, theme::accent().opacity(0.22 * depth_factor * shimmer))
+                            fill(halo_bounds, palette.lattice_node_halo.opacity(depth_factor * shimmer))
                                 .corner_radii(halo_r),
                         );
                         window.paint_quad(
-                            fill(dot_bounds, theme::text().opacity(0.80 * depth_factor))
+                            fill(dot_bounds, palette.lattice_node_front.opacity(depth_factor))
                                 .corner_radii(dot_r),
                         );
                     } else {
                         // Back-facing subtle node
                         window.paint_quad(
-                            fill(dot_bounds, theme::text_muted().opacity(0.28 * depth_factor))
+                            fill(dot_bounds, palette.lattice_node_back.opacity(depth_factor))
                                 .corner_radii(dot_r),
                         );
                     }
@@ -1135,7 +1486,7 @@ impl super::Chamber {
                     }
                 }
                 if let Ok(path) = lat_builder.build() {
-                    window.paint_path(path, theme::accent().opacity(0.11));
+                    window.paint_path(path, palette.latitude_ring);
                 }
 
                 let mut mer_builder = PathBuilder::stroke(px(0.85));
@@ -1153,7 +1504,7 @@ impl super::Chamber {
                     }
                 }
                 if let Ok(path) = mer_builder.build() {
-                    window.paint_path(path, theme::accent().opacity(0.09));
+                    window.paint_path(path, palette.meridian_ring);
                 }
 
                 // -------------------------------------------------------------
@@ -1172,7 +1523,7 @@ impl super::Chamber {
                     }
                 }
                 if let Ok(path) = belt_builder.build() {
-                    window.paint_path(path, theme::info().opacity(0.18));
+                    window.paint_path(path, palette.belt_ring);
                 }
 
                 // Traveling quantum photons along the inclined celestial ring
@@ -1195,7 +1546,7 @@ impl super::Chamber {
                         size: size(halo_r * 2.0, halo_r * 2.0),
                     };
                     window.paint_quad(
-                        fill(halo_bounds, theme::accent().opacity(0.25 * depth_factor)).corner_radii(halo_r),
+                        fill(halo_bounds, palette.photon_halo.opacity(depth_factor)).corner_radii(halo_r),
                     );
 
                     let photon_bounds = Bounds {
@@ -1203,7 +1554,7 @@ impl super::Chamber {
                         size: size(photon_r * 2.0, photon_r * 2.0),
                     };
                     window.paint_quad(
-                        fill(photon_bounds, theme::text().opacity(0.90 * depth_factor)).corner_radii(photon_r),
+                        fill(photon_bounds, palette.photon_core.opacity(depth_factor)).corner_radii(photon_r),
                     );
                 }
 
@@ -1248,8 +1599,7 @@ impl super::Chamber {
                         );
 
                         if let Ok(path) = builder.build() {
-                            let link_color = theme::accent().opacity(0.55);
-                            window.paint_path(path, link_color);
+                            window.paint_path(path, palette.delegation_stream);
                         }
 
                         // Traveling energy packet along bezier stream
@@ -1262,7 +1612,7 @@ impl super::Chamber {
                             origin: point(px(pkt_x) - pkt_r, px(pkt_y) - pkt_r),
                             size: size(pkt_r * 2.0, pkt_r * 2.0),
                         };
-                        window.paint_quad(fill(pkt_bounds, theme::success()).corner_radii(pkt_r));
+                        window.paint_quad(fill(pkt_bounds, palette.delegation_packet).corner_radii(pkt_r));
                     }
                 }
 
@@ -1289,7 +1639,7 @@ impl super::Chamber {
                             size: size(reticle_r * 2.0, reticle_r * 2.0),
                         };
                         window.paint_quad(
-                            fill(reticle_bounds, theme::info().opacity(0.22 * depth_alpha)).corner_radii(px(3.0)),
+                            fill(reticle_bounds, palette.selection_reticle.opacity(depth_alpha)).corner_radii(px(3.0)),
                         );
                     }
 
@@ -1344,7 +1694,7 @@ impl super::Chamber {
                                 );
                             }
                             Some(hadron_lattice::live::Doing::Gating) => {
-                                // Cyan energy beam to central singularity core
+                                // Energy beam to central singularity core
                                 let mut beam = PathBuilder::stroke(px(2.0 * node.scale));
                                 beam.move_to(center);
                                 beam.line_to(point(cx_pt, cy_pt));
@@ -1361,7 +1711,7 @@ impl super::Chamber {
                                     size: size(speak_r * 2.0, speak_r * 2.0),
                                 };
                                 window.paint_quad(
-                                    fill(speak_bounds, theme::warning().opacity(0.12 * depth_alpha)).corner_radii(speak_r),
+                                    fill(speak_bounds, theme::warning().opacity(0.14 * depth_alpha)).corner_radii(speak_r),
                                 );
                             }
                             _ => {}
@@ -1380,21 +1730,21 @@ impl super::Chamber {
                         );
                     }
 
-                    // Outer Dark Obsidian Glass Rim
+                    // Outer Canvas-Matched Rim
                     let border_r = radius + px(1.8);
                     let border_bounds = Bounds {
                         origin: point(center.x - border_r, center.y - border_r),
                         size: size(border_r * 2.0, border_r * 2.0),
                     };
                     window.paint_quad(
-                        fill(border_bounds, theme::canvas_base()).corner_radii(border_r),
+                        fill(border_bounds, palette.node_rim).corner_radii(border_r),
                     );
 
                     // Core Quark Node Disk (dimmer for catalogue shell)
                     let node_color = if node.is_seated {
                         node.color.opacity(depth_alpha)
                     } else {
-                        node.color.opacity(depth_alpha * 0.45)
+                        node.color.opacity(depth_alpha * if palette.is_dark { 0.45 } else { 0.58 })
                     };
                     window.paint_quad(fill(bounds, node_color).corner_radii(radius));
 
@@ -1406,7 +1756,7 @@ impl super::Chamber {
                             size: size(spec_r * 1.4, spec_r * 1.4),
                         };
                         window.paint_quad(
-                            fill(spec_bounds, theme::text().opacity(0.65 * depth_alpha)).corner_radii(spec_r),
+                            fill(spec_bounds, palette.node_specular.opacity(depth_alpha)).corner_radii(spec_r),
                         );
                     }
                 }
@@ -1420,52 +1770,55 @@ impl super::Chamber {
             .map(|n| (n.id.clone(), (n.theta, n.phi)))
             .collect();
 
-        // Canvas container with mouse drag rotation, scroll zoom, and click-to-select
+        // Canvas container with mouse drag rotation, scroll zoom, and click-to-select / clear
         let canvas_container = div()
             .relative()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
+                    SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
                     this.visualizer_last_mouse = Some(ev.position);
-                    this.visualizer_auto_spin = false;
-
-                    // Hit test for clicked quark node
-                    let click_x = f32::from(ev.position.x);
-                    let click_y = f32::from(ev.position.y);
-
-                    let mut clicked_quark: Option<String> = None;
-                    let mut min_dist_sq = 24.0 * 24.0; // 24px hit threshold
-
-                    for (id, sx, sy) in this.visualizer_hit_nodes.borrow().iter() {
-                        let dx = *sx - click_x;
-                        let dy = *sy - click_y;
-                        let d_sq = dx * dx + dy * dy;
-                        if d_sq < min_dist_sq {
-                            min_dist_sq = d_sq;
-                            clicked_quark = Some(id.clone());
-                        }
-                    }
-
-                    if let Some(qid) = clicked_quark {
-                        this.visualizer_selected_quark = Some(qid.clone());
-                        if let Some(&(th, ph)) = node_angles_map.get(&qid) {
-                            let (snap_yaw, snap_pitch) = focus_angles_for_spherical(th, ph);
-                            this.visualizer_yaw = snap_yaw;
-                            this.visualizer_pitch = snap_pitch;
-                            this.visualizer_auto_spin = false;
-                        }
-                    }
-                    cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                cx.listener(move |this, ev: &gpui::MouseUpEvent, _window, cx| {
                     this.visualizer_last_mouse = None;
-                    cx.notify();
+                    let moved = SWARM_3D_DRAG_MOVED.swap(false, Ordering::Relaxed);
+                    if !moved {
+                        let click_x = f32::from(ev.position.x);
+                        let click_y = f32::from(ev.position.y);
+
+                        let mut clicked_quark: Option<String> = None;
+                        let mut min_dist_sq = 24.0 * 24.0; // 24px hit threshold
+
+                        for (id, sx, sy) in this.visualizer_hit_nodes.borrow().iter() {
+                            let dx = *sx - click_x;
+                            let dy = *sy - click_y;
+                            let d_sq = dx * dx + dy * dy;
+                            if d_sq < min_dist_sq {
+                                min_dist_sq = d_sq;
+                                clicked_quark = Some(id.clone());
+                            }
+                        }
+
+                        if let Some(qid) = clicked_quark {
+                            this.visualizer_selected_quark = Some(qid.clone());
+                            if let Some(&(th, ph)) = node_angles_map.get(&qid) {
+                                let (snap_yaw, snap_pitch) = focus_angles_for_spherical(th, ph);
+                                this.visualizer_yaw = snap_yaw;
+                                this.visualizer_pitch = snap_pitch;
+                                this.visualizer_auto_spin = false;
+                            }
+                            cx.notify();
+                        } else if this.visualizer_selected_quark.take().is_some() {
+                            cx.notify();
+                        }
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
@@ -1473,10 +1826,15 @@ impl super::Chamber {
                     if let Some(last_pos) = this.visualizer_last_mouse {
                         let dx = f32::from(ev.position.x - last_pos.x);
                         let dy = f32::from(ev.position.y - last_pos.y);
-                        this.visualizer_yaw += dx * 0.008;
-                        this.visualizer_pitch = (this.visualizer_pitch - dy * 0.008).clamp(-1.45, 1.45);
-                        this.visualizer_last_mouse = Some(ev.position);
-                        cx.notify();
+                        if SWARM_3D_DRAG_MOVED.load(Ordering::Relaxed) || (dx * dx + dy * dy) > 4.0 {
+                            SWARM_3D_DRAG_MOVED.store(true, Ordering::Relaxed);
+                            this.visualizer_auto_spin = false;
+                            this.visualizer_yaw += dx * 0.008;
+                            this.visualizer_pitch =
+                                (this.visualizer_pitch - dy * 0.008).clamp(-1.45, 1.45);
+                            this.visualizer_last_mouse = Some(ev.position);
+                            cx.notify();
+                        }
                     } else {
                         this.visualizer_last_mouse = Some(ev.position);
                     }
@@ -1492,7 +1850,8 @@ impl super::Chamber {
                 this.visualizer_zoom = (this.visualizer_zoom + delta).clamp(0.5, 3.0);
                 cx.notify();
             }))
-            .child(canvas_elem);
+            .child(canvas_elem)
+            .child(swarm_3d_legend_pill());
 
         v_flex()
             .id("visualizer-container")
@@ -1558,35 +1917,19 @@ impl super::Chamber {
     pub(super) fn visualizer_mode_switcher_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current_mode = self.visualizer_mode;
 
-        h_flex()
-            .gap_1()
-            .items_center()
-            .p_1()
-            .rounded_full()
-            .bg(theme::tab_bar_bg())
-            .border_1()
-            .border_color(theme::hairline_border())
-            .children(VisualizerMode::ALL.map(|mode| {
-                let is_active = current_mode == mode;
-                let mode_label = mode.label();
+        widgets::capsule_tab_bar("vis-mode-bar").children(VisualizerMode::ALL.map(|mode| {
+            let is_active = current_mode == mode;
+            let mode_label = mode.label();
+            let tip = visualizer_mode_tooltip(mode);
 
-                div()
-                    .id(SharedString::from(format!("vis-mode-{}", mode.index())))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if is_active { theme::glass_highlight().into() } else { gpui::transparent_black() })
-                    .text_xs()
-                    .font_weight(if is_active { gpui::FontWeight::BOLD } else { gpui::FontWeight::MEDIUM })
-                    .text_color(if is_active { theme::accent() } else { theme::text_muted() })
-                    .hover(|s| if !is_active { s.text_color(theme::text()) } else { s })
-                    .child(mode_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.visualizer_mode = mode;
-                        cx.notify();
-                    }))
-            }))
+            widgets::capsule_tab_pill(format!("vis-mode-{}", mode.index()), is_active)
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .child(mode_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.visualizer_mode = mode;
+                    cx.notify();
+                }))
+        }))
     }
 
     /// Hydrates `cached_crate_graph` and `cached_nucleus_graph` immediately from
@@ -1717,6 +2060,8 @@ impl super::Chamber {
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .justify_between()
                         .items_center()
                         .px_4()
@@ -1726,25 +2071,28 @@ impl super::Chamber {
                         .child(mode_switcher),
                 )
                 .child(
-                    v_flex()
+                    div()
                         .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::text_muted())
-                                .child("Building workspace dependency topology graph..."),
-                        ),
+                        .min_h_0()
+                        .p_4()
+                        .child(widgets::empty_state(
+                            Some(IconName::Network),
+                            "Building Dependency Topology",
+                            "Indexing workspace packages, dependency layers, and module imports...",
+                        )),
                 )
                 .into_any_element();
         };
         let selected_crate = self.visualizer_selected_crate.clone();
         let is_revalidating = self.cached_crate_graph_loading.get();
+        let palette = SwarmCanvasPalette::for_theme();
+        let card_w = crate_node_card_width(self.prefs.inspector_width);
 
         // Header Stats
         let hud_stats = h_flex()
+            .flex_wrap()
+            .min_w_0()
+            .max_w_full()
             .gap_2()
             .items_center()
             .when(is_revalidating, |this| {
@@ -1753,7 +2101,7 @@ impl super::Chamber {
                         .px_2p5()
                         .py_1()
                         .rounded_full()
-                        .bg(theme::tab_bar_bg())
+                        .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::hairline_border())
                         .text_xs()
@@ -1763,31 +2111,41 @@ impl super::Chamber {
             })
             .child(
                 div()
+                    .id("crates-stat-packages")
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(theme::tab_bar_bg())
+                    .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::accent())
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Workspace crates discovered in Cargo.toml").build(window, cx)
+                    })
                     .child(format!("{} Packages", cached.crate_positions.len())),
             )
             .child(
                 div()
+                    .id("crates-stat-deps")
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(theme::tab_bar_bg())
+                    .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::hairline_border())
                     .text_xs()
                     .text_color(theme::text_secondary())
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Inter-crate dependency edges across workspace")
+                            .build(window, cx)
+                    })
                     .child(format!("{} Dependencies", cached.topology.edges.len())),
             )
             .when(!cached.direct_modified_crates.is_empty(), |this| {
                 this.child(
                     div()
+                        .id("crates-stat-modified")
                         .px_2p5()
                         .py_1()
                         .rounded_full()
@@ -1796,12 +2154,17 @@ impl super::Chamber {
                         .border_color(theme::warning().opacity(0.4))
                         .text_xs()
                         .text_color(theme::warning())
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Crates with uncommitted changes in the workspace")
+                                .build(window, cx)
+                        })
                         .child(format!("{} Direct Modified", cached.direct_modified_crates.len())),
                 )
             })
             .when(!cached.downstream_impacted_crates.is_empty(), |this| {
                 this.child(
                     div()
+                        .id("crates-stat-impacted")
                         .px_2p5()
                         .py_1()
                         .rounded_full()
@@ -1810,6 +2173,10 @@ impl super::Chamber {
                         .border_color(theme::info().opacity(0.4))
                         .text_xs()
                         .text_color(theme::info())
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Downstream crates transitively affected by modified crates")
+                                .build(window, cx)
+                        })
                         .child(format!("{} Downstream Impacted", cached.downstream_impacted_crates.len())),
                 )
             });
@@ -1829,6 +2196,26 @@ impl super::Chamber {
             .child(mode_switcher)
             .child(hud_stats);
 
+        if cached.crate_positions.is_empty() {
+            return v_flex()
+                .id("crates-modules-container")
+                .size_full()
+                .bg(theme::canvas_base())
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_4()
+                        .child(widgets::empty_state(
+                            Some(IconName::Network),
+                            "No Workspace Crates Found",
+                            "Open a Cargo workspace with crates to inspect dependency layers and module imports.",
+                        )),
+                )
+                .into_any_element();
+        }
+
         // Canvas element with Bezier dependency curves and dynamically scaled layers
         let edges_list = cached.topology.edges.clone();
         let norm_coords = compute_normalized_crate_coords(&cached.crate_positions);
@@ -1836,9 +2223,6 @@ impl super::Chamber {
         let sel_crate = selected_crate.clone();
         let direct_mod = cached.direct_modified_crates.clone();
         let downstream_imp = cached.downstream_impacted_crates.clone();
-
-        let hit_bounds_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Bounds<Pixels>)>::new()));
-        let hit_bounds_for_paint = hit_bounds_cell.clone();
 
         let canvas_elem = canvas(
             move |bounds, _, _| bounds,
@@ -1851,8 +2235,6 @@ impl super::Chamber {
                 let project_uv = |u: f32, v: f32| -> (f32, f32) {
                     (origin_x + w * u, origin_y + h * v)
                 };
-
-                let mut painted_hits = Vec::new();
 
                 // Draw Bezier edges
                 for edge in &edges_list {
@@ -1877,65 +2259,47 @@ impl super::Chamber {
                                 let is_sel_edge = sel_crate.as_deref() == Some(edge.source_id.as_str())
                                     || sel_crate.as_deref() == Some(edge.target_id.as_str());
                                 let edge_color = if is_sel_edge {
-                                    theme::accent().opacity(0.90)
+                                    palette.dep_edge_selected
                                 } else if direct_mod.contains(&edge.target_id) {
-                                    theme::warning().opacity(0.8)
+                                    palette.dep_edge_modified
                                 } else if downstream_imp.contains(&edge.source_id) {
-                                    theme::info().opacity(0.7)
+                                    palette.dep_edge_impacted
                                 } else {
-                                    theme::accent().opacity(0.40)
+                                    palette.dep_edge_neutral
                                 };
                                 window.paint_path(path, edge_color);
                             }
                         }
                     }
                 }
-
-                // Record hit bounds for each crate node card
-                for (crate_name, &(u, v)) in &norm_coords_for_paint {
-                    let (sx, sy) = project_uv(u, v);
-                    let card_w = px(168.0);
-                    let card_h = px(52.0);
-                    let node_bounds = Bounds {
-                        origin: point(px(sx) - card_w / 2.0, px(sy) - card_h / 2.0),
-                        size: size(card_w, card_h),
-                    };
-                    painted_hits.push((crate_name.clone(), node_bounds));
-                }
-
-                if let Ok(mut cell) = hit_bounds_for_paint.try_borrow_mut() {
-                    *cell = painted_hits;
-                }
             },
         )
         .size_full();
 
-        let hit_bounds_for_click = hit_bounds_cell.clone();
-
         // Positioned interactive crate node cards with package name, layer badge, and dependency count
-        let mut sorted_crates: Vec<String> = norm_coords.keys().cloned().collect();
-        sorted_crates.sort();
-        let node_cards = sorted_crates.into_iter().filter_map(|c_name| {
-            let (u, v) = norm_coords.get(&c_name).copied()?;
-            let layer_ix = cached.crate_layers.get(&c_name).copied().unwrap_or(0);
+        let sorted_crates = sorted_crate_names(&cached.crate_positions);
+        let node_cards = sorted_crates.iter().filter_map(|c_name| {
+            let (u, v) = norm_coords.get(c_name).copied()?;
+            let layer_ix = cached.crate_layers.get(c_name).copied().unwrap_or(0);
+            let layer_color = palette.layer_color(layer_ix);
             let dep_count = cached
                 .topology
                 .edges
                 .iter()
-                .filter(|e| e.relation == "depends_on" && e.source_id == c_name)
+                .filter(|e| e.relation == "depends_on" && e.source_id == *c_name)
                 .count();
             let rdep_count = cached
                 .topology
                 .edges
                 .iter()
-                .filter(|e| e.relation == "depends_on" && e.target_id == c_name)
+                .filter(|e| e.relation == "depends_on" && e.target_id == *c_name)
                 .count();
             let is_sel = selected_crate.as_deref() == Some(c_name.as_str());
-            let is_direct = cached.direct_modified_crates.contains(&c_name);
-            let is_impacted = cached.downstream_impacted_crates.contains(&c_name);
+            let is_direct = cached.direct_modified_crates.contains(c_name);
+            let is_impacted = cached.downstream_impacted_crates.contains(c_name);
 
             let card_bg: Hsla = if is_sel {
-                theme::tab_bar_bg().into()
+                theme::bg_elevated().into()
             } else if is_direct {
                 theme::warning().opacity(0.18).into()
             } else if is_impacted {
@@ -1951,9 +2315,17 @@ impl super::Chamber {
             } else if is_impacted {
                 theme::info().opacity(0.55).into()
             } else {
-                theme::hairline_border().into()
+                theme::hairline_border()
             };
 
+            let card_tip = crate_tooltip_text(
+                c_name,
+                layer_ix,
+                dep_count,
+                rdep_count,
+                is_direct,
+                is_impacted,
+            );
             let click_name = c_name.clone();
             Some(
                 v_flex()
@@ -1961,9 +2333,9 @@ impl super::Chamber {
                     .absolute()
                     .left(gpui::relative(u))
                     .top(gpui::relative(v))
-                    .ml(px(-84.0))
+                    .ml(px(-card_w * 0.5))
                     .mt(px(-26.0))
-                    .w(px(168.0))
+                    .w(px(card_w))
                     .h(px(52.0))
                     .px_2p5()
                     .py_1p5()
@@ -1974,14 +2346,19 @@ impl super::Chamber {
                     .border_1()
                     .border_color(border_col)
                     .hover(|s| s.border_color(theme::accent()))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(card_tip.clone())).build(window, cx)
+                    })
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .justify_between()
                             .items_center()
                             .gap_1()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(if is_sel { theme::accent() } else { theme::text() })
@@ -1990,28 +2367,53 @@ impl super::Chamber {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(theme::tab_bar_bg())
+                                    .bg(layer_color.opacity(if palette.is_dark { 0.16 } else { 0.14 }))
+                                    .border_1()
+                                    .border_color(layer_color.opacity(0.35))
                                     .text_xs()
-                                    .text_color(theme::text_muted())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(layer_color)
                                     .child(format!("L{}", layer_ix)),
                             ),
                     )
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .justify_between()
                             .items_center()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child(format!("{} deps · {} rdeps", dep_count, rdep_count))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(format!("{} deps · {} rdeps", dep_count, rdep_count)),
+                            )
                             .when(is_direct, |row| {
-                                row.child(div().text_color(theme::warning()).child("● mod"))
+                                row.child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(theme::warning())
+                                        .child(div().size_1p5().rounded_full().bg(theme::warning()))
+                                        .child("mod"),
+                                )
                             })
                             .when(!is_direct && is_impacted, |row| {
-                                row.child(div().text_color(theme::info()).child("● imp"))
+                                row.child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(theme::info())
+                                        .child(div().size_1p5().rounded_full().bg(theme::info()))
+                                        .child("imp"),
+                                )
                             }),
                     )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2023,25 +2425,16 @@ impl super::Chamber {
         });
 
         let canvas_container = div()
+            .id("crates-canvas-container")
             .relative()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                    let click_pos = ev.position;
-                    let mut clicked: Option<String> = None;
-
-                    for (c_name, node_bounds) in hit_bounds_for_click.borrow().iter() {
-                        if node_bounds.contains(&click_pos) {
-                            clicked = Some(c_name.clone());
-                            break;
-                        }
-                    }
-
-                    if let Some(c_name) = clicked {
-                        this.visualizer_selected_crate = Some(c_name);
+                cx.listener(|this, _, _window, cx| {
+                    if this.visualizer_selected_crate.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -2049,7 +2442,7 @@ impl super::Chamber {
             .child(canvas_elem)
             .children(node_cards);
 
-        // Crate Chips Dock (top-anchored below header so selecting crates never shifts bottom layout)
+        // Crate Chips Dock (top-anchored below header, alphabetically sorted)
         let crate_chips_dock = h_flex()
             .id("crates-dock")
             .w_full()
@@ -2062,21 +2455,42 @@ impl super::Chamber {
             .border_b_1()
             .border_color(theme::hairline_border())
             .bg(theme::glass_card().opacity(0.40))
-            .children(cached.crate_positions.keys().map(|c_name| {
-                let name = c_name.clone();
+            .children(sorted_crates.into_iter().map(|name| {
                 let is_sel = selected_crate.as_deref() == Some(&name);
                 let is_direct = cached.direct_modified_crates.contains(&name);
                 let is_impacted = cached.downstream_impacted_crates.contains(&name);
+                let layer_ix = cached.crate_layers.get(&name).copied().unwrap_or(0);
+                let dep_count = cached
+                    .topology
+                    .edges
+                    .iter()
+                    .filter(|e| e.relation == "depends_on" && e.source_id == name)
+                    .count();
+                let rdep_count = cached
+                    .topology
+                    .edges
+                    .iter()
+                    .filter(|e| e.relation == "depends_on" && e.target_id == name)
+                    .count();
 
-                let chip_bg = if is_sel {
-                    theme::tab_bar_bg()
+                let chip_bg: Hsla = if is_sel {
+                    theme::accent_soft().into()
                 } else if is_direct {
-                    theme::warning().opacity(0.15)
+                    theme::warning().opacity(0.15).into()
                 } else if is_impacted {
-                    theme::info().opacity(0.15)
+                    theme::info().opacity(0.15).into()
                 } else {
-                    theme::tab_bar_bg().opacity(0.60)
+                    theme::bg_elevated().into()
                 };
+
+                let chip_tip = crate_tooltip_text(
+                    &name,
+                    layer_ix,
+                    dep_count,
+                    rdep_count,
+                    is_direct,
+                    is_impacted,
+                );
 
                 h_flex()
                     .id(SharedString::from(format!("crate-chip-{}", name)))
@@ -2088,7 +2502,11 @@ impl super::Chamber {
                     .cursor_pointer()
                     .bg(chip_bg)
                     .border_1()
-                    .border_color(if is_sel { theme::accent() } else { theme::hairline_border().into() })
+                    .border_color(if is_sel { theme::accent().into() } else { theme::hairline_border() })
+                    .hover(|s| s.border_color(theme::accent()).bg(theme::surface_hover()))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(chip_tip.clone())).build(window, cx)
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -2129,14 +2547,8 @@ impl super::Chamber {
         // Selected Crate & Intra-Crate Module Drill-Down Inspector Dock (full-width bottom dock)
         let crate_inspector = selected_crate.as_ref().map(|c_name| {
             let layer_ix = cached.crate_layers.get(c_name).copied().unwrap_or(0);
-            let deps: Vec<String> = cached.topology.edges.iter()
-                .filter(|e| e.relation == "depends_on" && e.source_id == *c_name)
-                .map(|e| e.target_id.clone())
-                .collect();
-            let dependents: Vec<String> = cached.topology.edges.iter()
-                .filter(|e| e.relation == "depends_on" && e.target_id == *c_name)
-                .map(|e| e.source_id.clone())
-                .collect();
+            let layer_color = palette.layer_color(layer_ix);
+            let (deps, dependents) = sorted_crate_edges(&cached.topology.edges, c_name);
 
             let crate_rel_dir = cached
                 .topology
@@ -2155,9 +2567,44 @@ impl super::Chamber {
                 .filter(|m| m.rel_path.starts_with(&module_prefix))
                 .collect();
 
+            let deps_chips: Vec<gpui::AnyElement> = deps
+                .into_iter()
+                .map(|dep_name| {
+                    let tip = format!("Inspect dependency crate {dep_name}");
+                    widgets::chip_button(SharedString::from(format!("dep-{}", dep_name)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                        })
+                        .child(dep_name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.visualizer_selected_crate = Some(dep_name.clone());
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+
+            let dependents_chips: Vec<gpui::AnyElement> = dependents
+                .into_iter()
+                .map(|dep_name| {
+                    let tip = format!("Inspect dependent crate {dep_name}");
+                    widgets::chip_button(SharedString::from(format!("dependent-{}", dep_name)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                        })
+                        .child(dep_name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.visualizer_selected_crate = Some(dep_name.clone());
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+
             v_flex()
                 .id("crate-inspector-drawer")
                 .w_full()
+                .min_w_0()
                 .max_h(px(164.0))
                 .overflow_y_scroll()
                 .p_3()
@@ -2168,14 +2615,20 @@ impl super::Chamber {
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_2()
                         .justify_between()
                         .items_center()
                         .child(
                             h_flex()
+                                .min_w_0()
                                 .gap_2()
                                 .items_center()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(theme::accent())
@@ -2183,36 +2636,38 @@ impl super::Chamber {
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .px_2()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .bg(theme::tab_bar_bg())
+                                        .bg(layer_color.opacity(if palette.is_dark { 0.16 } else { 0.14 }))
+                                        .border_1()
+                                        .border_color(layer_color.opacity(0.35))
                                         .text_xs()
-                                        .text_color(theme::text_muted())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(layer_color)
                                         .child(format!("Layer L{}", layer_ix)),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .gap_3()
+                                .min_w_0()
+                                .gap_2()
                                 .items_center()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(theme::text_muted())
                                         .child(crate_rel_dir),
                                 )
                                 .child(
-                                    div()
-                                        .id("close-crate-inspector")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .hover(|s| s.text_color(theme::text()))
-                                        .child("✕")
+                                    widgets::chip_button("close-crate-inspector")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Close crate inspector").build(window, cx)
+                                        })
+                                        .child(Icon::new(IconName::Close).xsmall())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.visualizer_selected_crate = None;
                                             cx.notify();
@@ -2220,63 +2675,11 @@ impl super::Chamber {
                                 ),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_4()
-                        .items_center()
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(div().text_color(theme::text_muted()).child("Dependencies:"))
-                                 .children(deps.iter().map(|d| {
-                                    let dep_name = d.clone();
-                                    div()
-                                        .id(SharedString::from(format!("dep-{}", dep_name)))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::glass_card())
-                                        .border_1()
-                                        .border_color(theme::hairline_border())
-                                        .text_color(theme::text())
-                                        .cursor_pointer()
-                                        .child(dep_name.clone())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.visualizer_selected_crate = Some(dep_name.clone());
-                                            cx.notify();
-                                        }))
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(div().text_color(theme::text_muted()).child("Dependents:"))
-                                .children(dependents.iter().map(|d| {
-                                    let dep_name = d.clone();
-                                    div()
-                                        .id(SharedString::from(format!("dependent-{}", dep_name)))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::glass_card())
-                                        .border_1()
-                                        .border_color(theme::hairline_border())
-                                        .text_color(theme::text())
-                                        .cursor_pointer()
-                                        .child(dep_name.clone())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.visualizer_selected_crate = Some(dep_name.clone());
-                                            cx.notify();
-                                        }))
-                                })),
-                        ),
-                )
+                .child(crate_inspector_links_row(deps_chips, dependents_chips))
                 .when(!modules.is_empty(), |this| {
                     this.child(
                         v_flex()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
@@ -2288,13 +2691,14 @@ impl super::Chamber {
                             .child(
                                 h_flex()
                                     .flex_wrap()
+                                    .min_w_0()
                                     .gap_1p5()
                                     .children(modules.iter().map(|m| {
                                         div()
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(theme::glass_card())
+                                            .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::hairline_border())
                                             .text_xs()
@@ -2623,5 +3027,282 @@ mod tests {
         assert_eq!(cg_2.topology.crate_modules.len(), 2);
         let disk_after_crate = VisualizerGraphsDiskCache::load(root);
         assert_eq!(disk_after_crate.crate_fingerprint, Some(crate_fp_2));
+    }
+
+    #[test]
+    fn swarm_canvas_palette_adapts_to_dark_and_daylight_polarity() {
+        let _guard = theme::lock_obsidian_theme();
+
+        theme::set_active_preset(crate::config::ThemePreset::Obsidian);
+        let dark = SwarmCanvasPalette::for_theme();
+        assert!(dark.is_dark);
+        assert!(dark.star_sparkle.a > 0.0);
+        assert!(dark.core_center.a > 0.0);
+        assert!(dark.lattice_node_front.a > 0.5);
+        assert!(dark.node_specular.a > 0.5);
+        assert_ne!(dark.layer_color(0), dark.layer_color(1));
+        assert_eq!(dark.layer_color(0), dark.layer_color(8));
+
+        theme::set_active_preset(crate::config::ThemePreset::Oled);
+        let oled = SwarmCanvasPalette::for_theme();
+        assert!(oled.is_dark);
+        assert_eq!(oled.node_rim, theme::canvas_base());
+        assert!(oled.lattice_back.a >= 0.10);
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light = SwarmCanvasPalette::for_theme();
+        assert!(!light.is_dark);
+        let ink: Hsla = theme::text().into();
+        // Luminous highlights on Daylight Paper must not paint dark #1f2328 text ink.
+        assert_ne!(light.star_sparkle, ink);
+        assert_ne!(light.core_center, ink);
+        assert_ne!(light.lattice_node_front, ink);
+        assert_ne!(light.photon_core, ink);
+        assert_ne!(light.node_specular, ink);
+        // Nebula Layer A must remain distinct from bg_surface_raised on Daylight Paper.
+        assert_ne!(light.core_nebula, Hsla::from(theme::bg_surface_raised()).opacity(light.core_nebula.a));
+        assert!(light.lattice_front.a >= 0.24);
+        assert!(light.latitude_ring.a >= 0.20);
+        assert!(light.dep_edge_neutral.a >= 0.50);
+        assert_eq!(light.layer_color(0), theme::diagram_palette()[0].into());
+
+        // Source-level SSOT & glyph guards for visualizer.rs.
+        let src = include_str!("visualizer.rs");
+        assert!(src.contains("widgets::capsule_tab_bar("));
+        assert!(src.contains("widgets::capsule_tab_pill("));
+        assert!(src.contains("widgets::chip_button("));
+        assert!(src.contains("widgets::empty_state("));
+        assert!(src.contains("IconName::Close"));
+        assert!(!src.contains(concat!("0xff", "ffff")));
+        assert!(!src.contains('\u{26A1}'), "raw lightning glyph must be replaced");
+        assert!(!src.contains('\u{25CF}'), "raw filled-circle glyph must be replaced");
+        assert!(!src.contains('\u{25CB}'), "raw open-circle glyph must be replaced");
+        assert!(!src.contains('\u{2715}'), "raw multiplication-x glyph must be replaced");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains(concat!("theme::tab_bar", "_bg(")),
+            "visualizer.rs must use bg_elevated/glass_card/accent_soft instead of tab_bar_bg"
+        );
+    }
+
+    #[test]
+    fn sorted_crate_names_orders_deterministically_and_formats_tooltips() {
+        let mut positions = HashMap::new();
+        positions.insert("zeta".to_string(), (1.0, 1.0));
+        positions.insert("alpha".to_string(), (2.0, 2.0));
+        positions.insert("hadron-lattice".to_string(), (3.0, 3.0));
+        assert_eq!(
+            sorted_crate_names(&positions),
+            vec![
+                "alpha".to_string(),
+                "hadron-lattice".to_string(),
+                "zeta".to_string(),
+            ]
+        );
+
+        let edges = vec![
+            hadron_forge::topology::TopologyEdge {
+                source_id: "hadron-gluon".to_string(),
+                target_id: "hadron-lattice".to_string(),
+                relation: "depends_on".to_string(),
+            },
+            hadron_forge::topology::TopologyEdge {
+                source_id: "hadron-gluon".to_string(),
+                target_id: "hadron-forge".to_string(),
+                relation: "depends_on".to_string(),
+            },
+            hadron_forge::topology::TopologyEdge {
+                source_id: "hadron-gluon".to_string(),
+                target_id: "hadron-forge".to_string(),
+                relation: "depends_on".to_string(),
+            },
+            hadron_forge::topology::TopologyEdge {
+                source_id: "hadron".to_string(),
+                target_id: "hadron-gluon".to_string(),
+                relation: "depends_on".to_string(),
+            },
+            hadron_forge::topology::TopologyEdge {
+                source_id: "ignored".to_string(),
+                target_id: "hadron-gluon".to_string(),
+                relation: "mentions".to_string(),
+            },
+        ];
+        let (deps, dependents) = sorted_crate_edges(&edges, "hadron-gluon");
+        assert_eq!(deps, vec!["hadron-forge".to_string(), "hadron-lattice".to_string()]);
+        assert_eq!(dependents, vec!["hadron".to_string()]);
+
+        assert_eq!(crate_node_card_width(0.0), 168.0);
+        assert_eq!(crate_node_card_width(360.0), 112.0);
+        assert_eq!(crate_node_card_width(640.0), 168.0);
+
+        let tip = crate_tooltip_text("hadron-chamber", 2, 4, 1, true, false);
+        assert!(tip.contains("hadron-chamber") && tip.contains("L2") && tip.contains("Direct Modified"));
+
+        let q_tip = quark_chip_tooltip(
+            "Antigravity",
+            "acp-agy",
+            "gemini",
+            Some(hadron_lattice::live::Doing::Working),
+            Some("cargo test"),
+        );
+        assert!(q_tip.contains("Antigravity (@acp-agy)") && q_tip.contains("cargo test"));
+
+        assert!(!visualizer_mode_tooltip(VisualizerMode::Swarm3D).is_empty());
+        assert!(!visualizer_mode_tooltip(VisualizerMode::CratesAndModules).is_empty());
+        assert!(!visualizer_mode_tooltip(VisualizerMode::NucleusGraph).is_empty());
+
+        let (icon, label) = phase_status_icon_and_label(true, true, Some(hadron_lattice::live::Doing::Working));
+        assert!(icon.is_some());
+        assert_eq!(label, "Working (Tool Execution)");
+        let (idle_icon, idle_label) = phase_status_icon_and_label(false, true, None);
+        assert!(idle_icon.is_none());
+        assert_eq!(idle_label, "Idle · Ready");
+    }
+
+    #[test]
+    fn visualizer_narrow_pane_360px_wraps_header_and_drawer_without_overflow() {
+        use gpui::{Bounds, Pixels, Render, TestAppContext};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct NarrowVisualizerHarness {
+            header_bounds: Rc<Cell<Bounds<Pixels>>>,
+            links_bounds: Rc<Cell<Bounds<Pixels>>>,
+            legend_bounds: Rc<Cell<Bounds<Pixels>>>,
+        }
+
+        impl Render for NarrowVisualizerHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let header_cell = self.header_bounds.clone();
+                let links_cell = self.links_bounds.clone();
+                let legend_cell = self.legend_bounds.clone();
+
+                let mode_bar = widgets::capsule_tab_bar("vis-mode-bar-test").children(
+                    VisualizerMode::ALL
+                        .map(|m| widgets::capsule_tab_pill(format!("vis-mode-test-{}", m.index()), m == VisualizerMode::Swarm3D).child(m.label())),
+                );
+                let hud_summary = h_flex()
+                    .flex_wrap()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().px_2p5().py_1().text_xs().child("4 Seated"))
+                    .child(div().px_2p5().py_1().text_xs().child("2 Excited"));
+                let hud_controls = h_flex()
+                    .flex_wrap()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(widgets::chip_button("test-zoom-out").child(Icon::new(IconName::Minus).xsmall()))
+                    .child(div().px_1p5().text_xs().child("100%"))
+                    .child(widgets::chip_button("test-zoom-in").child(Icon::new(IconName::Plus).xsmall()))
+                    .child(widgets::chip_button("test-spin").child("Auto-Spin: ON"))
+                    .child(widgets::chip_button("test-reset").child("Reset View"));
+
+                let deps_chips: Vec<gpui::AnyElement> = (0usize..6)
+                    .map(|i| widgets::chip_button(("test-dep", i)).child(format!("hadron-crate-{i}")).into_any_element())
+                    .collect();
+                let rdeps_chips: Vec<gpui::AnyElement> = (0usize..4)
+                    .map(|i| widgets::chip_button(("test-rdep", i)).child(format!("hadron-consumer-{i}")).into_any_element())
+                    .collect();
+
+                v_flex()
+                    .w(px(360.0))
+                    .h(px(640.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_w_0()
+                            .child(swarm_3d_header_bar(mode_bar, hud_summary, hud_controls))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        header_cell.set(bounds);
+                                        bounds
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .child(swarm_3d_legend_pill())
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                legend_cell.set(bounds);
+                                                bounds
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_w_0()
+                            .p_3()
+                            .child(crate_inspector_links_row(deps_chips, rdeps_chips))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        links_cell.set(bounds);
+                                        bounds
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            ),
+                    )
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        let header_bounds = Rc::new(Cell::new(Bounds::default()));
+        let links_bounds = Rc::new(Cell::new(Bounds::default()));
+        let legend_bounds = Rc::new(Cell::new(Bounds::default()));
+        let header_check = header_bounds.clone();
+        let links_check = links_bounds.clone();
+        let legend_check = legend_bounds.clone();
+
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| NarrowVisualizerHarness {
+            header_bounds,
+            links_bounds,
+            legend_bounds,
+        });
+        vcx.refresh().expect("refresh narrow visualizer harness");
+
+        let hb = header_check.get();
+        let lb = links_check.get();
+        let lg = legend_check.get();
+        assert!(hb.size.width <= px(360.0), "header must not exceed 360px: {hb:?}");
+        assert!(hb.size.height > px(50.0), "header should wrap cleanly onto multiple lines at 360px: {hb:?}");
+        assert!(lb.size.width <= px(360.0), "links row must not exceed 360px: {lb:?}");
+        assert!(lb.size.height > px(50.0), "links row with 10 chips must wrap at 360px: {lb:?}");
+        assert!(lg.size.width <= px(360.0) && lg.size.height > px(0.0), "canvas legend must stay within 360px: {lg:?}");
     }
 }

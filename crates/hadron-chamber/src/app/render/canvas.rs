@@ -89,9 +89,13 @@ impl Chamber {
             .map(|e| e.label.clone())
             .unwrap_or_else(|| "None".to_string());
 
-        let mut pills = h_flex().gap_1p5().flex_wrap().w_full();
+        let mut pills = h_flex().gap_1p5().flex_wrap().w_full().min_w_0();
         for elem in &self.interactive_canvas.elements {
             let elem_id = elem.id.clone();
+            let elem_tip = format!(
+                "{} ({:.0}x{:.0} at {:.0},{:.0})",
+                elem.label, elem.width, elem.height, elem.x, elem.y
+            );
             pills = pills.child(
                 h_flex()
                     .id(SharedString::from(format!("canvas-elem-pill-{elem_id}")))
@@ -100,10 +104,13 @@ impl Chamber {
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(theme::term_bg())
+                    .bg(theme::bg_elevated())
                     .border_1()
-                    .border_color(theme::glass_highlight())
+                    .border_color(theme::hairline_border())
                     .text_xs()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(elem_tip.clone())).build(window, cx)
+                    })
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -116,13 +123,17 @@ impl Chamber {
                             .child(format!("{:.0}x{:.0}", elem.width, elem.height)),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("canvas-remove-{elem_id}")))
-                            .cursor_pointer()
+                        widgets::chip_button(SharedString::from(format!("canvas-remove-{elem_id}")))
                             .px_1()
+                            .py_0p5()
+                            .bg(gpui::transparent_black())
+                            .border_color(gpui::transparent_black())
                             .text_color(theme::text_muted())
-                            .hover(|s| s.text_color(theme::error()))
-                            .child("×")
+                            .hover(|s| s.bg(theme::danger_soft()).text_color(theme::error()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Remove wireframe element").build(window, cx)
+                            })
+                            .child(Icon::new(IconName::Close).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = this.interactive_canvas.remove_element(&elem_id);
                                 cx.notify();
@@ -133,19 +144,27 @@ impl Chamber {
 
         v_flex()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .p_2()
             .rounded_md()
-            .bg(theme::bg_base())
+            .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .gap_1p5()
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1p5()
                     .justify_between()
                     .items_center()
                     .text_xs()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::text_secondary())
                             .child(format!(
@@ -154,15 +173,12 @@ impl Chamber {
                             )),
                     )
                     .child(
-                        div()
-                            .id("canvas-clear-all-btn")
-                            .cursor_pointer()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme::bg_surface())
-                            .text_color(theme::text_muted())
-                            .hover(|s| s.text_color(theme::text()))
+                        widgets::chip_button("canvas-clear-all-btn")
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Clear all interactive wireframe elements")
+                                    .build(window, cx)
+                            })
+                            .child(Icon::new(IconName::Close).xsmall())
                             .child("Clear Canvas")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.interactive_canvas.clear();
@@ -197,5 +213,26 @@ mod tests {
         assert_eq!(canvas.elements.len(), 1);
         canvas.clear();
         assert!(canvas.elements.is_empty());
+    }
+
+    #[test]
+    fn canvas_preview_uses_ssot_widgets_and_glass_tokens() {
+        let src = include_str!("canvas.rs");
+        assert!(src.contains("widgets::chip_button("));
+        assert!(src.contains("IconName::Close"));
+        assert!(src.contains("theme::glass_card()"));
+        assert!(src.contains("theme::hairline_border()"));
+        assert!(
+            !src.contains('\u{00D7}'),
+            "canvas.rs must not contain raw multiplication-sign close glyph"
+        );
+        let render_fn = src
+            .split("fn render_interactive_canvas_preview")
+            .nth(1)
+            .expect("render_interactive_canvas_preview present");
+        let body = render_fn.split("#[cfg(test)]").next().unwrap_or(render_fn);
+        assert!(!body.contains("theme::bg_base("));
+        assert!(!body.contains("theme::term_bg("));
+        assert!(!body.contains("theme::glass_highlight("));
     }
 }
