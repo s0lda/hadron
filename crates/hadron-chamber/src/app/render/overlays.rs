@@ -2,6 +2,131 @@ use super::*;
 use super::releases::{Release, RELEASES};
 use gpui_component::ActiveTheme;
 
+/// Formats `PID` and optional non-zero `PPID` for the Process Manager metadata strip.
+pub(super) fn format_pid_ppid_badge(pid: u32, ppid: Option<u32>) -> String {
+    match ppid.filter(|&p| p > 0) {
+        Some(ppid) => format!("PID {pid} · PPID {ppid}"),
+        None => format!("PID {pid}"),
+    }
+}
+
+/// Returns whether a child subprocess row has a visible parent PID in the active list
+/// so it can be visually indented beneath its parent.
+pub(super) fn is_child_subprocess_row(
+    row: &crate::model::ProcessRow,
+    visible_pids: &std::collections::HashSet<u32>,
+) -> bool {
+    row.kind == crate::model::ProcessKind::Subprocess
+        && row
+            .ppid
+            .is_some_and(|ppid| ppid > 0 && row.pid != Some(ppid) && visible_pids.contains(&ppid))
+}
+
+/// Semantic `(bg, border, fg)` colors for a Process Manager row's status pill.
+pub(super) fn process_status_palette(
+    kind: crate::model::ProcessKind,
+    status: &str,
+    quark_state: Option<(QuarkState, bool, bool, bool)>,
+) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    use crate::model::ProcessKind;
+    let accent = |base: gpui::Rgba| {
+        (
+            gpui::Hsla::from(base.opacity(0.14)),
+            gpui::Hsla::from(base.opacity(0.42)),
+            gpui::Hsla::from(base),
+        )
+    };
+    let neutral = || {
+        (
+            gpui::Hsla::from(theme::bg_base()),
+            theme::hairline_border(),
+            gpui::Hsla::from(theme::text_muted()),
+        )
+    };
+
+    match kind {
+        ProcessKind::Chamber | ProcessKind::Subprocess => accent(theme::success()),
+        ProcessKind::Gluon | ProcessKind::Terminal => {
+            if status == "Running" {
+                accent(theme::success())
+            } else {
+                accent(theme::error())
+            }
+        }
+        ProcessKind::Quark => match quark_state {
+            Some((state, adopted, enabled, has_activity)) => {
+                if !enabled {
+                    let _ = adopted;
+                    neutral()
+                } else {
+                    let effective = effective_presence_state(state, adopted, enabled, has_activity);
+                    match effective {
+                        QuarkState::Excited | QuarkState::Thinking => accent(theme::accent()),
+                        QuarkState::Waiting => accent(theme::info()),
+                        QuarkState::Blocked => accent(theme::warning()),
+                        QuarkState::Error => accent(theme::error()),
+                        QuarkState::Ground => accent(theme::success()),
+                    }
+                }
+            }
+            None => neutral(),
+        },
+    }
+}
+
+fn process_chip_with_tooltip(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    tip: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    widgets::chip_button(id)
+        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+}
+
+fn process_primary_chip_with_tooltip(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    tip: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    process_chip_with_tooltip(id, label, tip)
+        .bg(theme::accent_soft())
+        .border_color(theme::accent().opacity(0.45))
+        .text_color(theme::accent())
+        .hover(|s| s.bg(theme::accent().opacity(0.22)).text_color(theme::accent()))
+}
+
+fn process_destructive_chip_with_tooltip(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    tip: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    process_chip_with_tooltip(id, label, tip)
+        .bg(theme::danger_soft())
+        .border_color(theme::error().opacity(0.45))
+        .text_color(theme::error())
+        .hover(|s| s.bg(theme::error().opacity(0.22)).text_color(theme::error()))
+}
+
+fn summary_metric_chip(
+    text: String,
+    fg: gpui::Hsla,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+) -> gpui::Div {
+    div()
+        .px_2p5()
+        .py_1()
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(text)
+}
+
 impl super::Chamber {
     /// The completion card: rows floating just above the message box, spanning the
     /// input's full width. It is a normal render-tree descendant — `.absolute()`
@@ -869,9 +994,15 @@ impl super::Chamber {
     pub(super) fn process_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::model::{ProcessKind, ProcessSection};
 
-        let rows = self.resolve_running_processes();
+        let mono_font = cx.theme().mono_font_family.clone();
+        let all_rows = self.resolve_running_processes();
         let now = chrono::Utc::now();
 
+        let live_total_count = all_rows
+            .iter()
+            .filter(|r| r.section == ProcessSection::LiveProcess)
+            .count();
+        let standby_total_count = all_rows.len().saturating_sub(live_total_count);
         let active_seats_count = self
             .view
             .roster
@@ -893,18 +1024,41 @@ impl super::Chamber {
                             .is_some())
             })
             .count();
-        let subprocess_count = rows
+        let subprocess_count = all_rows
             .iter()
             .filter(|r| matches!(r.kind, ProcessKind::Terminal | ProcessKind::Subprocess))
             .count();
-        let total_rss_bytes: u64 = rows.iter().filter_map(|r| r.rss_bytes).sum();
-        let restartable_acp_ids: Vec<String> = rows
+        let total_rss_bytes: u64 = all_rows.iter().filter_map(|r| r.rss_bytes).sum();
+        let restartable_acp_ids: Vec<String> = all_rows
             .iter()
             .filter(|r| r.kind == ProcessKind::Quark && r.can_restart)
             .map(|r| r.id.clone())
             .collect();
 
-        let (live_rows, standby_rows): (Vec<_>, Vec<_>) = rows
+        let filter_bar = widgets::capsule_tab_bar("processes-filter-bar").children(
+            ProcessFilter::ALL.into_iter().enumerate().map(|(ix, filter)| {
+                let is_selected = self.process_filter == filter;
+                let count = filter.count(&all_rows);
+                widgets::capsule_tab_pill(("processes-filter-pill", ix), is_selected)
+                    .px_2p5()
+                    .py_0p5()
+                    .child(format!("{} ({count})", filter.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.process_filter = filter;
+                        cx.notify();
+                    }))
+            }),
+        );
+
+        let filtered_rows: Vec<_> = all_rows
+            .into_iter()
+            .filter(|r| self.process_filter.matches(r))
+            .collect();
+
+        let visible_pids: std::collections::HashSet<u32> =
+            filtered_rows.iter().filter_map(|r| r.pid).collect();
+
+        let (live_rows, standby_rows): (Vec<_>, Vec<_>) = filtered_rows
             .into_iter()
             .partition(|r| r.section == ProcessSection::LiveProcess);
 
@@ -922,11 +1076,13 @@ impl super::Chamber {
             ),
         ];
 
-        let mut list = v_flex().gap_2();
+        let mut list = v_flex().gap_2().w_full();
+        let mut rendered_any = false;
         for (section_title, section_rows) in sections {
             if section_rows.is_empty() {
                 continue;
             }
+            rendered_any = true;
             list = list.child(
                 div()
                     .pt_1()
@@ -937,283 +1093,408 @@ impl super::Chamber {
                     .child(section_title),
             );
             for row in section_rows {
-            let roster_row = (row.kind == ProcessKind::Quark)
-                .then(|| self.view.roster.iter().find(|r| r.id == row.id))
-                .flatten();
-            let activity = self.last_live_activities.get(&row.id).and_then(|a| a.as_ref());
-            let is_gating = row.kind == ProcessKind::Quark
-                && self
-                    .last_gate_activities
-                    .iter()
-                    .any(|g| g.quark.as_str() == row.id);
+                let is_child_subproc = is_child_subprocess_row(&row, &visible_pids);
+                let roster_row = (row.kind == ProcessKind::Quark)
+                    .then(|| self.view.roster.iter().find(|r| r.id == row.id))
+                    .flatten();
+                let activity = self.last_live_activities.get(&row.id).and_then(|a| a.as_ref());
+                let is_gating = row.kind == ProcessKind::Quark
+                    && self
+                        .last_gate_activities
+                        .iter()
+                        .any(|g| g.quark.as_str() == row.id);
 
-            let (dot, status_label) = match row.kind {
-                ProcessKind::Chamber | ProcessKind::Subprocess => {
-                    (theme::halo_idle(), row.status.clone())
-                }
-                ProcessKind::Gluon | ProcessKind::Terminal => {
-                    if row.status == "Running" {
-                        (theme::halo_idle(), "Running".to_string())
-                    } else {
-                        (theme::halo_error(), "Stopped".to_string())
+                let (dot, status_label) = match row.kind {
+                    ProcessKind::Chamber | ProcessKind::Subprocess => {
+                        (theme::halo_idle(), row.status.clone())
                     }
-                }
-                ProcessKind::Quark => {
-                    if let Some(r) = roster_row {
-                        let effective_state = effective_presence_state(
-                            r.state,
-                            r.adopted,
-                            r.enabled,
-                            activity.is_some(),
-                        );
-                        if r.enabled {
-                            (
-                                theme::halo_dot(effective_state),
-                                theme::presence_label(effective_state).to_string(),
-                            )
-                        } else if !r.adopted {
-                            (theme::presence_disabled().into(), "available".to_string())
+                    ProcessKind::Gluon | ProcessKind::Terminal => {
+                        if row.status == "Running" {
+                            (theme::halo_idle(), "Running".to_string())
                         } else {
-                            (theme::presence_disabled().into(), "disabled".to_string())
+                            (theme::halo_error(), "Stopped".to_string())
                         }
-                    } else {
-                        (theme::presence_disabled().into(), row.status.clone())
                     }
-                }
-            };
-
-            let avatar_or_icon = match row.kind {
-                ProcessKind::Chamber => div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(28.0))
-                    .rounded_full()
-                    .bg(theme::bg_surface_raised())
-                    .text_color(theme::accent())
-                    .child(Icon::new(IconName::WindowMaximize).small())
-                    .into_any_element(),
-                ProcessKind::Gluon => div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(28.0))
-                    .rounded_full()
-                    .bg(theme::bg_surface_raised())
-                    .text_color(theme::accent())
-                    .child(Icon::new(IconName::Cpu).small())
-                    .into_any_element(),
-                ProcessKind::Terminal => div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(28.0))
-                    .rounded_full()
-                    .bg(theme::bg_surface_raised())
-                    .text_color(theme::text_secondary())
-                    .child(Icon::new(IconName::SquareTerminal).small())
-                    .into_any_element(),
-                ProcessKind::Subprocess => div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(28.0))
-                    .rounded_full()
-                    .bg(theme::bg_surface_raised())
-                    .text_color(theme::text_muted())
-                    .child(Icon::new(IconName::Network).small())
-                    .into_any_element(),
-                ProcessKind::Quark => {
-                    let resolved = self.resolve_identity(&row.id);
-                    identity_avatar(&resolved, 28.0).into_any_element()
-                }
-            };
-
-            let transport_code = match row.kind {
-                ProcessKind::Chamber => "UI",
-                ProcessKind::Gluon => "DAEMON",
-                ProcessKind::Terminal => "PTY",
-                ProcessKind::Subprocess => "CHILD",
-                ProcessKind::Quark => roster_row.map(|r| r.transport.code()).unwrap_or("SEAT"),
-            };
-
-            let model_label = roster_row
-                .map(|r| r.model_label())
-                .filter(|m| !m.is_empty());
-
-            let is_orchestrator = roster_row
-                .is_some_and(|r| r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator));
-
-            let pid_badge = row.pid.map(|pid| match row.ppid.filter(|&ppid| ppid > 0) {
-                Some(ppid) => format!("PID {pid} (PPID {ppid})"),
-                None => format!("PID {pid}"),
-            });
-            let rss_badge = row
-                .rss_bytes
-                .filter(|&b| b > 0)
-                .map(hadron_lattice::sys::format_rss);
-
-            let subtitle = match row.kind {
-                ProcessKind::Chamber => row
-                    .command
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some("Hadron Chamber GPUI desktop host".to_string())),
-                ProcessKind::Gluon => activity
-                    .map(|a| a.detail.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| row.command.clone().filter(|s| !s.is_empty()))
-                    .or_else(|| {
-                        Some(if row.enabled {
-                            "Swarm Engine, Router & Merge Gate".to_string()
+                    ProcessKind::Quark => {
+                        if let Some(r) = roster_row {
+                            let effective_state = effective_presence_state(
+                                r.state,
+                                r.adopted,
+                                r.enabled,
+                                activity.is_some(),
+                            );
+                            if r.enabled {
+                                (
+                                    theme::halo_dot(effective_state),
+                                    theme::presence_label(effective_state).to_string(),
+                                )
+                            } else if !r.adopted {
+                                (theme::presence_disabled().into(), "available".to_string())
+                            } else {
+                                (theme::presence_disabled().into(), "disabled".to_string())
+                            }
                         } else {
-                            "Daemon process not running".to_string()
-                        })
-                    }),
-                ProcessKind::Terminal | ProcessKind::Subprocess => {
-                    row.command.clone().filter(|s| !s.is_empty())
-                }
-                ProcessKind::Quark => {
-                    if is_gating {
-                        Some("Running Merge Gate verification...".to_string())
-                    } else if let Some(act) = activity {
-                        let elapsed = act
-                            .started
-                            .or(Some(act.at))
-                            .map(|st| (now - st).num_seconds().max(0))
-                            .unwrap_or(0);
-                        let detail = act.detail.trim();
-                        let label = if detail.is_empty() { "thinking" } else { detail };
-                        Some(format!("{label} ({elapsed}s)"))
-                    } else {
+                            (theme::presence_disabled().into(), row.status.clone())
+                        }
+                    }
+                };
+                let (status_bg, status_border, status_fg) = process_status_palette(
+                    row.kind,
+                    &row.status,
+                    roster_row.map(|r| (r.state, r.adopted, r.enabled, activity.is_some())),
+                );
+
+                let avatar_or_icon = match row.kind {
+                    ProcessKind::Chamber => div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(theme::bg_surface_raised())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(theme::accent())
+                        .child(Icon::new(IconName::WindowMaximize).small())
+                        .into_any_element(),
+                    ProcessKind::Gluon => div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(theme::bg_surface_raised())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(theme::accent())
+                        .child(Icon::new(IconName::Cpu).small())
+                        .into_any_element(),
+                    ProcessKind::Terminal => div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(theme::bg_surface_raised())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(theme::text_secondary())
+                        .child(Icon::new(IconName::SquareTerminal).small())
+                        .into_any_element(),
+                    ProcessKind::Subprocess => div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(theme::bg_surface_raised())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(theme::text_muted())
+                        .child(Icon::new(IconName::Network).small())
+                        .into_any_element(),
+                    ProcessKind::Quark => {
+                        let resolved = self.resolve_identity(&row.id);
+                        identity_avatar(&resolved, 28.0).into_any_element()
+                    }
+                };
+
+                let transport_code = match row.kind {
+                    ProcessKind::Chamber => "UI",
+                    ProcessKind::Gluon => "DAEMON",
+                    ProcessKind::Terminal => "PTY",
+                    ProcessKind::Subprocess => "CHILD",
+                    ProcessKind::Quark => roster_row.map(|r| r.transport.code()).unwrap_or("SEAT"),
+                };
+
+                let model_label = roster_row
+                    .map(|r| r.model_label())
+                    .filter(|m| !m.is_empty());
+
+                let is_orchestrator = roster_row
+                    .is_some_and(|r| r.adopted && r.flavor == Some(hadron_lattice::Flavor::Orchestrator));
+
+                let pid_badge = row.pid.map(|pid| format_pid_ppid_badge(pid, row.ppid));
+                let rss_badge = row
+                    .rss_bytes
+                    .filter(|&b| b > 0)
+                    .map(hadron_lattice::sys::format_rss);
+
+                let subtitle = match row.kind {
+                    ProcessKind::Chamber => row
+                        .command
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some("Hadron Chamber GPUI desktop host".to_string())),
+                    ProcessKind::Gluon => activity
+                        .map(|a| a.detail.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| row.command.clone().filter(|s| !s.is_empty()))
+                        .or_else(|| {
+                            Some(if row.enabled {
+                                "Swarm Engine, Router & Merge Gate".to_string()
+                            } else {
+                                "Daemon process not running".to_string()
+                            })
+                        }),
+                    ProcessKind::Terminal | ProcessKind::Subprocess => {
                         row.command.clone().filter(|s| !s.is_empty())
                     }
-                }
-            };
-
-            let mut row_actions = h_flex().items_center().gap_1p5();
-            match row.kind {
-                ProcessKind::Chamber => {}
-                ProcessKind::Gluon => {
-                    let start_label = if row.enabled { "Restart" } else { "Start" };
-                    row_actions = row_actions.child(
-                        text_button("proc-restart-gluon", start_label).on_click(cx.listener(
-                            |this, _, _, cx| this.restart_gluon_daemon(cx),
-                        )),
-                    );
-                    if row.can_stop_or_kill {
-                        row_actions = row_actions.child(
-                            text_button("proc-stop-gluon", "Stop").on_click(cx.listener(
-                                |this, _, _, cx| this.stop_gluon_daemon(cx),
-                            )),
-                        );
+                    ProcessKind::Quark => {
+                        if is_gating {
+                            Some("Running Merge Gate verification...".to_string())
+                        } else if let Some(act) = activity {
+                            let elapsed = act
+                                .started
+                                .or(Some(act.at))
+                                .map(|st| (now - st).num_seconds().max(0))
+                                .unwrap_or(0);
+                            let detail = act.detail.trim();
+                            let label = if detail.is_empty() { "thinking" } else { detail };
+                            Some(format!("{label} ({elapsed}s)"))
+                        } else {
+                            row.command.clone().filter(|s| !s.is_empty())
+                        }
                     }
-                }
-                ProcessKind::Quark => {
-                    if row.can_stop_or_kill {
-                        let id = row.id.clone();
+                };
+
+                let mut row_actions = h_flex().items_center().flex_shrink_0().gap_1p5();
+                match row.kind {
+                    ProcessKind::Chamber => {}
+                    ProcessKind::Gluon => {
+                        let start_btn = if row.enabled {
+                            process_chip_with_tooltip(
+                                "proc-restart-gluon",
+                                "Restart",
+                                "Restart the hadron-gluon daemon",
+                            )
+                        } else {
+                            process_primary_chip_with_tooltip(
+                                "proc-restart-gluon",
+                                "Start",
+                                "Start the hadron-gluon daemon",
+                            )
+                        };
                         row_actions = row_actions.child(
-                            text_button(SharedString::from(format!("proc-stop-{}", row.id)), "Stop")
+                            start_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.restart_gluon_daemon(cx);
+                            })),
+                        );
+                        if row.can_stop_or_kill {
+                            row_actions = row_actions.child(
+                                process_destructive_chip_with_tooltip(
+                                    "proc-stop-gluon",
+                                    "Stop",
+                                    "Stop the hadron-gluon daemon",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_gluon_daemon(cx);
+                                })),
+                            );
+                        }
+                    }
+                    ProcessKind::Quark => {
+                        if row.can_stop_or_kill {
+                            let id = row.id.clone();
+                            row_actions = row_actions.child(
+                                process_destructive_chip_with_tooltip(
+                                    SharedString::from(format!("proc-stop-{}", row.id)),
+                                    "Stop",
+                                    "Interrupt and reboot active quark turn",
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.reboot_quark(&id, cx);
                                 })),
-                        );
-                    }
-                    if row.can_restart {
-                        let id = row.id.clone();
-                        row_actions = row_actions.child(
-                            text_button(
-                                SharedString::from(format!("proc-restart-{}", row.id)),
-                                "Restart",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reboot_quark(&id, cx);
-                            })),
-                        );
-                    }
-                    if row.can_toggle {
-                        let id = row.id.clone();
-                        let label = if row.enabled { "Disable" } else { "Enable" };
-                        row_actions = row_actions.child(
-                            text_button(
-                                SharedString::from(format!("proc-toggle-{}", row.id)),
-                                label,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_quark_enabled(&id, cx);
-                            })),
-                        );
-                    }
-                    let id_for_settings = row.id.clone();
-                    row_actions = row_actions.child(
-                        div()
-                            .id(SharedString::from(format!("proc-settings-{}", row.id)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::bg_base())
-                            .text_color(theme::text_secondary())
-                            .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-                            .cursor_pointer()
-                            .child(Icon::new(IconName::Settings).xsmall())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.process_manager_open = false;
-                                this.settings_open = true;
-                                this.select_settings_target(
-                                    SettingsTarget::Quark(id_for_settings.clone()),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-                ProcessKind::Terminal => {
-                    if let Some(ix) = row.id.strip_prefix("pty-").and_then(|s| s.parse::<usize>().ok()) {
-                        row_actions = row_actions
-                            .child(
-                                text_button(
-                                    SharedString::from(format!("proc-focus-{}", row.id)),
-                                    "Focus",
+                            );
+                        }
+                        if row.can_restart {
+                            let id = row.id.clone();
+                            row_actions = row_actions.child(
+                                process_chip_with_tooltip(
+                                    SharedString::from(format!("proc-restart-{}", row.id)),
+                                    "Restart",
+                                    "Restart resident ACP quark session",
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.focus_terminal_from_processes(ix, cx);
-                                })),
-                            )
-                            .child(
-                                text_button(
-                                    SharedString::from(format!("proc-kill-{}", row.id)),
-                                    "Kill",
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_terminal_from_processes(ix, cx);
+                                    this.reboot_quark(&id, cx);
                                 })),
                             );
-                    }
-                }
-                ProcessKind::Subprocess => {
-                    if let Some(pid) = row.pid {
-                        let label = row.label.clone();
+                        }
+                        if row.can_toggle {
+                            let id = row.id.clone();
+                            let (label, tip) = if row.enabled {
+                                ("Disable", "Disable quark seat participation")
+                            } else {
+                                ("Enable", "Enable quark seat participation")
+                            };
+                            let toggle_btn = if row.enabled {
+                                process_chip_with_tooltip(
+                                    SharedString::from(format!("proc-toggle-{}", row.id)),
+                                    label,
+                                    tip,
+                                )
+                            } else {
+                                process_primary_chip_with_tooltip(
+                                    SharedString::from(format!("proc-toggle-{}", row.id)),
+                                    label,
+                                    tip,
+                                )
+                            };
+                            row_actions = row_actions.child(toggle_btn.on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.toggle_quark_enabled(&id, cx);
+                                },
+                            )));
+                        }
+                        let id_for_settings = row.id.clone();
                         row_actions = row_actions.child(
-                            text_button(
-                                SharedString::from(format!("proc-kill-{}", row.id)),
-                                "Kill",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.kill_hadron_subprocess(pid, label.clone(), cx);
-                            })),
+                            div()
+                                .id(SharedString::from(format!("proc-settings-{}", row.id)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.0))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::hairline_border())
+                                .bg(theme::bg_elevated())
+                                .text_color(theme::text_secondary())
+                                .hover(|s| {
+                                    s.bg(theme::surface_hover()).text_color(theme::text())
+                                })
+                                .cursor_pointer()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Open quark settings").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Settings).xsmall())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.process_manager_open = false;
+                                    this.settings_open = true;
+                                    this.select_settings_target(
+                                        SettingsTarget::Quark(id_for_settings.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
                         );
                     }
+                    ProcessKind::Terminal => {
+                        if let Some(ix) = row.id.strip_prefix("pty-").and_then(|s| s.parse::<usize>().ok()) {
+                            row_actions = row_actions
+                                .child(
+                                    process_chip_with_tooltip(
+                                        SharedString::from(format!("proc-focus-{}", row.id)),
+                                        "Focus",
+                                        "Focus terminal tab in Inspector rail",
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_terminal_from_processes(ix, cx);
+                                    })),
+                                )
+                                .child(
+                                    process_destructive_chip_with_tooltip(
+                                        SharedString::from(format!("proc-kill-{}", row.id)),
+                                        "Kill",
+                                        "Close terminal and terminate shell",
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_terminal_from_processes(ix, cx);
+                                    })),
+                                );
+                        }
+                    }
+                    ProcessKind::Subprocess => {
+                        if let Some(pid) = row.pid {
+                            let label = row.label.clone();
+                            row_actions = row_actions.child(
+                                process_destructive_chip_with_tooltip(
+                                    SharedString::from(format!("proc-kill-{}", row.id)),
+                                    "Kill",
+                                    "Terminate child process group",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.kill_hadron_subprocess(pid, label.clone(), cx);
+                                })),
+                            );
+                        }
+                    }
                 }
-            }
 
-            let proc_orch_badge_id = format!("process-orch-badge-{}", row.id);
-            list = list.child(
-                h_flex()
+                let proc_orch_badge_id = format!("process-orch-badge-{}", row.id);
+                let mut meta_strip = h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::bg_surface_raised())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .font_family(mono_font.clone())
+                            .text_size(px(10.0))
+                            .text_color(theme::text_muted())
+                            .child(transport_code),
+                    );
+                if let Some(model) = model_label {
+                    meta_strip = meta_strip.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::bg_base())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .font_family(mono_font.clone())
+                            .text_size(px(10.0))
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .max_w(px(170.0))
+                            .child(model),
+                    );
+                }
+                if let Some(pid_str) = pid_badge.or(row.backing_badge) {
+                    meta_strip = meta_strip.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::bg_base())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .font_family(mono_font.clone())
+                            .text_size(px(10.0))
+                            .text_color(theme::text_muted())
+                            .child(pid_str),
+                    );
+                }
+                if let Some(rss_str) = rss_badge {
+                    meta_strip = meta_strip.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::bg_base())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .font_family(mono_font.clone())
+                            .text_size(px(10.0))
+                            .text_color(theme::text_secondary())
+                            .child(rss_str),
+                    );
+                }
+
+                let row_id = row.id.clone();
+                let row_card = h_flex()
                     .id(SharedString::from(format!("proc-row-{}", row.id)))
+                    .w_full()
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -1222,7 +1503,7 @@ impl super::Chamber {
                     .rounded_lg()
                     .border_1()
                     .border_color(theme::hairline_border())
-                    .bg(theme::glass_card())
+                    .bg(theme::bg_surface())
                     .hover(|s| s.bg(theme::bg_elevated()))
                     .child(
                         h_flex()
@@ -1233,7 +1514,7 @@ impl super::Chamber {
                             .child(avatar_or_icon)
                             .child(
                                 v_flex()
-                                    .gap_0p5()
+                                    .gap_1()
                                     .flex_1()
                                     .min_w_0()
                                     .child(
@@ -1241,7 +1522,13 @@ impl super::Chamber {
                                             .items_center()
                                             .gap_1p5()
                                             .min_w_0()
-                                            .child(div().size(px(7.0)).rounded_full().flex_shrink_0().bg(dot))
+                                            .child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(dot),
+                                            )
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -1257,83 +1544,77 @@ impl super::Chamber {
                                             })
                                             .child(
                                                 div()
-                                                    .px_1p5()
+                                                    .flex_shrink_0()
+                                                    .px_2()
                                                     .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(theme::bg_surface_raised())
+                                                    .rounded_full()
+                                                    .bg(status_bg)
+                                                    .border_1()
+                                                    .border_color(status_border)
                                                     .text_size(px(10.0))
-                                                    .text_color(theme::text_muted())
-                                                    .child(transport_code),
-                                            )
-                                            .when_some(model_label, |this, model| {
-                                                this.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(theme::bg_base())
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme::text_secondary())
-                                                        .truncate()
-                                                        .max_w(px(150.0))
-                                                        .child(model),
-                                                )
-                                            })
-                                            .when_some(pid_badge.or(row.backing_badge), |this, pid_str| {
-                                                this.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(theme::bg_base())
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme::text_muted())
-                                                        .child(pid_str),
-                                                )
-                                            })
-                                            .when_some(rss_badge, |this, rss_str| {
-                                                this.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(theme::bg_base())
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme::text_secondary())
-                                                        .child(rss_str),
-                                                )
-                                            }),
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(status_fg)
+                                                    .child(status_label),
+                                            ),
                                     )
+                                    .child(meta_strip)
                                     .when_some(subtitle, |this, sub| {
+                                        let tip_text = sub.clone();
                                         this.child(
                                             div()
+                                                .id(SharedString::from(format!("proc-sub-{row_id}")))
                                                 .text_xs()
+                                                .font_family(mono_font.clone())
                                                 .text_color(theme::text_muted())
                                                 .truncate()
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(tip_text.clone()).build(window, cx)
+                                                })
                                                 .child(sub),
                                         )
                                     }),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(theme::bg_base())
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(status_label),
-                            )
-                            .child(row_actions),
-                    ),
-            );
+                    .child(row_actions);
+
+                let row_el = if is_child_subproc {
+                    div()
+                        .w_full()
+                        .pl_5()
+                        .child(
+                            div()
+                                .w_full()
+                                .pl_2p5()
+                                .border_l_2()
+                                .border_color(theme::hairline_border())
+                                .child(row_card),
+                        )
+                        .into_any_element()
+                } else {
+                    row_card.into_any_element()
+                };
+                list = list.child(row_el);
             }
+        }
+
+        if !rendered_any {
+            let (empty_title, empty_detail) = self.process_filter.empty_copy();
+            let mut empty = widgets::empty_state(Some(IconName::Network), empty_title, empty_detail);
+            if self.process_filter != ProcessFilter::All {
+                empty = empty.child(
+                    widgets::chip_button("processes-filter-reset")
+                        .mt_1()
+                        .bg(theme::accent_soft())
+                        .border_color(theme::accent().opacity(0.45))
+                        .text_color(theme::accent())
+                        .child("Reset filter")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.process_filter = ProcessFilter::All;
+                            cx.notify();
+                        })),
+                );
+            }
+            list = list.child(empty);
         }
 
         let summary_strip = h_flex()
@@ -1346,82 +1627,66 @@ impl super::Chamber {
                     .items_center()
                     .gap_1p5()
                     .flex_wrap()
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(theme::tab_bar_bg())
-                            .border_1()
-                            .border_color(theme::glass_highlight())
-                            .text_xs()
-                            .text_color(if self.last_gluon_running {
-                                theme::success()
-                            } else {
-                                theme::error()
-                            })
-                            .child(if self.last_gluon_running {
-                                "Daemon Online"
-                            } else {
-                                "Daemon Stopped"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(theme::tab_bar_bg())
-                            .border_1()
-                            .border_color(theme::glass_highlight())
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(format!("{active_seats_count} Active Seats")),
-                    )
+                    .child(summary_metric_chip(
+                        if self.last_gluon_running {
+                            "Daemon Online".to_string()
+                        } else {
+                            "Daemon Stopped".to_string()
+                        },
+                        if self.last_gluon_running {
+                            theme::success().into()
+                        } else {
+                            theme::error().into()
+                        },
+                        theme::bg_surface().into(),
+                        theme::hairline_border(),
+                    ))
+                    .child(summary_metric_chip(
+                        format!("{live_total_count} Live OS"),
+                        theme::text_secondary().into(),
+                        theme::bg_surface().into(),
+                        theme::hairline_border(),
+                    ))
+                    .when(standby_total_count > 0, |this| {
+                        this.child(summary_metric_chip(
+                            format!("{standby_total_count} Standby"),
+                            theme::text_muted().into(),
+                            theme::bg_surface().into(),
+                            theme::hairline_border(),
+                        ))
+                    })
+                    .child(summary_metric_chip(
+                        format!("{active_seats_count} Active Seats"),
+                        theme::text_secondary().into(),
+                        theme::bg_surface().into(),
+                        theme::hairline_border(),
+                    ))
                     .when(subprocess_count > 0, |this| {
-                        this.child(
-                            div()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(theme::tab_bar_bg())
-                                .border_1()
-                                .border_color(theme::glass_highlight())
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!("{subprocess_count} Subprocesses")),
-                        )
+                        this.child(summary_metric_chip(
+                            format!("{subprocess_count} Subprocesses"),
+                            theme::text_secondary().into(),
+                            theme::bg_surface().into(),
+                            theme::hairline_border(),
+                        ))
                     })
                     .when(total_rss_bytes > 0, |this| {
-                        this.child(
-                            div()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(theme::tab_bar_bg())
-                                .border_1()
-                                .border_color(theme::glass_highlight())
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!(
-                                    "Total RSS: {}",
-                                    hadron_lattice::sys::format_rss(total_rss_bytes)
-                                )),
-                        )
+                        this.child(summary_metric_chip(
+                            format!(
+                                "Total RSS: {}",
+                                hadron_lattice::sys::format_rss(total_rss_bytes)
+                            ),
+                            theme::text_secondary().into(),
+                            theme::bg_surface().into(),
+                            theme::hairline_border(),
+                        ))
                     })
                     .when(excited_count > 0, |this| {
-                        this.child(
-                            div()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(theme::accent().opacity(0.16))
-                                .border_1()
-                                .border_color(theme::accent().opacity(0.4))
-                                .text_xs()
-                                .text_color(theme::accent())
-                                .child(format!("{excited_count} Excited")),
-                        )
+                        this.child(summary_metric_chip(
+                            format!("{excited_count} Excited"),
+                            theme::accent().into(),
+                            theme::accent_soft().into(),
+                            theme::accent().opacity(0.4).into(),
+                        ))
                     }),
             )
             .child(
@@ -1429,20 +1694,29 @@ impl super::Chamber {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        text_button("proc-refresh", "Refresh").on_click(cx.listener(
-                            |this, _, _, cx| this.refresh_hadron_processes(cx),
-                        )),
+                        widgets::chip_button("proc-refresh")
+                            .child(Icon::new(IconName::Redo).xsmall())
+                            .child("Refresh")
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Refresh live OS process tree").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_hadron_processes(cx);
+                            })),
                     )
                     .when(!restartable_acp_ids.is_empty(), |this| {
                         let ids = restartable_acp_ids.clone();
                         this.child(
-                            text_button("proc-restart-all-acp", "Restart All ACP").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    for id in &ids {
-                                        this.reboot_quark(id, cx);
-                                    }
-                                }),
-                            ),
+                            process_chip_with_tooltip(
+                                "proc-restart-all-acp",
+                                "Restart All ACP",
+                                "Restart all enabled resident ACP quark processes",
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                for id in &ids {
+                                    this.reboot_quark(id, cx);
+                                }
+                            })),
                         )
                     }),
             );
@@ -1450,13 +1724,14 @@ impl super::Chamber {
         let card = v_flex()
             .occlude()
             .w(px(680.0))
+            .max_w(gpui::relative(0.92))
             .max_h(px(640.0))
-            .p_4()
+            .p_5()
             .gap_3()
             .rounded(INNER_RADIUS)
             .bg(theme::glass_card())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(theme::hairline_border())
             .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {}) // swallow inner clicks
             .child(
                 h_flex()
@@ -1482,6 +1757,7 @@ impl super::Chamber {
                     .child(
                         div()
                             .id("processes-close")
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1489,18 +1765,53 @@ impl super::Chamber {
                             .rounded_full()
                             .text_color(theme::text_secondary())
                             .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
+                            .tooltip(|window, cx| Tooltip::new("Close (Esc)").build(window, cx))
                             .child(Icon::new(IconName::WindowClose).small())
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_process_manager(cx))),
                     ),
             )
             .child(summary_strip)
+            .child(filter_bar)
             .child(
                 div()
-                    .id("processes-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
+                    .max_h(px(400.0))
+                    .relative()
+                    .child(
+                        div()
+                            .id("processes-scroll")
+                            .size_full()
+                            .max_h(px(400.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.processes_scroll)
+                            .pr_2()
+                            .child(list),
+                    )
+                    .vertical_scrollbar(&self.processes_scroll),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(theme::hairline_border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Press Esc to close"),
+                    )
+                    .child(
+                        widgets::chip_button("processes-close-footer")
+                            .px_3()
+                            .py_1()
+                            .child("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_process_manager(cx);
+                            })),
+                    ),
             );
 
         div()
@@ -1649,14 +1960,14 @@ impl super::Chamber {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
                     .child(item(
                         "menu-open-workspace",
-                        "Open Workspace… (Ctrl+O)",
+                        "Open Workspace (Ctrl+O)",
                         |this, _w, cx| this.toggle_project_switcher(cx),
                         cx,
                     ))
                     .child(sep())
                     .child(item(
                         "menu-settings",
-                        "Settings…",
+                        "Settings",
                         |this, window, cx| this.open_settings(window, cx),
                         cx,
                     ))
@@ -1958,6 +2269,90 @@ impl super::Chamber {
                             )
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ProcessKind, ProcessRow, ProcessSection};
+
+    fn sample_row(id: &str, kind: ProcessKind, section: ProcessSection, pid: Option<u32>, ppid: Option<u32>) -> ProcessRow {
+        ProcessRow {
+            id: id.to_string(),
+            label: id.to_string(),
+            status: "Running".to_string(),
+            kind,
+            section,
+            pid,
+            ppid,
+            rss_bytes: None,
+            command: None,
+            backing_badge: None,
+            can_restart: false,
+            can_toggle: false,
+            enabled: true,
+            can_stop_or_kill: false,
+        }
+    }
+
+    #[test]
+    fn process_filter_matches_and_counts_categories() {
+        let rows = vec![
+            sample_row("chamber", ProcessKind::Chamber, ProcessSection::LiveProcess, Some(100), Some(1)),
+            sample_row("gluon", ProcessKind::Gluon, ProcessSection::LiveProcess, Some(200), Some(100)),
+            sample_row("acp-claude", ProcessKind::Quark, ProcessSection::StandbyQuark, None, None),
+            sample_row("cli-agy", ProcessKind::Quark, ProcessSection::LiveProcess, Some(300), Some(200)),
+            sample_row("pty-0", ProcessKind::Terminal, ProcessSection::LiveProcess, Some(400), Some(100)),
+            sample_row("pid-401", ProcessKind::Subprocess, ProcessSection::LiveProcess, Some(401), Some(400)),
+        ];
+
+        assert_eq!(ProcessFilter::All.count(&rows), 6);
+        assert_eq!(ProcessFilter::LiveOs.count(&rows), 5);
+        assert_eq!(ProcessFilter::Quarks.count(&rows), 2);
+        assert_eq!(ProcessFilter::PtyAndChild.count(&rows), 2);
+
+        for f in ProcessFilter::ALL {
+            let (title, detail) = f.empty_copy();
+            assert!(!title.is_empty());
+            assert!(!detail.is_empty());
+        }
+    }
+
+    #[test]
+    fn child_subprocess_indents_only_when_parent_pid_is_visible() {
+        let visible: std::collections::HashSet<u32> = [100, 200, 400].into_iter().collect();
+        let child = sample_row("pid-401", ProcessKind::Subprocess, ProcessSection::LiveProcess, Some(401), Some(400));
+        let orphan = sample_row("pid-999", ProcessKind::Subprocess, ProcessSection::LiveProcess, Some(999), Some(888));
+        let self_parent = sample_row("pid-400", ProcessKind::Subprocess, ProcessSection::LiveProcess, Some(400), Some(400));
+        let terminal = sample_row("pty-0", ProcessKind::Terminal, ProcessSection::LiveProcess, Some(400), Some(100));
+
+        assert!(is_child_subprocess_row(&child, &visible));
+        assert!(!is_child_subprocess_row(&orphan, &visible));
+        assert!(!is_child_subprocess_row(&self_parent, &visible));
+        assert!(!is_child_subprocess_row(&terminal, &visible));
+    }
+
+    #[test]
+    fn pid_ppid_badge_and_status_palette_reflect_states() {
+        let _guard = theme::lock_obsidian_theme();
+
+        assert_eq!(format_pid_ppid_badge(123, Some(45)), "PID 123 · PPID 45");
+        assert_eq!(format_pid_ppid_badge(123, Some(0)), "PID 123");
+        assert_eq!(format_pid_ppid_badge(123, None), "PID 123");
+
+        let (_, _, ok_fg) = process_status_palette(ProcessKind::Gluon, "Running", None);
+        let (_, _, err_fg) = process_status_palette(ProcessKind::Gluon, "Stopped", None);
+        assert_ne!(ok_fg, err_fg);
+
+        let (_, _, excited_fg) =
+            process_status_palette(ProcessKind::Quark, "Excited", Some((QuarkState::Excited, true, true, true)));
+        let (_, _, blocked_fg) =
+            process_status_palette(ProcessKind::Quark, "Blocked", Some((QuarkState::Blocked, true, true, false)));
+        let (_, _, disabled_fg) =
+            process_status_palette(ProcessKind::Quark, "Disabled", Some((QuarkState::Ground, true, false, false)));
+        assert_ne!(excited_fg, blocked_fg);
+        assert_ne!(excited_fg, disabled_fg);
     }
 }
 

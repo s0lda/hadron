@@ -69,6 +69,33 @@ pub fn compute_three_way_diff(base: &str, ours: &str, theirs: &str) -> Vec<Three
     hunks
 }
 
+/// Pure title + detail copy for the `Git > 3-Way Diff` empty state.
+pub(super) fn diff3way_empty_copy(
+    selected_branch: Option<&str>,
+    base_branch: &str,
+) -> (&'static str, String) {
+    match selected_branch {
+        Some(branch) => (
+            "No 3-Way Differences",
+            format!("Branch `{branch}` has no differences relative to base `{base_branch}`."),
+        ),
+        None => (
+            "No 3-Way Differences",
+            format!(
+                "The working tree is clean relative to base `{base_branch}`.\nSelect a branch in the Branches tab to compare 3-way alignment."
+            ),
+        ),
+    }
+}
+
+/// Pure title + detail copy for the `Git > 3-Way Diff` loading state.
+pub(super) fn diff3way_loading_copy(theirs_ref: &str, base_ref: &str) -> (&'static str, String) {
+    (
+        "Loading 3-Way Diff…",
+        format!("Computing 3-way alignment for {theirs_ref} ⟷ {base_ref}"),
+    )
+}
+
 impl Chamber {
     /// Renders the 3-Way Visual Diff Inspector section (Capability #12).
     pub(super) fn git_diff_inspector_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -93,19 +120,24 @@ impl Chamber {
         };
 
         if files_to_check.is_empty() {
-            return div()
-                .size_full()
-                .flex()
-                .p_4()
-                .items_center()
-                .justify_center()
-                .child(widgets::empty_state(
-                    Some(IconName::File),
-                    "No 3-Way Differences",
-                    format!(
-                        "The working tree is clean relative to base `{base_branch}`.\nSelect a branch in the Branches tab to compare 3-way alignment."
-                    ),
-                ))
+            let (empty_title, empty_detail) =
+                diff3way_empty_copy(self.git_selected_branch.as_deref(), base_branch);
+            let show_browse_branches = self.git_selected_branch.is_none();
+            return widgets::empty_state(Some(IconName::File), empty_title, empty_detail)
+                .when(show_browse_branches, |card| {
+                    card.child(
+                        widgets::chip_button("diff3way-browse-branches-btn")
+                            .mt_1()
+                            .bg(theme::accent_soft())
+                            .border_color(theme::accent().opacity(0.45))
+                            .text_color(theme::accent())
+                            .child(Icon::new(IconName::ChevronRight).xsmall())
+                            .child("Browse Branches")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_git_subtab(GitSubtab::Branches, cx);
+                            })),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -273,25 +305,8 @@ impl Chamber {
                 .detach();
             }
 
-            return v_flex()
-                .size_full()
-                .p_6()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::text())
-                        .child("Loading 3-Way Diff…"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(format!("Computing 3-way alignment for {theirs_ref} ⟷ {base_ref}")),
-                )
+            let (loading_title, loading_detail) = diff3way_loading_copy(theirs_ref, base_ref);
+            return widgets::empty_state(Some(IconName::File), loading_title, loading_detail)
                 .into_any_element();
         };
 
@@ -556,5 +571,22 @@ mod tests {
         let hunks = compute_three_way_diff(base, ours, theirs);
         assert_eq!(hunks[0].status, ThreeWayStatus::OursModified);
         assert_eq!(hunks[1].status, ThreeWayStatus::Same);
+    }
+
+    #[test]
+    fn diff3way_empty_and_loading_copy_cover_working_tree_and_branch_states() {
+        let (title_clean, detail_clean) = diff3way_empty_copy(None, "main");
+        assert_eq!(title_clean, "No 3-Way Differences");
+        assert!(detail_clean.contains("base `main`"));
+        assert!(detail_clean.contains("Branches tab"));
+
+        let (title_branch, detail_branch) = diff3way_empty_copy(Some("feat/ui"), "main");
+        assert_eq!(title_branch, "No 3-Way Differences");
+        assert!(detail_branch.contains("feat/ui"));
+        assert!(detail_branch.contains("main"));
+
+        let (loading_title, loading_detail) = diff3way_loading_copy("HEAD", "main");
+        assert_eq!(loading_title, "Loading 3-Way Diff…");
+        assert!(loading_detail.contains("HEAD ⟷ main"));
     }
 }

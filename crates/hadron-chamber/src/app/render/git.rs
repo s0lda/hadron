@@ -336,11 +336,12 @@ impl super::Chamber {
                     )
                     .into_any_element()
                 } else {
-                    div()
-                        .p_4()
-                        .text_color(theme::text_muted())
-                        .child("Loading working tree diff…")
-                        .into_any_element()
+                    widgets::empty_state(
+                        Some(IconName::File),
+                        "Loading Working Tree Diff…",
+                        "Scanning working tree changes.",
+                    )
+                    .into_any_element()
                 };
                 div()
                     .id("changes-scroll")

@@ -56,6 +56,66 @@ pub struct CachedStats {
     pub timeline: crate::model::SpendTimeline,
 }
 
+/// Category filter tabs for the Process Manager overlay (`overlays::process_overlay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessFilter {
+    #[default]
+    All,
+    LiveOs,
+    Quarks,
+    PtyAndChild,
+}
+
+impl ProcessFilter {
+    pub(super) const ALL: [Self; 4] = [
+        Self::All,
+        Self::LiveOs,
+        Self::Quarks,
+        Self::PtyAndChild,
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::LiveOs => "Live OS",
+            Self::Quarks => "Quarks",
+            Self::PtyAndChild => "PTY & Child",
+        }
+    }
+
+    pub(super) fn matches(self, row: &crate::model::ProcessRow) -> bool {
+        use crate::model::{ProcessKind, ProcessSection};
+        match self {
+            Self::All => true,
+            Self::LiveOs => row.section == ProcessSection::LiveProcess,
+            Self::Quarks => row.kind == ProcessKind::Quark,
+            Self::PtyAndChild => matches!(row.kind, ProcessKind::Terminal | ProcessKind::Subprocess),
+        }
+    }
+
+    pub(super) fn count(self, rows: &[crate::model::ProcessRow]) -> usize {
+        rows.iter().filter(|r| self.matches(r)).count()
+    }
+
+    pub(super) const fn empty_copy(self) -> (&'static str, &'static str) {
+        match self {
+            Self::All => ("No Processes", "No active Hadron processes or quark seats found."),
+            Self::LiveOs => (
+                "No Live OS Processes",
+                "No running OS processes match the current snapshot.",
+            ),
+            Self::Quarks => (
+                "No Adopted Quarks",
+                "Adopt a quark seat in Settings to manage it here.",
+            ),
+            Self::PtyAndChild => (
+                "No PTY or Child Subprocesses",
+                "No active terminal shells or child subprocesses are running.",
+            ),
+        }
+    }
+}
+
 /// Scope of the Swarm Eval & Health card in `ChatTab::Stats`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EvalScope {
@@ -524,6 +584,10 @@ struct Chamber {
     /// Whether the Process Manager overlay is showing (pinned Roster rail button,
     /// above Settings).
     process_manager_open: bool,
+    /// Active category filter in the Process Manager overlay.
+    process_filter: ProcessFilter,
+    /// Scroll position for the Process Manager overlay list.
+    processes_scroll: ScrollHandle,
     /// Whether the Settings overlay is showing, and which identity it edits.
     settings_open: bool,
     settings_target: SettingsTarget,
@@ -2283,6 +2347,8 @@ impl Chamber {
             eval_computing: std::cell::RefCell::new(std::collections::HashSet::new()),
             bounds_save_pending: false,
             process_manager_open: false,
+            process_filter: ProcessFilter::All,
+            processes_scroll: ScrollHandle::new(),
             settings_open: false,
             settings_target: SettingsTarget::Human,
             settings_name,
