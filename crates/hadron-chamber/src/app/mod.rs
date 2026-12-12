@@ -836,8 +836,10 @@ struct Chamber {
     _rpc_subscription: Option<crate::rpc_client::RpcSubscriptionHandle>,
     /// Whether the "gluon stopped" banner is currently shown. Set on the
     /// running→stopped edge, cleared on stopped→running or manual dismiss.
-    /// Whether `.hadron/nucleus/index.md` exceeds the 32 KiB prompt limit
+    /// Whether `.hadron/nucleus/index.md` exceeds the active configured prompt budget
     pub(super) nucleus_over_budget: bool,
+    /// Active configured `.hadron/nucleus/index.md` prompt budget in KiB.
+    pub(super) nucleus_budget_kb: usize,
     pub(super) gluon_stopped_notice: bool,
     pub(super) audio_manager: audio::AudioTelemetryManager,
     pub(super) workspace_mode: WorkspaceMode,
@@ -1380,6 +1382,7 @@ impl Chamber {
                 if let Some(kb_str) = val.strip_suffix(" KiB") {
                     if let Ok(kb) = kb_str.parse::<usize>() {
                         this.team.nucleus_index_budget_kb = Some(kb);
+                        this.nucleus_budget_kb = providers::nucleus_budget_kb_for(&this.team);
                         this.save_repo_team(cx);
                     }
                 }
@@ -1992,6 +1995,7 @@ impl Chamber {
         let providers = configured_providers(&resolve_team(&team, &global));
         // Resolved before `team` moves into the struct literal below.
         let nucleus_index_budget_bytes = hadron_gluon::nucleus_status::resolve_budget_bytes(&team);
+        let nucleus_budget_kb = providers::nucleus_budget_kb_for(&team);
 
         // The real secret backend: the OS credential store, via the same
         // `KeyringStore` the daemon uses (`hadron_gluon::secrets`) — same service
@@ -2461,6 +2465,7 @@ impl Chamber {
                     nucleus_index_budget_bytes,
                 )
             },
+            nucleus_budget_kb,
             gluon_stopped_notice: false,
             update_state: UpdateState::default(),
             update_poll_generation: 0,

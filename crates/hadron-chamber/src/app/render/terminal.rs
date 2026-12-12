@@ -1,18 +1,79 @@
 use super::*;
 use gpui_component::ActiveTheme;
 
+/// Pure in-memory badge label for an Inspector right-rail tab pill (`None` when hidden).
+pub(super) fn right_rail_tab_badge(
+    tab: RightRailTab,
+    terminal_count: usize,
+    dirty_files: usize,
+    plan_progress: Option<(usize, usize)>,
+) -> Option<String> {
+    match tab {
+        RightRailTab::Terminal => (terminal_count > 1).then(|| terminal_count.to_string()),
+        RightRailTab::Git => (dirty_files > 0).then(|| dirty_files.to_string()),
+        RightRailTab::Mission => plan_progress.and_then(|(done, total)| {
+            (total > 0).then(|| format!("{done}/{total}"))
+        }),
+        RightRailTab::FileTree | RightRailTab::Visualizer => None,
+    }
+}
+
+/// Descriptive tooltip copy for each Inspector right-rail tab pill.
+pub(super) fn right_rail_tab_tooltip(tab: RightRailTab) -> &'static str {
+    match tab {
+        RightRailTab::Terminal => "Interactive terminal sessions",
+        RightRailTab::FileTree => "Workspace file explorer",
+        RightRailTab::Git => "Branches, worktrees, working diff & commit graph",
+        RightRailTab::Mission => "Active plan waves, swarm tasks & gate explorer",
+        RightRailTab::Visualizer => "3D swarm topology, dependency & nucleus graphs",
+    }
+}
+
 impl super::Chamber {
     /// The right rail: the swappable Terminal / File Tree / Changes pane.
     /// (Internally still `Rail::Inspector` for collapse/size.)
     pub(super) fn terminal_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.right_rail_tab;
+        let terminal_count = self.terminals.len();
+        let dirty_files = self.working_diff.as_ref().map_or(0, Vec::len);
+        let plan_progress = self.cached_plan_dag.borrow().as_ref().map(|dag| {
+            let (total, landed, branch, _) = dag.progress;
+            (landed + branch, total)
+        });
         let tabs = widgets::capsule_tab_bar("right-rail-capsule-tabs").children(
             RightRailTab::ALL.map(|t| {
                 let is_selected = t.index() == selected.index();
                 let label = t.label();
                 let ix = t.index();
+                let badge = right_rail_tab_badge(t, terminal_count, dirty_files, plan_progress);
+                let tip = right_rail_tab_tooltip(t);
                 widgets::capsule_tab_pill(("right-rail-tab-pill", ix), is_selected)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .child(label)
+                    .when_some(badge, |this, count_text| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .rounded_full()
+                                .bg(if is_selected {
+                                    theme::bg_surface()
+                                } else {
+                                    theme::bg_elevated()
+                                })
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if is_selected {
+                                    theme::accent()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(count_text),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.right_rail_tab = RightRailTab::from_index(ix);
                         if this.right_rail_tab == RightRailTab::Terminal {
@@ -2031,5 +2092,65 @@ impl super::Chamber {
             // single pane of glass floating on it. A second fill would stack with the
             // card's translucent glass and hide the field; the p_2 gutter shows it.
             .child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{right_rail_tab_badge, right_rail_tab_tooltip, RightRailTab};
+
+    #[test]
+    fn right_rail_tab_badge_renders_counts_only_when_meaningful() {
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Terminal, 1, 5, Some((2, 4))),
+            None
+        );
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Terminal, 3, 0, None),
+            Some("3".to_string())
+        );
+
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Git, 2, 0, Some((1, 2))),
+            None
+        );
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Git, 1, 7, None),
+            Some("7".to_string())
+        );
+
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Mission, 2, 3, None),
+            None
+        );
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Mission, 2, 3, Some((0, 0))),
+            None
+        );
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Mission, 2, 3, Some((3, 8))),
+            Some("3/8".to_string())
+        );
+
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::FileTree, 4, 5, Some((2, 4))),
+            None
+        );
+        assert_eq!(
+            right_rail_tab_badge(RightRailTab::Visualizer, 4, 5, Some((2, 4))),
+            None
+        );
+    }
+
+    #[test]
+    fn right_rail_tab_tooltip_covers_every_tab_non_empty() {
+        for tab in RightRailTab::ALL {
+            let tip = right_rail_tab_tooltip(tab);
+            assert!(!tip.trim().is_empty(), "{tab:?} tooltip must not be empty");
+        }
+        assert_ne!(
+            right_rail_tab_tooltip(RightRailTab::Terminal),
+            right_rail_tab_tooltip(RightRailTab::Git)
+        );
     }
 }

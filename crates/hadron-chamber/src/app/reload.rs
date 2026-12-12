@@ -481,6 +481,7 @@ pub(super) struct FieldPoll {
     pub(super) repo_team: Option<Team>,
     pub(super) global_team: Option<Team>,
     pub(super) is_over_budget: bool,
+    pub(super) nucleus_budget_kb: usize,
     pub(super) custom_skill_ids: Option<Vec<String>>,
     pub(super) skill_corpus: Option<Vec<hadron_gluon::skills::ResolvedSkill>>,
     pub(super) custom_themes: Option<Vec<crate::config::ThemeDefinition>>,
@@ -579,6 +580,7 @@ impl FieldPoll {
             root,
             hadron_gluon::nucleus_status::resolve_budget_bytes(budget_team),
         );
+        let nucleus_budget_kb = super::providers::nucleus_budget_kb_for(budget_team);
         let custom_skill_ids =
             gather_custom_skill_ids_for_poll(root, do_workspace_scan, skills_loaded_yet);
         let skill_corpus =
@@ -647,6 +649,7 @@ impl FieldPoll {
             repo_team,
             global_team,
             is_over_budget,
+            nucleus_budget_kb,
             custom_skill_ids,
             skill_corpus,
             custom_themes,
@@ -1052,6 +1055,10 @@ impl super::Chamber {
 
         if poll.is_over_budget != self.nucleus_over_budget {
             self.nucleus_over_budget = poll.is_over_budget;
+            changed = true;
+        }
+        if poll.nucleus_budget_kb != self.nucleus_budget_kb {
+            self.nucleus_budget_kb = poll.nucleus_budget_kb;
             changed = true;
         }
         if let Some(skill_ids) = poll.custom_skill_ids {
