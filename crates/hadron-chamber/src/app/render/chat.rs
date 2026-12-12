@@ -8,15 +8,16 @@ use gpui_component::ActiveTheme;
 pub(super) const COMPOSER_PREVIEW_MAX_HEIGHT_PX: f32 = 220.0;
 
 /// Pixel distance above the bottom tail before the floating "Jump to latest" pill
-/// appears in `chat_view`, avoiding subpixel/padding flicker when already at the end.
-pub(super) const CHAT_JUMP_TO_LATEST_THRESHOLD_PX: f32 = 32.0;
+/// appears in `chat_view` / `log_view`, avoiding subpixel/padding flicker at the end.
+pub(super) const LIST_JUMP_TO_LATEST_THRESHOLD_PX: f32 = 32.0;
 
-/// Pure scroll-tail helper: returns `true` when the chat list overflows its viewport
-/// and sits more than [`CHAT_JUMP_TO_LATEST_THRESHOLD_PX`] above the bottom tail.
+/// Pure scroll-tail helper: returns `true` when a bottom-aligned virtual list
+/// overflows its viewport and sits more than [`LIST_JUMP_TO_LATEST_THRESHOLD_PX`]
+/// above the bottom tail.
 ///
 /// `max_offset_y` is `state.max_offset_for_scrollbar().y` (`>= 0.0`), and
 /// `scroll_offset_y` is `state.scroll_px_offset_for_scrollbar().y` (`<= 0.0`).
-pub(super) fn is_chat_scrolled_up_metrics(
+pub(super) fn is_list_scrolled_up_metrics(
     item_count: usize,
     max_offset_y: f32,
     scroll_offset_y: f32,
@@ -25,12 +26,13 @@ pub(super) fn is_chat_scrolled_up_metrics(
         return false;
     }
     let distance_from_bottom = max_offset_y + scroll_offset_y;
-    distance_from_bottom > CHAT_JUMP_TO_LATEST_THRESHOLD_PX
+    distance_from_bottom > LIST_JUMP_TO_LATEST_THRESHOLD_PX
 }
 
-/// Returns `true` when `chat_list_state` is scrolled away from the bottom tail.
-pub(super) fn is_chat_scrolled_up(state: &gpui::ListState) -> bool {
-    is_chat_scrolled_up_metrics(
+/// Returns `true` when a bottom-aligned virtual list (`chat_state` / `log_state`)
+/// is scrolled away from the bottom tail.
+pub(super) fn is_list_scrolled_up(state: &gpui::ListState) -> bool {
+    is_list_scrolled_up_metrics(
         state.item_count(),
         f32::from(state.max_offset_for_scrollbar().y),
         f32::from(state.scroll_px_offset_for_scrollbar().y),
@@ -1871,7 +1873,7 @@ impl super::Chamber {
         let weak_view = cx.entity().downgrade();
         let local_offset = *chrono::Local::now().offset();
         let today = chrono::Local::now().date_naive();
-        let show_jump_to_latest = is_chat_scrolled_up(self.list_caches.chat_state());
+        let show_jump_to_latest = is_list_scrolled_up(self.list_caches.chat_state());
 
         // Wrap the virtual list with padding and an optional inline find bar + floating jump pill
         v_flex()
@@ -1938,7 +1940,12 @@ impl super::Chamber {
                         .size_full(),
                     )
                     .when(show_jump_to_latest, |el| {
-                        el.child(self.chat_jump_to_latest_pill(cx))
+                        el.child(self.jump_to_latest_pill(
+                            "chat-jump-to-latest",
+                            "Scroll to the latest chat message",
+                            |this, window, cx| this.scroll_chat_to_latest(window, cx),
+                            cx,
+                        ))
                     }),
             )
             .into_any_element()
@@ -2007,15 +2014,21 @@ impl super::Chamber {
             )
     }
 
-    /// Floating "Jump to latest" pill anchored bottom-right (omitting `left_0` so
-    /// pointer events pass through everywhere outside the pill footprint).
-    fn chat_jump_to_latest_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Shared floating "Jump to latest" pill anchored bottom-right (omitting `left_0`
+    /// so pointer events pass through everywhere outside the pill footprint).
+    fn jump_to_latest_pill(
+        &self,
+        id: &'static str,
+        tooltip_text: &'static str,
+        on_jump: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .absolute()
             .bottom_2()
             .right_3()
             .child(
-                widgets::chip_button("chat-jump-to-latest")
+                widgets::chip_button(id)
                     .rounded_full()
                     .px_3()
                     .py_1()
@@ -2023,13 +2036,11 @@ impl super::Chamber {
                     .border_color(theme::accent().opacity(0.55))
                     .text_color(theme::text())
                     .hover(|s| s.bg(theme::surface_hover()).border_color(theme::accent()))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Scroll to the latest chat message").build(window, cx)
-                    })
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
                     .child("Jump to latest")
                     .child(Icon::new(IconName::ArrowDown).xsmall().text_color(theme::accent()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.scroll_chat_to_latest(window, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_jump(this, window, cx);
                     })),
             )
     }
@@ -2056,12 +2067,20 @@ impl super::Chamber {
                 .into_any_element();
         }
 
+        let show_jump_to_latest = is_list_scrolled_up(self.list_caches.log_state());
+
         v_flex()
             .size_full()
             .p_3()
             .child(filter_bar)
             .child(
-                gpui::list(self.list_caches.log_state().clone(), move |list_ix, _window, cx| {
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        gpui::list(self.list_caches.log_state().clone(), move |list_ix, _window, cx| {
                     if let Some(view) = weak_view.upgrade() {
                         let this = view.read(cx);
                         // `ix` is the row's index in `view.messages` (what `log_expanded`
@@ -2242,9 +2261,16 @@ impl super::Chamber {
                         div().into_any_element()
                     }
                 })
-                // Not `size_full`: the filter bar above takes its share of the height.
-                .flex_1()
-                .w_full(),
+                .size_full(),
+                    )
+                    .when(show_jump_to_latest, |el| {
+                        el.child(self.jump_to_latest_pill(
+                            "log-jump-to-latest",
+                            "Scroll to the latest event",
+                            |this, window, cx| this.scroll_log_to_latest(window, cx),
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -4091,27 +4117,27 @@ mod milestone_3_tests {
     }
 
     #[test]
-    fn is_chat_scrolled_up_metrics_detects_scroll_away_from_tail() {
+    fn is_list_scrolled_up_metrics_detects_scroll_away_from_tail() {
         // Empty list or non-overflowing viewport never shows the pill.
-        assert!(!super::is_chat_scrolled_up_metrics(0, 500.0, 0.0));
-        assert!(!super::is_chat_scrolled_up_metrics(10, 0.0, 0.0));
-        assert!(!super::is_chat_scrolled_up_metrics(10, -5.0, 0.0));
+        assert!(!super::is_list_scrolled_up_metrics(0, 500.0, 0.0));
+        assert!(!super::is_list_scrolled_up_metrics(10, 0.0, 0.0));
+        assert!(!super::is_list_scrolled_up_metrics(10, -5.0, 0.0));
 
         // Exactly at the bottom tail or overscrolled past end via scroll_to_end().
-        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -800.0));
-        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -1200.0));
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -800.0));
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -1200.0));
 
         // Within tolerance threshold does not flicker the pill.
-        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -770.0));
-        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -768.0));
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -770.0));
+        assert!(!super::is_list_scrolled_up_metrics(20, 800.0, -768.0));
 
         // Scrolled away from the bottom tail past the threshold shows the pill.
-        assert!(super::is_chat_scrolled_up_metrics(20, 800.0, -767.0));
-        assert!(super::is_chat_scrolled_up_metrics(20, 800.0, 0.0));
+        assert!(super::is_list_scrolled_up_metrics(20, 800.0, -767.0));
+        assert!(super::is_list_scrolled_up_metrics(20, 800.0, 0.0));
 
-        // Fresh bottom-aligned ListState starts at the tail (not scrolled up).
+        // Fresh bottom-aligned ListState (used by both Chat and Event Log) starts at the tail.
         let state = gpui::ListState::new(15, gpui::ListAlignment::Bottom, gpui::px(1000.0));
-        assert!(!super::is_chat_scrolled_up(&state));
+        assert!(!super::is_list_scrolled_up(&state));
     }
 }
 

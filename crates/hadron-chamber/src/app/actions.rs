@@ -412,6 +412,17 @@ impl Chamber {
         cx.notify();
     }
 
+    /// Scroll the Event Log list cleanly back to the bottom tail (used by the
+    /// floating "Jump to latest" pill).
+    pub(super) fn scroll_log_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_caches.log_state().scroll_to_end();
+        let log_state = self.list_caches.log_state().clone();
+        window.on_next_frame(move |_, _| {
+            log_state.scroll_to_end();
+        });
+        cx.notify();
+    }
+
     /// Re-project the field and bring `chat_list_state`/`log_list_state`/
     /// `chat_message_ixs` back into agreement with the new `view.messages` — the one
     /// path every mutation that reprojects must call, so those three caches cannot
@@ -4082,7 +4093,7 @@ impl Chamber {
         self.process_manager_open = false;
         self.repl_overlay_open = false;
         self.project_switcher_open = false;
-        self.shortcuts_open = false;
+        dismiss_shortcuts_overlay(&mut self.shortcuts_open);
         true
     }
 

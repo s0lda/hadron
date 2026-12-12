@@ -325,9 +325,7 @@ impl RedTeamAuditor {
         }
 
         // 5. Invariant Violations: GPUI Font Family Comma Stack
-        if trimmed.contains("font_family")
-            && trimmed.contains(',')
-            && !trimmed.contains("//")
+        if has_css_font_family_stack(trimmed)
             && !line_waives_rule(trimmed, "invariant-violation")
         {
             findings.push(RedTeamFinding {
@@ -372,6 +370,109 @@ impl RedTeamAuditor {
             });
         }
     }
+}
+
+/// Returns `true` when `trimmed` assigns or passes a comma-separated CSS font
+/// stack string literal to a `font_family` identifier/field/method (e.g.
+/// `let font_family = "Inter, sans-serif";`, `.font_family("JetBrains Mono, Menlo")`,
+/// `Style { font_family: "Inter, sans-serif" }`), while ignoring commas outside
+/// string literals (such as Rust argument/parameter separators like
+/// `&cx.theme().mono_font_family,` or `fn render(font_family: &str, size: f32)`)
+/// and commas inside unrelated sibling calls (e.g. `.font_family(mono).child("a, b")`).
+fn has_css_font_family_stack(trimmed: &str) -> bool {
+    if !trimmed.contains("font_family") || trimmed.starts_with("//") {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let needle = b"font_family";
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'=' | b':' | b'(') {
+                let starts_paren = bytes[j] == b'(';
+                if expr_contains_quoted_comma(&bytes[j + 1..], starts_paren) {
+                    return true;
+                }
+            }
+            i += needle.len();
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scans the value expression immediately following `font_family` + `=`/`:`/`(`
+/// and returns `true` if a quoted string literal inside that value contains `,`.
+fn expr_contains_quoted_comma(rest: &[u8], inside_call_paren: bool) -> bool {
+    let mut paren_depth: usize = usize::from(inside_call_paren);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < rest.len() {
+        let b = rest[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            } else if b == b',' {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < rest.len() && rest[i + 1] == b'/' {
+            break;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+                if inside_call_paren && paren_depth == 0 {
+                    break;
+                }
+            }
+            b';' | b',' if paren_depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -428,6 +529,46 @@ mod tests {
         let md = report.to_markdown();
         assert!(md.contains("APPROVED WITH WARNINGS"));
         assert!(md.contains("font_family"));
+    }
+
+    #[test]
+    fn test_red_team_font_family_stack_precision() {
+        let auditor = RedTeamAuditor::new();
+
+        // Real CSS font-family stacks must still be caught across assignment, method call,
+        // struct literal, and wrapper expressions.
+        let bad_diff = r#"
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -10,1 +10,5 @@
++ t.font_family = "Inter, -apple-system, sans-serif".into();
++ div().font_family("JetBrains Mono, Menlo")
++ Style { font_family: "Fira Code, monospace", size: 12 }
++ t.mono_font_family = SharedString::from("Cascadia Code, Consolas");
+"#;
+        let bad_report = auditor.audit_diff(bad_diff);
+        assert_eq!(bad_report.findings.len(), 4);
+        assert!(bad_report
+            .findings
+            .iter()
+            .all(|f| f.category == FindingCategory::InvariantViolation));
+
+        // Rust argument separators, parameter lists, single-family literals, comments,
+        // and unrelated sibling strings with commas must NOT produce false positives.
+        let clean_diff = r#"
++++ b/crates/hadron-chamber/src/app/render/chat.rs
+@@ -1920,1 +1920,6 @@
++ &cx.theme().mono_font_family,
++ fn render_row(font_family: &str, size: f32) {}
++ div().font_family(mono).child("Hello, world")
++ t.font_family = "JetBrains Mono".into();
++ // font_family = "Inter, sans-serif"
+"#;
+        let clean_report = auditor.audit_diff(clean_diff);
+        assert!(
+            clean_report.findings.is_empty(),
+            "expected zero false positives, got: {:?}",
+            clean_report.findings
+        );
     }
 
     #[test]
