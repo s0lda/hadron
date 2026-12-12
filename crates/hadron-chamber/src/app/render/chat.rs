@@ -99,6 +99,27 @@ pub(super) fn format_chat_filter_summary(
     }
 }
 
+/// Detail copy for the filtered empty-chat state, naming the active query and/or role filter.
+pub(super) fn chat_empty_filter_message(
+    query: &str,
+    role: crate::model::ChatRoleFilter,
+) -> String {
+    let q = query.trim();
+    let noun = match role {
+        crate::model::ChatRoleFilter::All => "messages",
+        crate::model::ChatRoleFilter::Human => "human messages",
+        crate::model::ChatRoleFilter::Quarks => "quark messages",
+        crate::model::ChatRoleFilter::Errors => "error messages",
+    };
+    match (!q.is_empty(), role) {
+        (true, _) => format!("No {noun} match \u{201c}{q}\u{201d}."),
+        (false, crate::model::ChatRoleFilter::All) => {
+            "No chat messages match your filter.".to_string()
+        }
+        (false, _) => format!("No {noun} in this session."),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SkillBlockReason {
     ModeMismatch {
@@ -1912,11 +1933,41 @@ impl super::Chamber {
             if self.list_caches.has_chat_filter()
                 && self.view.messages.iter().any(|m| m.is_chat())
             {
+                let detail = chat_empty_filter_message(
+                    self.list_caches.chat_query(),
+                    self.list_caches.chat_role(),
+                );
                 return v_flex()
                     .size_full()
                     .p_4()
+                    .gap_3()
                     .children(search_bar)
-                    .child(empty_hint("No chat messages match your filter."))
+                    .child(
+                        widgets::empty_state(
+                            Some(IconName::Search),
+                            "No matching messages",
+                            detail,
+                        )
+                        .child(
+                            div().pt_1().child(
+                                widgets::chip_button("chat-empty-clear-filters")
+                                    .rounded_full()
+                                    .px_2p5()
+                                    .py_1()
+                                    .text_color(theme::accent())
+                                    .border_color(theme::accent().opacity(0.4))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Reset chat search and role filters (Esc)")
+                                            .build(window, cx)
+                                    })
+                                    .child("Clear filters")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_chat_filter(window, cx);
+                                        window.focus(&this.input.focus_handle(cx), cx);
+                                    })),
+                            ),
+                        ),
+                    )
                     .into_any_element();
             }
             if let Some(bar) = search_bar {
@@ -2012,7 +2063,7 @@ impl super::Chamber {
             .into_any_element()
     }
 
-    /// Dedicated inline Chat Find bar (toggled by `Ctrl+F` / `Cmd+F`), mirroring
+        /// Dedicated inline Chat Find bar (toggled by `Ctrl+F` / `Cmd+F`), mirroring
     /// `log_filter_bar` so searching chat never clobbers an unsent draft in `self.input`.
     fn chat_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.list_caches.chat_ixs().len();
@@ -4260,6 +4311,30 @@ mod milestone_3_tests {
         assert_eq!(
             super::format_chat_filter_summary(3, 10, "todo", crate::model::ChatRoleFilter::All),
             "Filtering chat: 3 of 10 messages — \u{201c}todo\u{201d}"
+        );
+    }
+
+    #[test]
+    fn chat_empty_filter_message_describes_query_and_role_combinations() {
+        assert_eq!(
+            super::chat_empty_filter_message("panic", crate::model::ChatRoleFilter::All),
+            "No messages match \u{201c}panic\u{201d}."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("  ", crate::model::ChatRoleFilter::Errors),
+            "No error messages in this session."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("timeout", crate::model::ChatRoleFilter::Quarks),
+            "No quark messages match \u{201c}timeout\u{201d}."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("", crate::model::ChatRoleFilter::Human),
+            "No human messages in this session."
+        );
+        assert_eq!(
+            super::chat_empty_filter_message("", crate::model::ChatRoleFilter::All),
+            "No chat messages match your filter."
         );
     }
 }

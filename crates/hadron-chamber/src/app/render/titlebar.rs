@@ -45,6 +45,33 @@ impl super::Chamber {
             }))
             .child(Icon::new(theme_toggle_icon).xsmall());
 
+        let shortcuts_btn = div()
+            .id("titlebar-shortcuts-btn")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.0))
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(if self.shortcuts_open {
+                theme::accent()
+            } else {
+                theme::text_muted()
+            })
+            .when(self.shortcuts_open, |s| s.bg(theme::bg_surface()))
+            .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text()))
+            .active(|s| s.opacity(0.65))
+            .tooltip(|window, cx| Tooltip::new("Keyboard shortcuts (Ctrl+/)").build(window, cx))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_shortcuts(cx);
+            }))
+            .child("?");
+
+        let workspace_pill = (self.workspace_mode != WorkspaceMode::Selector)
+            .then(|| self.workspace_context_pill(cx));
+
         h_flex()
             .id("titlebar")
             .h(px(40.0))
@@ -63,6 +90,7 @@ impl super::Chamber {
                     .pl(px(8.0))
                     .gap_2()
                     .child(menu_button(&cx.entity()))
+                    .children(workspace_pill)
                     .children(self.update_pill(cx))
                     .children(self.repo_monitor_pill(cx))
                     .children(self.github_monitor_pill(cx)),
@@ -75,9 +103,96 @@ impl super::Chamber {
                     .items_center()
                     .justify_end()
                     .gap_1()
+                    .child(shortcuts_btn)
                     .child(theme_toggle)
                     .child(controls),
             )
+    }
+
+    /// Compact in-memory workspace/branch & active-working-quark pill in the titlebar.
+    /// Reads exclusively from cached `Chamber` fields (zero render-thread disk/git I/O).
+    fn workspace_context_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace_name = crate::vcs::repo_root_of(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        let current_branch = self
+            .git_branches
+            .as_ref()
+            .and_then(|bs| bs.iter().find(|b| b.is_current).map(|b| b.name.as_str()))
+            .or_else(|| {
+                (!self.git_base_branch.is_empty()).then_some(self.git_base_branch.as_str())
+            });
+        let active_quarks = self
+            .view
+            .roster
+            .iter()
+            .filter(|r| r.adopted && r.enabled)
+            .filter(|r| {
+                let live = self
+                    .last_live_activities
+                    .get(&r.id)
+                    .and_then(|a| a.as_ref())
+                    .is_some();
+                matches!(
+                    effective_presence_state(r.state, r.adopted, r.enabled, live),
+                    QuarkState::Excited | QuarkState::Thinking
+                )
+            })
+            .count();
+
+        let (label, active_badge) =
+            titlebar_workspace_pill_parts(workspace_name, current_branch, active_quarks);
+        let working_color = theme::presence(QuarkState::Excited);
+
+        h_flex()
+            .id("titlebar-workspace-pill")
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_0p5()
+            .max_w(px(260.0))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::hairline_border())
+            .text_xs()
+            .text_color(theme::text_secondary())
+            .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+            .active(|s| s.opacity(0.75))
+            .tooltip(|window, cx| Tooltip::new("Switch project (Ctrl+O)").build(window, cx))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_project_switcher(cx);
+            }))
+            .child(
+                Icon::new(IconName::Folder)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .when_some(active_badge, |el, badge| {
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(working_color)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(div().size(px(6.0)).rounded_full().bg(working_color))
+                        .child(badge),
+                )
+            })
     }
 
     /// A collapsed rail: a fixed vertical strip with just the expand affordance
@@ -624,6 +739,23 @@ pub(super) fn theme_polarity_toggle_tooltip(
     }
 }
 
+/// Formats the titlebar workspace/branch label and optional active-working badge.
+pub(super) fn titlebar_workspace_pill_parts(
+    workspace_name: &str,
+    branch: Option<&str>,
+    active_quarks: usize,
+) -> (String, Option<String>) {
+    let name = workspace_name.trim();
+    let ws = if name.is_empty() { "workspace" } else { name };
+    let branch_clean = branch.map(str::trim).filter(|b| !b.is_empty());
+    let label = match branch_clean {
+        Some(b) => format!("{ws} · {b}"),
+        None => ws.to_string(),
+    };
+    let active_badge = (active_quarks > 0).then(|| format!("{active_quarks} active"));
+    (label, active_badge)
+}
+
 /// Tooltip copy for folded Roster rail quark avatars (`<Name> · <Status>`).
 pub(super) fn folded_rail_avatar_tooltip(
     display_name: &str,
@@ -693,6 +825,22 @@ mod tests {
         assert_eq!(
             folded_rail_avatar_tooltip("Codex", QuarkState::Ground, false, true),
             "Codex · Catalogue (click for details)"
+        );
+    }
+
+    #[test]
+    fn titlebar_workspace_pill_parts_formats_workspace_branch_and_active_badge() {
+        assert_eq!(
+            titlebar_workspace_pill_parts("hadron", Some("main"), 0),
+            ("hadron · main".to_string(), None)
+        );
+        assert_eq!(
+            titlebar_workspace_pill_parts("hadron", Some("feat/ui"), 2),
+            ("hadron · feat/ui".to_string(), Some("2 active".to_string()))
+        );
+        assert_eq!(
+            titlebar_workspace_pill_parts("  ", Some("   "), 1),
+            ("workspace".to_string(), Some("1 active".to_string()))
         );
     }
 }
