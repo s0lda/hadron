@@ -616,9 +616,19 @@ pub fn glass_highlight() -> Hsla {
     rgba(0x60606038).into()
 }
 
-/// Subtle 1px hairline border for dark elevated cards (`rgba(255, 255, 255, 0.07)`).
+/// Whether the active theme (custom or built-in preset) is dark.
+pub fn is_dark() -> bool {
+    active_custom_theme().map_or(true, |custom| custom.is_dark)
+}
+
+/// Subtle 1px hairline border for elevated cards (`rgba(255, 255, 255, 0.07)` on dark themes,
+/// `rgba(0, 0, 0, 0.10)` on light custom themes).
 pub fn hairline_border() -> Hsla {
-    rgba(0xffffff12).into()
+    if is_dark() {
+        rgba(0xffffff12).into()
+    } else {
+        rgba(0x0000001a).into()
+    }
 }
 
 // --- vector status halo indicators ---
@@ -1173,7 +1183,7 @@ pub const AUTO_PALETTE: [u32; 12] = [
 /// `ChamberView`/`Chamber::color_for`).
 pub fn actor_hue(actor: &str) -> Rgba {
     match actor {
-        "human" => rgb(0xededed), // crisp neutral white — the human
+        "human" => text(),        // primary theme ink — crisp white on dark, dark ink on light
         "gluon" => rgb(0xc778dd), // muted orchid — the system
         other => {
             let idx = (other.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) as usize)
@@ -1834,6 +1844,32 @@ mod tests {
         });
         t1.join().unwrap();
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn test_light_custom_theme_polarity_tokens_for_hairline_and_human_actor() {
+        let _guard = lock_obsidian_theme();
+
+        // Dark Obsidian defaults remain unchanged.
+        assert!(is_dark());
+        assert_eq!(hairline_border(), rgba(0xffffff12).into());
+        assert_eq!(actor_hue("human"), rgb(0xededed));
+
+        // Light custom theme switches polarity, hairline border, and human actor hue.
+        let mut light_def = crate::config::ThemeDefinition::preset_obsidian();
+        light_def.id = "custom-light-polarity".to_string();
+        light_def.name = "Paper Light".to_string();
+        light_def.is_dark = false;
+        light_def.surfaces.canvas_base = "#f8f9fa".to_string();
+        light_def.surfaces.bg_base = "#ffffff".to_string();
+        light_def.text.primary = "#1f2328".to_string();
+
+        set_active_custom_theme(Some(light_def));
+        assert!(!is_dark());
+        let border = hairline_border();
+        assert_eq!(border, rgba(0x0000001a).into());
+        assert!(border.a > 0.05 && border.a < 0.20);
+        assert_eq!(actor_hue("human"), rgb(0x1f2328));
     }
 }
 

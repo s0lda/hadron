@@ -226,12 +226,14 @@ fn has_ui_subprocess_call(trimmed: &str) -> bool {
     const GIT_CMD: &str = concat!("git_", "command(");
     const WSL_CMD: &str = concat!("wsl_aware_", "command(");
     const HIDDEN_PS: &str = concat!("hidden_", "powershell_");
+    const WSL_DISTROS: &str = concat!("list_installed_wsl_", "distros(");
     let code = strip_line_comments_and_strings(trimmed);
     let scrubbed = scrub_non_subprocess_status(&code);
     scrubbed.contains(CMD_NEW)
         || contains_ident_token(&scrubbed, GIT_CMD)
         || contains_ident_token(&scrubbed, WSL_CMD)
         || contains_ident_token(&scrubbed, HIDDEN_PS)
+        || contains_ident_token(&scrubbed, WSL_DISTROS)
         || scrubbed.contains(".output()")
         || scrubbed.contains(".status()")
 }
@@ -3063,5 +3065,36 @@ diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/them
         );
         assert_eq!(candidate.len(), 1);
         assert_eq!(candidate[0].rule_name, "One Font Family");
+    }
+
+    #[test]
+    fn test_ui_render_thread_guard_blocks_list_installed_wsl_distros_outside_background_executor() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/selector.rs b/crates/hadron-chamber/src/app/render/selector.rs
++++ b/crates/hadron-chamber/src/app/render/selector.rs
+@@ -20,1 +20,2 @@ fn render_project_selector(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let distros = crate::wsl::list_installed_wsl_distros();
+diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src/app/reload.rs
++++ b/crates/hadron-chamber/src/app/reload.rs
+@@ -100,1 +100,5 @@ fn refresh_wsl(&mut self, cx: &mut Context<Self>)
++    let bad = crate::wsl::list_installed_wsl_distros();
++    cx.background_executor().spawn(async move {
++        let _ok = crate::wsl::list_installed_wsl_distros();
++    });
+";
+        let violations = linter.lint_diff(diff);
+        let ui_violations: Vec<&InvariantViolation> = violations
+            .iter()
+            .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+            .collect();
+        assert_eq!(
+            ui_violations.len(),
+            2,
+            "expected selector.rs and sync reload.rs UI method blocked, background_executor in reload.rs allowed, got: {ui_violations:?}"
+        );
+        assert_eq!(ui_violations[0].file_path, "crates/hadron-chamber/src/app/render/selector.rs");
+        assert_eq!(ui_violations[1].file_path, "crates/hadron-chamber/src/app/reload.rs");
+        assert!(ui_violations[1].snippet.contains("let bad ="));
     }
 }

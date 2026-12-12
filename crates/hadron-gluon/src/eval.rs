@@ -4,7 +4,7 @@
 //! skill selection, prompt-cache efficiency, and merge-gate metrics, and supports
 //! comparing a candidate transcript against a saved baseline report.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -1655,11 +1655,22 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
 
 fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
     let mut samples = Vec::new();
-    let mut pending_excited: HashMap<&str, VecDeque<chrono::DateTime<chrono::Utc>>> =
-        HashMap::new();
+    // Exact (quark, turn_id) pairings take priority when Status::Excited carries a turn ULID.
+    let mut pending_by_turn: HashMap<(&str, Ulid), chrono::DateTime<chrono::Utc>> = HashMap::new();
+    // Real-world Status::Excited events typically omit `turn` (minted on reply/ground).
+    // Each quark executes serially (at most one active turn per quark), so a newer untagged
+    // Excited overwrites any orphaned Excited left behind by a crash/restart rather than
+    // queuing FIFO and shifting every subsequent turn off-by-one.
+    let mut latest_untagged_excited: HashMap<&str, chrono::DateTime<chrono::Utc>> = HashMap::new();
     let mut measured_turns: HashSet<Ulid> = HashSet::new();
-    let mut turn_bounds: HashMap<Ulid, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, usize)> =
-        HashMap::new();
+    let mut turn_bounds: HashMap<
+        Ulid,
+        (
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+            usize,
+        ),
+    > = HashMap::new();
 
     for e in events {
         if let Some(turn_id) = e.turn {
@@ -1677,22 +1688,35 @@ fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
                 .or_insert((e.ts, e.ts, 1));
         }
 
+        // Reboot clears any dangling untagged Excited slot for the targeted quark(s).
+        if matches!(&e.kind, Kind::Reboot) {
+            if let Some(target) = &e.to {
+                latest_untagged_excited.remove(target.as_str());
+            } else {
+                latest_untagged_excited.clear();
+            }
+            continue;
+        }
+
         let Actor::Quark(q) = &e.from else { continue };
         match &e.kind {
             Kind::Status { state } => match state {
                 QuarkState::Excited => {
-                    pending_excited
-                        .entry(q.as_str())
-                        .or_default()
-                        .push_back(e.ts);
+                    if let Some(turn_id) = e.turn {
+                        pending_by_turn.insert((q.as_str(), turn_id), e.ts);
+                    } else {
+                        latest_untagged_excited.insert(q.as_str(), e.ts);
+                    }
                 }
                 QuarkState::Ground
                 | QuarkState::Waiting
                 | QuarkState::Blocked
                 | QuarkState::Error => {
-                    if let Some(start) =
-                        pending_excited.get_mut(q.as_str()).and_then(VecDeque::pop_front)
-                    {
+                    let start = e
+                        .turn
+                        .and_then(|turn_id| pending_by_turn.remove(&(q.as_str(), turn_id)))
+                        .or_else(|| latest_untagged_excited.remove(q.as_str()));
+                    if let Some(start) = start {
                         let millis = e.ts.signed_duration_since(start).num_milliseconds();
                         if millis >= 0 {
                             samples.push(millis as f64 / 1000.0);
@@ -3259,5 +3283,58 @@ mod tests {
         raw.as_object_mut().unwrap().remove("audit_blocks_delta");
         let parsed: EvalDelta = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.audit_blocks_delta, 0);
+    }
+
+    #[test]
+    fn extract_turn_latency_recovers_from_orphaned_excited_and_matches_turn_id_first() {
+        let roster = test_roster();
+        let skills = builtins();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let mk_status = |state: QuarkState, offset_secs: i64, turn: Option<Ulid>| {
+            let mut ev = Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Status { state },
+            );
+            if let Some(tid) = turn {
+                ev = ev.with_turn(tid);
+            }
+            ev.ts = base + chrono::Duration::seconds(offset_secs);
+            ev
+        };
+
+        let turn_after_crash = Ulid::new();
+        let turn_tagged_a = Ulid::new();
+        let turn_tagged_b = Ulid::new();
+
+        let mut reboot = Event::new(Actor::Human, Some(QuarkId::new("opus")), Kind::Reboot);
+        reboot.ts = base + chrono::Duration::seconds(500);
+
+        let events = vec![
+            // Orphaned untagged Excited (daemon died before Ground) — 10 hours before next turn!
+            mk_status(QuarkState::Excited, 0, None),
+            // Another orphaned untagged Excited cleared by explicit Reboot.
+            mk_status(QuarkState::Excited, 400, None),
+            reboot,
+            // Stray terminal status after reboot must not pair with pre-reboot Excited.
+            mk_status(QuarkState::Ground, 510, None),
+            // Real turn 10 hours later: must measure 25s, not 36025s.
+            mk_status(QuarkState::Excited, 36_000, None),
+            mk_status(QuarkState::Ground, 36_025, Some(turn_after_crash)),
+            // Tagged turns out of order: turn_tagged_b completes before turn_tagged_a.
+            mk_status(QuarkState::Excited, 37_000, Some(turn_tagged_a)),
+            mk_status(QuarkState::Excited, 37_010, Some(turn_tagged_b)),
+            mk_status(QuarkState::Ground, 37_015, Some(turn_tagged_b)), // 5s
+            mk_status(QuarkState::Ground, 37_040, Some(turn_tagged_a)), // 40s
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.turn_latency.samples, 3, "{:?}", report.turn_latency);
+        // Sorted samples: [5.0, 25.0, 40.0] -> p50 = 25.0, max = 40.0.
+        assert!((report.turn_latency.p50_secs.unwrap() - 25.0).abs() < 1e-6);
+        assert!((report.turn_latency.max_secs.unwrap() - 40.0).abs() < 1e-6);
     }
 }
