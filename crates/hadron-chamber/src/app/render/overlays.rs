@@ -1772,24 +1772,7 @@ impl super::Chamber {
             )
             .child(summary_strip)
             .child(filter_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .max_h(px(400.0))
-                    .relative()
-                    .child(
-                        div()
-                            .id("processes-scroll")
-                            .size_full()
-                            .max_h(px(400.0))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.processes_scroll)
-                            .pr_2()
-                            .child(list),
-                    )
-                    .vertical_scrollbar(&self.processes_scroll),
-            )
+            .child(process_scroll_viewport(&self.processes_scroll, list))
             .child(
                 h_flex()
                     .items_center()
@@ -2272,6 +2255,36 @@ impl super::Chamber {
     }
 }
 
+/// Scrollable viewport container for the Process Manager rows.
+///
+/// The outer `h_flex()` avoids `flex_1()` (`flex-basis: 0%`) on the vertical axis
+/// inside the auto-height `max_h(640)` modal card, and the inner scroll area omits
+/// `size_full()` (`height: 100%`) so Taffy sizes the viewport to its content up to
+/// `400px` instead of collapsing to `0px` height.
+fn process_scroll_viewport(
+    scroll_handle: &gpui::ScrollHandle,
+    list: impl IntoElement,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_h_0()
+        .max_h(px(400.0))
+        .relative()
+        .child(
+            v_flex()
+                .id("processes-scroll")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .max_h(px(400.0))
+                .overflow_y_scroll()
+                .track_scroll(scroll_handle)
+                .pr_2()
+                .child(list),
+        )
+        .vertical_scrollbar(scroll_handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2353,6 +2366,100 @@ mod tests {
             process_status_palette(ProcessKind::Quark, "Disabled", Some((QuarkState::Ground, true, false, false)));
         assert_ne!(excited_fg, blocked_fg);
         assert_ne!(excited_fg, disabled_fg);
+    }
+
+    #[test]
+    fn process_scroll_viewport_lays_out_with_visible_height_in_auto_height_modal() {
+        use gpui::{Render, ScrollHandle, TestAppContext};
+
+        struct ProcessModalHarness {
+            scroll: ScrollHandle,
+            row_count: usize,
+        }
+
+        impl Render for ProcessModalHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let mut list = v_flex().gap_2().w_full();
+                for i in 0..self.row_count {
+                    list = list.child(div().w_full().h(px(64.0)).child(format!("proc-{i}")));
+                }
+
+                let card = v_flex()
+                    .occlude()
+                    .w(px(680.0))
+                    .max_w(gpui::relative(0.92))
+                    .max_h(px(640.0))
+                    .p_5()
+                    .gap_3()
+                    .child(div().h(px(40.0)).child("Header"))
+                    .child(div().h(px(28.0)).child("Summary"))
+                    .child(div().h(px(32.0)).child("Filter"))
+                    .child(process_scroll_viewport(&self.scroll, list))
+                    .child(div().h(px(36.0)).child("Footer"));
+
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .id("processes-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(card),
+                    )
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        // Overflowing case: 8 rows x 64px (> 400px) should clamp viewport to ~400px and scroll.
+        let scroll_many = ScrollHandle::new();
+        let scroll_many_check = scroll_many.clone();
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| ProcessModalHarness {
+            scroll: scroll_many,
+            row_count: 8,
+        });
+        vcx.refresh().expect("refresh overflowing modal window");
+
+        let bounds = scroll_many_check.bounds();
+        let max_offset = scroll_many_check.max_offset();
+        assert!(
+            bounds.size.height >= px(350.0) && bounds.size.height <= px(400.0),
+            "overflowing process list viewport unexpected height! bounds={bounds:?}, max_offset={max_offset:?}"
+        );
+        assert!(
+            max_offset.y > px(0.0),
+            "expected scrollable overflow for 8 rows; bounds={bounds:?}, max_offset={max_offset:?}"
+        );
+
+        // Compact case: 2 rows x 64px + 8px gap = 136px should show both rows without scrolling.
+        let scroll_few = ScrollHandle::new();
+        let scroll_few_check = scroll_few.clone();
+        let (_view2, vcx2) = cx.add_window_view(|_window, _cx| ProcessModalHarness {
+            scroll: scroll_few,
+            row_count: 2,
+        });
+        vcx2.refresh().expect("refresh compact modal window");
+
+        let compact_bounds = scroll_few_check.bounds();
+        let compact_max_offset = scroll_few_check.max_offset();
+        assert!(
+            compact_bounds.size.height >= px(120.0) && compact_bounds.size.height <= px(160.0),
+            "compact process list viewport unexpected height! bounds={compact_bounds:?}, max_offset={compact_max_offset:?}"
+        );
+        assert_eq!(
+            compact_max_offset.y,
+            px(0.0),
+            "2 rows should fit without vertical scroll; bounds={compact_bounds:?}"
+        );
     }
 }
 
