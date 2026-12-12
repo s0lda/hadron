@@ -11,6 +11,91 @@ pub(super) enum DiffPanel {
     Commit,
 }
 
+impl DiffPanel {
+    const fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Changes => "changes",
+            Self::Branch => "branch",
+            Self::Commit => "commit",
+        }
+    }
+}
+
+/// Parse `(old_start, new_start)` line numbers from a unified diff hunk header
+/// (`@@ -old_start[,old_count] +new_start[,new_count] @@[ context]`).
+pub(crate) fn parse_hunk_start_lines(header: &str) -> Option<(usize, usize)> {
+    let trimmed = header.trim();
+    let rest = trimmed.strip_prefix("@@")?.trim_start();
+    let end_idx = rest.find("@@")?;
+    let ranges = rest[..end_idx].trim();
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let old_start = parse_hunk_range_start(old_part)?;
+    let new_start = parse_hunk_range_start(new_part)?;
+    Some((old_start, new_start))
+}
+
+fn parse_hunk_range_start(part: &str) -> Option<usize> {
+    let (start_str, count_opt) = match part.split_once(',') {
+        Some((s, c)) => (s, Some(c)),
+        None => (part, None),
+    };
+    let start = start_str.parse::<usize>().ok()?;
+    if let Some(count_str) = count_opt {
+        count_str.parse::<usize>().ok()?;
+    }
+    Some(start)
+}
+
+/// Compute `(old_line, new_line)` gutter pairs for each line in a hunk.
+/// Returns `(None, None)` for every line when the hunk header is malformed.
+pub(crate) fn compute_hunk_line_numbers(
+    header: &str,
+    lines: &[crate::vcs::DiffLine],
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut cursor = parse_hunk_start_lines(header);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let pair = match (line, cursor.as_mut()) {
+            (crate::vcs::DiffLine::Context(_), Some((old_ln, new_ln))) => {
+                let pair = (Some(*old_ln), Some(*new_ln));
+                *old_ln = old_ln.saturating_add(1);
+                *new_ln = new_ln.saturating_add(1);
+                pair
+            }
+            (crate::vcs::DiffLine::Removed(_), Some((old_ln, _))) => {
+                let pair = (Some(*old_ln), None);
+                *old_ln = old_ln.saturating_add(1);
+                pair
+            }
+            (crate::vcs::DiffLine::Added(_), Some((_, new_ln))) => {
+                let pair = (None, Some(*new_ln));
+                *new_ln = new_ln.saturating_add(1);
+                pair
+            }
+            (_, None) => (None, None),
+        };
+        out.push(pair);
+    }
+    out
+}
+
+fn apply_diff_expand_collapse(
+    open: &mut std::collections::HashSet<usize>,
+    file_count: usize,
+    expand: bool,
+) {
+    if expand {
+        open.extend(0..file_count);
+    } else {
+        open.clear();
+    }
+}
+
 /// Lane colours, cycled by rail column, so the commit graph reads as coloured lanes
 /// rather than monochrome ASCII. Distinct on the near-black field.
 const LANE_COLORS: [u32; 6] = [0x62c073, 0xc778dd, 0xe5c07b, 0xa87ffb, 0x2dd4bf, 0xe06c75];
@@ -1913,6 +1998,33 @@ impl super::Chamber {
 
     // ── Shared collapsible file-diff list (Changes + branch panel, SSOT) ──────────
 
+    fn diff_open_ixs_mut(&mut self, panel: DiffPanel) -> &mut std::collections::HashSet<usize> {
+        match panel {
+            DiffPanel::Changes => &mut self.changes_open_ixs,
+            DiffPanel::Branch => &mut self.git_branch_open_ixs,
+            DiffPanel::Commit => &mut self.git_commit_open_ixs,
+        }
+    }
+
+    pub(super) fn set_all_diff_files_open(
+        &mut self,
+        panel: DiffPanel,
+        file_count: usize,
+        expand: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let set = self.diff_open_ixs_mut(panel);
+        apply_diff_expand_collapse(set, file_count, expand);
+        // Commit diffs sit inside the Graph virtual list; invalidate the selected
+        // commit row so expanding or collapsing all files updates its measured height.
+        if panel == DiffPanel::Commit {
+            if let Some(hash) = self.git_selected_commit.clone() {
+                self.invalidate_graph_row(&hash);
+            }
+        }
+        cx.notify();
+    }
+
     /// One collapsible row per changed file: `path  +A −R`, expanding to its hunks.
     /// Shared by the Changes rail and the per-branch diff so both render identically;
     /// `panel` only selects which open-row set a toggle click mutates.
@@ -1924,6 +2036,61 @@ impl super::Chamber {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let mut list = v_flex().w_full();
+        if diffs.len() > 1 {
+            let total = diffs.len();
+            let open_count = (0..total).filter(|i| open.contains(i)).count();
+            let all_open = open_count == total;
+            let all_closed = open_count == 0;
+            let prefix = panel.id_prefix();
+
+            let expand_btn =
+                widgets::chip_button(SharedString::from(format!("{prefix}-diff-expand-all")))
+                    .when(all_open, |s| s.opacity(0.5))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Expand all files in this diff").build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_all_diff_files_open(panel, total, true, cx);
+                    }))
+                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                    .child("Expand All");
+
+            let collapse_btn =
+                widgets::chip_button(SharedString::from(format!("{prefix}-diff-collapse-all")))
+                    .when(all_closed, |s| s.opacity(0.5))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Collapse all files in this diff").build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_all_diff_files_open(panel, total, false, cx);
+                    }))
+                    .child(Icon::new(IconName::ChevronUp).xsmall())
+                    .child("Collapse All");
+
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pb_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("{open_count}/{total} expanded")),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .child(expand_btn)
+                            .child(collapse_btn),
+                    ),
+            );
+        }
+
         for (ix, file) in diffs.iter().enumerate() {
             let title = h_flex()
                 .flex_1()
@@ -1939,6 +2106,7 @@ impl super::Chamber {
                 )
                 .child(
                     h_flex()
+                        .flex_none()
                         .gap_1()
                         .items_center()
                         .child(
@@ -1966,6 +2134,63 @@ impl super::Chamber {
                 );
 
             let is_open = open.contains(&ix);
+            let prefix = panel.id_prefix();
+            let clean_path = file.path.trim();
+            let has_path = !clean_path.is_empty();
+
+            let mut right_actions = h_flex().flex_none().items_center().gap_1();
+            if has_path {
+                let copy_path = clean_path.to_string();
+                let open_path = clean_path.to_string();
+
+                let copy_chip = widgets::chip_button(SharedString::from(format!(
+                    "{prefix}-diff-copy-path-{ix}"
+                )))
+                .px_1p5()
+                .py_0p5()
+                .tooltip(|window, cx| Tooltip::new("Copy relative file path").build(window, cx))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    crate::sys::copy_to_system_clipboard(&copy_path);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
+                    this.show_toast(
+                        ToastKind::Success,
+                        format!("Copied {copy_path}"),
+                        Some(2),
+                        cx,
+                    );
+                }))
+                .child(Icon::new(IconName::Copy).xsmall())
+                .child("Copy Path");
+
+                let open_chip = widgets::chip_button(SharedString::from(format!(
+                    "{prefix}-diff-open-file-{ix}"
+                )))
+                .px_1p5()
+                .py_0p5()
+                .tooltip(|window, cx| Tooltip::new("Open file in editor").build(window, cx))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let target = crate::vcs::repo_root_of(&this.path).join(&open_path);
+                    this.open_in_editor(&target, None, cx);
+                }))
+                .child(Icon::new(IconName::File).xsmall())
+                .child("Open File");
+
+                right_actions = right_actions.child(copy_chip).child(open_chip);
+            }
+            right_actions = right_actions.child(
+                Icon::new(if is_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .small()
+                .text_color(theme::text_muted()),
+            );
+
             let header = h_flex()
                 .id(("diff-file", ix))
                 .w_full()
@@ -1978,14 +2203,8 @@ impl super::Chamber {
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::bg_surface_raised()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let set = match panel {
-                        DiffPanel::Changes => &mut this.changes_open_ixs,
-                        DiffPanel::Branch => &mut this.git_branch_open_ixs,
-                        DiffPanel::Commit => &mut this.git_commit_open_ixs,
-                    };
-                    if set.contains(&ix) {
-                        set.remove(&ix);
-                    } else {
+                    let set = this.diff_open_ixs_mut(panel);
+                    if !set.remove(&ix) {
                         set.insert(ix);
                     }
                     // This panel is nested inside the selected commit's virtual-list
@@ -1998,25 +2217,33 @@ impl super::Chamber {
                     cx.notify();
                 }))
                 .child(title)
-                .child(
-                    Icon::new(if is_open {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .small()
-                    .text_color(theme::text_muted()),
-                );
+                .child(right_actions);
 
             let mut row = v_flex().w_full().child(header);
             if is_open {
+                let hunk_numbers: Vec<Vec<(Option<usize>, Option<usize>)>> = file
+                    .hunks
+                    .iter()
+                    .map(|hunk| compute_hunk_line_numbers(&hunk.header, &hunk.lines))
+                    .collect();
+                let max_ln = hunk_numbers
+                    .iter()
+                    .flat_map(|rows| rows.iter())
+                    .flat_map(|(old_n, new_n)| [old_n, new_n])
+                    .flatten()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                let digits = max_ln.max(1).to_string().len().max(3);
+                let gutter_col_w = px((digits as f32) * 7.5 + 10.0);
+
                 let mut lines = v_flex()
                     .w_full()
                     .text_sm()
                     .pt_1()
                     .pb_2()
                     .font_family(cx.theme().mono_font_family.clone());
-                for hunk in &file.hunks {
+                for (hunk, line_nums) in file.hunks.iter().zip(hunk_numbers.iter()) {
                     lines = lines.child(
                         div()
                             .w_full()
@@ -2031,64 +2258,67 @@ impl super::Chamber {
                             .text_color(theme::text_muted())
                             .child(hunk.header.clone()),
                     );
-                    for line in &hunk.lines {
-                        lines = lines.child(match line {
-                            crate::vcs::DiffLine::Context(c) => h_flex()
+                    for (line, &(old_ln, new_ln)) in hunk.lines.iter().zip(line_nums.iter()) {
+                        let (row_bg, sign_str, sign_color, bold_sign, content) = match line {
+                            crate::vcs::DiffLine::Context(c) => {
+                                (None, " ", theme::text_muted(), false, c.as_str())
+                            }
+                            crate::vcs::DiffLine::Added(a) => (
+                                Some(theme::git_added().opacity(0.10)),
+                                "+",
+                                theme::success(),
+                                true,
+                                a.as_str(),
+                            ),
+                            crate::vcs::DiffLine::Removed(r) => (
+                                Some(theme::git_deleted().opacity(0.10)),
+                                "−",
+                                theme::error(),
+                                true,
+                                r.as_str(),
+                            ),
+                        };
+                        let old_label = old_ln.map_or_else(String::new, |n| n.to_string());
+                        let new_label = new_ln.map_or_else(String::new, |n| n.to_string());
+
+                        lines = lines.child(
+                            h_flex()
                                 .w_full()
                                 .items_start()
+                                .when_some(row_bg, |d, bg| d.bg(bg))
                                 .child(
                                     div()
-                                        .w(px(20.0))
+                                        .w(gutter_col_w)
                                         .flex_none()
+                                        .pr_1p5()
+                                        .text_right()
                                         .text_color(theme::text_muted())
                                         .text_xs()
-                                        .child(" "),
+                                        .child(old_label),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(theme::text())
-                                        .child(crate::syntax::highlight_code_line_element(
-                                            c,
-                                            Some(&file.path),
-                                        )),
-                                ),
-                            crate::vcs::DiffLine::Added(a) => h_flex()
-                                .w_full()
-                                .items_start()
-                                .bg(theme::git_added().opacity(0.10))
-                                .child(
-                                    div()
-                                        .w(px(20.0))
+                                        .w(gutter_col_w)
                                         .flex_none()
-                                        .text_color(theme::success())
+                                        .pr_1p5()
+                                        .text_right()
+                                        .text_color(theme::text_muted())
                                         .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child("+"),
+                                        .border_r_1()
+                                        .border_color(theme::hairline_border())
+                                        .child(new_label),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(theme::text())
-                                        .child(crate::syntax::highlight_code_line_element(
-                                            a,
-                                            Some(&file.path),
-                                        )),
-                                ),
-                            crate::vcs::DiffLine::Removed(r) => h_flex()
-                                .w_full()
-                                .items_start()
-                                .bg(theme::git_deleted().opacity(0.10))
-                                .child(
-                                    div()
-                                        .w(px(20.0))
+                                        .w(px(18.0))
                                         .flex_none()
-                                        .text_color(theme::error())
+                                        .text_center()
+                                        .text_color(sign_color)
                                         .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child("−"),
+                                        .when(bold_sign, |d| {
+                                            d.font_weight(gpui::FontWeight::BOLD)
+                                        })
+                                        .child(sign_str),
                                 )
                                 .child(
                                     div()
@@ -2096,11 +2326,11 @@ impl super::Chamber {
                                         .min_w_0()
                                         .text_color(theme::text())
                                         .child(crate::syntax::highlight_code_line_element(
-                                            r,
+                                            content,
                                             Some(&file.path),
                                         )),
                                 ),
-                        });
+                        );
                     }
                 }
                 row = row.child(lines);
@@ -3104,7 +3334,9 @@ impl super::Chamber {
 
 #[cfg(test)]
 mod tests {
-    use super::Chamber;
+    use super::{
+        apply_diff_expand_collapse, compute_hunk_line_numbers, parse_hunk_start_lines, Chamber,
+    };
     use crate::vcs::{RefDecoration, RefKind, WorktreeFileCollision, WorktreeInfo};
 
     fn worktree(branch: Option<&str>) -> WorktreeInfo {
@@ -3375,5 +3607,97 @@ mod tests {
         assert!(!should_apply_branch_diff_update(5, 5, false, false));
         // Another branch diff is currently loading -> reject
         assert!(!should_apply_branch_diff_update(5, 5, true, true));
+    }
+
+    #[test]
+    fn parse_hunk_start_lines_handles_standard_omitted_counts_and_malformed() {
+        assert_eq!(parse_hunk_start_lines("@@ -10,5 +12,7 @@ fn foo() {"), Some((10, 12)));
+        assert_eq!(parse_hunk_start_lines("@@ -1 +1,2 @@"), Some((1, 1)));
+        assert_eq!(parse_hunk_start_lines("@@ -0,0 +1,4 @@"), Some((0, 1)));
+        assert_eq!(parse_hunk_start_lines("@@ -3,2 +0,0 @@"), Some((3, 0)));
+        assert_eq!(
+            parse_hunk_start_lines("  @@ -42 +99 @@ // @@ trailing markers"),
+            Some((42, 99))
+        );
+
+        assert_eq!(parse_hunk_start_lines(""), None);
+        assert_eq!(parse_hunk_start_lines("not a header"), None);
+        assert_eq!(parse_hunk_start_lines("@@ -1,2 +3,4"), None);
+        assert_eq!(parse_hunk_start_lines("@@ -abc,2 +3,4 @@"), None);
+        assert_eq!(parse_hunk_start_lines("@@ -1,2 +3,xyz @@"), None);
+        assert_eq!(parse_hunk_start_lines("@@ +1,2 -3,4 @@"), None);
+        assert_eq!(parse_hunk_start_lines("@@ -1,2 +3,4 extra @@"), None);
+    }
+
+    #[test]
+    fn compute_hunk_line_numbers_progresses_across_context_add_remove_no_newline_and_malformed() {
+        use crate::vcs::DiffLine;
+
+        let lines = vec![
+            DiffLine::Context("fn demo() {".into()),
+            DiffLine::Removed("    let old = 1;".into()),
+            DiffLine::Added("    let new = 2;".into()),
+            DiffLine::Added("    let extra = 3;".into()),
+            DiffLine::Context("}".into()),
+        ];
+        let nums = compute_hunk_line_numbers("@@ -10,3 +20,4 @@", &lines);
+        assert_eq!(
+            nums,
+            vec![
+                (Some(10), Some(20)),
+                (Some(11), None),
+                (None, Some(21)),
+                (None, Some(22)),
+                (Some(12), Some(23)),
+            ]
+        );
+
+        // No-newline marker in raw unified diffs must not shift subsequent line numbers.
+        let raw_with_no_newline = "\
+diff --git a/a.rs b/a.rs
+index 111..222 100644
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
+-fn b() {}
+\\ No newline at end of file
++fn b2() {}
++fn c() {}
+\\ No newline at end of file
+";
+        let parsed = crate::vcs::parse_diff(raw_with_no_newline);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].hunks.len(), 1);
+        let parsed_nums = compute_hunk_line_numbers(
+            &parsed[0].hunks[0].header,
+            &parsed[0].hunks[0].lines,
+        );
+        assert_eq!(
+            parsed_nums,
+            vec![
+                (Some(1), Some(1)),
+                (Some(2), None),
+                (None, Some(2)),
+                (None, Some(3)),
+            ]
+        );
+
+        // Malformed header yields `(None, None)` for every row without panicking.
+        assert_eq!(
+            compute_hunk_line_numbers("@@ invalid @@", &lines),
+            vec![(None, None); lines.len()]
+        );
+    }
+
+    #[test]
+    fn diff_expand_collapse_helper_sets_and_clears_all_indices() {
+        let mut open = std::collections::HashSet::new();
+        apply_diff_expand_collapse(&mut open, 4, true);
+        assert_eq!(open.len(), 4);
+        assert!((0..4).all(|i| open.contains(&i)));
+
+        apply_diff_expand_collapse(&mut open, 4, false);
+        assert!(open.is_empty());
     }
 }
