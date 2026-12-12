@@ -93,7 +93,14 @@ fn theme_preset_swatch_colors(preset: config::ThemePreset) -> (gpui::Rgba, gpui:
     (palette.canvas_base, palette.bg_surface, palette.accent_secondary)
 }
 
-fn apply_theme_preset_to_prefs(prefs: &mut config::ChamberPrefs, preset: config::ThemePreset) {
+fn apply_theme_preset_to_prefs(
+    prefs: &mut config::ChamberPrefs,
+    last_dark_preset: &mut config::ThemePreset,
+    preset: config::ThemePreset,
+) {
+    if preset.is_dark() {
+        *last_dark_preset = preset;
+    }
     prefs.theme_preset = Some(preset);
     prefs.custom_theme = None;
 }
@@ -2215,7 +2222,7 @@ impl super::Chamber {
         preset: config::ThemePreset,
         cx: &mut Context<Self>,
     ) {
-        apply_theme_preset_to_prefs(&mut self.prefs, preset);
+        apply_theme_preset_to_prefs(&mut self.prefs, &mut self.last_dark_preset, preset);
         self.theme_preset_select_key = None;
         Self::apply_theme_and_typography(cx, &self.prefs);
         self.save_prefs_in_background(cx);
@@ -4010,13 +4017,19 @@ mod tests {
         }
 
         let mut prefs = config::ChamberPrefs::default();
+        let mut last_dark_preset = config::ThemePreset::Obsidian;
         prefs.custom_theme = Some(config::ThemeDefinition::preset_daylight());
-        apply_theme_preset_to_prefs(&mut prefs, config::ThemePreset::Daylight);
-        assert_eq!(prefs.theme_preset, Some(config::ThemePreset::Daylight));
-        assert!(prefs.custom_theme.is_none());
 
-        apply_theme_preset_to_prefs(&mut prefs, config::ThemePreset::Tokyo);
+        // Selecting a dark swatch card updates `last_dark_preset`.
+        apply_theme_preset_to_prefs(&mut prefs, &mut last_dark_preset, config::ThemePreset::Tokyo);
         assert_eq!(prefs.theme_preset, Some(config::ThemePreset::Tokyo));
         assert!(prefs.custom_theme.is_none());
+        assert_eq!(last_dark_preset, config::ThemePreset::Tokyo);
+
+        // Switching to Daylight Paper via swatch grid preserves `last_dark_preset` for the Moon toggle.
+        apply_theme_preset_to_prefs(&mut prefs, &mut last_dark_preset, config::ThemePreset::Daylight);
+        assert_eq!(prefs.theme_preset, Some(config::ThemePreset::Daylight));
+        assert!(prefs.custom_theme.is_none());
+        assert_eq!(last_dark_preset, config::ThemePreset::Tokyo);
     }
 }

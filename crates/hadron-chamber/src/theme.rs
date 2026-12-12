@@ -1124,15 +1124,20 @@ pub fn quark_constellation_colors() -> [Rgba; 4] {
 }
 /// Eight-hue diagram/chart palette led by the active theme's semantic tokens.
 pub fn diagram_palette() -> [Rgba; 8] {
+    let (slot5, slot7) = if is_dark() {
+        (rgb(0x2dd4bf), rgb(0xf472b6))
+    } else {
+        (rgb(0x0f766e), rgb(0xbe185d))
+    };
     [
         info(),
         success(),
         warning(),
         accent_secondary(),
         error(),
-        rgb(0x2dd4bf),
+        slot5,
         text_secondary(),
-        rgb(0xf472b6),
+        slot7,
     ]
 }
 pub fn danger() -> Rgba {
@@ -1169,6 +1174,15 @@ pub fn link_active() -> Rgba {
 
 /// Roster chip color for a quark's lifecycle state (the status ramp).
 pub fn quark_state(state: QuarkState) -> Rgba {
+    if !is_dark() {
+        return match state {
+            QuarkState::Ground => rgb(0x52525b),   // zinc-600 — readable neutral on paper
+            QuarkState::Excited => rgb(0x9333ea),  // deep orchid — active
+            QuarkState::Thinking => rgb(0x6d28d9), // deep violet — reasoning
+            QuarkState::Waiting => rgb(0xb45309),  // deep amber — waiting
+            QuarkState::Blocked | QuarkState::Error => rgb(0xdc2626), // deep crimson — conflict/error
+        };
+    }
     match state {
         QuarkState::Ground => rgb(0x8e8e8e),   // neutral pewter gray
         QuarkState::Excited => rgb(0xc778dd),  // muted orchid — active
@@ -1182,6 +1196,14 @@ pub fn quark_state(state: QuarkState) -> Rgba {
 /// (green available · violet/orchid working · amber waiting · red unavailable), distinct
 /// from the [`quark_state`] accent ramp used elsewhere.
 pub fn presence(state: QuarkState) -> Rgba {
+    if !is_dark() {
+        return match state {
+            QuarkState::Ground => rgb(0x15803d), // deep forest green — available
+            QuarkState::Excited | QuarkState::Thinking => rgb(0x6d28d9), // deep violet — working
+            QuarkState::Waiting => rgb(0xb45309), // deep amber — waiting on a decision
+            QuarkState::Blocked | QuarkState::Error => rgb(0xdc2626), // deep crimson — unavailable
+        };
+    }
     match state {
         QuarkState::Ground => rgb(0x62c073), // emerald-mint — available
         QuarkState::Excited | QuarkState::Thinking => rgb(0xa87ffb), // warm violet — working
@@ -1221,18 +1243,47 @@ pub const AUTO_PALETTE: [u32; 12] = [
     0x9333ea, // muted royal purple
 ];
 
+/// High-contrast light-paper counterpart to [`AUTO_PALETTE`] for actor headers
+/// when `!is_dark()` (all 12 slots meet >= 4.5:1 contrast on `#f6f7f9`/`#ffffff`).
+pub const AUTO_PALETTE_LIGHT: [u32; 12] = [
+    0x9333ea, // deep orchid purple
+    0x15803d, // deep forest green
+    0x6d28d9, // deep royal violet
+    0xb45309, // deep warm amber
+    0xcf222e, // deep crimson red
+    0x52525b, // deep zinc slate
+    0x0f766e, // deep teal
+    0x047857, // deep emerald
+    0xc2410c, // deep burnt orange
+    0xbe185d, // deep rose magenta
+    0x1d4ed8, // deep cobalt blue
+    0x7e22ce, // deep plum purple
+];
+
 /// A stable hue for a chat author's header, so who-said-what scans at a glance.
-/// Human/gluon are fixed; quarks cycle through [`AUTO_PALETTE`] by name. This is the
-/// **fallback** — a quark with a custom colour resolves to that instead (see
-/// `ChamberView`/`Chamber::color_for`).
+/// Human/gluon are fixed; quarks cycle through [`AUTO_PALETTE`] (dark) or
+/// [`AUTO_PALETTE_LIGHT`] (light) by name. This is the **fallback** — a quark with a
+/// custom colour resolves to that instead (see `ChamberView`/`Chamber::color_for`).
 pub fn actor_hue(actor: &str) -> Rgba {
+    let dark = is_dark();
     match actor {
-        "human" => text(),        // primary theme ink — crisp white on dark, dark ink on light
-        "gluon" => rgb(0xc778dd), // muted orchid — the system
+        "human" => text(), // primary theme ink — crisp white on dark, dark ink on light
+        "gluon" => {
+            if dark {
+                rgb(0xc778dd) // muted orchid — the system
+            } else {
+                rgb(0x9333ea) // deep orchid — readable on light paper
+            }
+        }
         other => {
+            let palette = if dark {
+                &AUTO_PALETTE
+            } else {
+                &AUTO_PALETTE_LIGHT
+            };
             let idx = (other.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) as usize)
-                % AUTO_PALETTE.len();
-            rgb(AUTO_PALETTE[idx])
+                % palette.len();
+            rgb(palette[idx])
         }
     }
 }
@@ -1961,6 +2012,91 @@ mod tests {
         set_active_custom_theme(Some(custom_dark));
         assert!(is_dark());
         assert_eq!(hairline_border(), rgba(0xffffff12).into());
+    }
+
+    fn relative_luminance(c: Rgba) -> f32 {
+        fn lin(ch: f32) -> f32 {
+            if ch <= 0.04045 {
+                ch / 12.92
+            } else {
+                ((ch + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn test_semantic_palettes_preserve_dark_parity_and_meet_light_contrast() {
+        let _guard = lock_obsidian_theme();
+
+        // Dark mode stays 100% pixel-identical.
+        assert!(is_dark());
+        assert_eq!(quark_state(QuarkState::Ground), rgb(0x8e8e8e));
+        assert_eq!(quark_state(QuarkState::Excited), rgb(0xc778dd));
+        assert_eq!(quark_state(QuarkState::Thinking), rgb(0xa87ffb));
+        assert_eq!(quark_state(QuarkState::Waiting), rgb(0xe5c07b));
+        assert_eq!(quark_state(QuarkState::Blocked), rgb(0xe06c75));
+        assert_eq!(presence(QuarkState::Ground), rgb(0x62c073));
+        assert_eq!(presence(QuarkState::Excited), rgb(0xa87ffb));
+        assert_eq!(presence(QuarkState::Waiting), rgb(0xe5c07b));
+        assert_eq!(presence(QuarkState::Error), rgb(0xe06c75));
+        assert_eq!(actor_hue("gluon"), rgb(0xc778dd));
+        let dark_diagram = diagram_palette();
+        assert_eq!(dark_diagram[5], rgb(0x2dd4bf));
+        assert_eq!(dark_diagram[7], rgb(0xf472b6));
+
+        // Daylight light mode switches to WCAG-readable deep hues.
+        set_active_preset(crate::config::ThemePreset::Daylight);
+        assert!(!is_dark());
+        let paper = bg_base();
+        let surface = bg_surface();
+
+        for state in [
+            QuarkState::Ground,
+            QuarkState::Excited,
+            QuarkState::Thinking,
+            QuarkState::Waiting,
+            QuarkState::Blocked,
+            QuarkState::Error,
+        ] {
+            let qs = quark_state(state);
+            assert!(
+                contrast_ratio(qs, paper) >= 4.5 && contrast_ratio(qs, surface) >= 4.5,
+                "quark_state({state:?}) failed >=4.5:1 light contrast"
+            );
+            let pr = presence(state);
+            assert!(
+                contrast_ratio(pr, paper) >= 4.5 && contrast_ratio(pr, surface) >= 4.5,
+                "presence({state:?}) failed >=4.5:1 light contrast"
+            );
+        }
+
+        let gluon = actor_hue("gluon");
+        assert_ne!(gluon, rgb(0xc778dd));
+        assert!(contrast_ratio(gluon, paper) >= 4.5);
+        for &hex in &AUTO_PALETTE_LIGHT {
+            let c = rgb(hex);
+            assert!(
+                contrast_ratio(c, paper) >= 4.5 && contrast_ratio(c, surface) >= 4.5,
+                "AUTO_PALETTE_LIGHT {hex:#08x} failed >=4.5:1 light contrast"
+            );
+        }
+        // Exercise quark name hashing path under light mode.
+        let agy_light = actor_hue("acp-agy");
+        assert!(AUTO_PALETTE_LIGHT.iter().any(|&h| rgb(h) == agy_light));
+
+        let light_diagram = diagram_palette();
+        assert_eq!(light_diagram[5], rgb(0x0f766e));
+        assert_eq!(light_diagram[7], rgb(0xbe185d));
+        assert!(contrast_ratio(light_diagram[5], paper) >= 4.5);
+        assert!(contrast_ratio(light_diagram[7], paper) >= 4.5);
     }
 }
 

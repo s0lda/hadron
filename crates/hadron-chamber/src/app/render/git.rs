@@ -99,6 +99,18 @@ fn apply_diff_expand_collapse(
 /// Lane colours, cycled by rail column, so the commit graph reads as coloured lanes
 /// rather than monochrome ASCII. Distinct on the near-black field.
 const LANE_COLORS: [u32; 6] = [0x62c073, 0xc778dd, 0xe5c07b, 0xa87ffb, 0x2dd4bf, 0xe06c75];
+/// High-contrast lane colours for light paper themes (`Daylight Paper`, custom light themes).
+const LANE_COLORS_LIGHT: [u32; 6] = [0x15803d, 0x9333ea, 0xb45309, 0x6d28d9, 0x0f766e, 0xcf222e];
+
+/// Resolve a commit-graph lane RGB hex colour for the active theme polarity.
+pub(super) fn lane_color_rgb(index: usize, is_dark: bool) -> u32 {
+    let palette = if is_dark {
+        &LANE_COLORS
+    } else {
+        &LANE_COLORS_LIGHT
+    };
+    palette[index % palette.len()]
+}
 /// One graph rail column width in px when painting vector lanes.
 const LANE_W: f32 = 16.0;
 /// Cap for a `--decorate` ref chip so it cannot squeeze the subject out.
@@ -1655,7 +1667,7 @@ impl super::Chamber {
         let is_selected = self.git_selected_commit.as_deref() == Some(full_hash.as_str());
 
         let lane = row.node_col.unwrap_or(0);
-        let lane_color = LANE_COLORS[lane % LANE_COLORS.len()];
+        let lane_color = lane_color_rgb(lane, theme::is_dark());
         line = line.child(
             div()
                 .flex_none()
@@ -1773,6 +1785,7 @@ impl super::Chamber {
         max_lanes: usize,
     ) -> impl IntoElement {
         let gutter_w = (max_lanes.max(1) as f32) * LANE_W;
+        let is_dark = theme::is_dark();
         let mut active_cols = Vec::new();
         for lane in &row.lanes {
             if !active_cols.contains(&lane.to_col) {
@@ -1793,7 +1806,7 @@ impl super::Chamber {
                             let x = bounds.origin.x + px((col as f32) * LANE_W + LANE_W / 2.0);
                             let y1 = bounds.origin.y;
                             let _y2 = bounds.origin.y + h;
-                            let color = gpui::rgb(LANE_COLORS[col % LANE_COLORS.len()]);
+                            let color = gpui::rgb(lane_color_rgb(col, is_dark));
 
                             let line_w = px(2.0);
                             let line_bounds = gpui::Bounds {
@@ -1813,6 +1826,7 @@ impl super::Chamber {
         let lanes = row.lanes.clone();
         let node_col = row.node_col;
         let gutter_w = (max_lanes.max(1) as f32) * LANE_W;
+        let is_dark = theme::is_dark();
 
         div()
             .w(px(gutter_w))
@@ -1828,7 +1842,7 @@ impl super::Chamber {
                         let y1 = bounds.origin.y;
                         let x2 = bounds.origin.x + px((lane.to_col as f32) * LANE_W + LANE_W / 2.0);
                         let y2 = bounds.origin.y + h;
-                        let color = gpui::rgb(LANE_COLORS[Self::lane_color_index(lane) % LANE_COLORS.len()]);
+                        let color = gpui::rgb(lane_color_rgb(Self::lane_color_index(lane), is_dark));
 
                         if lane.from_col == lane.to_col {
                             let line_w = px(2.0);
@@ -1855,7 +1869,7 @@ impl super::Chamber {
                     if let Some(col) = node_col {
                         let nx = bounds.origin.x + px((col as f32) * LANE_W + LANE_W / 2.0);
                         let ny = bounds.origin.y + h / 2.0;
-                        let node_color = gpui::rgb(LANE_COLORS[col % LANE_COLORS.len()]);
+                        let node_color = gpui::rgb(lane_color_rgb(col, is_dark));
 
                         // Outer ring (background field color)
                         let ring_r = px(5.5);
@@ -3335,7 +3349,8 @@ impl super::Chamber {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_diff_expand_collapse, compute_hunk_line_numbers, parse_hunk_start_lines, Chamber,
+        apply_diff_expand_collapse, compute_hunk_line_numbers, lane_color_rgb,
+        parse_hunk_start_lines, Chamber, LANE_COLORS, LANE_COLORS_LIGHT,
     };
     use crate::vcs::{RefDecoration, RefKind, WorktreeFileCollision, WorktreeInfo};
 
@@ -3699,5 +3714,17 @@ index 111..222 100644
 
         apply_diff_expand_collapse(&mut open, 4, false);
         assert!(open.is_empty());
+    }
+
+    #[test]
+    fn lane_color_rgb_selects_dark_and_light_palettes_and_wraps_indices() {
+        for idx in 0..12 {
+            assert_eq!(lane_color_rgb(idx, true), LANE_COLORS[idx % LANE_COLORS.len()]);
+            assert_eq!(
+                lane_color_rgb(idx, false),
+                LANE_COLORS_LIGHT[idx % LANE_COLORS_LIGHT.len()]
+            );
+            assert_ne!(lane_color_rgb(idx, true), lane_color_rgb(idx, false));
+        }
     }
 }
