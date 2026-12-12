@@ -1,5 +1,6 @@
 use super::*;
 use super::releases::{Release, RELEASES};
+use gpui_component::ActiveTheme;
 
 impl super::Chamber {
     /// The completion card: rows floating just above the message box, spanning the
@@ -658,6 +659,181 @@ impl super::Chamber {
                                     .child("Close")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.changelog_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// Scrollable Keyboard Shortcuts legend modal (`Ctrl+/` / `Cmd+/`), rendered from
+    /// the SSOT [`crate::app::SHORTCUT_GROUPS`] catalogue.
+    pub(super) fn shortcuts_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let render_group = |group: &'static crate::app::ShortcutGroup| {
+            let mut rows = v_flex()
+                .w_full()
+                .rounded_lg()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::hairline_border())
+                .overflow_hidden();
+
+            for (ix, entry) in group.entries.iter().enumerate() {
+                let row = h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .when(ix > 0, |d| d.border_t_1().border_color(theme::hairline_border()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(theme::text())
+                            .child(entry.description),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(theme::bg_surface_raised())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .font_family(mono_font.clone())
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(entry.keys),
+                    );
+                rows = rows.child(row);
+            }
+
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(panel_eyebrow(group.title))
+                .child(rows)
+        };
+
+        div()
+            .id("shortcuts-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::backdrop_scrim())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.shortcuts_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .occlude()
+                    .w(px(620.0))
+                    .max_w(gpui::relative(0.9))
+                    .max_h(px(620.0))
+                    .p_5()
+                    .gap_4()
+                    .rounded(INNER_RADIUS)
+                    .bg(theme::glass_card())
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme::text())
+                                            .child("Keyboard Shortcuts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(theme::bg_surface_raised())
+                                            .border_1()
+                                            .border_color(theme::hairline_border())
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child("Ctrl+/"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("shortcuts-close-icon")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded_full()
+                                    .text_color(theme::text_secondary())
+                                    .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Close (Esc)").build(window, cx)
+                                    })
+                                    .child(Icon::new(IconName::WindowClose).small())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shortcuts_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("shortcuts-list")
+                            .flex_1()
+                            .min_h_0()
+                            .max_h(px(460.0))
+                            .overflow_y_scroll()
+                            .gap_4()
+                            .pr_2()
+                            .children(crate::app::SHORTCUT_GROUPS.iter().map(render_group)),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Press Esc or Ctrl+/ to close"),
+                            )
+                            .child(
+                                div()
+                                    .id("shortcuts-close")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme::bg_surface_raised())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::glass_highlight()))
+                                    .text_sm()
+                                    .text_color(theme::text())
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shortcuts_open = false;
                                         cx.notify();
                                     })),
                             ),
@@ -1504,6 +1680,12 @@ impl super::Chamber {
                             self.has_unread_changelog(),
                         ),
                         |this, _w, cx| this.open_changelog(cx),
+                        cx,
+                    ))
+                    .child(item(
+                        "menu-shortcuts",
+                        "Keyboard Shortcuts (Ctrl+/)",
+                        |this, _w, cx| this.toggle_shortcuts(cx),
                         cx,
                     ))
                     .child(item(

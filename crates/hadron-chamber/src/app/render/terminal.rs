@@ -61,7 +61,10 @@ impl super::Chamber {
         let close_btn = div()
             .id("inspector-close-btn")
             .cursor_pointer()
+            .text_color(theme::text_muted())
+            .hover(|s| s.text_color(theme::text()))
             .active(|s| s.opacity(0.6))
+            .tooltip(|window, cx| Tooltip::new("Collapse Inspector rail").build(window, cx))
             .child(Icon::new(IconName::PanelRightClose).small())
             .on_click(
                 cx.listener(|this, _, window, cx| this.toggle_rail(Rail::Inspector, window, cx)),
@@ -93,6 +96,10 @@ impl super::Chamber {
                             .overflow_x_scrollbar()
                             .children(self.terminals.iter().enumerate().map(|(ix, tab)| {
                                 let is_active = ix == self.active_terminal_index;
+                                let tab_tip = format!(
+                                    "{} — click to switch (Ctrl+PageUp / PageDown)",
+                                    tab.title
+                                );
                                 widgets::capsule_tab_pill(
                                     SharedString::from(format!("terminal-tab-{ix}")),
                                     is_active,
@@ -100,6 +107,9 @@ impl super::Chamber {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tab_tip.clone()).build(window, cx)
+                                })
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     this.select_terminal(ix, cx);
                                 }))
@@ -111,6 +121,10 @@ impl super::Chamber {
                                         .rounded_full()
                                         .hover(|s| s.bg(theme::surface_hover()))
                                         .text_color(theme::text_muted())
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Close terminal tab (Ctrl+Shift+W)")
+                                                .build(window, cx)
+                                        })
                                         .child("×")
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.close_terminal(ix, cx);
@@ -129,6 +143,10 @@ impl super::Chamber {
                             .text_xs()
                             .text_color(theme::text_muted())
                             .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("New terminal tab (Ctrl+Shift+T)")
+                                    .build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.add_terminal(cx);
                             }))
@@ -146,6 +164,10 @@ impl super::Chamber {
                             .bg(if self.terminal_split_mode != render::pty_grid::PtySplitMode::Single { theme::accent().opacity(0.2) } else { theme::bg_surface() })
                             .text_color(if self.terminal_split_mode != render::pty_grid::PtySplitMode::Single { theme::accent() } else { theme::text_muted() })
                             .hover(|s| s.text_color(theme::text()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Cycle terminal split layout (Single / Horizontal / Vertical / Grid)")
+                                    .build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.terminal_split_mode = this.terminal_split_mode.next();
                                 this.terminal_grid_mode = this.terminal_split_mode != render::pty_grid::PtySplitMode::Single;

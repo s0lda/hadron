@@ -217,6 +217,7 @@ actions!(
         OpenGitItem,
         ToggleReplOverlay,
         ToggleProjectSwitcher,
+        ToggleShortcuts,
         TerminalCopy,
     ]
 );
@@ -789,6 +790,8 @@ struct Chamber {
     about_open: bool,
     /// The Changelog dialog overlay.
     pub(super) changelog_open: bool,
+    /// The Keyboard Shortcuts legend overlay (`Ctrl+/` / `Cmd+/`).
+    pub(super) shortcuts_open: bool,
     /// Quick REPL and tool scratchpad overlay state (Capability #16).
     pub(super) repl_overlay_open: bool,
     pub(super) repl_input: Entity<InputState>,
@@ -2402,6 +2405,7 @@ impl Chamber {
             info_panel: None,
             about_open: false,
             changelog_open: false,
+            shortcuts_open: false,
             repl_overlay_open: false,
             repl_input,
             repl_output: None,
@@ -2615,6 +2619,71 @@ impl Chamber {
     }
 }
 
+/// Single source of truth for an entry in the Keyboard Shortcuts legend (`Ctrl+/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutEntry {
+    pub keys: &'static str,
+    pub description: &'static str,
+}
+
+/// Logical category in the Keyboard Shortcuts legend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutGroup {
+    pub title: &'static str,
+    pub entries: &'static [ShortcutEntry],
+}
+
+/// SSOT catalogue of Chamber keyboard shortcuts matching [`default_key_bindings`].
+pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    ShortcutGroup {
+        title: "Navigation",
+        entries: &[
+            ShortcutEntry { keys: "F6", description: "Cycle global permission mode" },
+            ShortcutEntry { keys: "F7", description: "Cycle sandbox confinement mode" },
+            ShortcutEntry { keys: "Alt+Left / Alt+Right", description: "Switch Chat / Event Log / Stats tabs" },
+            ShortcutEntry { keys: "Alt+Shift+Left / Right", description: "Switch Roster Active / All or Git subtabs" },
+            ShortcutEntry { keys: "Alt+PageUp / PageDown", description: "Switch Inspector right-rail tabs" },
+            ShortcutEntry { keys: "Alt+Up / Alt+Down", description: "Switch Stats time window" },
+            ShortcutEntry { keys: "Ctrl+J / Ctrl+K", description: "Move Quark roster selection" },
+            ShortcutEntry { keys: "Ctrl+Alt+Enter", description: "Open selected Quark info panel" },
+            ShortcutEntry { keys: "Ctrl+O / Cmd+O", description: "Open Quick Project Switcher" },
+            ShortcutEntry { keys: "F10 / Ctrl+M", description: "Open application menu" },
+            ShortcutEntry { keys: "Ctrl+/ / Cmd+/", description: "Toggle Keyboard Shortcuts legend" },
+            ShortcutEntry { keys: "Escape", description: "Dismiss completions, modals, or previews" },
+        ],
+    },
+    ShortcutGroup {
+        title: "Chat & Composer",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+L / Cmd+L", description: "Focus chat composer input" },
+            ShortcutEntry { keys: "Ctrl+Tab / Ctrl+`", description: "Toggle focus between Chat and Terminal" },
+            ShortcutEntry { keys: "Ctrl+F / Cmd+F", description: "Find in Chat or Event Log" },
+            ShortcutEntry { keys: "Cmd+K / Ctrl+Shift+K", description: "Toggle Quick REPL & Nucleus scratchpad" },
+            ShortcutEntry { keys: "Ctrl+C / Cmd+C", description: "Copy selected text" },
+            ShortcutEntry { keys: "Enter", description: "Send message or accept completion" },
+            ShortcutEntry { keys: "Shift+Enter", description: "Insert newline in composer" },
+        ],
+    },
+    ShortcutGroup {
+        title: "Inspector & Terminals",
+        entries: &[
+            ShortcutEntry { keys: "Ctrl+Shift+T", description: "Open new terminal tab" },
+            ShortcutEntry { keys: "Ctrl+Shift+W", description: "Close active terminal tab" },
+            ShortcutEntry { keys: "Ctrl+PageUp / PageDown", description: "Cycle terminal tabs (also Ctrl+Shift+[ / ])" },
+            ShortcutEntry { keys: "Ctrl+Shift+C", description: "Copy terminal selection or screen" },
+        ],
+    },
+    ShortcutGroup {
+        title: "Git & Diffs",
+        entries: &[
+            ShortcutEntry { keys: "Alt+1 .. Alt+5", description: "Jump to Git subtab (1..5 when Git rail focused)" },
+            ShortcutEntry { keys: "Alt+J / Alt+K", description: "Move Git cursor (J / K / Arrows when focused)" },
+            ShortcutEntry { keys: "Alt+Enter", description: "Open selected Git item (Enter / Space when focused)" },
+            ShortcutEntry { keys: "[ / ]", description: "Cycle Git subtabs (when Git rail focused)" },
+        ],
+    },
+];
+
 /// Every chord the chamber binds at startup. A free function (not an inline
 /// array inside `run`) so a test can assert a chord is actually bound without
 /// opening a window.
@@ -2667,6 +2736,9 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Quick Project Switcher (Ctrl+O / Cmd+O)
         KeyBinding::new("ctrl-o", ToggleProjectSwitcher, None),
         KeyBinding::new("cmd-o", ToggleProjectSwitcher, None),
+        // Keyboard Shortcuts legend (Ctrl+/ / Cmd+/)
+        KeyBinding::new("ctrl-/", ToggleShortcuts, None),
+        KeyBinding::new("cmd-/", ToggleShortcuts, None),
         // Global keyboard dismiss (Escape) to drop completions, modals, overlays, or return focus.
         KeyBinding::new("escape", Dismiss, None),
         // Global text copy (Cmd+C / Ctrl+C / Ctrl+Shift+C) to copy selection from terminal or chat
@@ -3403,8 +3475,51 @@ mod tests {
         assert!(bindings.iter().any(|b| b.contains("TerminalCopy") && b.contains(r#"key: "c""#)));
         // Project Switcher: Ctrl+O / Cmd+O -> ToggleProjectSwitcher
         assert!(bindings.iter().any(|b| b.contains("ToggleProjectSwitcher") && b.contains(r#"key: "o""#)));
+        // Keyboard Shortcuts legend: Ctrl+/ / Cmd+/ -> ToggleShortcuts
+        assert!(bindings.iter().any(|b| b.contains("ToggleShortcuts") && b.contains(r#"key: "/""#)));
         // Find in view: Ctrl+F / Cmd+F -> FindInView
         assert!(bindings.iter().any(|b| b.contains("FindInView") && b.contains(r#"key: "f""#)));
+    }
+
+    #[test]
+    fn shortcut_groups_are_complete_and_unique() {
+        use std::collections::HashSet;
+
+        assert_eq!(
+            SHORTCUT_GROUPS.len(),
+            4,
+            "expected Navigation, Chat & Composer, Inspector & Terminals, Git & Diffs"
+        );
+        let titles: HashSet<&str> = SHORTCUT_GROUPS.iter().map(|g| g.title).collect();
+        assert_eq!(titles.len(), SHORTCUT_GROUPS.len(), "group titles must be unique");
+
+        let mut seen_keys = HashSet::new();
+        let mut seen_descs = HashSet::new();
+        for group in SHORTCUT_GROUPS {
+            assert!(
+                !group.entries.is_empty(),
+                "shortcut group {} must not be empty",
+                group.title
+            );
+            for entry in group.entries {
+                assert!(!entry.keys.trim().is_empty(), "empty keys in {}", group.title);
+                assert!(
+                    !entry.description.trim().is_empty(),
+                    "empty description in {}",
+                    group.title
+                );
+                assert!(
+                    seen_keys.insert(entry.keys),
+                    "duplicate shortcut keys: {}",
+                    entry.keys
+                );
+                assert!(
+                    seen_descs.insert(entry.description),
+                    "duplicate shortcut description: {}",
+                    entry.description
+                );
+            }
+        }
     }
 
     #[test]

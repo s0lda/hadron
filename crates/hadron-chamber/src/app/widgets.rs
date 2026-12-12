@@ -126,6 +126,7 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
             let rename = view.clone();
             let settings = view.clone();
             let about = view.clone();
+            let shortcuts = view.clone();
             let changelog = view.clone();
             let check_update = view.clone();
             let (changelog_unread, rename_label, update_label) = {
@@ -253,6 +254,11 @@ fn app_menu_dropdown(view: Entity<Chamber>) -> impl IntoElement {
                 })
                 .on_click(move |_, _, cx| {
                     changelog.update(cx, |this, cx| this.open_changelog(cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Keyboard Shortcuts (Ctrl+/)").on_click(move |_, _, cx| {
+                    shortcuts.update(cx, |this, cx| this.toggle_shortcuts(cx));
                 }),
             )
             .item(

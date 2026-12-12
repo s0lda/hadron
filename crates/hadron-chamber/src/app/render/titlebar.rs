@@ -55,9 +55,13 @@ impl super::Chamber {
     /// A collapsed rail: a fixed vertical strip with just the expand affordance
     /// (and, on the Quarks rail, the pinned Settings button).
     pub(super) fn rail_strip(&self, rail: Rail, cx: &mut Context<Self>) -> impl IntoElement {
-        let (id, icon) = match rail {
-            Rail::Roster => ("roster-strip", IconName::PanelLeftOpen),
-            Rail::Inspector => ("inspector-strip", IconName::PanelRightOpen),
+        let (id, icon, expand_tip) = match rail {
+            Rail::Roster => ("roster-strip", IconName::PanelLeftOpen, "Expand Quarks rail"),
+            Rail::Inspector => (
+                "inspector-strip",
+                IconName::PanelRightOpen,
+                "Expand Inspector rail",
+            ),
         };
         // A folded rail is a rounded smoked-glass pill, matching the expanded panels — a
         // square bar here broke the window's rounded corners at the edge. It fills a p_2
@@ -77,9 +81,12 @@ impl super::Chamber {
             .child(
                 div()
                     .id("expand")
+                    .cursor_pointer()
                     .text_color(theme::text_muted())
+                    .hover(|s| s.text_color(theme::text()))
                     .child(Icon::new(icon).small())
                     .active(|s| s.opacity(0.6))
+                    .tooltip(move |window, cx| Tooltip::new(expand_tip).build(window, cx))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.toggle_rail(rail, window, cx)),
                     ),
@@ -184,6 +191,9 @@ impl super::Chamber {
             .active(|s| s.opacity(0.7))
             .child(Icon::new(IconName::Settings).small())
             .when(!icon_only, |this| this.child("Settings"))
+            .when(icon_only, |this| {
+                this.tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
+            })
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
     }
 

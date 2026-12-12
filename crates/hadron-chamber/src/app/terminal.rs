@@ -95,14 +95,7 @@ impl super::Chamber {
     /// Sends `0x1b` (ASCII ESC) to the active PTY unless a modal/overlay is open,
     /// and stops action propagation so focus is not stolen away to the chat prompt.
     pub(super) fn on_terminal_escape(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open
-            || self.info_panel.is_some()
-            || self.about_open
-            || self.changelog_open
-            || self.app_menu_open
-            || self.process_manager_open
-            || self.file_tree_open.is_some()
-        {
+        if self.has_open_modal_overlay() || self.file_tree_open.is_some() {
             return;
         }
         let active_ix = self.active_terminal_index;

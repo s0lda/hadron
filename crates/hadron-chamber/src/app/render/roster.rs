@@ -77,6 +77,7 @@ impl super::Chamber {
             .text_color(theme::text_muted())
             .active(|s| s.opacity(0.6))
             .hover(|s| s.text_color(theme::text()))
+            .tooltip(|window, cx| Tooltip::new("Collapse Quarks rail").build(window, cx))
             .child(Icon::new(IconName::PanelLeftClose).small())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_rail(Rail::Roster, window, cx)
@@ -721,6 +722,9 @@ impl super::Chamber {
             .active(|s| s.opacity(0.7))
             .child(Icon::new(IconName::Cpu).small())
             .when(!icon_only, |this| this.child("Processes"))
+            .when(icon_only, |this| {
+                this.tooltip(|window, cx| Tooltip::new("Processes").build(window, cx))
+            })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_process_manager(cx)))
     }
 }

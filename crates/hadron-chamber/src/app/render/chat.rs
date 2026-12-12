@@ -1121,6 +1121,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Mention a Quark (@)")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(IconName::Bot).xsmall())
                                                     .child("@Quark")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1146,6 +1150,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Reference a workspace file (@)")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(IconName::File).xsmall())
                                                     .child("@File")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1171,6 +1179,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Insert a slash command (/)")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(IconName::SquareTerminal).xsmall())
                                                     .child("/Command")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1208,6 +1220,10 @@ impl super::Chamber {
                                                             .border_color(theme::hairline_border())
                                                     })
                                                     .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Toggle live Markdown preview")
+                                                            .build(window, cx)
+                                                    })
                                                     .child(Icon::new(if self.composer_preview_mode { IconName::EyeOff } else { IconName::Eye }).xsmall())
                                                     .child("Preview")
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2431,6 +2447,7 @@ impl super::Chamber {
                 let ent_git = chamber_entity.clone();
                 let mono = mono_font.clone();
                 let sha_click = sha.clone();
+                let commit_tip = format!("Inspect commit {sha} diff in Git rail");
                 row = row.child(
                     h_flex()
                         .id(SharedString::from(format!("turn-commit-{ix}-{sha}")))
@@ -2444,6 +2461,7 @@ impl super::Chamber {
                         .border_color(theme::success().opacity(0.35))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::success().opacity(0.22)))
+                        .tooltip(move |window, cx| Tooltip::new(commit_tip.clone()).build(window, cx))
                         .on_click(move |_, _window, cx| {
                             let sha_c = sha_click.clone();
                             ent_git.update(cx, |this, cx| {
@@ -2465,6 +2483,11 @@ impl super::Chamber {
                 let mono = mono_font.clone();
                 let file_click = file_name.clone();
                 let commit_hint = primary_commit.clone();
+                let file_tip = if let Some(ref c) = primary_commit {
+                    format!("View {file_name} diff in commit {c}")
+                } else {
+                    format!("View {file_name} in Working Changes")
+                };
                 row = row.child(
                     h_flex()
                         .id(SharedString::from(format!("turn-file-{ix}-{file_name}")))
@@ -2478,6 +2501,7 @@ impl super::Chamber {
                         .border_color(theme::glass_highlight())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_surface_raised()))
+                        .tooltip(move |window, cx| Tooltip::new(file_tip.clone()).build(window, cx))
                         .on_click(move |_, _window, cx| {
                             let f_c = file_click.clone();
                             let c_h = commit_hint.clone();

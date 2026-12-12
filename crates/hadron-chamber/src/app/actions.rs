@@ -3994,14 +3994,15 @@ impl Chamber {
         cx.notify();
     }
 
-    /// Global keyboard dismiss (Escape): drops active completions, closes open modals
-    /// and overlays, closes file previews, or restores focus to the main chat input.
-    pub(super) fn handle_escape_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.completion.take().is_some() {
-            cx.notify();
-            return;
-        }
-        if self.settings_open
+    /// Toggle the Keyboard Shortcuts legend overlay (Ctrl+/ / Cmd+/).
+    pub(super) fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts_open = toggle_shortcuts_open(self.shortcuts_open);
+        cx.notify();
+    }
+
+    /// Returns true if any full-window modal/overlay is currently open.
+    pub(super) fn has_open_modal_overlay(&self) -> bool {
+        self.settings_open
             || self.info_panel.is_some()
             || self.about_open
             || self.changelog_open
@@ -4009,15 +4010,34 @@ impl Chamber {
             || self.process_manager_open
             || self.repl_overlay_open
             || self.project_switcher_open
-        {
-            self.settings_open = false;
-            self.info_panel = None;
-            self.about_open = false;
-            self.changelog_open = false;
-            self.app_menu_open = false;
-            self.process_manager_open = false;
-            self.repl_overlay_open = false;
-            self.project_switcher_open = false;
+            || self.shortcuts_open
+    }
+
+    /// Closes all open full-window modals/overlays, returning `true` if any was open.
+    pub(super) fn close_open_modal_overlays(&mut self) -> bool {
+        if !self.has_open_modal_overlay() {
+            return false;
+        }
+        self.settings_open = false;
+        self.info_panel = None;
+        self.about_open = false;
+        self.changelog_open = false;
+        self.app_menu_open = false;
+        self.process_manager_open = false;
+        self.repl_overlay_open = false;
+        self.project_switcher_open = false;
+        self.shortcuts_open = false;
+        true
+    }
+
+    /// Global keyboard dismiss (Escape): drops active completions, closes open modals
+    /// and overlays, closes file previews, or restores focus to the main chat input.
+    pub(super) fn handle_escape_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completion.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.close_open_modal_overlays() {
             cx.notify();
             return;
         }
@@ -5689,6 +5709,22 @@ pub(super) fn toggle_process_manager_open(current: bool) -> bool {
     !current
 }
 
+/// Pure decision half of `toggle_shortcuts`: flips `shortcuts_open`.
+pub(super) fn toggle_shortcuts_open(current: bool) -> bool {
+    !current
+}
+
+/// Pure Escape-dismiss transition for the shortcuts overlay, returning `true` if
+/// the overlay was open and closed.
+pub(super) fn dismiss_shortcuts_overlay(shortcuts_open: &mut bool) -> bool {
+    if *shortcuts_open {
+        *shortcuts_open = false;
+        true
+    } else {
+        false
+    }
+}
+
 /// Pure decision half of [`Chamber::sync_view`]: whether reprojecting into
 /// `new_messages` is a pure append — safe to splice — rather than a wholesale field
 /// swap or a shrink, which must fall back to a full resync.
@@ -5969,6 +6005,23 @@ mod tests {
     fn toggle_process_manager_open_flips_state() {
         assert!(toggle_process_manager_open(false));
         assert!(!toggle_process_manager_open(true));
+    }
+
+    #[test]
+    fn shortcuts_overlay_toggle_and_escape_dismiss_transitions() {
+        let mut open = false;
+        assert!(!dismiss_shortcuts_overlay(&mut open));
+        assert!(!open);
+
+        open = toggle_shortcuts_open(open);
+        assert!(open);
+        assert!(dismiss_shortcuts_overlay(&mut open));
+        assert!(!open);
+
+        open = toggle_shortcuts_open(open);
+        assert!(open);
+        open = toggle_shortcuts_open(open);
+        assert!(!open);
     }
 
     #[test]
