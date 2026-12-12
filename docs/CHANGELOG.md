@@ -5,6 +5,26 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.93] - 2026-12-12
+
+### Added
+- **Processes Modal UI Overhaul (`hadron-chamber`)**:
+  - Added in-memory `ProcessFilter` (`All`, `Live OS`, `Quarks`, `PTY & Child`) capsule tabs (`widgets::capsule_tab_bar` / `capsule_tab_pill`) with live counts, SSOT `widgets::empty_state` + `"Reset filter"` recovery, and a persistent `processes_scroll: ScrollHandle` with `.vertical_scrollbar(...)` and `.max_w(gpui::relative(0.92))` responsive card sizing (`crates/hadron-chamber/src/app/{mod,render/overlays}.rs`).
+  - Upgraded the summary strip with tokenized `bg_surface()`/`hairline_border()` metric chips (Daemon status, Live OS, Standby, Active Seats, Subprocesses, Total RSS, Excited), refactored process rows into a two-line non-overflowing hierarchy with semantic `process_status_palette` pills, wrapped `mono_font` metadata chips (`transport`, `model`, `PID · PPID` / backing, `RSS`), child subprocess indentation under visible parent PIDs (`is_child_subprocess_row`), tooltips on truncated commands & actions, semantic `widgets::chip_button` controls (`Start`/`Enable`, `Stop`/`Kill`, `Restart`/`Focus`), and an `Esc` modal footer (`crates/hadron-chamber/src/app/render/overlays.rs`).
+- **Git `3-Way Diff` Quick-Action (`hadron-chamber`)**:
+  - Added a `"Browse Branches"` `widgets::chip_button` quick-action inside the `Git > 3-Way Diff` empty state (`diff3way-browse-branches-btn`) jumping directly to `GitSubtab::Branches` when no branch is selected (`crates/hadron-chamber/src/app/render/diff_inspector.rs`).
+
+### Changed
+- **Settings Sidebar Alignment, Tree Guide & Structured Header/Footer Polish (`hadron-chamber`)**:
+  - Unified `settings-group-general` with `settings_nav_row` horizontal geometry (`border_1()`, `px_2().py_1p5()`, `3px` active accent bar, `24px` icon slot, `cursor_pointer()`, `bg_elevated()`/`surface_hover()`) so `General`, `Providers`, `Skills`, `Schedules`, `Gate Rules`, `Human`, and every Quark align on the exact same vertical axis, while nesting `Appearance`, `Execution`, and `Environment` inside a `border_l_1()` left-rail tree guide beneath `General`'s icon (`crates/hadron-chamber/src/app/settings/overlay.rs`).
+  - Added pure `settings_header_meta` rendering a bordered icon/avatar badge, bold title, concise muted subtitle, bottom `hairline_border()`, and `"Close Settings (Esc)"` tooltip on the Settings right panel, plus a top `hairline_border()` divider on the Human/Quark action footer and consistent `10px` semibold sidebar section eyebrows (`crates/hadron-chamber/src/app/settings/overlay.rs`).
+- **3-Line App Menu Trailing Ellipsis Cleanup (`hadron-chamber`)**:
+  - Removed trailing ellipsis dots (`…`) from all 3-line App Menu items (`Open Workspace`, `Rename Session`, `Rename "<name>"`, `Settings`, `Check for Updates`, `Update to vX`, `Checking for Updates`, `Building vX`, `Installing vX`, `vX installed — restarting` via pure `rename_menu_label` and `update_menu_label`) and `app_menu_overlay` (`crates/hadron-chamber/src/app/{widgets,render/overlays}.rs`).
+
+### Fixed
+- **Top-Aligned `Git > 3-Way Diff` & `Git > Changes` Empty/Loading Parity (`hadron-chamber`)**:
+  - Removed the centered `.size_full().flex().p_4().items_center().justify_center()` wrapper around `widgets::empty_state` and centered `"Loading 3-Way Diff…"` block in `crates/hadron-chamber/src/app/render/diff_inspector.rs`, and replaced the plain-text `"Loading working tree diff…"` state in `crates/hadron-chamber/src/app/render/git.rs` with top-aligned `widgets::empty_state` cards sharing identical `px_3().pb_3()` inset across all `Git` subtabs.
+
 ## [0.33.92] - 2026-12-12
 
 ### Added

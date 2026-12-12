@@ -23,6 +23,21 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.93",
+        date: Some("2026-12-12"),
+        added: &[
+            "Processes Modal UI Overhaul (hadron-chamber): Added in-memory ProcessFilter capsule tabs (All, Live OS, Quarks, PTY & Child) with Reset filter empty-state recovery, persistent processes_scroll scrollbar, tokenized Live OS / Standby / Total RSS summary chips, two-line non-overflowing rows with semantic process_status_palette pills, wrapped mono metadata chips, child subprocess indentation, semantic chip_button controls with tooltips, and an Esc footer",
+            "Git 3-Way Diff Quick-Action (hadron-chamber): Added a Browse Branches chip button inside the Git > 3-Way Diff empty state jumping directly to the Branches tab when no branch is selected",
+        ],
+        changed: &[
+            "Settings Sidebar Alignment & Panel Polish (hadron-chamber): Unified General with Providers, Skills, Schedules, Gate Rules, Human, and Quarks on one vertical axis, nested Appearance/Execution/Environment inside a left-rail tree guide beneath General, and added a structured settings_header_meta panel header + footer divider",
+            "3-Line App Menu Ellipsis Cleanup (hadron-chamber): Removed trailing ellipsis dots from Open Workspace, Rename Session, Settings, Check for Updates, and all update status items across app_menu_dropdown and app_menu_overlay",
+        ],
+        fixed: &[
+            "Top-Aligned Git 3-Way Diff & Changes Parity (hadron-chamber): Replaced centered 3-Way Diff empty/loading wrappers and plain-text working-diff loading state with top-aligned widgets::empty_state cards sharing identical px_3().pb_3() inset across all Git subtabs",
+        ],
+    },
+    Release {
         version: "0.33.92",
         date: Some("2026-12-12"),
         added: &[
