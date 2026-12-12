@@ -2563,9 +2563,10 @@ impl super::Chamber {
                 .unwrap_or_else(|| format!("crates/{}", c_name));
 
             let module_prefix = format!("{}/", crate_rel_dir);
-            let modules: Vec<&hadron_forge::topology::CrateModuleNode> = cached.topology.crate_modules.iter()
+            let mut modules: Vec<&hadron_forge::topology::CrateModuleNode> = cached.topology.crate_modules.iter()
                 .filter(|m| m.rel_path.starts_with(&module_prefix))
                 .collect();
+            modules.sort_by(|a, b| a.name.cmp(&b.name));
 
             let deps_chips: Vec<gpui::AnyElement> = deps
                 .into_iter()
@@ -2601,113 +2602,122 @@ impl super::Chamber {
                 })
                 .collect();
 
-            v_flex()
-                .id("crate-inspector-drawer")
+            div()
+                .relative()
                 .w_full()
                 .min_w_0()
-                .max_h(px(164.0))
-                .overflow_y_scroll()
-                .p_3()
-                .gap_2()
                 .bg(theme::glass_card())
                 .border_t_1()
                 .border_color(theme::hairline_border())
                 .child(
-                    h_flex()
+                    v_flex()
+                        .id("crate-inspector-drawer")
                         .w_full()
                         .min_w_0()
-                        .flex_wrap()
+                        .max_h(px(164.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.crate_inspector_scroll)
+                        .p_3()
+                        .pr_4()
                         .gap_2()
-                        .justify_between()
-                        .items_center()
                         .child(
                             h_flex()
+                                .w_full()
                                 .min_w_0()
+                                .flex_wrap()
                                 .gap_2()
+                                .justify_between()
                                 .items_center()
                                 .child(
-                                    div()
+                                    h_flex()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::accent())
-                                        .child(c_name.clone()),
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(theme::accent())
+                                                .child(c_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(layer_color.opacity(if palette.is_dark { 0.16 } else { 0.14 }))
+                                                .border_1()
+                                                .border_color(layer_color.opacity(0.35))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(layer_color)
+                                                .child(format!("Layer L{}", layer_ix)),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(layer_color.opacity(if palette.is_dark { 0.16 } else { 0.14 }))
-                                        .border_1()
-                                        .border_color(layer_color.opacity(0.35))
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(layer_color)
-                                        .child(format!("Layer L{}", layer_ix)),
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(crate_rel_dir),
+                                        )
+                                        .child(
+                                            widgets::chip_button("close-crate-inspector")
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Close crate inspector").build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::Close).xsmall())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.visualizer_selected_crate = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(crate_rel_dir),
-                                )
-                                .child(
-                                    widgets::chip_button("close-crate-inspector")
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Close crate inspector").build(window, cx)
-                                        })
-                                        .child(Icon::new(IconName::Close).xsmall())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.visualizer_selected_crate = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-                .child(crate_inspector_links_row(deps_chips, dependents_chips))
-                .when(!modules.is_empty(), |this| {
-                    this.child(
-                        v_flex()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::text_secondary())
-                                    .child("Intra-Crate Module Structure:"),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
+                        .child(crate_inspector_links_row(deps_chips, dependents_chips))
+                        .when(!modules.is_empty(), |this| {
+                            this.child(
+                                v_flex()
                                     .min_w_0()
-                                    .gap_1p5()
-                                    .children(modules.iter().map(|m| {
+                                    .gap_1()
+                                    .child(
                                         div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(theme::bg_elevated())
-                                            .border_1()
-                                            .border_color(theme::hairline_border())
                                             .text_xs()
-                                            .text_color(theme::text())
-                                            .child(format!("{} ({} imports)", m.name, m.imports.len()))
-                                    })),
-                            ),
-                    )
-                })
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme::text_secondary())
+                                            .child("Intra-Crate Module Structure:"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .children(modules.iter().map(|m| {
+                                                div()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(theme::bg_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::hairline_border())
+                                                    .text_xs()
+                                                    .text_color(theme::text())
+                                                    .child(format!("{} ({} imports)", m.name, m.imports.len()))
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+                .vertical_scrollbar(&self.crate_inspector_scroll)
         });
 
         v_flex()

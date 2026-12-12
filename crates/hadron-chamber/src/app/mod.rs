@@ -430,6 +430,7 @@ struct Chamber {
     pub(super) nucleus_notes_scroll: ScrollHandle,
     pub(super) nucleus_inspector_scroll: ScrollHandle,
     pub(super) nucleus_preview_scroll: ScrollHandle,
+    pub(super) crate_inspector_scroll: ScrollHandle,
     pub(super) cached_crate_graph:
         std::cell::RefCell<Option<render::visualizer::CachedCrateGraph>>,
     pub(super) cached_crate_graph_loading: std::cell::Cell<bool>,
@@ -2258,6 +2259,7 @@ impl Chamber {
             nucleus_notes_scroll: ScrollHandle::new(),
             nucleus_inspector_scroll: ScrollHandle::new(),
             nucleus_preview_scroll: ScrollHandle::new(),
+            crate_inspector_scroll: ScrollHandle::new(),
             cached_crate_graph: std::cell::RefCell::new(None),
             cached_crate_graph_loading: std::cell::Cell::new(false),
             cached_nucleus_graph: std::cell::RefCell::new(None),

@@ -2445,4 +2445,78 @@ mod draft_tests {
             );
         }
     }
+
+    #[test]
+    fn visualiser_evolution_ssot_widgets_palettes_scrollbars_and_icons_stay_wired() {
+        let prod_only = |src: &'static str| src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+
+        let visualizer = prod_only(include_str!("render/visualizer.rs"));
+        let nucleus_graph = prod_only(include_str!("render/nucleus_graph.rs"));
+        let canvas = prod_only(include_str!("render/canvas.rs"));
+
+        // Mode switcher, filter pills, chip buttons, empty states, and scrollbars stay SSOT.
+        assert!(
+            visualizer.contains("widgets::capsule_tab_bar(")
+                && visualizer.contains("widgets::capsule_tab_pill("),
+            "visualizer.rs must route mode tabs through SSOT capsule_tab_bar/pill"
+        );
+        assert!(
+            nucleus_graph.contains("widgets::filter_pill("),
+            "nucleus_graph.rs must route filter tabs through SSOT widgets::filter_pill"
+        );
+        for (name, src) in [
+            ("visualizer", visualizer),
+            ("nucleus_graph", nucleus_graph),
+            ("canvas", canvas),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route action/toolbar buttons through SSOT widgets::chip_button"
+            );
+            assert!(
+                src.contains("IconName::Close"),
+                "{name} must use vector IconName::Close for close/clear actions"
+            );
+            assert!(
+                src.contains("theme::glass_card()") && src.contains("theme::hairline_border()"),
+                "{name} must use glass_card() and hairline_border()"
+            );
+            assert!(
+                !src.contains(concat!("0xff", "ffff")),
+                "{name} must not hardcode raw white hex literals"
+            );
+            assert!(
+                !src.contains('\u{26A1}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}'),
+                "{name} must not use raw lightning/close glyphs"
+            );
+        }
+        for (name, src) in [("visualizer", visualizer), ("nucleus_graph", nucleus_graph)] {
+            assert!(
+                src.contains("widgets::empty_state("),
+                "{name} must route loading/empty states through SSOT widgets::empty_state"
+            );
+            assert!(
+                src.contains(".vertical_scrollbar("),
+                "{name} must attach persistent vertical scrollbars to scrollable drawers/docks"
+            );
+            assert!(
+                src.contains(".size_full()"),
+                "{name} must keep explicit .size_full() on viewport canvases"
+            );
+            assert!(
+                !src.contains(concat!("theme::tab_bar", "_bg(")),
+                "{name} must use bg_elevated/glass_card/accent_soft instead of tab_bar_bg"
+            );
+        }
+        assert!(
+            visualizer.contains("SwarmCanvasPalette::for_theme()"),
+            "visualizer.rs must paint Swarm 3D / Dependencies via polarity-aware SwarmCanvasPalette"
+        );
+        assert!(
+            nucleus_graph.contains("NucleusCanvasPalette::for_theme()"),
+            "nucleus_graph.rs must paint Nucleus Graph via polarity-aware NucleusCanvasPalette"
+        );
+    }
 }
