@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.94",
+        date: Some("2026-12-12"),
+        added: &[
+            "Visualiser Evolution — Daylight Paper Parity & Polarity-Aware Palettes (hadron-chamber): Added SwarmCanvasPalette::for_theme() and NucleusCanvasPalette::for_theme() (zero 0xffffff literals or double-alpha strokes), diagram_palette Dependencies layer badges, #swarm-3d-legend, empty-canvas click deselect, contextual Nucleus HUD focus labels, hover tooltips, persistent scrollbars across Nucleus Graph and #crate-inspector-drawer, and consolidated SSOT source guards",
+        ],
+        changed: &[
+            "Visualiser & Interactive Canvas SSOT Widget & Narrow-Pane Unification (hadron-chamber): Unified vis-mode-bar, Nucleus filter pills, HUD/remediation/close chip buttons, empty states (with Show All Notes recovery), canvas.rs glass_card/hairline_border chrome, and vector icons (removing raw glyphs); added 360px narrow-pane wrapping, clamped Dependencies cards, and deterministic alphabetical sorting across crates, dependencies, modules, and Nucleus notes",
+        ],
+        fixed: &[
+            "Processes Modal Scroll Viewport Height Collapse (hadron-chamber): Fixed process_scroll_viewport in overlays.rs so Taffy computes content height up to 400px inside the auto-height modal card instead of collapsing to 0px, backed by a gpui::TestAppContext layout regression test",
+            "Nucleus Graph Preview Collapse Guard, Orbit Reset & HUD Containment (hadron-chamber): Guarded #nucleus-preview-* with min_h(72px) inside a scrollable inspector against stacked orphan/dead-link banners, restored orbit yaw/pitch and cleared selection on Reset, and fixed HUD copy and narrow-pane containment",
+        ],
+    },
+    Release {
         version: "0.33.93",
         date: Some("2026-12-12"),
         added: &[

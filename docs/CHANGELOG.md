@@ -5,6 +5,25 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.94] - 2026-12-12
+
+### Added
+- **Visualiser Evolution — `Daylight Paper` Parity, Polarity-Aware Palettes & Interactive Canvas Polish (`hadron-chamber`)**:
+  - Added pure polarity-aware `SwarmCanvasPalette::for_theme()` and `NucleusCanvasPalette::for_theme()` derived strictly from `theme::is_dark()` and `theme::*()` tokens (eliminating hardcoded `0xffffff` literals and double-alpha `glass_highlight().opacity(...)` strokes) so `Swarm 3D`, `Dependencies`, and `Nucleus Graph` render with crisp contrast across both dark presets (`Obsidian`, `Oled`) and `Daylight Paper` (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph}.rs`).
+  - Added `Dependencies` layer badges and neutral edges using `theme::diagram_palette()`, a non-obtrusive `#swarm-3d-legend` (`Inner 1.0x Seated · Outer 1.28x Catalogue · Drag orbit / Scroll zoom`), `#close-quark-inspector` / `#close-nucleus-note-inspector` vector close buttons, empty-canvas click deselection, contextual Nucleus HUD focus labels (`nucleus_hud_focus_label`), and informative hover tooltips across HUD controls, truncated quark/note/crate chips, and remediation actions (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph}.rs`).
+  - Wired persistent `ScrollHandle` instances (`nucleus_notes_scroll`, `nucleus_inspector_scroll`, `nucleus_preview_scroll`, `crate_inspector_scroll`) with `.vertical_scrollbar(...)` across Nucleus Graph and `#crate-inspector-drawer`, plus consolidated SSOT source-guard tests in `crates/hadron-chamber/src/app/widgets.rs` (`crates/hadron-chamber/src/app/{mod,widgets,render/visualizer,render/nucleus_graph}.rs`).
+
+### Changed
+- **Visualiser & Interactive Canvas SSOT Widget, Vector-Icon & Responsive Narrow-Pane Unification (`hadron-chamber`)**:
+  - Routed `vis-mode-bar` through `widgets::capsule_tab_bar` / `capsule_tab_pill`, Nucleus filter pills through `widgets::filter_pill`, all HUD/zoom/spin/reset/remediation/close actions through `widgets::chip_button` + vector `Icon`s (`IconName::{Close,Info,Minus,Pause,Play,Plus,Redo}`), loading/empty views through `widgets::empty_state` (including `"Show All Notes"` recovery), and `canvas.rs` surface chrome through `glass_card()` + `hairline_border()`, removing raw `⚡`/`●`/`○`/`✕`/`×` glyphs (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph,canvas}.rs`).
+  - Fixed narrow-pane (`360px`) wrapping on `Swarm 3D` and `Nucleus Graph` headers, clamped `Dependencies` card widths with `.overflow_hidden()`, removed redundant `hit_bounds_cell`, and sorted `#crates-dock`, `deps`/`dependents`, intra-crate modules, and Nucleus notes/sphere nodes deterministically in alphabetical order (`crates/hadron-chamber/src/app/render/{visualizer,nucleus_graph}.rs`).
+
+### Fixed
+- **Processes Modal Scroll Viewport Height Collapse (`hadron-chamber`)**:
+  - Replaced `flex_1().min_h_0()` + inner `size_full()` in `process_scroll_viewport` with `h_flex().w_full().min_h_0().max_h(px(400.0))` + `v_flex().flex_1().min_w_0().min_h_0().max_h(px(400.0)).overflow_y_scroll()` so Taffy computes content height up to `400px` inside the auto-height modal card instead of collapsing to `0px`, verified with a headless `gpui::TestAppContext` layout regression test (`crates/hadron-chamber/src/app/render/overlays.rs`).
+- **Nucleus Graph Preview Collapse Guard, Orbit Reset & HUD Containment (`hadron-chamber`)**:
+  - Wrapped `selected_note_panel` in a scrollable inspector with `min_h(px(72.0))` on `#nucleus-preview-*` so stacked `Orphan Note` and `Dead Links` remediation banners never squeeze the note preview to `0px` height at `min_size(px(100.0))` (verified via headless `gpui::TestAppContext` layout test), updated `nucleus-zoom-reset` to restore default orbit yaw/pitch and clear selection/hover, and contained `canvas_hud_overlay` (`left_3()` + `max_w(relative(0.92))`) with accurate orbit/zoom copy (`crates/hadron-chamber/src/app/render/nucleus_graph.rs`).
+
 ## [0.33.93] - 2026-12-12
 
 ### Added
