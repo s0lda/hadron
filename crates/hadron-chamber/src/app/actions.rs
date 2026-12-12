@@ -308,8 +308,9 @@ impl Chamber {
         self.log_search_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Ctrl+F: on Chat, focus the composer holding `/find <current query>`; on Log,
-    /// focus the Log search box. Inside the terminal the chord belongs to the shell.
+    /// Ctrl+F: on Chat, toggle/focus the dedicated inline Chat Find bar without
+    /// clobbering any unsent composer draft in `self.input`; on Log, focus the
+    /// Log search box. Inside the terminal the chord belongs to the shell.
     pub(super) fn find_in_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal_focus.is_focused(window) {
             cx.propagate();
@@ -322,23 +323,41 @@ impl Chamber {
             }
             ChatTab::Chat | ChatTab::Stats => {
                 self.chat_tab = ChatTab::Chat;
-                let current = self.input.read(cx).value().to_string();
-                if crate::text::find_query(&current).is_some() {
-                    window.focus(&self.input.focus_handle(cx), cx);
-                    cx.notify();
-                } else {
-                    let prefill = format!("/find {}", self.list_caches.chat_query());
-                    self.prefill_chat_input(&prefill, window, cx);
+                let is_focused = self.chat_search_input.focus_handle(cx).is_focused(window);
+                match chat_search_toggle_action(self.chat_search_open, is_focused) {
+                    ChatSearchToggleAction::OpenAndFocus => {
+                        self.chat_search_open = true;
+                        let existing_query = self.list_caches.chat_query().to_string();
+                        if !existing_query.is_empty()
+                            && self.chat_search_input.read(cx).value().is_empty()
+                        {
+                            self.chat_search_input
+                                .update(cx, |s, cx| s.set_value(existing_query, window, cx));
+                        }
+                        window.focus(&self.chat_search_input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                    ChatSearchToggleAction::FocusExisting => {
+                        window.focus(&self.chat_search_input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                    ChatSearchToggleAction::CloseAndRestoreComposer => {
+                        self.clear_chat_filter(window, cx);
+                        window.focus(&self.input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
                 }
             }
         }
     }
 
-    /// Whether a chat search is active — either a non-empty query or a `/find`/`/search`
-    /// prefix sitting in the composer (such as right after `Ctrl+F` or backspacing the query).
+    /// Whether a chat search is active — the inline Chat Find bar is open, a non-empty
+    /// chat query is applied, or a legacy `/find`/`/search` prefix sits in the composer.
     pub(super) fn has_active_chat_find(&self, cx: &App) -> bool {
-        !self.list_caches.chat_query().is_empty()
-            || crate::text::find_query(&self.input.read(cx).value()).is_some()
+        self.chat_search_open
+            || !self.list_caches.chat_query().is_empty()
+            || !self.chat_search_input.read(cx).value().is_empty()
+            || should_clear_composer_on_chat_find_dismiss(&self.input.read(cx).value())
     }
 
     /// Whether the Event Log has an active text query, kind pill, or non-empty search box.
@@ -347,17 +366,50 @@ impl Chamber {
             || !self.log_search_input.read(cx).value().is_empty()
     }
 
-    /// Esc / the pill's Clear: drop the chat filter, and the `/find` line with it.
+    /// Esc / close button: drop the chat filter and close the inline search bar.
+    /// Never clobbers an unsent draft in `self.input` (only clears `self.input`
+    /// if it literally contains a legacy `/find` or `/search` command).
     pub(super) fn clear_chat_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.chat_search_open;
+        self.chat_search_open = false;
+        let had_search_value = !self.chat_search_input.read(cx).value().is_empty();
+        if had_search_value {
+            self.chat_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let current = self.input.read(cx).value().to_string();
-        let cleared_prefix = crate::text::find_query(&current).is_some();
+        let cleared_prefix = should_clear_composer_on_chat_find_dismiss(&current);
         if cleared_prefix {
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.set_chat_filter("", cx);
-        if cleared_prefix {
+        if was_open || had_search_value || cleared_prefix {
             cx.notify();
         }
+    }
+
+    /// Clear the inline Chat Find query while keeping the search bar open and focused.
+    pub(super) fn clear_chat_search_query_keep_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.set_chat_filter("", cx);
+        window.focus(&self.chat_search_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Scroll the Chat list cleanly back to the bottom tail (used by the floating
+    /// "Jump to latest" pill).
+    pub(super) fn scroll_chat_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_caches.chat_state().scroll_to_end();
+        let (chat_state, _last) = self.list_caches.deferred_chat_scroll_end();
+        window.on_next_frame(move |_, _| {
+            chat_state.scroll_to_end();
+        });
+        cx.notify();
     }
 
     /// Re-project the field and bring `chat_list_state`/`log_list_state`/
@@ -1170,6 +1222,7 @@ impl Chamber {
             }
             "projects" => {
                 self.project_switcher_open = true;
+                self.refresh_wsl_distros_in_background(cx);
                 cx.notify();
                 true
             }
@@ -3991,6 +4044,9 @@ impl Chamber {
     /// Toggle the quick project switcher overlay (Ctrl+O / Cmd+O / /projects).
     pub(super) fn toggle_project_switcher(&mut self, cx: &mut Context<Self>) {
         self.project_switcher_open = !self.project_switcher_open;
+        if self.project_switcher_open {
+            self.refresh_wsl_distros_in_background(cx);
+        }
         cx.notify();
     }
 
@@ -8485,4 +8541,34 @@ pub(super) fn apply_github_refresh_results(
     } else {
         Some(errors.join(" | "))
     };
+}
+
+/// Pure state transition for `Ctrl+F` in the Chat tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChatSearchToggleAction {
+    /// Inline Chat Find bar is closed: open and focus it without mutating `self.input`.
+    OpenAndFocus,
+    /// Inline Chat Find bar is already open, but focus is elsewhere: focus the search box.
+    FocusExisting,
+    /// Inline Chat Find bar is open and already focused: close, clear filter, and restore focus to composer.
+    CloseAndRestoreComposer,
+}
+
+pub(super) fn chat_search_toggle_action(
+    is_open: bool,
+    is_focused: bool,
+) -> ChatSearchToggleAction {
+    if !is_open {
+        ChatSearchToggleAction::OpenAndFocus
+    } else if is_focused {
+        ChatSearchToggleAction::CloseAndRestoreComposer
+    } else {
+        ChatSearchToggleAction::FocusExisting
+    }
+}
+
+/// Returns `true` only when the composer holds a legacy `/find` or `/search` command,
+/// ensuring dismissing Chat Find never clobbers an unsent user draft in `self.input`.
+pub(super) fn should_clear_composer_on_chat_find_dismiss(composer_text: &str) -> bool {
+    crate::text::find_query(composer_text).is_some()
 }

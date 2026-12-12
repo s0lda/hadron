@@ -885,6 +885,26 @@ impl super::Chamber {
         .detach();
     }
 
+    /// Probe installed WSL distributions off the UI thread and cache them on `Chamber`.
+    ///
+    /// Executed strictly inside `cx.background_executor().spawn(...)` so `selector.rs`
+    /// and `overlays.rs` never invoke `wsl.exe` on the GPUI render thread.
+    pub(super) fn refresh_wsl_distros_in_background(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let distros = cx.background_executor().spawn(async move {
+                crate::wsl::list_installed_wsl_distros()
+            })
+            .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.cached_wsl_distros != distros {
+                    chamber.cached_wsl_distros = distros;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Apply a background-gathered [`ScheduleSnapshot`] into in-memory Chamber state.
     pub(super) fn apply_schedule_snapshot(&mut self, snap: ScheduleSnapshot) -> bool {
         let mut changed = false;

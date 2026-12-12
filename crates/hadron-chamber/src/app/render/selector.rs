@@ -25,7 +25,7 @@ impl super::Chamber {
             })
             .collect();
 
-        let wsl_distros = crate::wsl::list_installed_wsl_distros();
+        let wsl_distros = self.cached_wsl_distros.clone();
 
         // Quark brand constellation dots
         let quark_dots = h_flex().gap_1p5().items_center().children(

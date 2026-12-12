@@ -7,6 +7,36 @@ use gpui_component::ActiveTheme;
 /// pushing the editor input off-screen.
 pub(super) const COMPOSER_PREVIEW_MAX_HEIGHT_PX: f32 = 220.0;
 
+/// Pixel distance above the bottom tail before the floating "Jump to latest" pill
+/// appears in `chat_view`, avoiding subpixel/padding flicker when already at the end.
+pub(super) const CHAT_JUMP_TO_LATEST_THRESHOLD_PX: f32 = 32.0;
+
+/// Pure scroll-tail helper: returns `true` when the chat list overflows its viewport
+/// and sits more than [`CHAT_JUMP_TO_LATEST_THRESHOLD_PX`] above the bottom tail.
+///
+/// `max_offset_y` is `state.max_offset_for_scrollbar().y` (`>= 0.0`), and
+/// `scroll_offset_y` is `state.scroll_px_offset_for_scrollbar().y` (`<= 0.0`).
+pub(super) fn is_chat_scrolled_up_metrics(
+    item_count: usize,
+    max_offset_y: f32,
+    scroll_offset_y: f32,
+) -> bool {
+    if item_count == 0 || max_offset_y <= 0.0 {
+        return false;
+    }
+    let distance_from_bottom = max_offset_y + scroll_offset_y;
+    distance_from_bottom > CHAT_JUMP_TO_LATEST_THRESHOLD_PX
+}
+
+/// Returns `true` when `chat_list_state` is scrolled away from the bottom tail.
+pub(super) fn is_chat_scrolled_up(state: &gpui::ListState) -> bool {
+    is_chat_scrolled_up_metrics(
+        state.item_count(),
+        f32::from(state.max_offset_for_scrollbar().y),
+        f32::from(state.scroll_px_offset_for_scrollbar().y),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SkillBlockReason {
     ModeMismatch {
@@ -943,7 +973,7 @@ impl super::Chamber {
                     .children(self.overdue_schedule_banners(cx))
                     .when_some(draft_card, |el, card| el.child(card))
                     .when_some(live_card, |el, card| el.child(card))
-                    .when(!self.list_caches.chat_query().is_empty(), |el| {
+                    .when(!self.chat_search_open && !self.list_caches.chat_query().is_empty(), |el| {
                         el.child(self.chat_filter_pill(cx))
                     })
                     .child({
@@ -1812,15 +1842,27 @@ impl super::Chamber {
     /// The Chat tab: the conversation only (message events), styled like a chat
     /// with each author's avatar and name.
     pub(super) fn chat_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let search_bar = self.chat_search_open.then(|| self.chat_find_bar(cx));
+
         if self.list_caches.chat_ixs().is_empty() {
-            // An active `/find` that matches nothing is not an empty session: keep the
+            // An active find that matches nothing is not an empty session: keep the
             // onboarding card for sessions that really have no chat yet.
             if !self.list_caches.chat_query().is_empty()
                 && self.view.messages.iter().any(|m| m.is_chat())
             {
                 return v_flex()
+                    .size_full()
                     .p_4()
+                    .children(search_bar)
                     .child(empty_hint("No chat messages match your filter."))
+                    .into_any_element();
+            }
+            if let Some(bar) = search_bar {
+                return v_flex()
+                    .size_full()
+                    .p_4()
+                    .child(bar)
+                    .child(self.render_onboarding_card(cx))
                     .into_any_element();
             }
             return self.render_onboarding_card(cx).into_any_element();
@@ -1829,65 +1871,167 @@ impl super::Chamber {
         let weak_view = cx.entity().downgrade();
         let local_offset = *chrono::Local::now().offset();
         let today = chrono::Local::now().date_naive();
+        let show_jump_to_latest = is_chat_scrolled_up(self.list_caches.chat_state());
 
-        // Wrap the virtual list with padding
+        // Wrap the virtual list with padding and an optional inline find bar + floating jump pill
         v_flex()
             .size_full()
             .p_4()
+            .children(search_bar)
             .child(
-                gpui::list(self.list_caches.chat_state().clone(), move |ix, _window, cx| {
-                    if let Some(view) = weak_view.upgrade() {
-                        let this = view.read(cx);
-                        if let Some(&real_ix) = this.list_caches.chat_ixs().get(ix) {
-                            if let Some(m) = this.view.messages.get(real_ix) {
-                                let mut add_divider = false;
-                                let m_date = m.ts.with_timezone(&local_offset).date_naive();
-                                if ix > 0 {
-                                    if let Some(&prev_real_ix) = this.list_caches.chat_ixs().get(ix - 1) {
-                                        if let Some(prev_m) = this.view.messages.get(prev_real_ix) {
-                                            if prev_m.ts.with_timezone(&local_offset).date_naive() != m_date {
-                                                add_divider = true;
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        gpui::list(self.list_caches.chat_state().clone(), move |ix, _window, cx| {
+                            if let Some(view) = weak_view.upgrade() {
+                                let this = view.read(cx);
+                                if let Some(&real_ix) = this.list_caches.chat_ixs().get(ix) {
+                                    if let Some(m) = this.view.messages.get(real_ix) {
+                                        let mut add_divider = false;
+                                        let m_date = m.ts.with_timezone(&local_offset).date_naive();
+                                        if ix > 0 {
+                                            if let Some(&prev_real_ix) = this.list_caches.chat_ixs().get(ix - 1) {
+                                                if let Some(prev_m) = this.view.messages.get(prev_real_ix) {
+                                                    if prev_m.ts.with_timezone(&local_offset).date_naive() != m_date {
+                                                        add_divider = true;
+                                                    }
+                                                }
                                             }
+                                        } else {
+                                            add_divider = true;
                                         }
+
+                                        let mut row = div().w_full().pb(px(16.0));
+                                        if add_divider {
+                                            let label = crate::model::date_divider_label(
+                                                m_date,
+                                                today,
+                                            );
+                                            row = row.child(
+                                                div().flex().items_center().justify_center().pt_2().pb_6().child(
+                                                    div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::text_muted()).child(label)
+                                                )
+                                            );
+                                        }
+
+                                        return row
+                                            .child(this.chat_message_row(
+                                                &this.resolve_identity(&m.from),
+                                                m,
+                                                real_ix,
+                                                &this.view.roster,
+                                                local_offset,
+                                                &cx.theme().mono_font_family,
+                                                view.clone(),
+                                            ))
+                                            .into_any_element();
                                     }
-                                } else {
-                                    add_divider = true;
                                 }
-                                
-                                let mut row = div().w_full().pb(px(16.0));
-                                if add_divider {
-                                    let label = crate::model::date_divider_label(
-                                        m_date,
-                                        today,
-                                    );
-                                    row = row.child(
-                                        div().flex().items_center().justify_center().pt_2().pb_6().child(
-                                            div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::text_muted()).child(label)
-                                        )
-                                    );
-                                }
-                                
-                                return row
-                                    .child(this.chat_message_row(
-                                        &this.resolve_identity(&m.from),
-                                        m,
-                                        real_ix,
-                                        &this.view.roster,
-                                        local_offset,
-                                        &cx.theme().mono_font_family,
-                                        view.clone(),
-                                    ))
-                                    .into_any_element();
+                                div().into_any_element()
+                            } else {
+                                div().into_any_element()
                             }
-                        }
-                        div().into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }
-                })
-                .size_full(),
+                        })
+                        .size_full(),
+                    )
+                    .when(show_jump_to_latest, |el| {
+                        el.child(self.chat_jump_to_latest_pill(cx))
+                    }),
             )
             .into_any_element()
+    }
+
+    /// Dedicated inline Chat Find bar (toggled by `Ctrl+F` / `Cmd+F`), mirroring
+    /// `log_filter_bar` so searching chat never clobbers an unsent draft in `self.input`.
+    fn chat_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.list_caches.chat_ixs().len();
+        let total = self.view.messages.iter().filter(|m| m.is_chat()).count();
+        let has_query = !self.list_caches.chat_query().is_empty()
+            || !self.chat_search_input.read(cx).value().is_empty();
+        h_flex()
+            .id("chat-find-bar")
+            .flex_none()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .mb_3()
+            .rounded_lg()
+            .bg(theme::glass_card())
+            .border_1()
+            .border_color(theme::hairline_border())
+            .child(Icon::new(IconName::Search).xsmall().text_color(theme::text_muted()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.clear_chat_filter(window, cx);
+                        window.focus(&this.input.focus_handle(cx), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(Input::new(&self.chat_search_input).xsmall()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(format!("{shown} / {total}")),
+            )
+            .when(has_query, |el| {
+                el.child(
+                    widgets::chip_button("chat-search-clear")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Clear search query").build(window, cx)
+                        })
+                        .child("Clear")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_chat_search_query_keep_open(window, cx);
+                        })),
+                )
+            })
+            .child(
+                widgets::chip_button("chat-search-close")
+                    .px_1p5()
+                    .tooltip(|window, cx| Tooltip::new("Close search (Esc)").build(window, cx))
+                    .child(Icon::new(IconName::Close).xsmall())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_chat_filter(window, cx);
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    })),
+            )
+    }
+
+    /// Floating "Jump to latest" pill anchored bottom-right (omitting `left_0` so
+    /// pointer events pass through everywhere outside the pill footprint).
+    fn chat_jump_to_latest_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .bottom_2()
+            .right_3()
+            .child(
+                widgets::chip_button("chat-jump-to-latest")
+                    .rounded_full()
+                    .px_3()
+                    .py_1()
+                    .bg(theme::glass_card())
+                    .border_color(theme::accent().opacity(0.55))
+                    .text_color(theme::text())
+                    .hover(|s| s.bg(theme::surface_hover()).border_color(theme::accent()))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Scroll to the latest chat message").build(window, cx)
+                    })
+                    .child("Jump to latest")
+                    .child(Icon::new(IconName::ArrowDown).xsmall().text_color(theme::accent()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.scroll_chat_to_latest(window, cx);
+                    })),
+            )
     }
 
     /// The Log tab: every event on the field, compact (the raw activity).
@@ -2231,18 +2375,7 @@ impl super::Chamber {
                     )),
             )
             .child(
-                div()
-                    .id("chat-filter-clear")
-                    .flex_none()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
+                widgets::chip_button("chat-filter-clear")
                     .child("Clear (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_chat_filter(window, cx);
@@ -3955,6 +4088,30 @@ mod milestone_3_tests {
         let (empty_slug, empty_desc) = super::promote_lesson_fields("   \nsecond line", 99);
         assert_eq!(empty_slug, "lesson-99");
         assert_eq!(empty_desc, "Lesson learned");
+    }
+
+    #[test]
+    fn is_chat_scrolled_up_metrics_detects_scroll_away_from_tail() {
+        // Empty list or non-overflowing viewport never shows the pill.
+        assert!(!super::is_chat_scrolled_up_metrics(0, 500.0, 0.0));
+        assert!(!super::is_chat_scrolled_up_metrics(10, 0.0, 0.0));
+        assert!(!super::is_chat_scrolled_up_metrics(10, -5.0, 0.0));
+
+        // Exactly at the bottom tail or overscrolled past end via scroll_to_end().
+        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -800.0));
+        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -1200.0));
+
+        // Within tolerance threshold does not flicker the pill.
+        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -770.0));
+        assert!(!super::is_chat_scrolled_up_metrics(20, 800.0, -768.0));
+
+        // Scrolled away from the bottom tail past the threshold shows the pill.
+        assert!(super::is_chat_scrolled_up_metrics(20, 800.0, -767.0));
+        assert!(super::is_chat_scrolled_up_metrics(20, 800.0, 0.0));
+
+        // Fresh bottom-aligned ListState starts at the tail (not scrolled up).
+        let state = gpui::ListState::new(15, gpui::ListAlignment::Bottom, gpui::px(1000.0));
+        assert!(!super::is_chat_scrolled_up(&state));
     }
 }
 

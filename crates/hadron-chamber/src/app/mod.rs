@@ -480,6 +480,10 @@ struct Chamber {
     list_caches: list_caches::FieldListCaches,
     /// Log rows (by message index) the user has clicked to expand to their full body.
     log_expanded: std::collections::HashSet<usize>,
+    /// The Chat tab's inline search box input entity (opened by `Ctrl+F`, never clobbers `self.input`).
+    chat_search_input: Entity<InputState>,
+    /// Whether the inline Chat Find bar is currently open above the chat list.
+    chat_search_open: bool,
     /// The Log tab's search box input entity.
     log_search_input: Entity<InputState>,
     /// Scroll position for the Stats tab.
@@ -506,6 +510,8 @@ struct Chamber {
     cached_dream_summary: Option<hadron_lattice::dream::DreamSummary>,
     /// Read-only `.wslconfig` host vCPU cap advisory polled off-thread in `WorkspaceScan::gather`.
     pub(super) cached_wslconfig_advisory: Option<hadron_lattice::wsl::WslConfigAdvisory>,
+    /// Installed WSL distributions cached off-thread via `refresh_wsl_distros_in_background` (`app/reload.rs`).
+    pub(super) cached_wsl_distros: Vec<String>,
     /// Bounded default Auto thread cap (`default_auto_test_max_threads()`) computed off-thread in `WorkspaceScan::gather`
     /// so `settings/providers.rs` never triggers Linux `/proc` & `/sys/fs/cgroup` reads on the render thread.
     pub(super) cached_auto_test_max_threads: Option<usize>,
@@ -1046,6 +1052,10 @@ impl Chamber {
         });
         let _input_sub = cx.subscribe_in(&input, window, Self::on_input_submit);
 
+        let chat_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search chat…  (@actor, text)")
+        });
+
         let log_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search events…  (@actor, to:@target, text)")
         });
@@ -1234,6 +1244,12 @@ impl Chamber {
             }),
             cx.subscribe_in(&file_tree_filter_input, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
+            }),
+            cx.subscribe_in(&chat_search_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    let query = input.read(cx).value().to_string();
+                    this.set_chat_filter(&query, cx);
+                }
             }),
             cx.subscribe_in(&log_search_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
@@ -2238,6 +2254,8 @@ impl Chamber {
             last_incomplete_task: None,
             list_caches,
             log_expanded: std::collections::HashSet::new(),
+            chat_search_input,
+            chat_search_open: false,
             log_search_input,
             stats_scroll,
             parsed_markdown: std::cell::RefCell::new(render::chat::ParsedMarkdownCache::default()),
@@ -2474,6 +2492,7 @@ impl Chamber {
             artifact_list_scroll: ScrollHandle::new(),
             cached_dream_summary,
             cached_wslconfig_advisory: None,
+            cached_wsl_distros: Vec::new(),
             cached_auto_test_max_threads: None,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
@@ -2496,6 +2515,7 @@ impl Chamber {
         if workspace_mode == WorkspaceMode::Selector || is_wsl {
             chamber.refresh_custom_themes_in_background(cx);
         }
+        chamber.refresh_wsl_distros_in_background(cx);
         chamber.check_for_updates(cx);
         chamber
     }
@@ -2981,6 +3001,9 @@ impl Chamber {
             theme::set_active_accent(accent);
         }
 
+        let mode = theme_mode_for_is_dark(theme::is_dark());
+        Theme::change(mode, None, cx);
+
         let bg_surf = theme::bg_surface();
         let bg_surf_raised = theme::bg_surface_raised();
         let canvas = theme::canvas_base();
@@ -3021,12 +3044,21 @@ impl Chamber {
         t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(theme::scrollbar_thumb_hover()).into();
         t.window_border = theme::window_border().into();
         t.tokens.background = gpui::Hsla::from(bg_surf).into();
-        t.mode = gpui_component::ThemeMode::Dark;
+        t.mode = mode;
         t.highlight_theme = widgets::github_syntax_theme();
         t.font_family = ui_font;
         t.mono_font_family = mono_font;
         t.font_size = px(ui_size);
         t.mono_font_size = px(mono_size);
+    }
+}
+
+/// Map resolved theme dark/light polarity (`theme::is_dark()`) to `gpui_component::ThemeMode`.
+pub(super) fn theme_mode_for_is_dark(is_dark: bool) -> gpui_component::ThemeMode {
+    if is_dark {
+        gpui_component::ThemeMode::Dark
+    } else {
+        gpui_component::ThemeMode::Light
     }
 }
 
@@ -3734,5 +3766,53 @@ mod tests {
         assert!(ready_tip.contains("Session: synced"));
         assert!(ready_tip.contains("Workspace: scanned"));
         assert!(ready_tip.contains("Daemon: connected (RPC)"));
+    }
+
+    #[test]
+    fn theme_mode_for_is_dark_maps_both_polarities() {
+        let _guard = theme::lock_obsidian_theme();
+        assert_eq!(theme_mode_for_is_dark(true), ThemeMode::Dark);
+        assert_eq!(theme_mode_for_is_dark(false), ThemeMode::Light);
+        assert_eq!(theme_mode_for_is_dark(theme::is_dark()), ThemeMode::Dark);
+
+        let mut light = crate::config::ThemeDefinition::preset_obsidian();
+        light.id = "custom-daylight-test".to_string();
+        light.name = "Daylight Test".to_string();
+        light.is_dark = false;
+        theme::set_active_custom_theme(Some(light));
+        assert_eq!(theme_mode_for_is_dark(theme::is_dark()), ThemeMode::Light);
+    }
+
+    #[test]
+    fn chat_search_toggle_and_dismiss_preserve_unsent_composer_draft() {
+        use actions::{
+            chat_search_toggle_action, should_clear_composer_on_chat_find_dismiss,
+            ChatSearchToggleAction,
+        };
+
+        // Ctrl+F state transitions: closed -> open+focus, unfocused -> focus, focused -> close.
+        assert_eq!(
+            chat_search_toggle_action(false, false),
+            ChatSearchToggleAction::OpenAndFocus
+        );
+        assert_eq!(
+            chat_search_toggle_action(true, false),
+            ChatSearchToggleAction::FocusExisting
+        );
+        assert_eq!(
+            chat_search_toggle_action(true, true),
+            ChatSearchToggleAction::CloseAndRestoreComposer
+        );
+
+        // Dismissing Chat Find must NEVER clobber an unsent composer draft.
+        assert!(!should_clear_composer_on_chat_find_dismiss(""));
+        assert!(!should_clear_composer_on_chat_find_dismiss(
+            "@Antigravity please review the diff in chat.rs"
+        ));
+        assert!(!should_clear_composer_on_chat_find_dismiss("/plan refactor parser"));
+
+        // Legacy `/find` or `/search` typed directly into the composer is still cleared cleanly.
+        assert!(should_clear_composer_on_chat_find_dismiss("/find latency"));
+        assert!(should_clear_composer_on_chat_find_dismiss("/search   "));
     }
 }
