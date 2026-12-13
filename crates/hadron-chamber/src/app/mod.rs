@@ -286,6 +286,10 @@ actions!(
 /// Key-dispatch context for the chamber's window-level actions.
 const KEY_CONTEXT: &str = "Chamber";
 pub(super) const GIT_KEY_CONTEXT: &str = "GitRail";
+/// Key-binding predicate for bare-key Git rail shortcuts (`j`, `k`, `1`–`5`, `space`, etc.):
+/// excludes nested `gpui_component::input::Input` focus so typing in `Git > Branches` search
+/// is never hijacked by rail navigation or subtab switching.
+const GIT_KEY_BINDING_CONTEXT: &str = "GitRail && !Input";
 
 /// Width of a collapsed rail's strip (just the expand affordance).
 const RAIL_STRIP: f32 = 44.0;
@@ -2885,20 +2889,20 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-c", gpui_component::input::Copy, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-c", TerminalCopy, None),
-        // Git Rail scoped shortcuts (when Git panel has focus)
-        KeyBinding::new("1", SelectGitBranches, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("2", SelectGitWorktrees, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("3", SelectGitGraph, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("4", SelectGitDiff3Way, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("5", SelectGitRemote, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("j", NextGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("k", PrevGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("down", NextGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("up", PrevGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("enter", OpenGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("space", OpenGitItem, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("]", NextGitSubtab, Some(GIT_KEY_CONTEXT)),
-        KeyBinding::new("[", PrevGitSubtab, Some(GIT_KEY_CONTEXT)),
+        // Git Rail scoped shortcuts (when Git panel has focus, but NOT inside nested text inputs)
+        KeyBinding::new("1", SelectGitBranches, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("2", SelectGitWorktrees, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("3", SelectGitGraph, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("4", SelectGitDiff3Way, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("5", SelectGitRemote, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("j", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("k", PrevGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("down", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("up", PrevGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("enter", OpenGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("space", OpenGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("]", NextGitSubtab, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("[", PrevGitSubtab, Some(GIT_KEY_BINDING_CONTEXT)),
         // Git Rail global chords
         KeyBinding::new("alt-1", SelectGitBranches, None),
         KeyBinding::new("alt-2", SelectGitWorktrees, None),
@@ -3933,5 +3937,44 @@ mod tests {
         // Legacy `/find` or `/search` typed directly into the composer is still cleared cleanly.
         assert!(should_clear_composer_on_chat_find_dismiss("/find latency"));
         assert!(should_clear_composer_on_chat_find_dismiss("/search   "));
+    }
+
+    #[test]
+    fn git_rail_keybindings_do_not_hijack_nested_input_typing() {
+        let pred = gpui::KeyBindingContextPredicate::parse(GIT_KEY_BINDING_CONTEXT)
+            .expect("GIT_KEY_BINDING_CONTEXT must parse");
+        let mut git_ctx = gpui::KeyContext::default();
+        git_ctx.add(GIT_KEY_CONTEXT);
+        let mut input_ctx = gpui::KeyContext::default();
+        input_ctx.add("Input");
+
+        assert!(
+            pred.depth_of(std::slice::from_ref(&git_ctx)).is_some(),
+            "bare GitRail shortcuts must match when GitRail itself has focus"
+        );
+        assert!(
+            pred.depth_of(&[git_ctx.clone(), input_ctx.clone()]).is_none(),
+            "bare GitRail shortcuts (j/k/1-5/space) must NOT fire when a nested Input has focus"
+        );
+
+        let git_bindings: Vec<_> = default_key_bindings()
+            .into_iter()
+            .filter(|b| {
+                b.predicate()
+                    .is_some_and(|p| p.depth_of(std::slice::from_ref(&git_ctx)).is_some())
+            })
+            .collect();
+        assert!(
+            !git_bindings.is_empty(),
+            "expected GitRail-scoped keybindings to be registered"
+        );
+        for binding in git_bindings {
+            assert!(
+                binding
+                    .predicate()
+                    .is_some_and(|p| p.depth_of(&[git_ctx.clone(), input_ctx.clone()]).is_none()),
+                "GitRail binding {binding:?} must exclude nested Input focus"
+            );
+        }
     }
 }

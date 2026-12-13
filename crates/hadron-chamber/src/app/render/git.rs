@@ -802,6 +802,9 @@ impl super::Chamber {
             .items_center()
             .gap_1p5()
             .pb_2()
+            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+            // and stealing focus back to `this.git_focus`.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Icon::new(IconName::Search)
                     .xsmall()
