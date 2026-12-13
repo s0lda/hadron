@@ -36,6 +36,49 @@ pub fn nucleus_health_badge_state(orphans_count: usize, dead_links_count: usize)
     }
 }
 
+/// Normalize a `NucleusNode.path` (typically `notes/<slug>.md`, relative to `.hadron/nucleus/`)
+/// into a safe repo-relative path (`.hadron/nucleus/notes/<slug>.md`). Returns `None` for empty,
+/// rooted, or traversal (`..`) paths so Open/Copy actions cannot escape the repository.
+pub(crate) fn nucleus_note_repo_rel_path(node_path: &str) -> Option<String> {
+    let trimmed = node_path.trim().replace('\\', "/");
+    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(stripped);
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                parts.push(s);
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let normalized = parts.join("/");
+    if normalized.starts_with(".hadron/") {
+        Some(normalized)
+    } else {
+        Some(format!(".hadron/nucleus/{normalized}"))
+    }
+}
+
+/// Resolve the absolute on-disk path for opening a Nucleus note in the user's editor.
+pub(crate) fn nucleus_note_open_target(
+    repo_root: &std::path::Path,
+    node_path: &str,
+) -> Option<std::path::PathBuf> {
+    let rel = nucleus_note_repo_rel_path(node_path)?;
+    Some(repo_root.join(rel))
+}
+
 pub use crate::workspace_io::{
     run_nucleus_remediation, CachedNucleusGraph, ForceDirectedGraph, ForceEdge,
     NucleusRemediationOp,
@@ -516,8 +559,8 @@ impl super::Chamber {
             .items_center()
             .child(
                 widgets::chip_button("nucleus-zoom-out")
-                    .px_2()
-                    .child("−")
+                    .px_1p5()
+                    .child(Icon::new(IconName::Minus).xsmall())
                     .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let center = this.nucleus_graph_canvas_center.get();
@@ -543,8 +586,8 @@ impl super::Chamber {
             )
             .child(
                 widgets::chip_button("nucleus-zoom-in")
-                    .px_2()
-                    .child("+")
+                    .px_1p5()
+                    .child(Icon::new(IconName::Plus).xsmall())
                     .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let center = this.nucleus_graph_canvas_center.get();
@@ -1613,11 +1656,85 @@ impl super::Chamber {
             let repo_for_delete = repo_root.clone();
             let slug_for_index = n_slug.clone();
             let slug_for_delete = n_slug.clone();
-            let full_path_tip = n.path.clone();
+            let repo_rel_path = nucleus_note_repo_rel_path(&n.path);
+            let open_target = nucleus_note_open_target(&repo_root, &n.path);
+            let full_path_tip = repo_rel_path.clone().unwrap_or_else(|| n.path.clone());
+
+            let mut header_actions = h_flex()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(
+                    div()
+                        .id("nucleus-inspector-path")
+                        .min_w_0()
+                        .max_w(px(160.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(full_path_tip.clone()).build(window, cx)
+                        })
+                        .child(n.path.clone()),
+                );
+            if let Some(copy_path) = repo_rel_path {
+                header_actions = header_actions.child(
+                    widgets::chip_button("copy-nucleus-note-path")
+                        .px_1p5()
+                        .py_0p5()
+                        .child(Icon::new(IconName::Copy).xsmall())
+                        .child("Copy")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Copy repository-relative note path").build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::sys::copy_to_system_clipboard(&copy_path);
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_path.clone(),
+                            ));
+                            this.show_toast(
+                                ToastKind::Success,
+                                format!("Copied {copy_path}"),
+                                Some(2),
+                                cx,
+                            );
+                        })),
+                );
+            }
+            if let Some(target_path) = open_target {
+                header_actions = header_actions.child(
+                    widgets::chip_button("open-nucleus-note-file")
+                        .px_1p5()
+                        .py_0p5()
+                        .child(Icon::new(IconName::File).xsmall())
+                        .child("Open")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Open note file in editor").build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_in_editor(&target_path, None, cx);
+                        })),
+                );
+            }
+            header_actions = header_actions.child(
+                widgets::chip_button("close-nucleus-note-inspector")
+                    .px_1p5()
+                    .py_0p5()
+                    .child(Icon::new(IconName::Close).xsmall())
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Close note inspector").build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.visualizer_selected_note = None;
+                        cx.notify();
+                    })),
+            );
 
             let inspector_header = h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .gap_2()
                 .justify_between()
                 .items_center()
@@ -1630,38 +1747,7 @@ impl super::Chamber {
                         .text_color(theme::accent())
                         .child(n.slug.clone()),
                 )
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("nucleus-inspector-path")
-                                .min_w_0()
-                                .max_w(px(180.0))
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(full_path_tip.clone()).build(window, cx)
-                                })
-                                .child(n.path.clone()),
-                        )
-                        .child(
-                            widgets::chip_button("close-nucleus-note-inspector")
-                                .px_1p5()
-                                .py_0p5()
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Close note inspector").build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.visualizer_selected_note = None;
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                .child(header_actions);
 
             let body_chrome = v_flex()
                 .w_full()
@@ -2439,5 +2525,32 @@ mod tests {
             std_bounds.size.height >= min_inner_h,
             "standard inspector preview height unexpectedly small: {std_bounds:?}"
         );
+    }
+
+    #[test]
+    fn nucleus_note_path_resolution_normalizes_and_rejects_traversal() {
+        assert_eq!(
+            nucleus_note_repo_rel_path("notes/example.md").as_deref(),
+            Some(".hadron/nucleus/notes/example.md")
+        );
+        assert_eq!(
+            nucleus_note_repo_rel_path(".hadron/nucleus/notes/example.md").as_deref(),
+            Some(".hadron/nucleus/notes/example.md")
+        );
+        assert_eq!(
+            nucleus_note_repo_rel_path("./notes\\sub\\note.md").as_deref(),
+            Some(".hadron/nucleus/notes/sub/note.md")
+        );
+        assert_eq!(nucleus_note_repo_rel_path(""), None);
+        assert_eq!(nucleus_note_repo_rel_path("../secret.md"), None);
+        assert_eq!(nucleus_note_repo_rel_path("notes/../../etc/passwd"), None);
+        assert_eq!(nucleus_note_repo_rel_path("/etc/passwd"), None);
+
+        let root = std::path::Path::new("/repo");
+        assert_eq!(
+            nucleus_note_open_target(root, "notes/example.md"),
+            Some(std::path::PathBuf::from("/repo/.hadron/nucleus/notes/example.md"))
+        );
+        assert_eq!(nucleus_note_open_target(root, "../escape.md"), None);
     }
 }

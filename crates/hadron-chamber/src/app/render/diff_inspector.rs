@@ -312,15 +312,15 @@ impl Chamber {
                             .gap_1p5()
                             .items_center()
                             .child(
-                                div()
-                                    .id("diff-steer-dispatch-btn")
+                                widgets::chip_button("diff-steer-dispatch-btn")
                                     .px_2()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .cursor_pointer()
                                     .bg(theme::accent())
+                                    .border_color(theme::accent())
                                     .text_color(theme::field_base())
                                     .font_weight(gpui::FontWeight::BOLD)
+                                    .hover(|s| s.opacity(0.85))
                                     .child("Dispatch Directive")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let directive = this.diff_steering.dispatch_steering_directive(

@@ -1567,6 +1567,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn git_stdout(dir: &Path, args: &[&str]) -> String {
         let mut cmd = std::process::Command::new("git");
         cmd.args(args).current_dir(dir);
@@ -1697,6 +1698,7 @@ mod tests {
 
     /// Bare `remote.git` + `repo` with one commit on `main` pushed (no upstream set).
     /// Returns `(remote, repo, pushed_main_oid)`.
+    #[cfg(unix)]
     fn init_repo_with_pushed_main(root: &Path) -> (PathBuf, PathBuf, String) {
         let remote = root.join("remote.git");
         let repo = root.join("repo");
@@ -1713,6 +1715,7 @@ mod tests {
         (remote, repo, pushed)
     }
 
+    #[cfg(unix)]
     fn commit_fake_secret(repo: &Path) {
         let fake_secret = concat!("sk-", "ant-neverleak9876543210abcdef");
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -1746,6 +1749,7 @@ mod tests {
         format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default())
     }
 
+    #[cfg(unix)]
     fn run_git_push(repo: &Path, path_env: &str, args: &[&str]) -> hadron_lattice::sys::process::BoundedOutput {
         let mut cmd = std::process::Command::new("git");
         cmd.arg("push")

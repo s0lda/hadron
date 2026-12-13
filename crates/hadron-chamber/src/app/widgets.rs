@@ -2634,4 +2634,62 @@ mod draft_tests {
             "terminal.rs must use vector IconName::Close for tab close and native PopupMenuItem::checked for plan items"
         );
     }
+
+    #[test]
+    fn sprint4_render_files_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let nucleus_graph = prod_code_only(include_str!("render/nucleus_graph.rs"));
+        let diff_inspector = prod_code_only(include_str!("render/diff_inspector.rs"));
+        let dag_visualizer = prod_code_only(include_str!("render/dag_visualizer.rs"));
+
+        for (name, src) in [
+            ("nucleus_graph", &nucleus_graph),
+            ("diff_inspector", &diff_inspector),
+            ("dag_visualizer", &dag_visualizer),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route compact action buttons through SSOT widgets::chip_button"
+            );
+            assert!(
+                !src.contains('\u{2713}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}')
+                    && !src.contains('\u{26A0}')
+                    && !src.contains('\u{21BB}')
+                    && !src.contains('\u{25B6}')
+                    && !src.contains('\u{23F8}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻/▶/⏸ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            nucleus_graph.contains("IconName::Minus")
+                && nucleus_graph.contains("IconName::Plus")
+                && nucleus_graph.contains("IconName::Copy")
+                && nucleus_graph.contains("IconName::File"),
+            "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/File for note inspector actions"
+        );
+        assert!(
+            !nucleus_graph.contains(".child(\"−\")") && !nucleus_graph.contains(".child(\"+\")"),
+            "nucleus_graph.rs must not use raw string zoom labels instead of IconName::Minus/Plus"
+        );
+        assert!(
+            diff_inspector.contains("widgets::chip_button(\"diff-steer-dispatch-btn\")"),
+            "diff_inspector.rs must route diff-steer-dispatch-btn through SSOT widgets::chip_button"
+        );
+        assert!(
+            dag_visualizer.contains("IconName::Play") && dag_visualizer.contains("IconName::Pause"),
+            "dag_visualizer.rs must use vector IconName::Play and IconName::Pause for ready/blocked/dispatch states"
+        );
+    }
 }

@@ -151,6 +151,73 @@ fn is_chamber_sys_path(path: &str) -> bool {
     path.ends_with("crates/hadron-chamber/src/sys.rs") || path == "sys.rs"
 }
 
+fn is_chamber_widgets_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-chamber/src/app/widgets.rs") || path == "widgets.rs"
+}
+
+fn has_window_zoom_window_call(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(".zoom_window(")
+}
+
+fn extract_quoted_string_literal(expr: &str) -> Option<&str> {
+    let core = strip_string_expr_wrappers(expr);
+    if core.len() >= 2 && core.starts_with('"') && core.ends_with('"') {
+        Some(&core[1..core.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn is_bare_input_conflicting_keystroke(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if k.is_empty() || k.contains('-') || k == "escape" || k == "tab" {
+        return false;
+    }
+    if k.starts_with('f') && k.len() >= 2 && k[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    k.len() == 1
+        || matches!(
+            k.as_str(),
+            "up" | "down" | "left" | "right" | "enter" | "space" | "backspace" | "delete"
+        )
+}
+
+/// Detect added production bare-key `KeyBinding::new("<key>", ..., Some("...Rail"))` calls
+/// that omit `!Input` in their context predicate (hijacking nested text inputs).
+fn has_unguarded_rail_bare_key_binding(trimmed: &str) -> bool {
+    if !trimmed.contains("KeyBinding::new(") {
+        return false;
+    }
+    let code = strip_line_comments_only(trimmed);
+    let Some(call_idx) = code.find("KeyBinding::new(") else {
+        return false;
+    };
+    let open_paren = call_idx + "KeyBinding::new".len();
+    let Some(close_paren) = find_matching_delim(&code, open_paren, b'(', b')') else {
+        return false;
+    };
+    let args = split_top_level_comma_items(&code[open_paren + 1..close_paren]);
+    if args.len() != 3 {
+        return false;
+    }
+    let Some(keystroke) = extract_quoted_string_literal(args[0]) else {
+        return false;
+    };
+    if !is_bare_input_conflicting_keystroke(keystroke) {
+        return false;
+    }
+    let ctx_arg = args[2].trim();
+    let Some(inner) = ctx_arg.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let Some(predicate) = extract_quoted_string_literal(inner.trim()) else {
+        return false;
+    };
+    predicate.contains("Rail") && !predicate.contains("!Input")
+}
+
 fn is_danger_token_exempt_path(path: &str) -> bool {
     path.ends_with("crates/hadron-chamber/src/app/widgets.rs")
         || path.ends_with("crates/hadron-chamber/src/theme.rs")
@@ -1491,6 +1558,52 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: format!(
                                 "{trimmed} // use hadron_lattice::sys::process::run_bounded (or hadron_forge::exec::run_bounded)"
+                            ),
+                        },
+                    );
+                }
+
+                // 13. Windows Custom Titlebar Zoom Guard (`always.md`): on Windows `window.zoom_window()`
+                // unconditionally maximizes and never restores; titlebar maximize/restore must go
+                // through SSOT `widgets::control_button` (`WindowControlArea::Max`).
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_chamber_widgets_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_window_zoom_window_call(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "Windows Custom Titlebar Zoom Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // route maximize/restore through widgets::control_button (WindowControlArea::Max)"
+                            ),
+                        },
+                    );
+                }
+
+                // 14. GPUI Bare-Key Panel Binding Guard: bare-key shortcuts scoped to a `...Rail`
+                // context must exclude `!Input` (e.g. `"GitRail && !Input"`) so nested inputs work.
+                if is_prod_rs
+                    && is_chamber_source_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unguarded_rail_bare_key_binding(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "GPUI Bare-Key Panel Binding Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // add `&& !Input` to bare-key Rail KeyBinding predicates"
                             ),
                         },
                     );
@@ -3096,5 +3209,68 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
         assert_eq!(ui_violations[0].file_path, "crates/hadron-chamber/src/app/render/selector.rs");
         assert_eq!(ui_violations[1].file_path, "crates/hadron-chamber/src/app/reload.rs");
         assert!(ui_violations[1].snippet.contains("let bad ="));
+    }
+
+    #[test]
+    fn test_windows_titlebar_zoom_guard_blocks_outside_widgets_and_respects_waiver() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/titlebar.rs b/crates/hadron-chamber/src/app/render/titlebar.rs
++++ b/crates/hadron-chamber/src/app/render/titlebar.rs
+@@ -10,1 +10,5 @@ fn titlebar()
++    // window.zoom_window() mentioned in comment is fine
++    let _note = \"window.zoom_window()\";
++    window.zoom_window();
++    window.zoom_window(); // hadron-allow(windows-custom-titlebar-zoom-guard): non-windows fallback
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -320,1 +320,2 @@ fn control_button()
++    window.zoom_window();
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "Windows Custom Titlebar Zoom Guard")
+            .collect();
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected only the unwaived titlebar.rs zoom_window() call to be blocked, got: {violations:?}"
+        );
+        assert_eq!(
+            violations[0].file_path,
+            "crates/hadron-chamber/src/app/render/titlebar.rs"
+        );
+        assert_eq!(violations[0].line_number, 12);
+    }
+
+    #[test]
+    fn test_gpui_bare_key_panel_binding_guard_blocks_unguarded_rail_bindings() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -2890,1 +2890,11 @@ fn register_keys()
++    KeyBinding::new(\"j\", NextGitItem, Some(\"GitRail && !Input\")),
++    KeyBinding::new(\"alt-j\", NextGitItem, Some(\"GitRail\")),
++    KeyBinding::new(\"escape\", Dismiss, Some(\"GitRail\")),
++    KeyBinding::new(\"f6\", CycleMode, Some(\"GitRail\")),
++    // KeyBinding::new(\"k\", PrevGitItem, Some(\"GitRail\")),
++    KeyBinding::new(\"k\", PrevGitItem, Some(\"GitRail\")),
++    KeyBinding::new(\"space\", OpenGitItem, Some(\"MissionRail\")),
++    KeyBinding::new(\"1\", SelectGitBranches, Some(\"GitRail\")), // hadron-allow(gpui-bare-key-panel-binding-guard): intentional
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "GPUI Bare-Key Panel Binding Guard")
+            .collect();
+        assert_eq!(
+            violations.len(),
+            2,
+            "expected only bare unguarded Rail bindings ('k' and 'space') blocked, got: {violations:?}"
+        );
+        assert!(violations[0].snippet.contains("PrevGitItem"));
+        assert!(violations[1].snippet.contains("OpenGitItem"));
     }
 }

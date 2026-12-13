@@ -31,7 +31,7 @@ pub(crate) fn format_run_wave_button_label(ready_count: usize) -> Option<String>
     if ready_count == 0 {
         None
     } else {
-        Some(format!("▶ Run Wave ({ready_count})"))
+        Some(format!("Run Wave ({ready_count})"))
     }
 }
 
@@ -328,6 +328,7 @@ impl Chamber {
                                 cx,
                             );
                         }))
+                        .child(Icon::new(IconName::Play).xsmall())
                         .child(label),
                 );
             }
@@ -342,13 +343,12 @@ impl Chamber {
                     task.completed
                 };
 
-                let (border_col, bg_col, status_icon, status_glyph, status_label, text_col) =
+                let (border_col, bg_col, status_icon, status_label, text_col) =
                     if is_landed {
                         (
                             theme::halo_idle().opacity(0.45),
                             Hsla::from(theme::bg_elevated()),
-                            Some(IconName::Check),
-                            None,
+                            IconName::Check,
                             task.commit_hash.as_deref().unwrap_or("landed"),
                             theme::halo_idle(),
                         )
@@ -356,8 +356,7 @@ impl Chamber {
                         (
                             theme::info().opacity(0.45).into(),
                             Hsla::from(theme::bg_elevated()),
-                            Some(IconName::Check),
-                            None,
+                            IconName::Check,
                             task.commit_hash.as_deref().unwrap_or("in-branch"),
                             theme::info().into(),
                         )
@@ -365,8 +364,7 @@ impl Chamber {
                         (
                             theme::halo_active().opacity(0.45),
                             Hsla::from(theme::bg_elevated()),
-                            None,
-                            Some("▶"),
+                            IconName::Play,
                             "ready",
                             theme::halo_active(),
                         )
@@ -374,8 +372,7 @@ impl Chamber {
                         (
                             theme::hairline_border(),
                             theme::glass_card(),
-                            None,
-                            Some("⏸"),
+                            IconName::Pause,
                             "blocked",
                             theme::text_muted().into(),
                         )
@@ -391,19 +388,15 @@ impl Chamber {
                     .w_full()
                     .min_w_0();
 
-                let mut id_badge = h_flex()
+                let id_badge = h_flex()
                     .items_center()
                     .gap_1()
                     .min_w_0()
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(text_col);
-                if let Some(icon) = status_icon {
-                    id_badge = id_badge.child(Icon::new(icon).xsmall().text_color(text_col));
-                } else if let Some(glyph) = status_glyph {
-                    id_badge = id_badge.child(div().flex_shrink_0().child(glyph));
-                }
-                id_badge = id_badge.child(div().min_w_0().truncate().child(task.id.clone()));
+                    .text_color(text_col)
+                    .child(Icon::new(status_icon).xsmall().text_color(text_col))
+                    .child(div().min_w_0().truncate().child(task.id.clone()));
 
                 card = card.child(
                     h_flex()
@@ -463,7 +456,8 @@ impl Chamber {
                                         cx,
                                     );
                                 }))
-                                .child("▶ Dispatch"),
+                                .child(Icon::new(IconName::Play).xsmall())
+                                .child("Dispatch"),
                             ),
                     );
                 }
@@ -546,7 +540,7 @@ mod tests {
         assert_eq!(w2_ready.len(), 2);
         assert_eq!(
             format_run_wave_button_label(w2_ready.len()),
-            Some("▶ Run Wave (2)".to_string())
+            Some("Run Wave (2)".to_string())
         );
         let prompt = format_wave_dispatch_prompt(2, &w2_ready).expect("wave 2 prompt");
         assert!(prompt.starts_with("@orchestrator Dispatch Wave 2 in parallel (2 ready tasks):"));
