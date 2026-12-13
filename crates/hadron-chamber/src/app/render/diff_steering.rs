@@ -23,13 +23,6 @@ impl DiffSteeringState {
         self.hunk_rejected.get(&hunk_idx).copied().unwrap_or(false)
     }
 
-    pub fn register_hunk(&mut self, hunk_idx: usize, staged: bool) {
-        self.hunk_staged.insert(hunk_idx, staged);
-        if staged {
-            self.hunk_rejected.insert(hunk_idx, false);
-        }
-    }
-
     pub fn stage_hunk(&mut self, hunk_idx: usize) {
         self.hunk_staged.insert(hunk_idx, true);
         self.hunk_rejected.insert(hunk_idx, false);
@@ -38,13 +31,6 @@ impl DiffSteeringState {
     pub fn unstage_hunk(&mut self, hunk_idx: usize) {
         self.hunk_staged.insert(hunk_idx, false);
         self.hunk_rejected.insert(hunk_idx, false);
-    }
-
-    pub fn toggle_hunk(&mut self, hunk_idx: usize) -> bool {
-        let current = self.hunk_staged.get(&hunk_idx).copied().unwrap_or(false);
-        let next = !current;
-        self.register_hunk(hunk_idx, next);
-        next
     }
 
     pub fn reject_hunk(&mut self, hunk_idx: usize) {
@@ -133,8 +119,8 @@ mod tests {
     #[test]
     fn test_diff_hunk_selection_and_steering() {
         let mut steering = DiffSteeringState::new();
-        steering.register_hunk(0, true);
-        steering.register_hunk(1, false);
+        steering.stage_hunk(0);
+        steering.unstage_hunk(1);
 
         assert_eq!(steering.staged_hunks(), vec![0]);
         steering.set_hunk_comment(1, "Please simplify this match expression.");
@@ -142,8 +128,9 @@ mod tests {
         let comment = steering.get_hunk_comment(1).unwrap();
         assert!(comment.contains("simplify this match"));
 
-        // Toggle hunk 1
-        assert!(steering.toggle_hunk(1));
+        // Stage hunk 1
+        steering.stage_hunk(1);
+        assert!(steering.is_staged(1));
         assert_eq!(steering.staged_hunks(), vec![0, 1]);
 
         // Reject hunk 0
@@ -159,7 +146,7 @@ mod tests {
     #[test]
     fn test_steering_directive_generation() {
         let mut steering = DiffSteeringState::new();
-        steering.register_hunk(0, true);
+        steering.stage_hunk(0);
         steering.reject_hunk(1);
         steering.set_hunk_comment(1, "Use anyhow::Context instead of unwrap");
 
