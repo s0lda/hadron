@@ -734,6 +734,14 @@ pub(crate) const CRATES_INSPECTOR_DEFAULT_HEIGHT: f32 = 180.0;
 pub(crate) const CRATES_INSPECTOR_MIN_HEIGHT: f32 = 88.0;
 pub(crate) const CRATES_INSPECTOR_MAX_HEIGHT: f32 = 340.0;
 
+pub(crate) const FEATURES_DOCK_DEFAULT_HEIGHT: f32 = 84.0;
+pub(crate) const FEATURES_DOCK_MIN_HEIGHT: f32 = 48.0;
+pub(crate) const FEATURES_DOCK_MAX_HEIGHT: f32 = 260.0;
+
+pub(crate) const FEATURES_INSPECTOR_DEFAULT_HEIGHT: f32 = 190.0;
+pub(crate) const FEATURES_INSPECTOR_MIN_HEIGHT: f32 = 96.0;
+pub(crate) const FEATURES_INSPECTOR_MAX_HEIGHT: f32 = 380.0;
+
 pub(crate) const NUCLEUS_DOCK_DEFAULT_HEIGHT: f32 = 130.0;
 pub(crate) const NUCLEUS_DOCK_MIN_HEIGHT: f32 = 70.0;
 pub(crate) const NUCLEUS_DOCK_MAX_HEIGHT: f32 = 320.0;
@@ -746,6 +754,8 @@ pub(crate) const NUCLEUS_PREVIEW_MAX_HEIGHT: f32 = 420.0;
 pub(crate) enum VisualizerSplitSlot {
     CratesDock,
     CratesInspector,
+    FeaturesDock,
+    FeaturesInspector,
     NucleusDock,
     NucleusPreview,
 }
@@ -773,6 +783,18 @@ impl VisualizerSplitSlot {
                 default_h: CRATES_INSPECTOR_DEFAULT_HEIGHT,
                 min_h: CRATES_INSPECTOR_MIN_HEIGHT,
                 max_h: CRATES_INSPECTOR_MAX_HEIGHT,
+                grow_down: false,
+            },
+            Self::FeaturesDock => VisualizerSplitBounds {
+                default_h: FEATURES_DOCK_DEFAULT_HEIGHT,
+                min_h: FEATURES_DOCK_MIN_HEIGHT,
+                max_h: FEATURES_DOCK_MAX_HEIGHT,
+                grow_down: true,
+            },
+            Self::FeaturesInspector => VisualizerSplitBounds {
+                default_h: FEATURES_INSPECTOR_DEFAULT_HEIGHT,
+                min_h: FEATURES_INSPECTOR_MIN_HEIGHT,
+                max_h: FEATURES_INSPECTOR_MAX_HEIGHT,
                 grow_down: false,
             },
             Self::NucleusDock => VisualizerSplitBounds {
@@ -907,6 +929,9 @@ pub(crate) fn visualizer_mode_tooltip(mode: VisualizerMode) -> &'static str {
         VisualizerMode::Swarm3D => "Interactive 3D topology of seated and catalogue quarks",
         VisualizerMode::CratesAndModules => {
             "Workspace crate dependency layers and intra-crate module drill-down"
+        }
+        VisualizerMode::Features => {
+            "Workspace feature architecture map, shared crates, entrypoints, and blast radius"
         }
         VisualizerMode::NucleusGraph => "Knowledge graph of Nucleus lessons, orphans, and links",
     }
@@ -1213,6 +1238,8 @@ impl super::Chamber {
         let raw = match slot {
             VisualizerSplitSlot::CratesDock => self.visualizer_crates_dock_height,
             VisualizerSplitSlot::CratesInspector => self.visualizer_crates_inspector_height,
+            VisualizerSplitSlot::FeaturesDock => self.visualizer_features_dock_height,
+            VisualizerSplitSlot::FeaturesInspector => self.visualizer_features_inspector_height,
             VisualizerSplitSlot::NucleusDock => self.visualizer_nucleus_dock_height,
             VisualizerSplitSlot::NucleusPreview => self.visualizer_nucleus_preview_height,
         };
@@ -1225,6 +1252,10 @@ impl super::Chamber {
             VisualizerSplitSlot::CratesDock => self.visualizer_crates_dock_height = clamped,
             VisualizerSplitSlot::CratesInspector => {
                 self.visualizer_crates_inspector_height = clamped;
+            }
+            VisualizerSplitSlot::FeaturesDock => self.visualizer_features_dock_height = clamped,
+            VisualizerSplitSlot::FeaturesInspector => {
+                self.visualizer_features_inspector_height = clamped;
             }
             VisualizerSplitSlot::NucleusDock => self.visualizer_nucleus_dock_height = clamped,
             VisualizerSplitSlot::NucleusPreview => self.visualizer_nucleus_preview_height = clamped,
@@ -2905,22 +2936,28 @@ impl super::Chamber {
         }))
     }
 
-    /// Hydrates `cached_crate_graph` and `cached_nucleus_graph` immediately from
-    /// `.hadron/cache/visualizer_graphs.json` if not yet in memory, then verifies
-    /// workspace metadata fingerprints in the background and rebuilds only stale graphs.
+    /// Hydrates `cached_crate_graph`, `cached_nucleus_graph`, and `cached_feature_graph`
+    /// immediately off the UI thread, then verifies workspace metadata fingerprints in the
+    /// background and rebuilds only stale graphs.
     pub(crate) fn warm_visualizer_graphs(&self, cx: &mut Context<Self>) {
-        if self.cached_crate_graph_loading.get() || self.cached_nucleus_graph_loading.get() {
+        if self.cached_crate_graph_loading.get()
+            || self.cached_nucleus_graph_loading.get()
+            || self.cached_feature_graph_loading.get()
+        {
             return;
         }
         self.cached_crate_graph_loading.set(true);
         self.cached_nucleus_graph_loading.set(true);
+        self.cached_feature_graph_loading.set(true);
 
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let need_hydration = self.cached_crate_graph.borrow().is_none()
             || self.cached_nucleus_graph.borrow().is_none();
+        let had_feature_in_mem = self.cached_feature_graph.borrow().is_some();
+        let prev_features_fp = self.cached_features_fingerprint;
 
         cx.spawn(async move |this, cx| {
-            // Phase 1: Fast disk cache load so both tabs render immediately at startup
+            // Phase 1: Fast disk cache load so tabs render immediately at startup
             let repo_for_load = repo_root.clone();
             let mut disk_cache = cx
                 .background_executor()
@@ -2961,7 +2998,7 @@ impl super::Chamber {
 
             // Phase 2: Check metadata fingerprints in background and rebuild only stale graphs
             let repo_for_revalidate = repo_root.clone();
-            let (rebuilt_crate, rebuilt_nucleus, nucleus_fp) = cx
+            let (rebuilt_crate, rebuilt_nucleus, nucleus_fp, rebuilt_features, features_fp) = cx
                 .background_executor()
                 .spawn(async move {
                     let (cg, ng) = disk_cache.revalidate(
@@ -2970,7 +3007,15 @@ impl super::Chamber {
                         !had_nucleus_in_mem,
                     );
                     let fp = compute_nucleus_graph_fingerprint(&repo_for_revalidate);
-                    (cg, ng, fp)
+                    let f_fp = crate::workspace_io::compute_features_fingerprint(&repo_for_revalidate);
+                    let fg = if !had_feature_in_mem || f_fp != prev_features_fp {
+                        Some(crate::workspace_io::CachedFeatureGraph::build(
+                            &repo_for_revalidate,
+                        ))
+                    } else {
+                        None
+                    };
+                    (cg, ng, fp, fg, f_fp)
                 })
                 .await;
 
@@ -2981,9 +3026,43 @@ impl super::Chamber {
                 if let Some(ng) = rebuilt_nucleus {
                     *chamber.cached_nucleus_graph.borrow_mut() = Some(ng);
                 }
+                if let Some(fg) = rebuilt_features {
+                    *chamber.cached_feature_graph.borrow_mut() = Some(fg);
+                }
                 chamber.cached_nucleus_fingerprint = nucleus_fp;
+                chamber.cached_features_fingerprint = features_fp;
                 chamber.cached_crate_graph_loading.set(false);
                 chamber.cached_nucleus_graph_loading.set(false);
+                chamber.cached_feature_graph_loading.set(false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Forces an asynchronous background rebuild of `CachedFeatureGraph` from
+    /// `.hadron/nucleus/features.md` without blocking the UI thread.
+    pub(crate) fn refresh_feature_graph(&self, cx: &mut Context<Self>) {
+        if self.cached_feature_graph_loading.get() {
+            return;
+        }
+        self.cached_feature_graph_loading.set(true);
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let repo_for_build = repo_root.clone();
+            let (rebuilt, fp) = cx
+                .background_executor()
+                .spawn(async move {
+                    let built = crate::workspace_io::CachedFeatureGraph::build(&repo_for_build);
+                    let fp = crate::workspace_io::compute_features_fingerprint(&repo_for_build);
+                    (built, fp)
+                })
+                .await;
+
+            let _ = this.update(cx, |chamber, cx| {
+                *chamber.cached_feature_graph.borrow_mut() = Some(rebuilt);
+                chamber.cached_features_fingerprint = fp;
+                chamber.cached_feature_graph_loading.set(false);
                 cx.notify();
             });
         })
@@ -3896,11 +3975,12 @@ impl super::Chamber {
             .into_any_element()
     }
 
-    /// Primary visualizer entrypoint dispatching across the 3 visualizer modes.
+    /// Primary visualizer entrypoint dispatching across the 4 visualizer modes.
     pub(super) fn visualizer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         match self.visualizer_mode {
             VisualizerMode::Swarm3D => self.swarm_3d_view(cx).into_any_element(),
             VisualizerMode::CratesAndModules => self.crates_and_modules_view(cx).into_any_element(),
+            VisualizerMode::Features => self.features_graph_view(cx).into_any_element(),
             VisualizerMode::NucleusGraph => self.nucleus_graph_view(cx).into_any_element(),
         }
     }
@@ -4330,6 +4410,7 @@ mod tests {
 
         assert!(!visualizer_mode_tooltip(VisualizerMode::Swarm3D).is_empty());
         assert!(!visualizer_mode_tooltip(VisualizerMode::CratesAndModules).is_empty());
+        assert!(!visualizer_mode_tooltip(VisualizerMode::Features).is_empty());
         assert!(!visualizer_mode_tooltip(VisualizerMode::NucleusGraph).is_empty());
 
         let (icon, label) = phase_status_icon_and_label(true, true, Some(hadron_lattice::live::Doing::Working));
@@ -4725,6 +4806,14 @@ mod tests {
             compute_visualizer_split_drag_height(VisualizerSplitSlot::NucleusDock, 130.0, 40.0),
             90.0
         );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::FeaturesDock, 84.0, 40.0),
+            124.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::FeaturesInspector, 190.0, -30.0),
+            220.0
+        );
     }
 
     #[test]
@@ -4758,6 +4847,12 @@ mod tests {
             false,
             RightRailTab::Visualizer,
             VisualizerMode::CratesAndModules,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::Features,
         ));
         assert!(!should_pump_visualizer(
             WorkspaceMode::Chamber,

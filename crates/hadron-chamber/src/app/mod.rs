@@ -424,6 +424,8 @@ struct Chamber {
     pub(super) visualizer_anim_secs: f32,
     pub(super) visualizer_crates_dock_height: f32,
     pub(super) visualizer_crates_inspector_height: f32,
+    pub(super) visualizer_features_dock_height: f32,
+    pub(super) visualizer_features_inspector_height: f32,
     pub(super) visualizer_nucleus_dock_height: f32,
     pub(super) visualizer_nucleus_preview_height: f32,
     pub(super) visualizer_split_drag: Option<(render::visualizer::VisualizerSplitSlot, f32, f32)>,
@@ -432,6 +434,22 @@ struct Chamber {
     pub(super) visualizer_crate_filter_input: Entity<InputState>,
     pub(super) visualizer_crate_filter_query: String,
     pub(super) visualizer_crates_only_modified: bool,
+    pub(super) visualizer_features_filter_input: Entity<InputState>,
+    pub(super) visualizer_features_query: String,
+    pub(super) visualizer_features_modified_only: bool,
+    pub(super) visualizer_features_selected: Option<String>,
+    pub(super) visualizer_features_hovered: Option<String>,
+    pub(super) visualizer_features_zoom: f32,
+    pub(super) visualizer_features_pan: (f32, f32),
+    pub(super) visualizer_features_last_mouse: Option<gpui::Point<gpui::Pixels>>,
+    pub(super) visualizer_features_drag_moved: bool,
+    pub(super) visualizer_features_canvas_size: std::cell::Cell<(f32, f32)>,
+    pub(super) features_dock_scroll: ScrollHandle,
+    pub(super) features_inspector_scroll: ScrollHandle,
+    pub(super) cached_feature_graph:
+        std::cell::RefCell<Option<crate::workspace_io::CachedFeatureGraph>>,
+    pub(super) cached_feature_graph_loading: std::cell::Cell<bool>,
+    pub(super) cached_features_fingerprint: u64,
     pub(super) visualizer_selected_note: Option<String>,
     pub(super) visualizer_nucleus_filter: Option<String>,
     pub(super) nucleus_search_input: Entity<InputState>,
@@ -1203,6 +1221,10 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter crates…")
         });
+        let visualizer_features_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter features by name, crate, entrypoint…")
+        });
         let nucleus_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter notes by slug, title, path, content…")
@@ -1413,6 +1435,12 @@ impl Chamber {
             cx.subscribe_in(&visualizer_crate_filter_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.visualizer_crate_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&visualizer_features_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.visualizer_features_query = input.read(cx).value().to_string();
                 }
                 cx.notify();
             }),
@@ -2360,6 +2388,8 @@ impl Chamber {
             visualizer_anim_secs: 0.0,
             visualizer_crates_dock_height: render::visualizer::CRATES_DOCK_DEFAULT_HEIGHT,
             visualizer_crates_inspector_height: render::visualizer::CRATES_INSPECTOR_DEFAULT_HEIGHT,
+            visualizer_features_dock_height: render::visualizer::FEATURES_DOCK_DEFAULT_HEIGHT,
+            visualizer_features_inspector_height: render::visualizer::FEATURES_INSPECTOR_DEFAULT_HEIGHT,
             visualizer_nucleus_dock_height: render::visualizer::NUCLEUS_DOCK_DEFAULT_HEIGHT,
             visualizer_nucleus_preview_height: render::visualizer::NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
             visualizer_split_drag: None,
@@ -2368,6 +2398,21 @@ impl Chamber {
             visualizer_crate_filter_input,
             visualizer_crate_filter_query: String::new(),
             visualizer_crates_only_modified: false,
+            visualizer_features_filter_input,
+            visualizer_features_query: String::new(),
+            visualizer_features_modified_only: false,
+            visualizer_features_selected: None,
+            visualizer_features_hovered: None,
+            visualizer_features_zoom: 1.0,
+            visualizer_features_pan: (0.0, 0.0),
+            visualizer_features_last_mouse: None,
+            visualizer_features_drag_moved: false,
+            visualizer_features_canvas_size: std::cell::Cell::new((0.0, 0.0)),
+            features_dock_scroll: ScrollHandle::new(),
+            features_inspector_scroll: ScrollHandle::new(),
+            cached_feature_graph: std::cell::RefCell::new(None),
+            cached_feature_graph_loading: std::cell::Cell::new(false),
+            cached_features_fingerprint: 0,
             visualizer_selected_note: None,
             visualizer_nucleus_filter: None,
             nucleus_search_input,

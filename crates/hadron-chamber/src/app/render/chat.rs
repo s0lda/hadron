@@ -67,6 +67,13 @@ pub(super) fn list_items_below_viewport(state: &gpui::ListState) -> Option<usize
     Some(below)
 }
 
+/// Opaque hover background for the floating "Jump to latest" pill so hovering
+/// never replaces `glass_card()` with translucent `theme::surface_hover()` over
+/// scrolling chat rows underneath.
+pub(super) fn jump_to_latest_hover_bg() -> gpui::Rgba {
+    theme::bg_surface_raised()
+}
+
 /// Human-readable label for the floating "Jump to latest" pill.
 pub(super) fn format_jump_to_latest_label(items_below: usize) -> String {
     if items_below == 0 {
@@ -2179,7 +2186,7 @@ impl super::Chamber {
                     .bg(theme::glass_card())
                     .border_color(theme::accent().opacity(0.55))
                     .text_color(theme::text())
-                    .hover(|s| s.bg(theme::surface_hover()).border_color(theme::accent()))
+                    .hover(|s| s.bg(jump_to_latest_hover_bg()).border_color(theme::accent()))
                     .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
                     .child(label)
                     .child(Icon::new(IconName::ArrowDown).xsmall().text_color(theme::accent()))
@@ -4294,6 +4301,12 @@ mod milestone_3_tests {
         assert_eq!(
             super::format_jump_to_latest_label(4),
             "Jump to latest · 4 below"
+        );
+        let hover_bg = super::jump_to_latest_hover_bg();
+        assert!(
+            hover_bg.a >= 0.99,
+            "floating Jump to latest pill hover bg must stay opaque, got alpha={}",
+            hover_bg.a
         );
         assert_eq!(
             super::format_chat_filter_summary(2, 10, "", crate::model::ChatRoleFilter::Errors),

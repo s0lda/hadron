@@ -1156,6 +1156,7 @@ impl super::Chamber {
                     self.cached_nucleus_fingerprint = scan.nucleus_fingerprint;
                     if !was_initial && self.right_rail_tab == RightRailTab::Visualizer {
                         self.refresh_nucleus_graph(cx);
+                        self.refresh_feature_graph(cx);
                     }
                     changed = true;
                 }

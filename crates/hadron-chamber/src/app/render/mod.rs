@@ -16,6 +16,7 @@ mod stats;
 mod overlays;
 mod releases;
 pub mod visualizer;
+pub(super) mod features_graph;
 mod breadcrumb;
 mod repl_overlay;
 pub(super) mod dag_visualizer;

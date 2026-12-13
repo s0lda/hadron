@@ -179,19 +179,22 @@ impl MissionSubtab {
 }
 
 /// The active canvas mode inside [`RightRailTab::Visualizer`]: 3D Swarm Sphere,
-/// Workspace Crates & Modules dependency graph, or Force-Directed Nucleus Graph.
+/// Workspace Crates & Modules dependency graph, Feature Architecture preview, or
+/// Force-Directed Nucleus Graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum VisualizerMode {
     #[default]
     Swarm3D,
     CratesAndModules,
+    Features,
     NucleusGraph,
 }
 
 impl VisualizerMode {
-    pub(super) const ALL: [VisualizerMode; 3] = [
+    pub(super) const ALL: [VisualizerMode; 4] = [
         VisualizerMode::Swarm3D,
         VisualizerMode::CratesAndModules,
+        VisualizerMode::Features,
         VisualizerMode::NucleusGraph,
     ];
 
@@ -199,7 +202,8 @@ impl VisualizerMode {
         match self {
             VisualizerMode::Swarm3D => 0,
             VisualizerMode::CratesAndModules => 1,
-            VisualizerMode::NucleusGraph => 2,
+            VisualizerMode::Features => 2,
+            VisualizerMode::NucleusGraph => 3,
         }
     }
 
@@ -207,6 +211,7 @@ impl VisualizerMode {
         match self {
             VisualizerMode::Swarm3D => "Swarm 3D",
             VisualizerMode::CratesAndModules => "Dependencies",
+            VisualizerMode::Features => "Features",
             VisualizerMode::NucleusGraph => "Nucleus Graph",
         }
     }
@@ -380,12 +385,14 @@ mod tests {
     #[test]
     fn test_visualizer_mode_indexing_and_defaults() {
         assert_eq!(VisualizerMode::default(), VisualizerMode::Swarm3D);
-        assert_eq!(VisualizerMode::ALL.len(), 3);
+        assert_eq!(VisualizerMode::ALL.len(), 4);
         assert_eq!(VisualizerMode::Swarm3D.index(), 0);
         assert_eq!(VisualizerMode::CratesAndModules.index(), 1);
-        assert_eq!(VisualizerMode::NucleusGraph.index(), 2);
+        assert_eq!(VisualizerMode::Features.index(), 2);
+        assert_eq!(VisualizerMode::NucleusGraph.index(), 3);
         assert_eq!(VisualizerMode::Swarm3D.label(), "Swarm 3D");
         assert_eq!(VisualizerMode::CratesAndModules.label(), "Dependencies");
+        assert_eq!(VisualizerMode::Features.label(), "Features");
         assert_eq!(VisualizerMode::NucleusGraph.label(), "Nucleus Graph");
     }
 
