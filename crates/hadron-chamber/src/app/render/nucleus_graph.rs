@@ -363,6 +363,33 @@ pub(crate) fn filter_nucleus_nodes(
     out
 }
 
+/// Filters Nucleus Graph nodes by active pill `mode` (`None`/`"all"`, `"orphans"`,
+/// `"dead_links"`) intersected with a trimmed case-insensitive `query` across `slug`,
+/// `title`, `path`, and in-memory `note_bodies`. Returns the set of matching slugs.
+pub(crate) fn filter_nucleus_nodes_with_query(
+    cached: &CachedNucleusGraph,
+    mode: Option<&str>,
+    query: &str,
+) -> HashSet<String> {
+    let q = query.trim().to_lowercase();
+    filter_nucleus_nodes(cached, mode)
+        .into_iter()
+        .filter(|n| {
+            if q.is_empty() {
+                return true;
+            }
+            n.slug.to_lowercase().contains(&q)
+                || n.title.to_lowercase().contains(&q)
+                || n.path.to_lowercase().contains(&q)
+                || cached
+                    .note_bodies
+                    .get(&n.slug)
+                    .is_some_and(|body| body.to_lowercase().contains(&q))
+        })
+        .map(|n| n.slug)
+        .collect()
+}
+
 /// Deterministic 3D spherical layout entry for a Nucleus note in the 3D Knowledge Sphere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NucleusSphereNode {
@@ -833,8 +860,18 @@ impl super::Chamber {
             );
 
         // Searchable Note Inspector Dock with Filter Pills
-        let filtered_notes = filter_nucleus_nodes(cached, self.visualizer_nucleus_filter.as_deref());
-        let visible_node_slugs: HashSet<String> = filtered_notes.iter().map(|n| n.slug.clone()).collect();
+        let trimmed_query = self.visualizer_nucleus_query.trim().to_string();
+        let has_query = !trimmed_query.is_empty();
+        let visible_node_slugs = filter_nucleus_nodes_with_query(
+            cached,
+            self.visualizer_nucleus_filter.as_deref(),
+            &trimmed_query,
+        );
+        let filtered_notes: Vec<hadron_forge::nucleus_graph::NucleusNode> =
+            filter_nucleus_nodes(cached, self.visualizer_nucleus_filter.as_deref())
+                .into_iter()
+                .filter(|n| visible_node_slugs.contains(&n.slug))
+                .collect();
 
         // 3D Knowledge Sphere Node & Arc Canvas Rendering
         let sphere_nodes = compute_nucleus_sphere_layout(cached);
@@ -1397,6 +1434,43 @@ impl super::Chamber {
                             })),
                     ),
             )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(150.0))
+                    .max_w(px(260.0))
+                    .items_center()
+                    .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.nucleus_search_input).xsmall().w_full()),
+                    )
+                    .when(has_query, |row| {
+                        row.child(
+                            widgets::chip_button("nucleus-search-clear")
+                                .px_1p5()
+                                .py_0p5()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear note search").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.nucleus_search_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.visualizer_nucleus_query.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .when(is_orphan_filter && !orphans_for_bulk.is_empty(), |bar| {
                 let orphans_to_index = orphans_for_bulk.clone();
                 let orphans_to_delete = orphans_for_bulk.clone();
@@ -1474,7 +1548,12 @@ impl super::Chamber {
             });
 
         let note_chips_body: gpui::AnyElement = if filtered_notes.is_empty() {
-            let (empty_title, empty_detail) = if is_orphan_filter {
+            let (empty_title, empty_detail) = if has_query {
+                (
+                    "No Matching Notes",
+                    "No Nucleus notes match the active search and filter.",
+                )
+            } else if is_orphan_filter {
                 (
                     "No Orphan Notes",
                     "Every Nucleus note is indexed in index.md.",
@@ -1495,7 +1574,7 @@ impl super::Chamber {
                 .p_2()
                 .child(
                     widgets::empty_state(Some(IconName::Search), empty_title, empty_detail)
-                        .when(!is_all_filter, |card| {
+                        .when(!is_all_filter || has_query, |card| {
                             card.child(
                                 widgets::chip_button("nucleus-reset-filter")
                                     .mt_1()
@@ -1504,8 +1583,11 @@ impl super::Chamber {
                                         Tooltip::new("Clear active filter and show all notes")
                                             .build(window, cx)
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.visualizer_nucleus_filter = None;
+                                        this.visualizer_nucleus_query.clear();
+                                        this.nucleus_search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
                                         cx.notify();
                                     })),
                             )
@@ -2552,5 +2634,72 @@ mod tests {
             Some(std::path::PathBuf::from("/repo/.hadron/nucleus/notes/example.md"))
         );
         assert_eq!(nucleus_note_open_target(root, "../escape.md"), None);
+    }
+
+    #[test]
+    fn test_filter_nucleus_nodes_with_query_matches_fields_and_intersects_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nucleus_dir = tmp.path().join(".hadron/nucleus");
+        let notes_dir = nucleus_dir.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(
+            nucleus_dir.join("index.md"),
+            "- [alpha-guard](notes/alpha-guard.md) — Alpha\n- [beta-theme](notes/beta-theme.md) — Beta\n",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("alpha-guard.md"),
+            "---\nname: alpha-guard\ndescription: Alpha Guard Title\n---\nPrevents Lavapipe regressions.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("beta-theme.md"),
+            "---\nname: beta-theme\ndescription: Beta Theme Title\n---\nLinks to [[missing-target]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            notes_dir.join("gamma-orphan.md"),
+            "---\nname: gamma-orphan\ndescription: Gamma Orphan Title\n---\nContains secret needle in body.\n",
+        )
+        .unwrap();
+
+        let cached = CachedNucleusGraph::build(tmp.path());
+
+        // Blank/whitespace query returns all for the mode
+        assert_eq!(filter_nucleus_nodes_with_query(&cached, None, "   ").len(), 3);
+        // Slug match (case-insensitive)
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, None, "ALPHA"),
+            HashSet::from(["alpha-guard".to_string()])
+        );
+        // Title match
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, None, "Theme Title"),
+            HashSet::from(["beta-theme".to_string()])
+        );
+        // Path match
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, None, "notes/beta-theme.md"),
+            HashSet::from(["beta-theme".to_string()])
+        );
+        // Body match (in-memory note_bodies)
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, None, "Lavapipe"),
+            HashSet::from(["alpha-guard".to_string()])
+        );
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, None, "needle in body"),
+            HashSet::from(["gamma-orphan".to_string()])
+        );
+        // Intersection with pill mode
+        assert!(filter_nucleus_nodes_with_query(&cached, Some("orphans"), "Lavapipe").is_empty());
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, Some("orphans"), "needle"),
+            HashSet::from(["gamma-orphan".to_string()])
+        );
+        assert_eq!(
+            filter_nucleus_nodes_with_query(&cached, Some("dead_links"), "beta"),
+            HashSet::from(["beta-theme".to_string()])
+        );
     }
 }

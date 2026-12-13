@@ -2500,6 +2500,22 @@ impl super::Chamber {
         out
     }
 
+    /// Returns original `diffs` indices whose file path matches `query` (trimmed,
+    /// case-insensitive). Preserving original indices keeps per-panel open-row sets
+    /// (`changes_open_ixs`, `git_branch_open_ixs`, `git_commit_open_ixs`) aligned.
+    pub(super) fn filter_diff_indices(diffs: &[crate::vcs::FileDiff], query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return (0..diffs.len()).collect();
+        }
+        diffs
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.path.to_lowercase().contains(&q))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
     /// One collapsible row per changed file: `path  +A −R`, expanding to its hunks.
     /// Shared by the Changes rail and the per-branch diff so both render identically;
     /// `panel` only selects which open-row set a toggle click mutates.
@@ -2511,12 +2527,61 @@ impl super::Chamber {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let mut list = v_flex().w_full();
+        let trimmed_query = self.git_diff_filter_query.trim().to_string();
+        let has_query = diffs.len() > 1 && !trimmed_query.is_empty();
+        let visible_indices = if diffs.len() > 1 {
+            Self::filter_diff_indices(diffs, &trimmed_query)
+        } else {
+            (0..diffs.len()).collect()
+        };
+
         if diffs.len() > 1 {
             let total = diffs.len();
             let open_count = (0..total).filter(|i| open.contains(i)).count();
             let all_open = open_count == total;
             let all_closed = open_count == 0;
             let prefix = panel.id_prefix();
+
+            let filter_bar = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .pb_1p5()
+                // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+                // and stealing focus back to `this.git_focus`.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Icon::new(IconName::Search)
+                        .xsmall()
+                        .text_color(theme::text_muted()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.git_diff_filter_input).xsmall().w_full()),
+                )
+                .when(has_query, |row| {
+                    row.child(
+                        widgets::chip_button(SharedString::from(format!(
+                            "{prefix}-diff-filter-clear"
+                        )))
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Clear file filter").build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_diff_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_diff_filter_query.clear();
+                            cx.notify();
+                        })),
+                    )
+                });
+            list = list.child(filter_bar);
 
             let expand_btn =
                 widgets::chip_button(SharedString::from(format!("{prefix}-diff-expand-all")))
@@ -2542,6 +2607,12 @@ impl super::Chamber {
                     .child(Icon::new(IconName::ChevronUp).xsmall())
                     .child("Collapse All");
 
+            let status_label = if has_query {
+                format!("{}/{total} files · {open_count} expanded", visible_indices.len())
+            } else {
+                format!("{open_count}/{total} expanded")
+            };
+
             list = list.child(
                 h_flex()
                     .w_full()
@@ -2553,7 +2624,7 @@ impl super::Chamber {
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child(format!("{open_count}/{total} expanded")),
+                            .child(status_label),
                     )
                     .child(
                         h_flex()
@@ -2564,9 +2635,34 @@ impl super::Chamber {
                             .child(collapse_btn),
                     ),
             );
+
+            if visible_indices.is_empty() {
+                list = list.child(
+                    widgets::empty_state(
+                        Some(IconName::Search),
+                        "No matching files.",
+                        format!("No changed files match \"{trimmed_query}\"."),
+                    )
+                    .child(
+                        widgets::chip_button(SharedString::from(format!(
+                            "{prefix}-diff-filter-reset"
+                        )))
+                        .mt_1()
+                        .child("Show All Files")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_diff_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_diff_filter_query.clear();
+                            cx.notify();
+                        })),
+                    ),
+                );
+                return list.into_any_element();
+            }
         }
 
-        for (ix, file) in diffs.iter().enumerate() {
+        for ix in visible_indices {
+            let file = &diffs[ix];
             let title = h_flex()
                 .flex_1()
                 .gap_2()
@@ -4419,5 +4515,38 @@ index 111..222 100644
             hunks: Vec::new(),
         };
         assert!(Chamber::format_file_diff_patch(&empty_path).contains("diff --git a/unknown b/unknown"));
+    }
+
+    #[test]
+    fn filter_diff_indices_preserves_original_indices() {
+        use crate::vcs::FileDiff;
+
+        let diffs = vec![
+            FileDiff {
+                path: "crates/hadron-chamber/src/app/mod.rs".into(),
+                added: 5,
+                removed: 1,
+                hunks: Vec::new(),
+            },
+            FileDiff {
+                path: "crates/hadron-gluon/src/engine/run.rs".into(),
+                added: 2,
+                removed: 0,
+                hunks: Vec::new(),
+            },
+            FileDiff {
+                path: "crates/hadron-chamber/src/app/render/git.rs".into(),
+                added: 10,
+                removed: 3,
+                hunks: Vec::new(),
+            },
+        ];
+
+        assert_eq!(Chamber::filter_diff_indices(&diffs, ""), vec![0, 1, 2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "   "), vec![0, 1, 2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "CHAMBER"), vec![0, 2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "git.rs"), vec![2]);
+        assert_eq!(Chamber::filter_diff_indices(&diffs, "engine"), vec![1]);
+        assert!(Chamber::filter_diff_indices(&diffs, "nonexistent").is_empty());
     }
 }

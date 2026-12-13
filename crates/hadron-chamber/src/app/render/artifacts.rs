@@ -54,6 +54,28 @@ pub(super) fn filter_artifacts<'a>(
         .collect()
 }
 
+/// Filter artifact metadata entries by optional kind string and optional search query
+/// (trimmed, case-insensitive) across `id`, `author`, `kind`, and `file_name`.
+pub(super) fn filter_artifacts_with_query<'a>(
+    artifacts: &'a [ArtifactMeta],
+    kind_filter: Option<&str>,
+    query: &str,
+) -> Vec<&'a ArtifactMeta> {
+    let q = query.trim().to_lowercase();
+    filter_artifacts(artifacts, kind_filter)
+        .into_iter()
+        .filter(|a| {
+            if q.is_empty() {
+                return true;
+            }
+            a.id.to_lowercase().contains(&q)
+                || a.author.to_lowercase().contains(&q)
+                || a.kind.to_lowercase().contains(&q)
+                || a.file_name.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 /// Format an [`ArtifactPayload`] as plain copyable text.
 pub(super) fn format_artifact_raw_text(payload: &ArtifactPayload) -> String {
     match payload {
@@ -126,10 +148,16 @@ impl Chamber {
     /// Renders the interactive Artifact Bus drawer strictly from in-memory cached state.
     pub(super) fn render_artifacts_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let all_artifacts = &self.cached_artifacts;
-        let filtered = filter_artifacts(all_artifacts, self.artifact_kind_filter.as_deref());
+        let trimmed_query = self.artifact_filter_query.trim().to_string();
+        let has_query = !trimmed_query.is_empty();
+        let filtered = filter_artifacts_with_query(
+            all_artifacts,
+            self.artifact_kind_filter.as_deref(),
+            &trimmed_query,
+        );
         let has_selection = self.selected_artifact_id.is_some();
 
-        let count_text = if self.artifact_kind_filter.is_some() {
+        let count_text = if self.artifact_kind_filter.is_some() || has_query {
             format!("{} / {} artifacts", filtered.len(), all_artifacts.len())
         } else {
             format!("{} artifacts", all_artifacts.len())
@@ -159,6 +187,42 @@ impl Chamber {
                     .text_color(theme::text_muted())
                     .child(count_text),
             );
+
+        let search_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.artifact_filter_input).xsmall().w_full()),
+            )
+            .when(has_query, |row| {
+                row.child(
+                    widgets::chip_button("artifact-filter-clear")
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Clear artifact search").build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.artifact_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.artifact_filter_query.clear();
+                            cx.notify();
+                        })),
+                )
+            });
 
         let mut filter_bar = h_flex().w_full().flex_shrink_0().gap_1().flex_wrap();
         for (ix, (label, kind_opt)) in ARTIFACT_KIND_FILTERS.iter().enumerate() {
@@ -203,8 +267,11 @@ impl Chamber {
                     .border_color(theme::accent().opacity(0.45))
                     .text_color(theme::accent())
                     .child("Show All")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.artifact_kind_filter = None;
+                        this.artifact_filter_query.clear();
+                        this.artifact_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                         cx.notify();
                     })),
             )
@@ -256,6 +323,7 @@ impl Chamber {
             .p_3()
             .gap_2p5()
             .child(header)
+            .child(search_bar)
             .child(filter_bar)
             .child(list_section);
 
@@ -443,6 +511,7 @@ impl Chamber {
                     .child("Copy")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         crate::sys::copy_to_system_clipboard(&raw_text);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw_text.clone()));
                         this.show_toast(
                             ToastKind::Info,
                             format!("Copied `{copy_id}` to clipboard"),
@@ -768,5 +837,50 @@ mod tests {
         assert_eq!(artifact_kind_badge_color("diff"), theme::warning());
         assert_eq!(artifact_kind_badge_color("markdown"), theme::success());
         assert_eq!(artifact_kind_badge_color("other"), theme::text_muted());
+    }
+
+    #[test]
+    fn test_filter_artifacts_with_query() {
+        let mut a1 = sample_meta("arch-flow", "mermaid");
+        a1.author = "@architect".to_string();
+        let mut a2 = sample_meta("spec-doc", "markdown");
+        a2.author = "@Antigravity".to_string();
+        let mut a3 = sample_meta("api-v1", "openapi");
+        a3.author = "@architect".to_string();
+        a3.file_name = "openapi-spec.json".to_string();
+
+        let items = vec![a1, a2, a3];
+
+        assert_eq!(filter_artifacts_with_query(&items, None, "  ").len(), 3);
+        assert_eq!(
+            filter_artifacts_with_query(&items, None, "ARCH-FLOW")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["arch-flow"]
+        );
+        assert_eq!(
+            filter_artifacts_with_query(&items, None, "antigravity")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spec-doc"]
+        );
+        assert_eq!(
+            filter_artifacts_with_query(&items, None, "openapi-spec")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["api-v1"]
+        );
+        // Combined with kind filter
+        assert_eq!(
+            filter_artifacts_with_query(&items, Some("mermaid"), "@architect")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["arch-flow"]
+        );
+        assert!(filter_artifacts_with_query(&items, Some("diff"), "@architect").is_empty());
     }
 }

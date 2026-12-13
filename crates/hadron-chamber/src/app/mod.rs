@@ -428,6 +428,8 @@ struct Chamber {
     pub(super) visualizer_crates_only_modified: bool,
     pub(super) visualizer_selected_note: Option<String>,
     pub(super) visualizer_nucleus_filter: Option<String>,
+    pub(super) nucleus_search_input: Entity<InputState>,
+    pub(super) visualizer_nucleus_query: String,
     pub(super) nucleus_graph_zoom: f32,
     pub(super) nucleus_graph_pan: (f32, f32),
     pub(super) nucleus_graph_yaw: f32,
@@ -473,6 +475,8 @@ struct Chamber {
     pub(super) git_branch_filter_query: String,
     pub(super) git_graph_filter_input: Entity<InputState>,
     pub(super) git_graph_filter_query: String,
+    pub(super) git_diff_filter_input: Entity<InputState>,
+    pub(super) git_diff_filter_query: String,
     git_fetching_remotes: bool,
     git_worktrees: Option<Vec<crate::vcs::WorktreeInfo>>,
     git_log_graph: Option<String>,
@@ -967,6 +971,8 @@ struct Chamber {
     >,
     pub(super) artifact_load_seq: u64,
     pub(super) artifact_kind_filter: Option<String>,
+    pub(super) artifact_filter_input: Entity<InputState>,
+    pub(super) artifact_filter_query: String,
     pub(super) artifact_preview_scroll: ScrollHandle,
     pub(super) artifact_list_scroll: ScrollHandle,
     pub(super) cached_research_titles: std::collections::HashMap<String, Option<String>>,
@@ -1170,9 +1176,21 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter commits by hash, subject, author, ref…")
         });
+        let git_diff_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter changed files…")
+        });
         let visualizer_crate_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter crates…")
+        });
+        let nucleus_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter notes by slug, title, path, content…")
+        });
+        let artifact_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter artifacts by id, author, kind…")
         });
 
         let focus_handle = cx.focus_handle();
@@ -1360,9 +1378,27 @@ impl Chamber {
                 }
                 cx.notify();
             }),
+            cx.subscribe_in(&git_diff_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.git_diff_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(&visualizer_crate_filter_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.visualizer_crate_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&nucleus_search_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.visualizer_nucleus_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&artifact_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.artifact_filter_query = input.read(cx).value().to_string();
                 }
                 cx.notify();
             }),
@@ -2301,6 +2337,8 @@ impl Chamber {
             visualizer_crates_only_modified: false,
             visualizer_selected_note: None,
             visualizer_nucleus_filter: None,
+            nucleus_search_input,
+            visualizer_nucleus_query: String::new(),
             nucleus_graph_zoom: 1.0,
             nucleus_graph_pan: (0.0, 0.0),
             nucleus_graph_yaw: render::nucleus_graph::NUCLEUS_DEFAULT_YAW,
@@ -2334,6 +2372,8 @@ impl Chamber {
             git_branch_filter_query: String::new(),
             git_graph_filter_input,
             git_graph_filter_query: String::new(),
+            git_diff_filter_input,
+            git_diff_filter_query: String::new(),
             git_fetching_remotes: false,
             git_worktrees: None,
             git_log_graph: None,
@@ -2637,6 +2677,8 @@ impl Chamber {
             selected_artifact_payload: None,
             artifact_load_seq: 0,
             artifact_kind_filter: None,
+            artifact_filter_input,
+            artifact_filter_query: String::new(),
             artifact_preview_scroll: ScrollHandle::new(),
             artifact_list_scroll: ScrollHandle::new(),
             cached_dream_summary,
