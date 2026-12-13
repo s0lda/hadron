@@ -789,35 +789,19 @@ pub fn syntax_attribute() -> Rgba { resolve_color(|t| t.syntax_attribute, rgb(0x
 pub fn syntax_boolean() -> Rgba { resolve_color(|t| t.syntax_boolean, rgb(0x79b8ff)) }
 pub fn syntax_comment() -> Rgba { resolve_color(|t| t.syntax_comment, rgb(0x7e888c)) }
 pub fn syntax_constant() -> Rgba { resolve_color(|t| t.syntax_constant, rgb(0x79b8ff)) }
-pub fn syntax_constructor() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
 pub fn syntax_embedded() -> Rgba { resolve_color(|t| t.text_primary, rgb(0xededed)) }
-pub fn syntax_emphasis() -> Rgba { resolve_color(|t| t.syntax_variable, rgb(0xe1e4e8)) }
-pub fn syntax_enum() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
 pub fn syntax_function() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
-pub fn syntax_hint() -> Rgba { resolve_color(|t| t.syntax_comment, rgb(0x7e888c)) }
 pub fn syntax_keyword() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
-pub fn syntax_label() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
-pub fn syntax_link_text() -> Rgba { resolve_color(|t| t.primary_accent, rgb(0x48a0c7)) }
-pub fn syntax_link_uri() -> Rgba { resolve_color(|t| t.syntax_string, rgb(0x9ecbff)) }
 pub fn syntax_number() -> Rgba { resolve_color(|t| t.syntax_number, rgb(0x79b8ff)) }
 pub fn syntax_operator() -> Rgba { resolve_color(|t| t.syntax_operator, rgb(0xf97583)) }
-pub fn syntax_predictive() -> Rgba { resolve_color(|t| t.text_muted, rgb(0x555555)) }
-pub fn syntax_preproc() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
-pub fn syntax_primary() -> Rgba { resolve_color(|t| t.syntax_punctuation, rgb(0xbbbebf)) }
-pub fn syntax_property() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
 pub fn syntax_punctuation() -> Rgba { resolve_color(|t| t.syntax_punctuation, rgb(0xbbbebf)) }
 pub fn syntax_delimiter() -> Rgba { resolve_color(|t| t.syntax_delimiter, rgb(0xf97583)) }
-pub fn syntax_list_marker() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
-pub fn syntax_special() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
 pub fn syntax_string() -> Rgba { resolve_color(|t| t.syntax_string, rgb(0x9ecbff)) }
-pub fn syntax_string_escape() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
 pub fn syntax_tag() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
 pub fn syntax_literal() -> Rgba { resolve_color(|t| t.syntax_tag, rgb(0x85e89d)) }
-pub fn syntax_title() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
 pub fn syntax_type() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
 pub fn syntax_variable() -> Rgba { resolve_color(|t| t.syntax_variable, rgb(0xe1e4e8)) }
 pub fn syntax_variable_special() -> Rgba { resolve_color(|t| t.primary_accent, rgb(0xffab70)) }
-pub fn syntax_variant() -> Rgba { resolve_color(|t| t.syntax_type, rgb(0x79b8ff)) }
 
 /// Semantic color for file category icons in the file tree and workspace viewers.
 pub fn file_icon_color_for_path(path: &str) -> Rgba {

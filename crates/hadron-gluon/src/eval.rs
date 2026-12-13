@@ -2272,6 +2272,45 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_gate_outcomes_and_latency_counts_orchestrator_receipts_without_double_counting() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let branch_orch = "quark/orch/01SELF";
+        let orch_pass = Event::new(
+            Actor::Quark(QuarkId::new("orch")),
+            None,
+            Kind::Message {
+                body: "**Done**: landed self slice".to_string(),
+            },
+        )
+        .with_receipt(hadron_lattice::WorkerReceipt::from_parts(
+            branch_orch,
+            Some("deadbeef"),
+            &["crates/hadron-gluon/src/engine/turn.rs".to_string()],
+            hadron_lattice::GateVerdict::Passed,
+            Some(42.5),
+        ));
+        let gluon_merged = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: format!("merged `{branch_orch}` → `main` (fast-forward)."),
+            },
+        );
+
+        let report = evaluate_field_events(&[orch_pass, gluon_merged], &roster, &skills);
+        assert_eq!(report.gate.passed, 1, "must not double-count receipt + Gluon prose");
+        assert_eq!(report.gate.blocked, 0);
+        assert_eq!(report.gate_latency.samples, 1);
+        let p50 = report
+            .gate_latency
+            .p50_secs
+            .expect("orchestrator receipt gate_secs must populate gate_latency");
+        assert!((p50 - 42.5).abs() < 1e-6, "got {p50}");
+    }
+
+    #[test]
     fn evaluates_runtime_reliability_counters_deltas_and_markdown() {
         let roster = test_roster();
         let skills = builtins();

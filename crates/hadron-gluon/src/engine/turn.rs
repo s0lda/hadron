@@ -369,18 +369,22 @@ impl super::Engine {
                 None
             };
             // Attach a concise machine-verified structured `Event.receipt` to worker ->
-            // orchestrator worktree reports so the orchestrator can verify branch, commit
-            // SHA, changed files, and pre-gate verdict without cluttering `Kind::Message.body`
-            // in the Chamber UI (which renders `Event.receipt` as a hoverable badge).
-            let worker_receipt = if !self.is_orchestrator(target)
-                && to.is_some()
-                && to.as_ref() == self.orchestrator_id().as_ref()
-            {
+            // orchestrator worktree reports AND to any turn that actually ran the merge
+            // gate (including orchestrator `@self` commits and human-directed gated turns)
+            // so `hadron-gluon eval` captures 100% of gate latencies and Chamber renders
+            // inline verdict + duration badges while casual / no-commit turns stay clean.
+            let pre_gate_ref = pre_gate.as_ref().map(|(o, _)| o);
+            let worker_receipt = if should_attach_turn_receipt(
+                self.is_orchestrator(target),
+                to.as_ref(),
+                self.orchestrator_id().as_ref(),
+                pre_gate_ref,
+            ) {
                 tree.map(|t| {
                     build_worker_verification_receipt(
                         t,
                         pre_committed_edit.as_ref(),
-                        pre_gate.as_ref().map(|(o, _)| o),
+                        pre_gate_ref,
                     )
                 })
                 .filter(|r| !r.is_empty())
@@ -787,6 +791,27 @@ impl super::Engine {
     }
 }
 
+/// Decide whether a turn's `Kind::Message` should carry a machine-verified
+/// structured [`hadron_lattice::WorkerReceipt`].
+///
+/// Always attached for worker → orchestrator worktree reports (including `no commits`,
+/// so the orchestrator can verify the worktree stayed clean), and also attached
+/// whenever a real merge gate ran (`pre_gate` has an active `gate_secs`) — including
+/// orchestrator `@self` implementation turns and human-directed gated turns — while
+/// keeping casual / no-commit orchestrator messages receipt-free.
+pub(super) fn should_attach_turn_receipt(
+    is_orchestrator: bool,
+    to: Option<&QuarkId>,
+    orchestrator_id: Option<&QuarkId>,
+    pre_gate: Option<&super::merge::PreGateOutcome>,
+) -> bool {
+    let worker_to_orchestrator = !is_orchestrator && to.is_some() && to == orchestrator_id;
+    let ran_merge_gate = pre_gate
+        .and_then(super::merge::PreGateOutcome::gate_secs)
+        .is_some();
+    worker_to_orchestrator || ran_merge_gate
+}
+
 /// Derive a machine-verified [`hadron_lattice::WorkerReceipt`] from the turn's real
 /// worktree, pre-commit snapshot, and pre-gate outcome (never from self-reported worker prose).
 pub(super) fn build_worker_verification_receipt(
@@ -912,5 +937,45 @@ mod receipt_tests {
             AuditRejectionKind::from_reason("Merge gate rejected: unavailable").receipt_verdict(),
             "rejected (audit)"
         );
+    }
+
+    #[test]
+    fn should_attach_turn_receipt_covers_gated_orchestrator_and_skips_casual_turns() {
+        use super::should_attach_turn_receipt;
+        use crate::engine::merge::{AuditRejectionKind, PreGateOutcome};
+        use hadron_lattice::QuarkId;
+
+        let orch = QuarkId::new("cli-agy");
+        let worker = QuarkId::new("acp-agy");
+        let no_commits = PreGateOutcome::NoCommits;
+        let emptied = PreGateOutcome::Emptied { gate_secs: 1.2 };
+        let conflicted = PreGateOutcome::Conflicted {
+            err: "conflict".into(),
+            gate_secs: 2.5,
+        };
+        let audit_rejected = PreGateOutcome::AuditRejected {
+            kind: AuditRejectionKind::InvariantLint,
+            reason: "blocked".into(),
+            gate_secs: 0.4,
+        };
+
+        // Worker -> orchestrator always attaches (even without commits/gate).
+        assert!(should_attach_turn_receipt(false, Some(&orch), Some(&orch), None));
+        assert!(should_attach_turn_receipt(false, Some(&orch), Some(&orch), Some(&no_commits)));
+
+        // Worker -> human skips casual turns, attaches when a real merge gate ran.
+        assert!(!should_attach_turn_receipt(false, None, Some(&orch), None));
+        assert!(!should_attach_turn_receipt(false, None, Some(&orch), Some(&no_commits)));
+        assert!(should_attach_turn_receipt(false, None, Some(&orch), Some(&emptied)));
+        assert!(should_attach_turn_receipt(false, Some(&worker), Some(&orch), Some(&conflicted)));
+
+        // Orchestrator skips casual / dispatch / no-commit turns (zero UI clutter).
+        assert!(!should_attach_turn_receipt(true, None, Some(&orch), None));
+        assert!(!should_attach_turn_receipt(true, Some(&worker), Some(&orch), Some(&no_commits)));
+
+        // Orchestrator attaches whenever a real merge gate ran (closes eval gate_secs blind spot).
+        assert!(should_attach_turn_receipt(true, None, Some(&orch), Some(&emptied)));
+        assert!(should_attach_turn_receipt(true, Some(&worker), Some(&orch), Some(&conflicted)));
+        assert!(should_attach_turn_receipt(true, None, Some(&orch), Some(&audit_rejected)));
     }
 }
