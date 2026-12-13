@@ -2799,6 +2799,87 @@ mod draft_tests {
             }
         }
 
+        /// Strips `//` line comments and double-quoted Rust string literals so prose
+        /// (such as release notes in `releases.rs` or tooltip text) cannot trigger
+        /// false positives while real code chains remain intact.
+        fn strip_comments_and_strings(src: &str) -> String {
+            let mut out = String::with_capacity(src.len());
+            let bytes = src.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                // Line comment: skip until newline.
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Raw string literal: r"..." or r#"..."# (not preceded by an identifier char).
+                let prev_is_ident = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident && bytes[i] == b'r' {
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1;
+                        out.push_str("\"\"");
+                        while j < bytes.len() {
+                            if bytes[j] == b'"' {
+                                let mut k = j + 1;
+                                let mut matched = 0usize;
+                                while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                    matched += 1;
+                                    k += 1;
+                                }
+                                if matched == hashes {
+                                    j = k;
+                                    break;
+                                }
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                // Normal string literal: "...".
+                if bytes[i] == b'"' {
+                    out.push_str("\"\"");
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                let ch = src[i..].chars().next().expect("valid utf-8");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            out
+        }
+
+        // Self-check: prose inside string literals is ignored; real code is preserved.
+        assert!(
+            !strip_comments_and_strings(r#"let s = "resizable_panel().input_size(Size::Size(px(80.0)))";"#)
+                .contains("resizable_panel(")
+        );
+        assert!(
+            strip_comments_and_strings("resizable_panel().input_size(Size::Size(px(80.0)))")
+                .contains(".input_size(")
+        );
+
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut rs_files = Vec::new();
         collect_rs_files(&src_dir, &mut rs_files);
@@ -2807,14 +2888,8 @@ mod draft_tests {
 
         for path in rs_files {
             let content = std::fs::read_to_string(&path).expect("read .rs source");
-            let prod = content
-                .split("\n#[cfg(test)]")
-                .next()
-                .unwrap_or(&content)
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prod_raw = content.split("\n#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_comments_and_strings(prod_raw);
 
             assert!(
                 !prod.contains(".input_size(gpui_component::Size::Size(")
@@ -2823,7 +2898,10 @@ mod draft_tests {
                 path.display()
             );
 
-            if path.ends_with("visualizer.rs") || path.ends_with("nucleus_graph.rs") {
+            if path.ends_with("visualizer.rs")
+                || path.ends_with("nucleus_graph.rs")
+                || path.ends_with("features_graph.rs")
+            {
                 assert!(
                     !prod.contains("v_resizable("),
                     "{} must use persistent `visualizer_v_split` instead of ephemeral `v_resizable`",
