@@ -2519,4 +2519,52 @@ mod draft_tests {
             "nucleus_graph.rs must paint Nucleus Graph via polarity-aware NucleusCanvasPalette"
         );
     }
+
+    #[test]
+    fn git_and_diff_inspector_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let git = prod_code_only(include_str!("render/git.rs"));
+        let diff_inspector = prod_code_only(include_str!("render/diff_inspector.rs"));
+
+        for (name, src) in [("git", &git), ("diff_inspector", &diff_inspector)] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route action/close/refresh chips through SSOT widgets::chip_button"
+            );
+            assert!(
+                src.contains("widgets::empty_state("),
+                "{name} must route empty states through SSOT widgets::empty_state"
+            );
+            assert!(
+                src.contains("IconName::Close") && src.contains("IconName::Check"),
+                "{name} must use vector IconName::Close and IconName::Check"
+            );
+            assert!(
+                !src.contains('\u{2713}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}')
+                    && !src.contains('\u{26A0}')
+                    && !src.contains('\u{21BB}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            git.contains("widgets::filter_pill("),
+            "git.rs must route branch/snapshot toggles through SSOT widgets::filter_pill"
+        );
+        assert!(
+            git.contains("IconName::Copy") && git.contains("IconName::Redo"),
+            "git.rs must use vector IconName::Copy and IconName::Redo"
+        );
+    }
 }

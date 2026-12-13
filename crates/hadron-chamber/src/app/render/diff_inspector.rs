@@ -96,6 +96,33 @@ pub(super) fn diff3way_loading_copy(theirs_ref: &str, base_ref: &str) -> (&'stat
     )
 }
 
+/// Select up to 3 local non-base branch targets for quick switching in `Git > 3-Way Diff`,
+/// prioritizing the currently selected branch and unmerged branches.
+pub(super) fn diff3way_quick_switch_branches(
+    branches: Option<&[crate::vcs::BranchInfo]>,
+    base_branch: &str,
+    selected_branch: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |name: &str| {
+        if out.len() < 3 && name != base_branch && !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+    };
+    if let Some(sel) = selected_branch {
+        push_unique(sel);
+    }
+    if let Some(list) = branches {
+        for b in list.iter().filter(|b| !b.merged) {
+            push_unique(&b.name);
+        }
+        for b in list {
+            push_unique(&b.name);
+        }
+    }
+    out
+}
+
 impl Chamber {
     /// Renders the 3-Way Visual Diff Inspector section (Capability #12).
     pub(super) fn git_diff_inspector_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -119,25 +146,131 @@ impl Chamber {
             (base_branch, "HEAD", Vec::new())
         };
 
+        let quick_branches = diff3way_quick_switch_branches(
+            self.git_branches.as_deref(),
+            base_branch,
+            self.git_selected_branch.as_deref(),
+        );
+        let working_active = self.git_selected_branch.is_none();
+        let target_bar = h_flex()
+            .id("diff3way-target-bar")
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .bg(theme::glass_card())
+            .border_1()
+            .border_color(theme::hairline_border())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Target"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_family(mono_font.clone())
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::accent())
+                            .child(format!("{base_ref} ⟷ {theirs_ref}")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        widgets::chip_button("diff3way-target-working-btn")
+                            .when(working_active, |b| {
+                                b.bg(theme::accent_soft())
+                                    .border_color(theme::accent().opacity(0.6))
+                                    .text_color(theme::accent())
+                            })
+                            .child("Working Tree")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.git_selected_branch.is_some() {
+                                    this.git_branch_diff_seq = this.git_branch_diff_seq.wrapping_add(1);
+                                    this.git_selected_branch = None;
+                                    this.git_branch_diff = None;
+                                    this.git_branch_diff_loading = false;
+                                }
+                                this.refresh_working_diff(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .children(quick_branches.into_iter().enumerate().map(|(ix, branch_name)| {
+                        let is_selected = self.git_selected_branch.as_deref() == Some(branch_name.as_str());
+                        let branch_for_tip = branch_name.clone();
+                        let branch_for_click = branch_name.clone();
+                        widgets::chip_button(("diff3way-target-branch-btn", ix))
+                            .max_w(px(160.0))
+                            .when(is_selected, |b| {
+                                b.bg(theme::accent_soft())
+                                    .border_color(theme::accent().opacity(0.6))
+                                    .text_color(theme::accent())
+                            })
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("Compare {branch_for_tip}")).build(window, cx)
+                            })
+                            .child(div().min_w_0().truncate().child(branch_name))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.git_selected_branch.as_deref() != Some(branch_for_click.as_str()) {
+                                    this.select_branch(branch_for_click.clone(), cx);
+                                    cx.notify();
+                                }
+                            }))
+                    }))
+                    .child(
+                        widgets::chip_button("diff3way-target-branches-btn")
+                            .child(Icon::new(IconName::ChevronRight).xsmall())
+                            .child("Branches")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_git_subtab(GitSubtab::Branches, cx);
+                            })),
+                    ),
+            );
+
         if files_to_check.is_empty() {
             let (empty_title, empty_detail) =
                 diff3way_empty_copy(self.git_selected_branch.as_deref(), base_branch);
             let show_browse_branches = self.git_selected_branch.is_none();
-            return widgets::empty_state(Some(IconName::File), empty_title, empty_detail)
-                .when(show_browse_branches, |card| {
-                    card.child(
-                        widgets::chip_button("diff3way-browse-branches-btn")
-                            .mt_1()
-                            .bg(theme::accent_soft())
-                            .border_color(theme::accent().opacity(0.45))
-                            .text_color(theme::accent())
-                            .child(Icon::new(IconName::ChevronRight).xsmall())
-                            .child("Browse Branches")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_git_subtab(GitSubtab::Branches, cx);
-                            })),
-                    )
-                })
+            return v_flex()
+                .gap_2()
+                .w_full()
+                .child(target_bar)
+                .child(
+                    widgets::empty_state(Some(IconName::File), empty_title, empty_detail).when(
+                        show_browse_branches,
+                        |card| {
+                            card.child(
+                                widgets::chip_button("diff3way-browse-branches-btn")
+                                    .mt_1()
+                                    .bg(theme::accent_soft())
+                                    .border_color(theme::accent().opacity(0.45))
+                                    .text_color(theme::accent())
+                                    .child(Icon::new(IconName::ChevronRight).xsmall())
+                                    .child("Browse Branches")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_git_subtab(GitSubtab::Branches, cx);
+                                    })),
+                            )
+                        },
+                    ),
+                )
                 .into_any_element();
         }
 
@@ -306,7 +439,15 @@ impl Chamber {
             }
 
             let (loading_title, loading_detail) = diff3way_loading_copy(theirs_ref, base_ref);
-            return widgets::empty_state(Some(IconName::File), loading_title, loading_detail)
+            return v_flex()
+                .gap_2()
+                .w_full()
+                .child(target_bar)
+                .child(widgets::empty_state(
+                    Some(IconName::File),
+                    loading_title,
+                    loading_detail,
+                ))
                 .into_any_element();
         };
 
@@ -383,64 +524,38 @@ impl Chamber {
                     .items_center()
                     .gap_1()
                     .child(
-                        div()
-                            .id(SharedString::from(format!("steer-stage-{hunk_idx}")))
+                        widgets::chip_button(SharedString::from(format!("steer-stage-{hunk_idx}")))
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
-                            .cursor_pointer()
-                            .bg(if is_staged {
-                                theme::success().opacity(0.25)
-                            } else {
-                                theme::bg_elevated()
+                            .when(is_staged, |b| {
+                                b.bg(theme::success().opacity(0.25))
+                                    .border_color(theme::success())
+                                    .text_color(theme::success())
                             })
-                            .border_1()
-                            .border_color(if is_staged {
-                                theme::success().into()
-                            } else {
-                                theme::hairline_border()
-                            })
-                            .text_color(if is_staged {
-                                theme::success()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .child("✓")
+                            .when(!is_staged, |b| b.text_color(theme::text_muted()))
+                            .child(Icon::new(IconName::Check).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.diff_steering.is_staged(hunk_idx) {
                                     this.diff_steering.unstage_hunk(hunk_idx);
                                 } else {
-                                    this.diff_steering.stage_hunk(hunk_idx);
-                                    let _ = this.diff_steering.toggle_hunk(hunk_idx);
                                     this.diff_steering.stage_hunk(hunk_idx);
                                 }
                                 cx.notify();
                             })),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("steer-reject-{hunk_idx}")))
+                        widgets::chip_button(SharedString::from(format!("steer-reject-{hunk_idx}")))
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
-                            .cursor_pointer()
-                            .bg(if is_rejected {
-                                theme::error().opacity(0.25)
-                            } else {
-                                theme::bg_elevated()
+                            .when(is_rejected, |b| {
+                                b.bg(theme::error().opacity(0.25))
+                                    .border_color(theme::error())
+                                    .text_color(theme::error())
                             })
-                            .border_1()
-                            .border_color(if is_rejected {
-                                theme::error().into()
-                            } else {
-                                theme::hairline_border()
-                            })
-                            .text_color(if is_rejected {
-                                theme::error()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .child("✕")
+                            .when(!is_rejected, |b| b.text_color(theme::text_muted()))
+                            .child(Icon::new(IconName::Close).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.diff_steering.is_rejected(hunk_idx) {
                                     this.diff_steering.unstage_hunk(hunk_idx);
@@ -521,24 +636,13 @@ impl Chamber {
         v_flex()
             .gap_2()
             .w_full()
+            .child(target_bar)
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child("3-Way Visual Diff Inspector (Base · Ours · Theirs)"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(mono_font.clone())
-                            .text_color(theme::accent())
-                            .child(format!("{theirs_ref} ⟷ {base_ref}")),
-                    ),
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme::text())
+                    .child("3-Way Visual Diff Inspector (Base · Ours · Theirs)"),
             )
             .child(list)
             .into_any_element()
@@ -588,5 +692,53 @@ mod tests {
         let (loading_title, loading_detail) = diff3way_loading_copy("HEAD", "main");
         assert_eq!(loading_title, "Loading 3-Way Diff…");
         assert!(loading_detail.contains("HEAD ⟷ main"));
+    }
+
+    #[test]
+    fn diff3way_quick_switch_branches_prioritizes_selected_and_unmerged_branches() {
+        let branches = vec![
+            crate::vcs::BranchInfo {
+                name: "main".into(),
+                head: "0000000".into(),
+                is_current: true,
+                merged: true,
+            },
+            crate::vcs::BranchInfo {
+                name: "merged-topic".into(),
+                head: "1111111".into(),
+                is_current: false,
+                merged: true,
+            },
+            crate::vcs::BranchInfo {
+                name: "feat/unmerged-a".into(),
+                head: "2222222".into(),
+                is_current: false,
+                merged: false,
+            },
+            crate::vcs::BranchInfo {
+                name: "feat/unmerged-b".into(),
+                head: "3333333".into(),
+                is_current: false,
+                merged: false,
+            },
+            crate::vcs::BranchInfo {
+                name: "feat/unmerged-c".into(),
+                head: "4444444".into(),
+                is_current: false,
+                merged: false,
+            },
+        ];
+        assert_eq!(
+            diff3way_quick_switch_branches(Some(&branches), "main", Some("merged-topic")),
+            vec![
+                "merged-topic".to_string(),
+                "feat/unmerged-a".to_string(),
+                "feat/unmerged-b".to_string(),
+            ]
+        );
+        assert_eq!(
+            diff3way_quick_switch_branches(None, "main", None),
+            Vec::<String>::new()
+        );
     }
 }

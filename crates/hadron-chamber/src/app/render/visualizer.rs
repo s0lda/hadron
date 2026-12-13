@@ -618,11 +618,15 @@ fn paint_swarm_reticle(
     }
 }
 
+pub(crate) fn swarm_3d_hover_hud_tag(node: &ProjectedQuarkNode) -> String {
+    format_swarm_label_tag(&node.name, 18)
+}
+
 fn swarm_3d_hover_hud_chip(node: &ProjectedQuarkNode) -> gpui::Stateful<gpui::Div> {
     let (_, state_label) =
         phase_status_icon_and_label(node.is_excited, node.is_enabled, node.live_phase);
     let phase_color = phase_halo_color(node.live_phase);
-    let label_tag = format_swarm_label_tag(&node.id, 18);
+    let label_tag = swarm_3d_hover_hud_tag(node);
 
     h_flex()
         .id("swarm-3d-hover-hud")
@@ -3895,6 +3899,30 @@ mod tests {
             format_swarm_label_tag("αβγδεζηθικλμνξο", 6),
             "@αβγδεζ…"
         );
+        let node = ProjectedQuarkNode {
+            id: "cli-agy".into(),
+            name: "Agy".into(),
+            model: "gemini".into(),
+            color: theme::accent().into(),
+            is_orchestrator: true,
+            is_enabled: true,
+            is_excited: false,
+            live_phase: None,
+            live_detail: None,
+            task_title: None,
+            elapsed_secs: None,
+            tokens: 0,
+            is_seated: true,
+            theta: 0.0,
+            phi: 0.0,
+            point_3d: Point3D { x: 0.0, y: 0.0, z: 0.0 },
+            screen_x: 0.0,
+            screen_y: 0.0,
+            z_depth: 0.0,
+            scale: 1.0,
+            radius: 10.0,
+        };
+        assert_eq!(swarm_3d_hover_hud_tag(&node), "@Agy");
 
         // Delegation bezier arrowhead geometry (normal + degenerate zero-length)
         assert!(bezier_delegation_arrowhead((10.0, 10.0), (10.0, 10.0), (11.0, 11.0), 7.0, 1.0).is_none());
