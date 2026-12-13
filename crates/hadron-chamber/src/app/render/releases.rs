@@ -23,6 +23,23 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.95",
+        date: Some("2026-12-13"),
+        added: &[
+            "Visualizer Search, Filtering, Camera Presets & Resizable Panes (hadron-chamber): Added Swarm 3D hover reticles, node name tags, Catalogue toggle, and camera orbit presets, resizable Dependencies panes with crate search / Modified filter / Copy Path, and Nucleus Graph search across slugs/titles/paths/note bodies with Copy/Open note actions and vector zoom controls",
+            "Git Rail Search, Multi-File Diff Filter, Copy Patch & 3-Way Target Bar (hadron-chamber): Added live search inputs across Git Branches, Git Graph (connector-aware), and multi-file Changes/Branch/Commit diffs (index-preserving), plus Copy Patch, Worktree copy actions, and a 3-Way Diff target bar",
+            "Per-Quark Eval Breakdown, Stats Eval HUD, Gate Explorer & Artifacts Search (hadron-gluon, hadron-chamber): Added per-quark breakdown telemetry in eval and a Stats Per-Quark Eval HUD, Gate Explorer Copy Log / Clear controls, and Artifacts text search with GPUI clipboard parity",
+            "Promoted GPUI & Titlebar Merge-Gate Linter Guards (hadron-gatekeeper): Added Windows Custom Titlebar Zoom Guard and literal/const GPUI Bare-Key Panel Binding Guard (!Input enforcement) in InvariantLinter with zero false positives across hadron-chamber",
+        ],
+        changed: &[
+            "SSOT Widget & Vector Icon Closure (hadron-chamber): Migrated Time Travel nav controls, modal close buttons (About/Changelog/Shortcuts/Processes), provider wizard Back buttons, DAG/DiffInspector/Git/Gate/Stats/Artifacts/PTY/Terminal actions to SSOT widgets::chip_button + vector IconName icons backed by Sprint 3-5 source guards",
+            "Dead Code Pruning & Windows Zero-Warning Hygiene (hadron-chamber, hadron-gluon): Pruned unused syntax_embedded and DiffSteeringState helpers and #[cfg(unix)]-gated Unix-only hooks test helpers for 0-warning Windows cross-target builds",
+        ],
+        fixed: &[
+            "Orchestrator Gated Receipts & Nested Search Input Focus (hadron-gluon, hadron-chamber): Stamped gated receipts onto orchestrator turns, scoped bare-key GitRail bindings to GitRail && !Input, and guarded all nested Git/Visualizer/Nucleus/Artifacts search inputs with mouse-down stop_propagation",
+        ],
+    },
+    Release {
         version: "0.33.94",
         date: Some("2026-12-12"),
         added: &[

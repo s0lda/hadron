@@ -5,6 +5,32 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.95] - 2026-12-13
+
+### Added
+- **Visualizer Search, Filtering, Camera Presets & Resizable Panes (`hadron-chamber`)**:
+  - Added interactive `Swarm 3D` hover detection, orbital reticles, readable node name tags, a live Catalogue toggle, and 3D camera orbit presets (`Isometric`, `Top`, `Side`), plus resizable split panes in `Dependencies` (`crates/hadron-chamber/src/app/{mod,render/visualizer}.rs`).
+  - Added `Visualizer > Dependencies` crate text search, `"Modified / Impacted"` filter pill with canvas node/edge dimming, and `"Copy Path"` inspector action (`crates/hadron-chamber/src/app/{mod,render/visualizer}.rs`).
+  - Added `Visualizer > Nucleus Graph` text search across note `slug`, `title`, `path`, and in-memory `note_bodies` (intersected with `All` / `Orphans` / `Dead Links` pills, Clear chip, and `"Show All Notes"` reset), plus path-safe `"Copy"` and `"Open"` note inspector actions and vector zoom controls (`crates/hadron-chamber/src/app/{mod,render/nucleus_graph}.rs`).
+- **Git Rail Search, Multi-File Diff Filter, Copy Patch & 3-Way Target Bar (`hadron-chamber`)**:
+  - Added live search inputs with Clear chips and empty-filter recovery across `Git > Branches` (with synced cursor clamping), `Git > Graph` (dropping connector-only rows while filtering), and multi-file `Changes` / `Branch` / `Commit` diffs (`filter_diff_indices` preserving original expanded-row indices) (`crates/hadron-chamber/src/app/{mod,render/git}.rs`).
+  - Added `"Copy Patch"` (`format_file_diff_patch`) in diff file headers, `"Copy Path"` / `"Copy Branch"` worktree actions, and a `3-Way Diff` target comparison header bar (`crates/hadron-chamber/src/app/render/{git,diff_inspector}.rs`).
+- **Per-Quark `/eval` Breakdown, Stats Eval HUD, Gate Explorer & Artifacts Search (`hadron-gluon`, `hadron-chamber`)**:
+  - Added per-quark breakdown telemetry to `hadron-gluon eval` and surfaced it in a dedicated **Per-Quark Eval HUD** inside `Stats`, alongside `"Copy Log"` / `"Clear"` controls in `Mission > Gate Explorer` and text search + GPUI clipboard parity (`cx.write_to_clipboard`) in `Mission > Artifacts` (`crates/hadron-gluon/src/eval.rs`, `crates/hadron-chamber/src/app/{mod,render/stats,render/gate_explorer,render/artifacts}.rs`).
+- **Promoted GPUI & Titlebar Merge-Gate Linter Guards (`hadron-gatekeeper`)**:
+  - Added `Windows Custom Titlebar Zoom Guard` (blocking production `window.zoom_window()` outside `app/widgets.rs`) and `GPUI Bare-Key Panel Binding Guard` (blocking bare-key `KeyBinding::new` calls on `...Rail` string literals or raw `*_KEY_CONTEXT` / `*_RAIL_CONTEXT` constants and `const *_BINDING_CONTEXT` Rail declarations omitting `!Input`) in `InvariantLinter`, verified with zero false positives across all `hadron-chamber` sources (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **SSOT Widget & Vector Icon Closure Across Chamber Rails, Modals & Settings (`hadron-chamber`)**:
+  - Migrated remaining raw `div().id(...)` buttons and Unicode glyphs (`▶`, `◀`, `⏮`, `←`, `✓`, `✕`, `×`, `⚠`, `↻`, `⏸`) to SSOT `widgets::chip_button` and vector `IconName` icons across `scrubber.rs` (`Time Travel`), `overlays.rs` (About, Changelog, Shortcuts, and Processes close controls with pointer cursor & `Esc` tooltips), `settings/providers.rs` (provider wizard Back buttons), `dag_visualizer.rs`, `diff_inspector.rs`, `git.rs` (`init-git-btn`), `gate_explorer.rs`, `stats.rs`, `artifacts.rs`, `pty_grid.rs`, and `terminal.rs`, enforced by Sprint 3–5 SSOT source-guard tests in `widgets.rs`.
+- **Dead Code Pruning & Windows Cross-Target Hygiene (`hadron-chamber`, `hadron-gluon`)**:
+  - Pruned unwired `syntax_embedded` tokens and unused `DiffSteeringState::{register_hunk, toggle_hunk}` methods, and gated Unix-only test helpers in `crates/hadron-gluon/src/hooks.rs` behind `#[cfg(unix)]` so `x86_64-pc-windows-msvc --all-targets --features gui` builds with 0 warnings.
+
+### Fixed
+- **Orchestrator Gated Receipts & `GitRail` Nested Input Focus (`hadron-gluon`, `hadron-chamber`)**:
+  - Stamped gated `WorkerReceipt` metadata onto orchestrator turns so `eval` and inline chat badges accurately reflect orchestrator gate durations (`crates/hadron-gluon/src/engine/turn.rs`).
+  - Scoped bare-key `GitRail` shortcuts to `GIT_KEY_BINDING_CONTEXT` (`"GitRail && !Input"`) and added `.on_mouse_down(MouseButton::Left, stop_propagation)` across all nested Git, Dependencies, Nucleus Graph, and Artifacts search inputs so typing never triggers rail shortcuts or loses focus (`crates/hadron-chamber/src/app/{mod,render/git,render/visualizer,render/nucleus_graph,render/artifacts}.rs`).
+
 ## [0.33.94] - 2026-12-12
 
 ### Added
