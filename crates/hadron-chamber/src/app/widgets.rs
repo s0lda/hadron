@@ -2784,4 +2784,73 @@ mod draft_tests {
             "git.rs must route init-git-btn through SSOT widgets::chip_button"
         );
     }
+
+    #[test]
+    fn no_resizable_panel_input_size_chains_across_chamber_src() {
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let entries = std::fs::read_dir(dir).expect("read Chamber src directory");
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files);
+        rs_files.sort();
+        assert!(!rs_files.is_empty(), "expected Chamber .rs files");
+
+        for path in rs_files {
+            let content = std::fs::read_to_string(&path).expect("read .rs source");
+            let prod = content
+                .split("\n#[cfg(test)]")
+                .next()
+                .unwrap_or(&content)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            assert!(
+                !prod.contains(".input_size(gpui_component::Size::Size(")
+                    && !prod.contains(".input_size(Size::Size("),
+                "{} must not use `.input_size(Size::Size(...))` (breaks ResizablePanel sizing/padding)",
+                path.display()
+            );
+
+            if path.ends_with("visualizer.rs") || path.ends_with("nucleus_graph.rs") {
+                assert!(
+                    !prod.contains("v_resizable("),
+                    "{} must use persistent `visualizer_v_split` instead of ephemeral `v_resizable`",
+                    path.display()
+                );
+            }
+
+            // Check any `resizable_panel(` chain up to the next `;` or `.child(` boundary.
+            let mut search_from = 0usize;
+            while let Some(rel) = prod[search_from..].find("resizable_panel(") {
+                let start = search_from + rel;
+                let rest = &prod[start..];
+                let end = rest
+                    .find(".child(")
+                    .into_iter()
+                    .chain(rest.find(';'))
+                    .min()
+                    .unwrap_or(rest.len());
+                let chain = &rest[..end];
+                assert!(
+                    !chain.contains(".input_size("),
+                    "{} must not chain `.input_size(` on `resizable_panel()`: found `{}`",
+                    path.display(),
+                    chain.trim()
+                );
+                search_from = start + "resizable_panel(".len();
+            }
+        }
+    }
 }

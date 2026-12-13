@@ -14,8 +14,6 @@ use gpui::{
     canvas, fill, point, px, quad, size, BorderStyle, Bounds, Hsla, MouseButton, PathBuilder,
     TextAlign, TextRun,
 };
-use gpui_component::resizable::{resizable_panel, v_resizable};
-use gpui_component::StyleSized;
 use crate::model::tasks::TaskState;
 
 const SWARM_3D_HIT_RADIUS_PX: f32 = 24.0;
@@ -728,32 +726,180 @@ fn swarm_3d_hover_hud_chip(node: &ProjectedQuarkNode) -> gpui::Stateful<gpui::Di
         )
 }
 
+pub(crate) const CRATES_DOCK_DEFAULT_HEIGHT: f32 = 84.0;
+pub(crate) const CRATES_DOCK_MIN_HEIGHT: f32 = 48.0;
+pub(crate) const CRATES_DOCK_MAX_HEIGHT: f32 = 260.0;
+
+pub(crate) const CRATES_INSPECTOR_DEFAULT_HEIGHT: f32 = 180.0;
+pub(crate) const CRATES_INSPECTOR_MIN_HEIGHT: f32 = 88.0;
+pub(crate) const CRATES_INSPECTOR_MAX_HEIGHT: f32 = 340.0;
+
+pub(crate) const NUCLEUS_DOCK_DEFAULT_HEIGHT: f32 = 130.0;
+pub(crate) const NUCLEUS_DOCK_MIN_HEIGHT: f32 = 70.0;
+pub(crate) const NUCLEUS_DOCK_MAX_HEIGHT: f32 = 320.0;
+
+pub(crate) const NUCLEUS_PREVIEW_DEFAULT_HEIGHT: f32 = 220.0;
+pub(crate) const NUCLEUS_PREVIEW_MIN_HEIGHT: f32 = 100.0;
+pub(crate) const NUCLEUS_PREVIEW_MAX_HEIGHT: f32 = 420.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisualizerSplitSlot {
+    CratesDock,
+    CratesInspector,
+    NucleusDock,
+    NucleusPreview,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VisualizerSplitBounds {
+    pub default_h: f32,
+    pub min_h: f32,
+    pub max_h: f32,
+    /// `true` when the pane sits above the flex center (dragging down grows it);
+    /// `false` when the pane sits below the flex center (dragging up grows it).
+    pub grow_down: bool,
+}
+
+impl VisualizerSplitSlot {
+    pub(crate) const fn bounds(self) -> VisualizerSplitBounds {
+        match self {
+            Self::CratesDock => VisualizerSplitBounds {
+                default_h: CRATES_DOCK_DEFAULT_HEIGHT,
+                min_h: CRATES_DOCK_MIN_HEIGHT,
+                max_h: CRATES_DOCK_MAX_HEIGHT,
+                grow_down: true,
+            },
+            Self::CratesInspector => VisualizerSplitBounds {
+                default_h: CRATES_INSPECTOR_DEFAULT_HEIGHT,
+                min_h: CRATES_INSPECTOR_MIN_HEIGHT,
+                max_h: CRATES_INSPECTOR_MAX_HEIGHT,
+                grow_down: false,
+            },
+            Self::NucleusDock => VisualizerSplitBounds {
+                default_h: NUCLEUS_DOCK_DEFAULT_HEIGHT,
+                min_h: NUCLEUS_DOCK_MIN_HEIGHT,
+                max_h: NUCLEUS_DOCK_MAX_HEIGHT,
+                grow_down: false,
+            },
+            Self::NucleusPreview => VisualizerSplitBounds {
+                default_h: NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
+                min_h: NUCLEUS_PREVIEW_MIN_HEIGHT,
+                max_h: NUCLEUS_PREVIEW_MAX_HEIGHT,
+                grow_down: false,
+            },
+        }
+    }
+}
+
+pub(crate) fn clamp_visualizer_split_height(slot: VisualizerSplitSlot, raw_height: f32) -> f32 {
+    let b = slot.bounds();
+    if !raw_height.is_finite() {
+        return b.default_h;
+    }
+    raw_height.clamp(b.min_h, b.max_h)
+}
+
+pub(crate) fn compute_visualizer_split_drag_height(
+    slot: VisualizerSplitSlot,
+    start_h: f32,
+    delta_y: f32,
+) -> f32 {
+    let b = slot.bounds();
+    let target = if b.grow_down {
+        start_h + delta_y
+    } else {
+        start_h - delta_y
+    };
+    clamp_visualizer_split_height(slot, target)
+}
+
+pub(crate) struct VisualizerVSplitPane {
+    pub height: f32,
+    pub element: gpui::AnyElement,
+    pub splitter: Option<gpui::AnyElement>,
+}
+
+pub(crate) fn visualizer_v_split_layout(
+    id: impl Into<gpui::ElementId>,
+    top: Option<VisualizerVSplitPane>,
+    center_min_h: f32,
+    center: gpui::AnyElement,
+    bottom: Vec<VisualizerVSplitPane>,
+) -> gpui::Stateful<gpui::Div> {
+    let mut col = v_flex().id(id).size_full().min_h_0().overflow_hidden();
+    if let Some(pane) = top {
+        col = col
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(pane.height))
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(pane.element),
+            )
+            .children(pane.splitter);
+    }
+    col = col.child(
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(px(center_min_h))
+            .overflow_hidden()
+            .child(center),
+    );
+    for pane in bottom {
+        col = col.children(pane.splitter).child(
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(pane.height))
+                .min_h_0()
+                .overflow_hidden()
+                .child(pane.element),
+        );
+    }
+    col
+}
+
+#[cfg(test)]
 pub(crate) fn crates_deps_resizable_body(
     dock: impl IntoElement,
+    dock_height: f32,
     canvas_area: impl IntoElement,
-    inspector: Option<gpui::AnyElement>,
-) -> impl IntoElement {
-    v_resizable(SharedString::from("crates-deps-v-split"))
-        .child(
-            resizable_panel()
-                .input_size(gpui_component::Size::Size(px(96.0)))
-                .min_size(px(48.0))
-                .child(dock),
-        )
-        .child(
-            resizable_panel()
-                .input_size(gpui_component::Size::Size(px(320.0)))
-                .min_size(px(140.0))
-                .child(canvas_area),
-        )
-        .when_some(inspector, |resizable, panel| {
-            resizable.child(
-                resizable_panel()
-                    .input_size(gpui_component::Size::Size(px(180.0)))
-                    .min_size(px(88.0))
-                    .child(panel),
-            )
+    inspector: Option<(gpui::AnyElement, f32)>,
+) -> gpui::Stateful<gpui::Div> {
+    let static_splitter = || {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .w_full()
+            .h(px(5.0))
+            .child(div().w_full().h(px(1.0)).bg(theme::hairline_border()))
+            .into_any_element()
+    };
+    let top = VisualizerVSplitPane {
+        height: clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, dock_height),
+        element: dock.into_any_element(),
+        splitter: Some(static_splitter()),
+    };
+    let bottom = inspector
+        .into_iter()
+        .map(|(el, h)| VisualizerVSplitPane {
+            height: clamp_visualizer_split_height(VisualizerSplitSlot::CratesInspector, h),
+            element: el,
+            splitter: Some(static_splitter()),
         })
+        .collect();
+    visualizer_v_split_layout(
+        "crates-deps-v-split",
+        Some(top),
+        140.0,
+        canvas_area.into_any_element(),
+        bottom,
+    )
 }
 
 pub(crate) fn visualizer_mode_tooltip(mode: VisualizerMode) -> &'static str {
@@ -1031,7 +1177,158 @@ pub struct ProjectedQuarkNode {
     pub radius: f32,
 }
 
+pub(crate) fn should_pump_visualizer(
+    workspace_mode: WorkspaceMode,
+    inspector_collapsed: bool,
+    right_rail_tab: RightRailTab,
+    visualizer_mode: VisualizerMode,
+) -> bool {
+    workspace_mode != WorkspaceMode::Selector
+        && !inspector_collapsed
+        && right_rail_tab == RightRailTab::Visualizer
+        && visualizer_mode == VisualizerMode::Swarm3D
+}
+
+pub(crate) fn step_visualizer_animation(
+    yaw: &mut f32,
+    anim_secs: &mut f32,
+    auto_spin: bool,
+    has_excited_nodes: bool,
+    dt: f32,
+) -> bool {
+    if auto_spin {
+        *yaw = (*yaw + dt * 0.28) % (2.0 * PI);
+        *anim_secs = (*anim_secs + dt) % 1000.0;
+        true
+    } else if has_excited_nodes {
+        *anim_secs = (*anim_secs + dt) % 1000.0;
+        true
+    } else {
+        false
+    }
+}
+
 impl super::Chamber {
+    pub(super) fn visualizer_split_height(&self, slot: VisualizerSplitSlot) -> f32 {
+        let raw = match slot {
+            VisualizerSplitSlot::CratesDock => self.visualizer_crates_dock_height,
+            VisualizerSplitSlot::CratesInspector => self.visualizer_crates_inspector_height,
+            VisualizerSplitSlot::NucleusDock => self.visualizer_nucleus_dock_height,
+            VisualizerSplitSlot::NucleusPreview => self.visualizer_nucleus_preview_height,
+        };
+        clamp_visualizer_split_height(slot, raw)
+    }
+
+    pub(super) fn set_visualizer_split_height(&mut self, slot: VisualizerSplitSlot, height: f32) {
+        let clamped = clamp_visualizer_split_height(slot, height);
+        match slot {
+            VisualizerSplitSlot::CratesDock => self.visualizer_crates_dock_height = clamped,
+            VisualizerSplitSlot::CratesInspector => {
+                self.visualizer_crates_inspector_height = clamped;
+            }
+            VisualizerSplitSlot::NucleusDock => self.visualizer_nucleus_dock_height = clamped,
+            VisualizerSplitSlot::NucleusPreview => self.visualizer_nucleus_preview_height = clamped,
+        }
+    }
+
+    fn visualizer_v_splitter(
+        &self,
+        id: &'static str,
+        slot: VisualizerSplitSlot,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let current_h = self.visualizer_split_height(slot);
+        let is_dragging = self
+            .visualizer_split_drag
+            .is_some_and(|(active_slot, _, _)| active_slot == slot);
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .w_full()
+            .h(px(5.0))
+            .cursor_row_resize()
+            .bg(gpui::transparent_black())
+            .hover(|s| s.bg(theme::accent().opacity(0.14)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    this.visualizer_split_drag = Some((slot, f32::from(ev.position.y), current_h));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .bg(if is_dragging {
+                        theme::accent().opacity(0.75).into()
+                    } else {
+                        theme::hairline_border()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn visualizer_v_split(
+        &self,
+        id: &'static str,
+        top: Option<(&'static str, VisualizerSplitSlot, gpui::AnyElement)>,
+        center_min_h: f32,
+        center: gpui::AnyElement,
+        bottom: Vec<(&'static str, VisualizerSplitSlot, gpui::AnyElement)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let top_pane = top.map(|(splitter_id, slot, element)| VisualizerVSplitPane {
+            height: self.visualizer_split_height(slot),
+            element,
+            splitter: Some(self.visualizer_v_splitter(splitter_id, slot, cx)),
+        });
+        let bottom_panes = bottom
+            .into_iter()
+            .map(|(splitter_id, slot, element)| VisualizerVSplitPane {
+                height: self.visualizer_split_height(slot),
+                element,
+                splitter: Some(self.visualizer_v_splitter(splitter_id, slot, cx)),
+            })
+            .collect();
+
+        visualizer_v_split_layout(id, top_pane, center_min_h, center, bottom_panes)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                let Some((slot, start_y, start_h)) = this.visualizer_split_drag else {
+                    return;
+                };
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let dy = f32::from(ev.position.y) - start_y;
+                    let next_h = compute_visualizer_split_drag_height(slot, start_h, dy);
+                    this.set_visualizer_split_height(slot, next_h);
+                    cx.notify();
+                } else {
+                    this.visualizer_split_drag = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                    if this.visualizer_split_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                    if this.visualizer_split_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
     pub(crate) fn has_excited_visualizer_nodes(&self) -> bool {
         self.view.roster.iter().any(|row| {
             let activity = self
@@ -1046,24 +1343,30 @@ impl super::Chamber {
     }
 
     pub(crate) fn pump_visualizer(&mut self, cx: &mut Context<Self>) {
-        if self.workspace_mode == WorkspaceMode::Selector
-            || self.prefs.inspector_collapsed
-            || self.right_rail_tab != RightRailTab::Visualizer
-        {
+        if !should_pump_visualizer(
+            self.workspace_mode,
+            self.prefs.inspector_collapsed,
+            self.right_rail_tab,
+            self.visualizer_mode,
+        ) {
             self.visualizer_last_tick = None;
             return;
         }
         let now = std::time::Instant::now();
         let dt = self
             .visualizer_last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.1))
-            .unwrap_or(0.033);
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.25))
+            .unwrap_or(0.1);
         self.visualizer_last_tick = Some(now);
 
-        if self.visualizer_auto_spin {
-            self.visualizer_yaw = (self.visualizer_yaw + dt * 0.28) % (2.0 * PI);
-            cx.notify();
-        } else if self.has_excited_visualizer_nodes() {
+        let excited = self.has_excited_visualizer_nodes();
+        if step_visualizer_animation(
+            &mut self.visualizer_yaw,
+            &mut self.visualizer_anim_secs,
+            self.visualizer_auto_spin,
+            excited,
+            dt,
+        ) {
             cx.notify();
         }
     }
@@ -1071,7 +1374,7 @@ impl super::Chamber {
     /// Render the interactive 3D Cosmic Sphere Topology visualizer view.
     pub(super) fn swarm_3d_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Utc::now();
-        let time_secs = (now.timestamp_millis() % 1_000_000) as f32 / 1000.0;
+        let time_secs = self.visualizer_anim_secs;
 
         let yaw = self.visualizer_yaw;
         let pitch = self.visualizer_pitch;
@@ -1365,6 +1668,8 @@ impl super::Chamber {
                         this.visualizer_yaw = iso_yaw;
                         this.visualizer_pitch = iso_pitch;
                         this.visualizer_auto_spin = false;
+                        this.visualizer_last_mouse = None;
+                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
                         cx.notify();
                     })),
             )
@@ -1376,6 +1681,8 @@ impl super::Chamber {
                         this.visualizer_yaw = top_yaw;
                         this.visualizer_pitch = top_pitch;
                         this.visualizer_auto_spin = false;
+                        this.visualizer_last_mouse = None;
+                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
                         cx.notify();
                     })),
             )
@@ -1389,6 +1696,8 @@ impl super::Chamber {
                         this.visualizer_yaw = orch_yaw;
                         this.visualizer_pitch = orch_pitch;
                         this.visualizer_auto_spin = false;
+                        this.visualizer_last_mouse = None;
+                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
                         cx.notify();
                     })),
             )
@@ -2469,6 +2778,13 @@ impl super::Chamber {
                     }
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.visualizer_last_mouse = None;
+                    SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
                 if ev.pressed_button == Some(MouseButton::Left) {
                     if let Some(last_pos) = this.visualizer_last_mouse {
@@ -2483,8 +2799,6 @@ impl super::Chamber {
                             this.visualizer_last_mouse = Some(ev.position);
                             cx.notify();
                         }
-                    } else {
-                        this.visualizer_last_mouse = Some(ev.position);
                     }
                 } else {
                     this.visualizer_last_mouse = None;
@@ -3213,7 +3527,7 @@ impl super::Chamber {
             .child(canvas_elem)
             .children(node_cards);
 
-        // Crate Chips Dock (top-anchored below filter bar, alphabetically sorted, scrollable in v_resizable)
+        // Crate Chips Dock (top-anchored below filter bar, alphabetically sorted, flush edge-to-edge)
         let dock_is_empty = visible_crates.is_empty();
         let crate_chips_dock = div()
             .relative()
@@ -3221,9 +3535,7 @@ impl super::Chamber {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .border_b_1()
-            .border_color(theme::hairline_border())
-            .bg(theme::glass_card().opacity(0.40))
+            .bg(theme::glass_card().opacity(0.35))
             .child(
                 div()
                     .id("crates-dock-scroll")
@@ -3551,10 +3863,20 @@ impl super::Chamber {
                 .into_any_element()
         });
 
-        let resizable_body = crates_deps_resizable_body(
-            crate_chips_dock,
-            canvas_container,
-            crate_inspector,
+        let resizable_body = self.visualizer_v_split(
+            "crates-deps-v-split",
+            Some((
+                "crates-dock-splitter",
+                VisualizerSplitSlot::CratesDock,
+                crate_chips_dock.into_any_element(),
+            )),
+            140.0,
+            canvas_container.into_any_element(),
+            crate_inspector
+                .into_iter()
+                .map(|el| ("crates-inspector-splitter", VisualizerSplitSlot::CratesInspector, el))
+                .collect(),
+            cx,
         );
 
         v_flex()
@@ -4317,7 +4639,12 @@ mod tests {
                     .w(px(360.0))
                     .h(px(640.0))
                     .overflow_hidden()
-                    .child(crates_deps_resizable_body(dock, canvas_area, Some(inspector)))
+                    .child(crates_deps_resizable_body(
+                        dock,
+                        CRATES_DOCK_DEFAULT_HEIGHT,
+                        canvas_area,
+                        Some((inspector, CRATES_INSPECTOR_DEFAULT_HEIGHT)),
+                    ))
             }
         }
 
@@ -4338,21 +4665,127 @@ mod tests {
         let dock_bounds = dock_check.bounds();
         let insp_bounds = insp_check.bounds();
         assert!(
-            dock_bounds.size.height >= px(48.0) && dock_bounds.size.width <= px(360.0),
-            "crates dock must preserve min height and stay bounded: {dock_bounds:?}"
+            dock_bounds.size.height >= px(CRATES_DOCK_MIN_HEIGHT)
+                && dock_bounds.size.height <= px(CRATES_DOCK_DEFAULT_HEIGHT + 1.0)
+                && dock_bounds.size.width <= px(360.0),
+            "crates dock must open compact (~84px) and stay bounded: {dock_bounds:?}"
         );
         assert!(
             dock_check.max_offset().y > px(0.0),
-            "crates dock must scroll when chip list exceeds resizable pane height"
+            "crates dock must scroll when chip list exceeds persistent split pane height"
         );
         assert!(
-            insp_bounds.size.height >= px(88.0) && insp_bounds.size.width <= px(360.0),
+            insp_bounds.size.height >= px(CRATES_INSPECTOR_MIN_HEIGHT)
+                && insp_bounds.size.width <= px(360.0),
             "crate inspector drawer must preserve min height and stay bounded: {insp_bounds:?}"
         );
         assert!(
             insp_check.max_offset().y > px(0.0),
-            "crate inspector drawer must scroll cleanly inside resizable panel"
+            "crate inspector drawer must scroll cleanly inside persistent split panel"
         );
+    }
+
+    #[test]
+    fn visualizer_persistent_split_clamping_and_drag_direction() {
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, 12.0),
+            CRATES_DOCK_MIN_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, 999.0),
+            CRATES_DOCK_MAX_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesDock, f32::NAN),
+            CRATES_DOCK_DEFAULT_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::CratesInspector, 40.0),
+            CRATES_INSPECTOR_MIN_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::NucleusDock, 900.0),
+            NUCLEUS_DOCK_MAX_HEIGHT
+        );
+        assert_eq!(
+            clamp_visualizer_split_height(VisualizerSplitSlot::NucleusPreview, 10.0),
+            NUCLEUS_PREVIEW_MIN_HEIGHT
+        );
+
+        // Top dock grows downward (+delta_y); bottom panes grow upward (-delta_y).
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::CratesDock, 84.0, 20.0),
+            104.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::CratesInspector, 180.0, -30.0),
+            210.0
+        );
+        assert_eq!(
+            compute_visualizer_split_drag_height(VisualizerSplitSlot::NucleusDock, 130.0, 40.0),
+            90.0
+        );
+    }
+
+    #[test]
+    fn pump_visualizer_gates_by_mode_and_freezes_anim_secs_when_paused() {
+        assert!(should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Selector,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            true,
+            RightRailTab::Visualizer,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Git,
+            VisualizerMode::Swarm3D,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::CratesAndModules,
+        ));
+        assert!(!should_pump_visualizer(
+            WorkspaceMode::Chamber,
+            false,
+            RightRailTab::Visualizer,
+            VisualizerMode::NucleusGraph,
+        ));
+
+        // Paused & idle (e.g. after Iso/Top/Focus Orch): neither yaw nor anim_secs moves.
+        let mut yaw = 0.785;
+        let mut anim_secs = 12.5;
+        let notified = step_visualizer_animation(&mut yaw, &mut anim_secs, false, false, 0.1);
+        assert!(!notified);
+        assert_eq!(yaw, 0.785);
+        assert_eq!(anim_secs, 12.5);
+
+        // Paused with excited nodes: anim_secs advances for halo pulses, yaw stays fixed.
+        let notified_excited =
+            step_visualizer_animation(&mut yaw, &mut anim_secs, false, true, 0.1);
+        assert!(notified_excited);
+        assert_eq!(yaw, 0.785);
+        assert!((anim_secs - 12.6).abs() < 1e-5);
+
+        // Auto-spin active: both yaw and anim_secs advance.
+        let notified_spin = step_visualizer_animation(&mut yaw, &mut anim_secs, true, false, 0.1);
+        assert!(notified_spin);
+        assert!((yaw - (0.785 + 0.028)).abs() < 1e-5);
+        assert!((anim_secs - 12.7).abs() < 1e-5);
     }
 
     #[test]

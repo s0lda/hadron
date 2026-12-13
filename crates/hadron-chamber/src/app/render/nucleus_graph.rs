@@ -9,8 +9,6 @@ use std::f32::consts::PI;
 use super::*;
 use super::visualizer::{Point3D, Rotation3D, focus_angles_for_spherical};
 use gpui::{canvas, fill, point, px, size, Bounds, MouseButton, PathBuilder};
-use gpui_component::resizable::{resizable_panel, v_resizable};
-use gpui_component::StyleSized;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NucleusHealthBadgeState {
@@ -241,7 +239,7 @@ pub(crate) fn nucleus_note_chip_tooltip(
 /// Builds the selected-note inspector layout with a pinned header, scrollable body chrome
 /// (title, links, orphan/dead-link remediation banners), and a collapse-guarded preview box
 /// (`min_h(NUCLEUS_PREVIEW_MIN_HEIGHT)`) with its own vertical scrollbar so stacked banners
-/// inside `v_resizable(min_size = 100px)` never squeeze `#nucleus-preview-*` to `0px`.
+/// inside the persistent vertical split (`min_h = 100px`) never squeeze `#nucleus-preview-*` to `0px`.
 pub(crate) fn nucleus_selected_note_panel_layout(
     inspector_scroll: &ScrollHandle,
     preview_scroll: &ScrollHandle,
@@ -1264,6 +1262,13 @@ impl super::Chamber {
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _window, cx| {
                 this.nucleus_graph_canvas_center.set(canvas_center_cell.get());
                 if ev.pressed_button == Some(MouseButton::Left) {
@@ -1277,8 +1282,6 @@ impl super::Chamber {
                             this.nucleus_graph_last_mouse = Some(ev.position);
                             cx.notify();
                         }
-                    } else {
-                        this.nucleus_graph_last_mouse = Some(ev.position);
                     }
                 } else {
                     this.nucleus_graph_last_mouse = None;
@@ -1337,6 +1340,13 @@ impl super::Chamber {
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
             .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _window, cx| {
                 cx.stop_propagation();
                 let center = canvas_center_for_scroll.get();
@@ -1380,9 +1390,9 @@ impl super::Chamber {
             .gap_1p5()
             .px_3()
             .py_1p5()
-            .border_t_1()
+            .border_b_1()
             .border_color(theme::hairline_border())
-            .bg(theme::glass_card().opacity(0.60))
+            .bg(theme::glass_card().opacity(0.35))
             .child(
                 h_flex()
                     .min_w_0()
@@ -1605,7 +1615,6 @@ impl super::Chamber {
                 .py_2()
                 .pr_4()
                 .gap_1p5()
-                .bg(theme::glass_card().opacity(0.40))
                 .children(filtered_notes.iter().map(|n| {
                     let slug = n.slug.clone();
                     let is_sel = selected_note.as_deref() == Some(&slug);
@@ -1720,7 +1729,9 @@ impl super::Chamber {
             .vertical_scrollbar(&self.nucleus_notes_scroll);
 
         // Selected Note Inspector Panel (collapse-guarded so stacked banners never squeeze preview to 0px)
-        let selected_note_panel = selected_note.as_ref().and_then(|slug| cached.nodes.get(slug)).map(|n| {
+        let selected_note_panel = if let Some(n) =
+            selected_note.as_ref().and_then(|slug| cached.nodes.get(slug))
+        {
             let n_slug = n.slug.clone();
             let content_preview = cached
                 .note_bodies
@@ -1831,6 +1842,199 @@ impl super::Chamber {
                 )
                 .child(header_actions);
 
+            let orphan_banner = if is_orphan {
+                let index_slug_tip = slug_for_index.clone();
+                let delete_slug_tip = slug_for_delete.clone();
+                Some(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme::warning().opacity(0.10))
+                        .border_1()
+                        .border_color(theme::warning().opacity(0.35))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::warning())
+                                .child("Orphan Note:"),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme::glass_card())
+                                .border_1()
+                                .border_color(theme::hairline_border())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::warning())
+                                        .child(format!("[[{}]]", n_slug)),
+                                )
+                                .child(
+                                    widgets::chip_button("nucleus-action-index-orphan")
+                                        .bg(theme::accent_soft())
+                                        .border_color(theme::accent().opacity(0.45))
+                                        .text_color(theme::accent())
+                                        .child("+ Add to Index")
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(format!(
+                                                "Add [[{index_slug_tip}]] to .hadron/nucleus/index.md"
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.spawn_nucleus_remediation(
+                                                repo_for_index.clone(),
+                                                NucleusRemediationOp::IndexOrphans(vec![
+                                                    slug_for_index.clone(),
+                                                ]),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    widgets::chip_button("nucleus-action-delete-orphan")
+                                        .bg(theme::danger_soft())
+                                        .border_color(theme::error().opacity(0.45))
+                                        .text_color(theme::error())
+                                        .child("Delete Orphan")
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(format!(
+                                                "Delete unindexed note {delete_slug_tip}.md"
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.spawn_nucleus_remediation(
+                                                repo_for_delete.clone(),
+                                                NucleusRemediationOp::DeleteOrphans(vec![
+                                                    slug_for_delete.clone(),
+                                                ]),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                )
+            } else {
+                None
+            };
+
+            let dead_links_banner = if !note_dead_targets.is_empty() {
+                let src_slug = n_slug.clone();
+                let repo_for_links = repo_root.clone();
+                Some(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme::error().opacity(0.10))
+                        .border_1()
+                        .border_color(theme::error().opacity(0.35))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::error())
+                                .child("Dead Links:"),
+                        )
+                        .children(note_dead_targets.into_iter().map(|target| {
+                            let src_for_unlink = src_slug.clone();
+                            let tgt_for_unlink = target.clone();
+                            let tgt_for_stub = target.clone();
+                            let unlink_tip = target.clone();
+                            let stub_tip = target.clone();
+                            let repo_unlink = repo_for_links.clone();
+                            let repo_stub = repo_for_links.clone();
+
+                            h_flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme::glass_card())
+                                .border_1()
+                                .border_color(theme::hairline_border())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::error())
+                                        .child(format!("[[{}]]", target)),
+                                )
+                                .child(
+                                    widgets::chip_button(SharedString::from(format!(
+                                        "nucleus-unlink-{}-{}",
+                                        src_for_unlink, target
+                                    )))
+                                    .bg(theme::danger_soft())
+                                    .border_color(theme::error().opacity(0.45))
+                                    .text_color(theme::error())
+                                    .child("Unlink")
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(format!(
+                                            "Remove broken [[{unlink_tip}]] link from note"
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.spawn_nucleus_remediation(
+                                            repo_unlink.clone(),
+                                            NucleusRemediationOp::UnlinkDeadLinks(vec![(
+                                                src_for_unlink.clone(),
+                                                tgt_for_unlink.clone(),
+                                            )]),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    widgets::chip_button(SharedString::from(format!(
+                                        "nucleus-stub-{}-{}",
+                                        src_slug, target
+                                    )))
+                                    .bg(theme::accent_soft())
+                                    .border_color(theme::accent().opacity(0.45))
+                                    .text_color(theme::accent())
+                                    .child("+ Create Stub")
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(format!(
+                                            "Create stub note notes/{stub_tip}.md and index it"
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.spawn_nucleus_remediation(
+                                            repo_stub.clone(),
+                                            NucleusRemediationOp::CreateStub(
+                                                tgt_for_stub.clone(),
+                                            ),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                        })),
+                )
+            } else {
+                None
+            };
+
             let body_chrome = v_flex()
                 .w_full()
                 .min_w_0()
@@ -1854,231 +2058,49 @@ impl super::Chamber {
                         .child(format!("Incoming: {} link(s)", n.incoming_links.len()))
                         .child(format!("Outgoing: {} link(s)", n.outgoing_links.len())),
                 )
-                .when(is_orphan, |panel| {
-                    let index_slug_tip = slug_for_index.clone();
-                    let delete_slug_tip = slug_for_delete.clone();
-                    panel.child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme::warning().opacity(0.10))
-                            .border_1()
-                            .border_color(theme::warning().opacity(0.35))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::warning())
-                                    .child("Orphan Note:"),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme::glass_card())
-                                    .border_1()
-                                    .border_color(theme::hairline_border())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::warning())
-                                            .child(format!("[[{}]]", n_slug)),
-                                    )
-                                    .child(
-                                        widgets::chip_button("nucleus-action-index-orphan")
-                                            .bg(theme::accent_soft())
-                                            .border_color(theme::accent().opacity(0.45))
-                                            .text_color(theme::accent())
-                                            .child("+ Add to Index")
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(format!(
-                                                    "Add [[{index_slug_tip}]] to .hadron/nucleus/index.md"
-                                                ))
-                                                .build(window, cx)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.spawn_nucleus_remediation(
-                                                    repo_for_index.clone(),
-                                                    NucleusRemediationOp::IndexOrphans(vec![
-                                                        slug_for_index.clone(),
-                                                    ]),
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        widgets::chip_button("nucleus-action-delete-orphan")
-                                            .bg(theme::danger_soft())
-                                            .border_color(theme::error().opacity(0.45))
-                                            .text_color(theme::error())
-                                            .child("Delete Orphan")
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(format!(
-                                                    "Delete unindexed note {delete_slug_tip}.md"
-                                                ))
-                                                .build(window, cx)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.spawn_nucleus_remediation(
-                                                    repo_for_delete.clone(),
-                                                    NucleusRemediationOp::DeleteOrphans(vec![
-                                                        slug_for_delete.clone(),
-                                                    ]),
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    )
-                })
-                .when(!note_dead_targets.is_empty(), |panel| {
-                    let src_slug = n_slug.clone();
-                    let repo_for_links = repo_root.clone();
-                    panel.child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme::error().opacity(0.10))
-                            .border_1()
-                            .border_color(theme::error().opacity(0.35))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::error())
-                                    .child("Dead Links:"),
-                            )
-                            .children(note_dead_targets.into_iter().map(move |target| {
-                                let src_for_unlink = src_slug.clone();
-                                let tgt_for_unlink = target.clone();
-                                let tgt_for_stub = target.clone();
-                                let unlink_tip = target.clone();
-                                let stub_tip = target.clone();
-                                let repo_unlink = repo_for_links.clone();
-                                let repo_stub = repo_for_links.clone();
+                .children(orphan_banner)
+                .children(dead_links_banner);
 
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme::glass_card())
-                                    .border_1()
-                                    .border_color(theme::hairline_border())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::error())
-                                            .child(format!("[[{}]]", target)),
-                                    )
-                                    .child(
-                                        widgets::chip_button(SharedString::from(format!(
-                                            "nucleus-unlink-{}-{}",
-                                            src_for_unlink, target
-                                        )))
-                                        .bg(theme::danger_soft())
-                                        .border_color(theme::error().opacity(0.45))
-                                        .text_color(theme::error())
-                                        .child("Unlink")
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(format!(
-                                                "Remove broken [[{unlink_tip}]] link from note"
-                                            ))
-                                            .build(window, cx)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.spawn_nucleus_remediation(
-                                                repo_unlink.clone(),
-                                                NucleusRemediationOp::UnlinkDeadLinks(vec![(
-                                                    src_for_unlink.clone(),
-                                                    tgt_for_unlink.clone(),
-                                                )]),
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        widgets::chip_button(SharedString::from(format!(
-                                            "nucleus-stub-{}-{}",
-                                            src_slug, target
-                                        )))
-                                        .bg(theme::accent_soft())
-                                        .border_color(theme::accent().opacity(0.45))
-                                        .text_color(theme::accent())
-                                        .child("+ Create Stub")
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(format!(
-                                                "Create stub note notes/{stub_tip}.md and index it"
-                                            ))
-                                            .build(window, cx)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.spawn_nucleus_remediation(
-                                                repo_stub.clone(),
-                                                NucleusRemediationOp::CreateStub(
-                                                    tgt_for_stub.clone(),
-                                                ),
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                            })),
-                    )
-                });
-
-            nucleus_selected_note_panel_layout(
+            Some(nucleus_selected_note_panel_layout(
                 &self.nucleus_inspector_scroll,
                 &self.nucleus_preview_scroll,
                 inspector_header,
                 body_chrome,
                 SharedString::from(format!("nucleus-preview-{}", n.slug)),
                 content_preview,
-            )
-        });
+            ))
+        } else {
+            None
+        };
 
         let notes_dock_group = v_flex()
             .size_full()
             .overflow_hidden()
+            .bg(theme::glass_card().opacity(0.35))
             .child(filter_pills)
             .child(note_chips_dock);
 
-        let resizable_body = v_resizable(SharedString::from("nucleus-graph-v-split"))
-            .child(
-                resizable_panel()
-                    .input_size(gpui_component::Size::Size(px(320.0)))
-                    .min_size(px(160.0))
-                    .child(canvas_container),
-            )
-            .child(
-                resizable_panel()
-                    .input_size(gpui_component::Size::Size(px(130.0)))
-                    .min_size(px(70.0))
-                    .child(notes_dock_group),
-            )
-            .when_some(selected_note_panel, |resizable, panel| {
-                resizable.child(
-                    resizable_panel()
-                        .input_size(gpui_component::Size::Size(px(220.0)))
-                        .min_size(px(100.0))
-                        .child(panel.size_full().min_h_0().overflow_hidden()),
-                )
-            });
+        let mut bottom_panes = vec![(
+            "nucleus-dock-splitter",
+            super::visualizer::VisualizerSplitSlot::NucleusDock,
+            notes_dock_group.into_any_element(),
+        )];
+        if let Some(panel) = selected_note_panel {
+            bottom_panes.push((
+                "nucleus-preview-splitter",
+                super::visualizer::VisualizerSplitSlot::NucleusPreview,
+                panel.size_full().min_h_0().overflow_hidden().into_any_element(),
+            ));
+        }
+
+        let resizable_body = self.visualizer_v_split(
+            "nucleus-graph-v-split",
+            None,
+            160.0,
+            canvas_container.into_any_element(),
+            bottom_panes,
+            cx,
+        );
 
         v_flex()
             .id("nucleus-graph-container")
@@ -2564,7 +2586,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         cx.update(gpui_component::init);
 
-        // Worst-case squeezed height: v_resizable min_size (100px) at narrow 360px rail width.
+        // Worst-case squeezed height: persistent vertical split min_h (100px) at narrow 360px rail width.
         let insp_min = ScrollHandle::new();
         let prev_min = ScrollHandle::new();
         let insp_min_check = insp_min.clone();
@@ -2700,6 +2722,121 @@ mod tests {
         assert_eq!(
             filter_nucleus_nodes_with_query(&cached, Some("dead_links"), "beta"),
             HashSet::from(["beta-theme".to_string()])
+        );
+    }
+
+    #[test]
+    fn nucleus_graph_persistent_v_split_preserves_heights_and_scrolls() {
+        use super::visualizer::{
+            clamp_visualizer_split_height, visualizer_v_split_layout, VisualizerSplitSlot,
+            VisualizerVSplitPane, NUCLEUS_DOCK_DEFAULT_HEIGHT, NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
+        };
+        use gpui::{Render, ScrollHandle, TestAppContext};
+
+        struct NucleusSplitHarness {
+            dock_scroll: ScrollHandle,
+            preview_scroll: ScrollHandle,
+            inspector_scroll: ScrollHandle,
+        }
+
+        impl Render for NucleusSplitHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let dock = div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("nucleus-notes-dock-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dock_scroll)
+                            .children((0usize..24).map(|i| div().h(px(20.0)).child(format!("note-{i}")))),
+                    )
+                    .vertical_scrollbar(&self.dock_scroll)
+                    .into_any_element();
+
+                let panel = nucleus_selected_note_panel_layout(
+                    &self.inspector_scroll,
+                    &self.preview_scroll,
+                    div().h(px(20.0)).child("note-slug"),
+                    div().h(px(16.0)).child("metadata"),
+                    "nucleus-preview-split-test",
+                    (0usize..20).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n"),
+                )
+                .into_any_element();
+
+                let static_splitter = || {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(5.0))
+                        .into_any_element()
+                };
+
+                let layout = visualizer_v_split_layout(
+                    "nucleus-graph-v-split",
+                    None,
+                    160.0,
+                    div().id("nucleus-canvas-test").size_full().into_any_element(),
+                    vec![
+                        VisualizerVSplitPane {
+                            height: clamp_visualizer_split_height(
+                                VisualizerSplitSlot::NucleusDock,
+                                NUCLEUS_DOCK_DEFAULT_HEIGHT,
+                            ),
+                            element: dock,
+                            splitter: Some(static_splitter()),
+                        },
+                        VisualizerVSplitPane {
+                            height: clamp_visualizer_split_height(
+                                VisualizerSplitSlot::NucleusPreview,
+                                NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
+                            ),
+                            element: panel,
+                            splitter: Some(static_splitter()),
+                        },
+                    ],
+                );
+
+                div().w(px(360.0)).h(px(640.0)).overflow_hidden().child(layout)
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        let dock_scroll = ScrollHandle::new();
+        let preview_scroll = ScrollHandle::new();
+        let inspector_scroll = ScrollHandle::new();
+        let dock_check = dock_scroll.clone();
+        let prev_check = preview_scroll.clone();
+
+        let (_view, vcx) = cx.add_window_view(|_, _| NucleusSplitHarness {
+            dock_scroll,
+            preview_scroll,
+            inspector_scroll,
+        });
+        vcx.refresh().expect("refresh nucleus split harness");
+
+        let dock_bounds = dock_check.bounds();
+        let prev_bounds = prev_check.bounds();
+        assert!(
+            (f32::from(dock_bounds.size.height) - NUCLEUS_DOCK_DEFAULT_HEIGHT).abs() <= 2.0,
+            "nucleus dock should match persistent default height: {dock_bounds:?}"
+        );
+        assert!(
+            dock_check.max_offset().y > px(0.0),
+            "nucleus dock should scroll cleanly inside persistent vertical split"
+        );
+        assert!(
+            prev_bounds.size.height >= px(NUCLEUS_PREVIEW_MIN_HEIGHT - 2.0),
+            "nucleus preview must stay above min height inside persistent vertical split: {prev_bounds:?}"
         );
     }
 }

@@ -421,6 +421,12 @@ struct Chamber {
     pub(super) visualizer_hovered_quark: Option<String>,
     pub(super) visualizer_show_catalogue: bool,
     visualizer_last_mouse: Option<gpui::Point<gpui::Pixels>>,
+    pub(super) visualizer_anim_secs: f32,
+    pub(super) visualizer_crates_dock_height: f32,
+    pub(super) visualizer_crates_inspector_height: f32,
+    pub(super) visualizer_nucleus_dock_height: f32,
+    pub(super) visualizer_nucleus_preview_height: f32,
+    pub(super) visualizer_split_drag: Option<(render::visualizer::VisualizerSplitSlot, f32, f32)>,
     pub(super) visualizer_mode: VisualizerMode,
     pub(super) visualizer_selected_crate: Option<String>,
     pub(super) visualizer_crate_filter_input: Entity<InputState>,
@@ -2137,7 +2143,7 @@ impl Chamber {
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(33))
+                .timer(Duration::from_millis(100))
                 .await;
             if this
                 .update(cx, |chamber, cx| chamber.pump_visualizer(cx))
@@ -2351,6 +2357,12 @@ impl Chamber {
             visualizer_hovered_quark: None,
             visualizer_show_catalogue: true,
             visualizer_last_mouse: None,
+            visualizer_anim_secs: 0.0,
+            visualizer_crates_dock_height: render::visualizer::CRATES_DOCK_DEFAULT_HEIGHT,
+            visualizer_crates_inspector_height: render::visualizer::CRATES_INSPECTOR_DEFAULT_HEIGHT,
+            visualizer_nucleus_dock_height: render::visualizer::NUCLEUS_DOCK_DEFAULT_HEIGHT,
+            visualizer_nucleus_preview_height: render::visualizer::NUCLEUS_PREVIEW_DEFAULT_HEIGHT,
+            visualizer_split_drag: None,
             visualizer_mode: VisualizerMode::Swarm3D,
             visualizer_selected_crate: None,
             visualizer_crate_filter_input,
