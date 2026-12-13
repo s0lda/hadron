@@ -582,6 +582,62 @@ fn update_absolute_chain_on_line(trimmed: &str, in_absolute_chain: &mut bool) ->
     triggered
 }
 
+/// Tracks `resizable_panel()` builder chains across lines and detects invalid `.input_size(...)`
+/// calls (which invoke `StyleSized::input_size`, injecting padding/`h_6` while leaving
+/// `ResizablePanel::initial_size == None`), plus standalone `.input_size(...Size::Size(...))`
+/// pixel-sizing misuse in `crates/hadron-chamber/src/`.
+fn update_resizable_panel_chain_on_line(
+    trimmed: &str,
+    in_resizable_panel_chain: &mut bool,
+) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    let bytes = code.as_bytes();
+    let mut triggered = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &code[i..];
+        let preceded_by_ident = i > 0
+            && code[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !preceded_by_ident && rest.starts_with("resizable_panel(") {
+            *in_resizable_panel_chain = true;
+            i += "resizable_panel(".len();
+            continue;
+        }
+        if rest.starts_with(".input_size(") {
+            if *in_resizable_panel_chain {
+                triggered = true;
+            }
+            let open_paren = i + ".input_size".len();
+            let arg_slice = match find_matching_delim(&code, open_paren, b'(', b')') {
+                Some(close_paren) => &code[open_paren + 1..close_paren],
+                None => &code[open_paren + 1..],
+            };
+            if arg_slice.contains("Size::Size(") {
+                triggered = true;
+            }
+            i += ".input_size(".len();
+            continue;
+        }
+        if rest.starts_with(".child(")
+            || rest.starts_with(".children(")
+            || rest.starts_with("div(")
+            || rest.starts_with("h_flex(")
+            || rest.starts_with("v_flex(")
+            || rest.starts_with("let ")
+            || rest.starts_with("return ")
+        {
+            *in_resizable_panel_chain = false;
+        } else if matches!(bytes[i], b';' | b'{' | b'}') || (i == 0 && bytes[i] == b')') {
+            *in_resizable_panel_chain = false;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    triggered
+}
+
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
     let mut search = haystack;
     while let Some(idx) = search.find(needle) {
@@ -1235,6 +1291,7 @@ impl InvariantLinter {
         let mut event_handler = ClosureBraceScope::default();
         let mut seen_tmp_path_in_fn = false;
         let mut in_absolute_chain = false;
+        let mut in_resizable_panel_chain = false;
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
@@ -1247,6 +1304,7 @@ impl InvariantLinter {
                 event_handler.reset();
                 seen_tmp_path_in_fn = false;
                 in_absolute_chain = false;
+                in_resizable_panel_chain = false;
                 if current_file != "/dev/null" && is_hadron_workspace_path(&current_file) {
                     violations.push(InvariantViolation {
                         rule_name: "Untracked .hadron/ Guard".to_string(),
@@ -1274,6 +1332,7 @@ impl InvariantLinter {
                 event_handler.reset();
                 seen_tmp_path_in_fn = false;
                 in_absolute_chain = false;
+                in_resizable_panel_chain = false;
                 continue;
             }
 
@@ -1304,12 +1363,14 @@ impl InvariantLinter {
                     event_handler.reset();
                     seen_tmp_path_in_fn = false;
                     in_absolute_chain = false;
+                    in_resizable_panel_chain = false;
                 } else if is_fn_boundary(trimmed) {
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
                     seen_tmp_path_in_fn = false;
                     in_absolute_chain = false;
+                    in_resizable_panel_chain = false;
                 }
                 if is_background_offload_marker(trimmed) {
                     opened_bg_exec_on_line = true;
@@ -1338,6 +1399,10 @@ impl InvariantLinter {
                 && is_chamber_render_path(&current_file)
                 && !is_comment_or_string_line(trimmed)
                 && update_absolute_chain_on_line(trimmed, &mut in_absolute_chain);
+            let resizable_panel_input_size = is_prod_rs
+                && is_chamber_source_path(&current_file)
+                && !is_comment_or_string_line(trimmed)
+                && update_resizable_panel_chain_on_line(trimmed, &mut in_resizable_panel_chain);
 
             if is_added {
 
@@ -1687,6 +1752,25 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: format!(
                                 "{trimmed} // use a `*_BINDING_CONTEXT` with `&& !Input` for bare-key Rail KeyBindings"
+                            ),
+                        },
+                    );
+                }
+
+                // 15. GPUI ResizablePanel API Guard: `StyleSized::input_size` injects padding/`h_6`
+                // and leaves `ResizablePanel::initial_size == None` (forcing a 50/50 split). Use
+                // `ResizablePanel::size(...)` / `.size_range(...)` or a persistent flex split instead.
+                if resizable_panel_input_size {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "GPUI ResizablePanel API Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // use ResizablePanel::size(...) or a persistent flex split, not StyleSized::input_size(...)"
                             ),
                         },
                     );
@@ -3460,5 +3544,60 @@ diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/ap
             all_violations.is_empty(),
             "current hadron-chamber sources must produce zero GPUI Bare-Key Panel Binding Guard false positives, got: {all_violations:?}"
         );
+    }
+
+    #[test]
+    fn test_gpui_resizable_panel_api_guard_blocks_input_size_and_allows_valid_apis_and_waivers() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/visualizer.rs b/crates/hadron-chamber/src/app/render/visualizer.rs
++++ b/crates/hadron-chamber/src/app/render/visualizer.rs
+@@ -730,1 +730,30 @@ fn layout_body()
++    // resizable_panel().input_size(gpui_component::Size::Size(px(96.0)))
++    let _doc = \"resizable_panel().input_size(Size::Size(px(96.0)))\";
++    let _raw = r#\"resizable_panel().input_size(gpui_component::Size::Size(px(96.0)))\"#;
++    let ok_panel = resizable_panel()
++        .size(px(96.0))
++        .size_range(px(48.0)..px(260.0))
++        .child(Input::new(&s).input_size(Size::Small));
++    let ok_input = Input::new(&s).input_size(Size::XSmall);
++    let bad_inline = resizable_panel().input_size(Size::Small);
++    let bad_multiline = resizable_panel()
++        .size_range(px(48.0)..px(260.0))
++        .input_size(Size::Medium);
+     let context_panel = resizable_panel()
++        .input_size(Size::Large);
++    let bad_standalone_size_enum = panel
++        .input_size(gpui_component::Size::Size(px(120.0)));
++    let bad_short_size_enum = panel
++        .input_size(Size::Size(px(80.0)));
++    let waived = resizable_panel().input_size(gpui_component::Size::Size(px(96.0))); // hadron-allow(gpui-resizable-panel-api-guard): deliberate
++    #[cfg(test)]
++    mod tests {
++        fn check() {
++            let _in_test = resizable_panel().input_size(gpui_component::Size::Size(px(96.0)));
++        }
++    }
+diff --git a/crates/hadron-gluon/src/lib.rs b/crates/hadron-gluon/src/lib.rs
++++ b/crates/hadron-gluon/src/lib.rs
+@@ -1,1 +1,2 @@ fn other_crate()
++    let _other = resizable_panel().input_size(gpui_component::Size::Size(px(96.0)));
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "GPUI ResizablePanel API Guard")
+            .collect();
+        let snippets: Vec<&str> = violations.iter().map(|v| v.snippet.as_str()).collect();
+        assert_eq!(
+            violations.len(),
+            5,
+            "expected exactly 5 unwaived Chamber production violations (inline, multiline, context-chained, qualified Size::Size, short Size::Size), got: {snippets:?}"
+        );
+        assert!(violations[0].snippet.contains("bad_inline"));
+        assert!(violations[1].snippet.contains("Size::Medium"));
+        assert!(violations[2].snippet.contains("Size::Large"));
+        assert!(violations[3].snippet.contains("gpui_component::Size::Size(px(120.0))"));
+        assert!(violations[4].snippet.contains("Size::Size(px(80.0))"));
     }
 }

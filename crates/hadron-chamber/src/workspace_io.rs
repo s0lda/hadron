@@ -922,3 +922,986 @@ pub(crate) fn remove_skill_file(path: &std::path::Path) -> Result<(), String> {
         Err(e) => Err(format!("remove {}: {e}", path.display())),
     }
 }
+
+/// Hard cap on brace-expansion outputs per entrypoint spec to bound memory on malformed inputs.
+const MAX_BRACE_EXPANSIONS: usize = 128;
+
+/// Structured detail entry parsed from `## Component Logic & Details` in `.hadron/nucleus/features.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureComponentDetail {
+    pub title: String,
+    pub status: String,
+    pub files: Vec<String>,
+    pub logic: String,
+}
+
+/// A high-level workspace feature parsed from the `.hadron/nucleus/features.md` feature map table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeatureNode {
+    /// Stable kebab-case identifier derived from `title` (unique within the graph).
+    pub id: String,
+    /// Display title from the `Feature` column.
+    pub title: String,
+    /// Concise feature description from the `Description` column.
+    pub description: String,
+    /// Full human-readable status from the `Status` column (backticks stripped).
+    pub status: String,
+    /// Normalized leading status label (e.g. `"Active"`, `"Experimental"`, `"Deprecated"`).
+    pub status_kind: String,
+    /// Raw entrypoint specs from the `Entrypoint Files` column.
+    pub raw_entrypoints: Vec<String>,
+    /// Brace-expanded, normalized repo-relative entrypoint file paths.
+    pub entrypoints: Vec<String>,
+    /// Sorted unique owning workspace crates / top-level areas derived from `entrypoints`.
+    pub crates: Vec<String>,
+    /// Sorted unique top-level modules derived from `entrypoints`.
+    pub modules: Vec<String>,
+    /// Architectural tier (`0..=3`) used for deterministic layered layout.
+    pub tier: usize,
+    /// Matched `## Component Logic & Details` sections associated with this feature.
+    pub details: Vec<FeatureComponentDetail>,
+}
+
+/// Coupling edge connecting two features that share workspace crates and/or entrypoint files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureEdge {
+    pub source_id: String,
+    pub target_id: String,
+    pub shared_crates: Vec<String>,
+    pub shared_files: Vec<String>,
+    pub weight: usize,
+}
+
+/// Headless-buildable, deterministic feature architecture graph parsed from `.hadron/nucleus/features.md`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CachedFeatureGraph {
+    pub nodes: Vec<FeatureNode>,
+    pub edges: Vec<FeatureEdge>,
+    pub component_details: Vec<FeatureComponentDetail>,
+    pub positions: HashMap<String, (f32, f32)>,
+    pub source_present: bool,
+}
+
+/// Fast metadata fingerprint for `.hadron/nucleus/features.md` (no file body read).
+pub fn compute_features_fingerprint(repo_root: &std::path::Path) -> u64 {
+    let features_path = repo_root.join(".hadron").join("nucleus").join("features.md");
+    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_CACHE_VERSION.to_le_bytes());
+    if let Ok(meta) = std::fs::metadata(&features_path) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hash = fnv1a_update(hash, b"features.md");
+        hash = fnv1a_update(hash, &[0xff]);
+        hash = fnv1a_update(hash, &meta.len().to_le_bytes());
+        hash = fnv1a_update(hash, &mtime.to_le_bytes());
+    }
+    hash
+}
+
+fn normalize_repo_rel_path(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    s
+}
+
+/// Expand shell-style brace path specs (e.g. `crates/hadron-chamber/src/{lib,launcher}.rs` or
+/// nested/multiple brace groups) into normalized, deduplicated repo-relative paths.
+pub fn expand_brace_paths(spec: &str) -> Vec<String> {
+    let cleaned = normalize_repo_rel_path(spec);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+
+    let mut queue: Vec<String> = vec![cleaned];
+    let mut expanded: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    while let Some(current) = queue.pop() {
+        if expanded.len() >= MAX_BRACE_EXPANSIONS {
+            break;
+        }
+        if let Some((open_ix, close_ix)) = find_first_balanced_braces(&current) {
+            let prefix = &current[..open_ix];
+            let inner = &current[open_ix + 1..close_ix];
+            let suffix = &current[close_ix + 1..];
+            let alts = split_top_level_brace_alternatives(inner);
+            if alts.is_empty() {
+                if seen.insert(current.clone()) {
+                    expanded.push(current);
+                }
+                continue;
+            }
+            // Push in reverse so `Vec::pop` preserves original left-to-right order.
+            for alt in alts.into_iter().rev() {
+                if queue.len() + expanded.len() >= MAX_BRACE_EXPANSIONS * 2 {
+                    break;
+                }
+                let candidate = normalize_repo_rel_path(&format!("{prefix}{alt}{suffix}"));
+                if !candidate.is_empty() {
+                    queue.push(candidate);
+                }
+            }
+        } else if seen.insert(current.clone()) {
+            expanded.push(current);
+        }
+    }
+
+    expanded
+}
+
+fn find_first_balanced_braces(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let open_ix = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open_ix) {
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some((open_ix, i));
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_brace_alternatives(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(inner[start..].trim());
+    out
+}
+
+fn split_markdown_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+
+    let mut cells = Vec::new();
+    let mut buf = String::new();
+    let mut in_backticks = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_backticks {
+            if let Some(&'|') = chars.peek() {
+                chars.next();
+                buf.push('|');
+                continue;
+            }
+        }
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            buf.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_backticks {
+            cells.push(buf.trim().to_string());
+            buf.clear();
+            continue;
+        }
+        buf.push(ch);
+    }
+    cells.push(buf.trim().to_string());
+    cells
+}
+
+fn is_markdown_separator_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty() && t.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+        })
+}
+
+fn strip_markdown_emphasis(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut s = trimmed.to_string();
+    for wrapper in ["**", "__", "`"] {
+        if s.len() >= wrapper.len() * 2 && s.starts_with(wrapper) && s.ends_with(wrapper) {
+            s = s[wrapper.len()..s.len() - wrapper.len()].trim().to_string();
+        }
+    }
+    s.replace("**", "").trim().to_string()
+}
+
+fn clean_status_text(raw: &str) -> (String, String) {
+    let clean = raw.replace('`', "").trim().to_string();
+    let kind = clean
+        .split(['—', '–', '(', '|'])
+        .next()
+        .map(|s| s.split(" - ").next().unwrap_or(s))
+        .unwrap_or("")
+        .trim();
+    let status_kind = if kind.is_empty() {
+        "Active".to_string()
+    } else {
+        kind.to_string()
+    };
+    (clean, status_kind)
+}
+
+fn slugify_feature_title(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "feature".to_string()
+    } else {
+        slug
+    }
+}
+
+fn extract_backtick_spans_outside_parens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut in_backticks = false;
+    let mut buf = String::new();
+
+    for ch in text.chars() {
+        if in_backticks {
+            if ch == '`' {
+                in_backticks = false;
+                let item = buf.trim().to_string();
+                if !item.is_empty() && paren_depth == 0 {
+                    out.push(item);
+                }
+                buf.clear();
+            } else {
+                buf.push(ch);
+            }
+        } else {
+            match ch {
+                '`' => {
+                    in_backticks = true;
+                    buf.clear();
+                }
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn extract_raw_entrypoints(cell: &str) -> Vec<String> {
+    let backticks = extract_backtick_spans_outside_parens(cell);
+    if !backticks.is_empty() {
+        return backticks;
+    }
+    // Fallback when a feature table row lists plain comma-separated paths without backticks.
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in cell.char_indices() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' if brace_depth == 0 => {
+                let item = cell[start..i].trim();
+                if !item.is_empty() {
+                    out.push(item.to_string());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = cell[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn resolve_ellipsis_path(raw: &str, prev_full: Option<&str>) -> String {
+    let norm = normalize_repo_rel_path(raw);
+    let Some(rest) = norm.strip_prefix(".../") else {
+        return norm;
+    };
+    let Some(prev) = prev_full else {
+        return rest.to_string();
+    };
+    let prev_segs: Vec<&str> = prev.split('/').filter(|s| !s.is_empty()).collect();
+    let rest_first = rest.split('/').next().unwrap_or("");
+    if !rest_first.is_empty() {
+        if let Some(match_ix) = prev_segs.iter().rposition(|&s| s == rest_first) {
+            let prefix = prev_segs[..match_ix].join("/");
+            return if prefix.is_empty() {
+                rest.to_string()
+            } else {
+                format!("{prefix}/{rest}")
+            };
+        }
+    }
+    if let Some(src_ix) = prev_segs.iter().position(|&s| s == "src") {
+        let prefix = prev_segs[..=src_ix].join("/");
+        return format!("{prefix}/{rest}");
+    }
+    rest.to_string()
+}
+
+fn extract_crate_and_module(path: &str) -> (String, Option<String>) {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 && segs[0] == "crates" {
+        let crate_name = segs[1].to_string();
+        let module = if segs.len() >= 4 && segs[2] == "src" {
+            let stem = segs[3].strip_suffix(".rs").unwrap_or(segs[3]);
+            Some(format!("{crate_name}::{stem}"))
+        } else {
+            None
+        };
+        return (crate_name, module);
+    }
+    if segs.len() >= 2 {
+        return (segs[0].to_string(), Some(format!("{}::{}", segs[0], segs[1])));
+    }
+    ("workspace".to_string(), None)
+}
+
+fn parse_component_details(lines: &[&str]) -> Vec<FeatureComponentDetail> {
+    let mut details = Vec::new();
+    let mut in_details_section = false;
+    let mut current: Option<FeatureComponentDetail> = None;
+    let mut collecting_logic = false;
+
+    let flush = |current: &mut Option<FeatureComponentDetail>, out: &mut Vec<FeatureComponentDetail>| {
+        if let Some(mut d) = current.take() {
+            d.logic = d.logic.trim().to_string();
+            if !d.title.is_empty() {
+                out.push(d);
+            }
+        }
+    };
+
+    for &line in lines {
+        let trimmed = line.trim();
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            flush(&mut current, &mut details);
+            collecting_logic = false;
+            in_details_section = h2.to_ascii_lowercase().contains("component");
+            continue;
+        }
+        if let Some(h3) = trimmed.strip_prefix("### ") {
+            flush(&mut current, &mut details);
+            in_details_section = true;
+            collecting_logic = false;
+            current = Some(FeatureComponentDetail {
+                title: strip_markdown_emphasis(h3),
+                status: String::new(),
+                files: Vec::new(),
+                logic: String::new(),
+            });
+            continue;
+        }
+        if !in_details_section {
+            continue;
+        }
+        let Some(detail) = current.as_mut() else {
+            continue;
+        };
+
+        if let Some(rest) = strip_bullet_field(trimmed, "Status") {
+            let (clean, _) = clean_status_text(rest);
+            detail.status = clean;
+            collecting_logic = false;
+        } else if let Some(rest) = strip_bullet_field(trimmed, "Files") {
+            collecting_logic = false;
+            let raw_specs = extract_raw_entrypoints(rest);
+            let mut prev_full: Option<String> = None;
+            let mut seen = HashSet::new();
+            for spec in raw_specs {
+                let resolved = resolve_ellipsis_path(&spec, prev_full.as_deref());
+                for expanded in expand_brace_paths(&resolved) {
+                    if !expanded.contains('/') && !expanded.contains('.') {
+                        continue;
+                    }
+                    prev_full = Some(expanded.clone());
+                    if seen.insert(expanded.clone()) {
+                        detail.files.push(expanded);
+                    }
+                }
+            }
+        } else if let Some(rest) = strip_bullet_field(trimmed, "Logic") {
+            collecting_logic = true;
+            if !rest.is_empty() {
+                detail.logic.push_str(rest);
+            }
+        } else if collecting_logic && !trimmed.is_empty() {
+            if !detail.logic.is_empty() {
+                detail.logic.push('\n');
+            }
+            detail.logic.push_str(trimmed);
+        }
+    }
+
+    flush(&mut current, &mut details);
+    details
+}
+
+fn strip_bullet_field<'a>(trimmed: &'a str, label: &str) -> Option<&'a str> {
+    let body = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))?
+        .trim_start();
+    let bold_prefix = format!("**{label}**:");
+    if let Some(rest) = body.strip_prefix(&bold_prefix) {
+        return Some(rest.trim());
+    }
+    let plain_prefix = format!("{label}:");
+    if let Some(rest) = body.strip_prefix(&plain_prefix) {
+        return Some(rest.trim());
+    }
+    None
+}
+
+fn normalized_title_tokens(title: &str) -> HashSet<String> {
+    const STOP_WORDS: [&str; 9] = ["and", "the", "for", "with", "from", "into", "via", "suite", "system"];
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            if lower.len() < 3 || STOP_WORDS.contains(&lower.as_str()) {
+                None
+            } else {
+                Some(lower)
+            }
+        })
+        .collect()
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.ends_with('/') && b.starts_with(a) {
+        return true;
+    }
+    if b.ends_with('/') && a.starts_with(b) {
+        return true;
+    }
+    false
+}
+
+fn attach_component_details(nodes: &mut [FeatureNode], details: &[FeatureComponentDetail]) {
+    let node_tokens: Vec<HashSet<String>> = nodes
+        .iter()
+        .map(|n| normalized_title_tokens(&n.title))
+        .collect();
+
+    for detail in details {
+        let d_title_norm = detail.title.to_ascii_lowercase();
+        let d_tokens = normalized_title_tokens(&detail.title);
+        let mut scores: Vec<(usize, usize)> = Vec::new();
+
+        for (ix, node) in nodes.iter().enumerate() {
+            let mut score = 0usize;
+            let n_title_norm = node.title.to_ascii_lowercase();
+            if d_title_norm == n_title_norm
+                || d_title_norm.contains(&n_title_norm)
+                || n_title_norm.contains(&d_title_norm)
+            {
+                score += 100;
+            } else {
+                let shared_words = d_tokens.intersection(&node_tokens[ix]).count();
+                if shared_words >= 2 {
+                    score += shared_words * 25;
+                }
+            }
+
+            let file_hits = detail
+                .files
+                .iter()
+                .filter(|df| node.entrypoints.iter().any(|ep| paths_overlap(ep, df)))
+                .count();
+            score += file_hits * 12;
+
+            if score >= 12 {
+                scores.push((ix, score));
+            }
+        }
+
+        if let Some(&max_score) = scores.iter().map(|(_, s)| s).max() {
+            scores.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let threshold = (max_score / 2).max(12);
+            for (ix, score) in scores.into_iter().take(3) {
+                if score >= threshold {
+                    nodes[ix].details.push(detail.clone());
+                }
+            }
+        }
+    }
+}
+
+fn classify_feature_tier(node: &FeatureNode) -> usize {
+    let has_crate = |name: &str| node.crates.iter().any(|c| c == name);
+    let primary = node.crates.first().map(String::as_str).unwrap_or("");
+    if primary == "hadron-chamber"
+        || (has_crate("hadron-chamber")
+            && !has_crate("hadron-gluon")
+            && !has_crate("hadron-gatekeeper")
+            && !has_crate("hadron-forge"))
+    {
+        0
+    } else if has_crate("hadron-gluon") {
+        1
+    } else if has_crate("hadron-gatekeeper")
+        || has_crate("hadron-forge")
+        || has_crate("hadron-forge-mcp")
+    {
+        2
+    } else {
+        3
+    }
+}
+
+fn compute_feature_positions(nodes: &[FeatureNode]) -> HashMap<String, (f32, f32)> {
+    const MAX_NODES_PER_ROW: usize = 5;
+    const COL_SPACING: f32 = 230.0;
+    const ROW_SPACING: f32 = 135.0;
+    const CENTER_X: f32 = 460.0;
+    const START_Y: f32 = 95.0;
+
+    let mut tier_groups: BTreeMap<usize, Vec<&FeatureNode>> = BTreeMap::new();
+    for node in nodes {
+        tier_groups.entry(node.tier).or_default().push(node);
+    }
+
+    let mut positions = HashMap::with_capacity(nodes.len());
+    let mut row_index = 0usize;
+
+    for (_tier, group) in tier_groups {
+        for chunk in group.chunks(MAX_NODES_PER_ROW) {
+            let y_pos = START_Y + (row_index as f32 * ROW_SPACING);
+            let count = chunk.len();
+            let row_span = (count.saturating_sub(1) as f32) * COL_SPACING;
+            let start_x = CENTER_X - row_span * 0.5;
+            for (col_ix, node) in chunk.iter().enumerate() {
+                let x_pos = start_x + (col_ix as f32 * COL_SPACING);
+                positions.insert(node.id.clone(), (x_pos, y_pos));
+            }
+            row_index += 1;
+        }
+    }
+
+    positions
+}
+
+/// Pure parser for `.hadron/nucleus/features.md` returning a deterministic `CachedFeatureGraph`.
+pub fn parse_features_markdown(md: &str) -> CachedFeatureGraph {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut nodes: Vec<FeatureNode> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    let mut in_table = false;
+    let mut saw_header = false;
+
+    for &line in &lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") && trimmed.to_ascii_lowercase().contains("component") {
+            break;
+        }
+        if !trimmed.starts_with('|') {
+            if in_table && !nodes.is_empty() {
+                break;
+            }
+            continue;
+        }
+
+        let cells = split_markdown_table_cells(trimmed);
+        if cells.len() < 4 {
+            continue;
+        }
+        if is_markdown_separator_row(&cells) {
+            in_table = true;
+            continue;
+        }
+        if !saw_header
+            && cells[0].eq_ignore_ascii_case("feature")
+            && cells[1].eq_ignore_ascii_case("description")
+        {
+            saw_header = true;
+            in_table = true;
+            continue;
+        }
+
+        let title = strip_markdown_emphasis(&cells[0]);
+        if title.is_empty() {
+            continue;
+        }
+        let base_id = slugify_feature_title(&title);
+        let mut id = base_id.clone();
+        let mut suffix = 2usize;
+        while !used_ids.insert(id.clone()) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+
+        let description = cells[1].trim().to_string();
+        let (status, status_kind) = clean_status_text(&cells[2]);
+        let raw_entrypoints = extract_raw_entrypoints(&cells[3]);
+
+        let mut entrypoints = Vec::new();
+        let mut seen_ep = HashSet::new();
+        for raw in &raw_entrypoints {
+            for exp in expand_brace_paths(raw) {
+                if seen_ep.insert(exp.clone()) {
+                    entrypoints.push(exp);
+                }
+            }
+        }
+
+        let mut crates_set: BTreeMap<String, ()> = BTreeMap::new();
+        let mut modules_set: BTreeMap<String, ()> = BTreeMap::new();
+        for ep in &entrypoints {
+            let (crate_name, module) = extract_crate_and_module(ep);
+            crates_set.insert(crate_name, ());
+            if let Some(m) = module {
+                modules_set.insert(m, ());
+            }
+        }
+
+        let mut node = FeatureNode {
+            id,
+            title,
+            description,
+            status,
+            status_kind,
+            raw_entrypoints,
+            entrypoints,
+            crates: crates_set.into_keys().collect(),
+            modules: modules_set.into_keys().collect(),
+            tier: 0,
+            details: Vec::new(),
+        };
+        node.tier = classify_feature_tier(&node);
+        nodes.push(node);
+    }
+
+    let component_details = parse_component_details(&lines);
+    attach_component_details(&mut nodes, &component_details);
+
+    let mut edges: Vec<FeatureEdge> = Vec::new();
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            let a = &nodes[i];
+            let b = &nodes[j];
+
+            let mut shared_files: Vec<String> = Vec::new();
+            let mut seen_sf = HashSet::new();
+            for ep_a in &a.entrypoints {
+                for ep_b in &b.entrypoints {
+                    if paths_overlap(ep_a, ep_b) {
+                        let canonical = if ep_a.len() >= ep_b.len() { ep_a } else { ep_b };
+                        if seen_sf.insert(canonical.clone()) {
+                            shared_files.push(canonical.clone());
+                        }
+                    }
+                }
+            }
+            shared_files.sort();
+
+            let shared_crates: Vec<String> = a
+                .crates
+                .iter()
+                .filter(|c| *c != "workspace" && b.crates.contains(c))
+                .cloned()
+                .collect();
+
+            if !shared_files.is_empty() || !shared_crates.is_empty() {
+                let weight = shared_files.len() * 3 + shared_crates.len();
+                edges.push(FeatureEdge {
+                    source_id: a.id.clone(),
+                    target_id: b.id.clone(),
+                    shared_crates,
+                    shared_files,
+                    weight,
+                });
+            }
+        }
+    }
+
+    let positions = compute_feature_positions(&nodes);
+
+    CachedFeatureGraph {
+        nodes,
+        edges,
+        component_details,
+        positions,
+        source_present: !md.trim().is_empty(),
+    }
+}
+
+impl CachedFeatureGraph {
+    /// Reads `.hadron/nucleus/features.md` off the UI thread and builds the feature graph.
+    pub fn build(repo_root: &std::path::Path) -> Self {
+        let features_path = repo_root.join(".hadron").join("nucleus").join("features.md");
+        let Ok(content) = std::fs::read_to_string(&features_path) else {
+            return Self::default();
+        };
+        let mut graph = parse_features_markdown(&content);
+        graph.source_present = true;
+        graph
+    }
+}
+
+/// Returns the set of `FeatureNode::id` values whose entrypoint paths (or matched component files)
+/// overlap any path in `modified_files`, enabling live git blast-radius highlighting.
+pub fn matching_modified_features(
+    graph: &CachedFeatureGraph,
+    modified_files: &[String],
+) -> HashSet<String> {
+    let normalized_modified: Vec<String> = modified_files
+        .iter()
+        .map(|p| normalize_repo_rel_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if normalized_modified.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut impacted = HashSet::new();
+    for node in &graph.nodes {
+        let hits_entrypoint = node.entrypoints.iter().any(|ep| {
+            normalized_modified
+                .iter()
+                .any(|m| paths_overlap(ep, m))
+        });
+        let hits_detail = !hits_entrypoint
+            && node.details.iter().any(|d| {
+                d.files
+                    .iter()
+                    .any(|f| normalized_modified.iter().any(|m| paths_overlap(f, m)))
+            });
+        if hits_entrypoint || hits_detail {
+            impacted.insert(node.id.clone());
+        }
+    }
+    impacted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_FEATURES_MD: &str = r#"# Hadron Workspace Feature Map
+
+| Feature | Description | Status | Entrypoint Files |
+|---|---|---|---|
+| **Chamber GUI** | Display-only GPUI desktop & headless CLI (`--no-default-features`) | Active — `v0.33.95` | `crates/hadron-chamber/src/{lib,launcher,workspace_io}.rs`, `crates/hadron-chamber/src/app/{mod,widgets}.rs` |
+| **Tokenized Theme System** | 8 presets (7 dark + light) and WCAG tokens | Active — `v0.33.91` | `crates/hadron-chamber/src/{theme,config}.rs`, `crates/hadron-chamber/src/app/widgets.rs` |
+| **Declarative Gate Rules & Audit CLI** | Repo `.hadron/rules.json`, standalone `hadron audit-diff|rules|hook` (`markdown`/`json`), and settings | Active — `v0.33.89` | `crates/hadron-gatekeeper/src/invariant_linter.rs`, `crates/hadron-gluon/src/{cli,hooks}.rs` |
+| **Hadron Forge / MCP** | CAS editing and MCP tools | Active — `v0.33.89` | `crates/hadron-forge/`, `crates/hadron-forge-mcp/src/tools/{mod,gate}.rs` |
+
+## Component Logic & Details
+
+### Tokenized Theme Engine & Semantic Status Tokens
+- **Status**: Live — `v0.33.91`
+- **Files**: `crates/hadron-chamber/src/config.rs`, `crates/hadron-chamber/src/theme.rs`
+- **Logic**: 100% tokenized color palette across Chamber GUI.
+  1. Supports 8 built-in presets.
+
+### Tool Mediation & MCP Editing Suite (hadron-forge & hadron-forge-mcp)
+- **Status**: Live
+- **Files**: `crates/hadron-forge/`, `crates/hadron-forge-mcp/`
+- **Logic**: Multi-language AST block parser and CAS file engine.
+"#;
+
+    #[test]
+    fn expand_brace_paths_handles_single_nested_and_multiple_groups() {
+        assert_eq!(
+            expand_brace_paths("crates/hadron-chamber/src/{lib,launcher,workspace_io}.rs"),
+            vec![
+                "crates/hadron-chamber/src/lib.rs",
+                "crates/hadron-chamber/src/launcher.rs",
+                "crates/hadron-chamber/src/workspace_io.rs",
+            ]
+        );
+        assert_eq!(
+            expand_brace_paths("crates/hadron-chamber/src/{headless_runner,app/update}.rs"),
+            vec![
+                "crates/hadron-chamber/src/headless_runner.rs",
+                "crates/hadron-chamber/src/app/update.rs",
+            ]
+        );
+        assert_eq!(
+            expand_brace_paths(".github/workflows/{release,ci}.yml"),
+            vec![
+                ".github/workflows/release.yml",
+                ".github/workflows/ci.yml",
+            ]
+        );
+        assert_eq!(
+            expand_brace_paths("a/{b,c}/{x,y}.rs"),
+            vec!["a/b/x.rs", "a/b/y.rs", "a/c/x.rs", "a/c/y.rs"]
+        );
+        // Unbalanced braces degrade gracefully to the literal normalized path
+        assert_eq!(
+            expand_brace_paths("./crates/foo/{bar.rs"),
+            vec!["crates/foo/{bar.rs"]
+        );
+    }
+
+    #[test]
+    fn parse_features_markdown_parses_table_pipes_in_code_edges_details_and_positions() {
+        let graph = parse_features_markdown(SAMPLE_FEATURES_MD);
+        assert!(graph.source_present);
+        assert_eq!(graph.nodes.len(), 4);
+        assert_eq!(graph.positions.len(), 4);
+
+        let chamber = graph.nodes.iter().find(|n| n.id == "chamber-gui").unwrap();
+        assert_eq!(chamber.title, "Chamber GUI");
+        assert_eq!(chamber.status, "Active — v0.33.95");
+        assert_eq!(chamber.status_kind, "Active");
+        assert_eq!(
+            chamber.entrypoints,
+            vec![
+                "crates/hadron-chamber/src/lib.rs",
+                "crates/hadron-chamber/src/launcher.rs",
+                "crates/hadron-chamber/src/workspace_io.rs",
+                "crates/hadron-chamber/src/app/mod.rs",
+                "crates/hadron-chamber/src/app/widgets.rs",
+            ]
+        );
+        assert_eq!(chamber.crates, vec!["hadron-chamber"]);
+        assert_eq!(chamber.tier, 0);
+
+        // Pipe inside inline code (`hadron audit-diff|rules|hook`) must not split table columns!
+        let rules = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "declarative-gate-rules-audit-cli")
+            .unwrap();
+        assert!(rules.description.contains("hadron audit-diff|rules|hook"));
+        assert_eq!(rules.status, "Active — v0.33.89");
+        assert_eq!(
+            rules.crates,
+            vec!["hadron-gatekeeper", "hadron-gluon"]
+        );
+
+        // Shared crate + shared entrypoint file edge between Chamber GUI and Tokenized Theme System
+        let edge = graph
+            .edges
+            .iter()
+            .find(|e| e.source_id == "chamber-gui" && e.target_id == "tokenized-theme-system")
+            .expect("expected edge between chamber-gui and tokenized-theme-system");
+        assert_eq!(edge.shared_crates, vec!["hadron-chamber"]);
+        assert_eq!(
+            edge.shared_files,
+            vec!["crates/hadron-chamber/src/app/widgets.rs"]
+        );
+        assert_eq!(edge.weight, 4); // 1 shared file * 3 + 1 shared crate
+
+        // Component Logic & Details matched to corresponding features
+        assert_eq!(graph.component_details.len(), 2);
+        let theme = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "tokenized-theme-system")
+            .unwrap();
+        assert_eq!(theme.details.len(), 1);
+        assert_eq!(
+            theme.details[0].title,
+            "Tokenized Theme Engine & Semantic Status Tokens"
+        );
+        assert!(theme.details[0].logic.contains("Supports 8 built-in presets."));
+
+        let forge = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "hadron-forge-mcp")
+            .unwrap();
+        assert_eq!(forge.details.len(), 1);
+        assert!(forge.details[0].title.contains("Tool Mediation"));
+
+        // Deterministic layout yields identical positions on repeated parses
+        let graph2 = parse_features_markdown(SAMPLE_FEATURES_MD);
+        assert_eq!(graph.positions, graph2.positions);
+    }
+
+    #[test]
+    fn matching_modified_features_matches_exact_windows_and_directory_prefix_paths() {
+        let graph = parse_features_markdown(SAMPLE_FEATURES_MD);
+        let modified = vec![
+            r".\crates\hadron-chamber\src\workspace_io.rs".to_string(),
+            "crates/hadron-forge/src/git.rs".to_string(),
+            "unrelated/file.txt".to_string(),
+        ];
+        let impacted = matching_modified_features(&graph, &modified);
+        assert!(impacted.contains("chamber-gui"));
+        assert!(impacted.contains("hadron-forge-mcp"));
+        assert!(!impacted.contains("declarative-gate-rules-audit-cli"));
+        assert_eq!(impacted.len(), 2);
+
+        assert!(matching_modified_features(&graph, &[]).is_empty());
+    }
+
+    #[test]
+    fn cached_feature_graph_handles_missing_and_empty_features_md() {
+        let empty = parse_features_markdown("");
+        assert!(!empty.source_present);
+        assert!(empty.nodes.is_empty());
+        assert!(empty.edges.is_empty());
+        assert!(empty.positions.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hadron_feature_graph_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let missing = CachedFeatureGraph::build(&tmp);
+        assert!(!missing.source_present);
+        assert!(missing.nodes.is_empty());
+
+        let nucleus_dir = tmp.join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus_dir).unwrap();
+        std::fs::write(nucleus_dir.join("features.md"), SAMPLE_FEATURES_MD).unwrap();
+        let built = CachedFeatureGraph::build(&tmp);
+        assert!(built.source_present);
+        assert_eq!(built.nodes.len(), 4);
+        assert_ne!(compute_features_fingerprint(&tmp), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
