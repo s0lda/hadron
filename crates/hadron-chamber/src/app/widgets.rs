@@ -2692,4 +2692,96 @@ mod draft_tests {
             "dag_visualizer.rs must use vector IconName::Play and IconName::Pause for ready/blocked/dispatch states"
         );
     }
+
+    #[test]
+    fn sprint5_render_files_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let scrubber = prod_code_only(include_str!("render/scrubber.rs"));
+        let overlays = prod_code_only(include_str!("render/overlays.rs"));
+        let providers = prod_code_only(include_str!("settings/providers.rs"));
+        let git = prod_code_only(include_str!("render/git.rs"));
+
+        for (name, src) in [
+            ("scrubber", &scrubber),
+            ("overlays", &overlays),
+            ("providers", &providers),
+            ("git", &git),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route compact action/close/navigation buttons through SSOT widgets::chip_button"
+            );
+        }
+
+        assert!(
+            !scrubber.contains('\u{25B6}')
+                && !scrubber.contains('\u{25C0}')
+                && !scrubber.contains('\u{23EE}')
+                && !scrubber.contains('\u{2713}')
+                && !scrubber.contains('\u{2715}')
+                && !scrubber.contains('\u{00D7}')
+                && !scrubber.contains('\u{26A0}')
+                && !scrubber.contains('\u{21BB}'),
+            "scrubber.rs must not use raw ▶/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
+        );
+        for id in ["tt-jump-live", "tt-nav-start", "tt-nav-prev", "tt-nav-next"] {
+            assert!(
+                scrubber.contains(&format!("widgets::chip_button(\"{id}\")")),
+                "scrubber.rs must route {id} through SSOT widgets::chip_button"
+            );
+        }
+        assert!(
+            scrubber.contains("IconName::Play")
+                && scrubber.contains("IconName::ArrowLeft")
+                && scrubber.contains("IconName::ChevronLeft")
+                && scrubber.contains("IconName::ChevronRight"),
+            "scrubber.rs must use vector IconName::Play/ArrowLeft/ChevronLeft/ChevronRight for Time Travel controls"
+        );
+
+        assert!(
+            !overlays.contains('\u{2713}')
+                && !overlays.contains('\u{2715}')
+                && !overlays.contains('\u{00D7}')
+                && !overlays.contains('\u{26A0}')
+                && !overlays.contains('\u{21BB}'),
+            "overlays.rs must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
+        );
+        for id in [
+            "about-close",
+            "changelog-close-icon",
+            "changelog-close",
+            "shortcuts-close-icon",
+            "shortcuts-close",
+            "processes-close",
+            "processes-close-footer",
+        ] {
+            assert!(
+                overlays.contains(&format!("widgets::chip_button(\"{id}\")")),
+                "overlays.rs must route modal close button {id} through SSOT widgets::chip_button"
+            );
+        }
+        assert!(
+            overlays.contains("IconName::Close"),
+            "overlays.rs must use vector IconName::Close for modal close icons"
+        );
+
+        assert!(
+            providers.contains("IconName::ArrowLeft")
+                && !providers.contains("\u{2190} Back"),
+            "settings/providers.rs must use vector IconName::ArrowLeft + \"Back\" instead of raw \"← Back\""
+        );
+        assert!(
+            git.contains("widgets::chip_button(\"init-git-btn\")"),
+            "git.rs must route init-git-btn through SSOT widgets::chip_button"
+        );
+    }
 }

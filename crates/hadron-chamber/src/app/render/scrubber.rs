@@ -82,18 +82,15 @@ impl Chamber {
 
         let live_jump_btn = if !is_live {
             Some(
-                div()
-                    .id("tt-jump-live")
-                    .px_2()
+                widgets::chip_button("tt-jump-live")
                     .py_1()
-                    .rounded_md()
                     .bg(theme::accent())
-                    .text_xs()
+                    .border_color(theme::accent())
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::field_base())
                     .hover(|s| s.opacity(0.9))
-                    .cursor_pointer()
-                    .child("Jump to Live ▶▶")
+                    .child("Jump to Live")
+                    .child(Icon::new(IconName::Play).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.task_scrub = None;
                         cx.notify();
@@ -108,19 +105,9 @@ impl Chamber {
             .gap_1p5()
             .items_center()
             .child(
-                div()
-                    .id("tt-nav-start")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(theme::glass_card())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
-                    .cursor_pointer()
-                    .child("⏮ First")
+                widgets::chip_button("tt-nav-start")
+                    .child(Icon::new(IconName::ArrowLeft).xsmall())
+                    .child("First")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(first) = this.view.messages.first() {
                             this.task_scrub = Some(first.ts);
@@ -129,19 +116,9 @@ impl Chamber {
                     })),
             )
             .child(
-                div()
-                    .id("tt-nav-prev")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(theme::glass_card())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
-                    .cursor_pointer()
-                    .child("◀ Step")
+                widgets::chip_button("tt-nav-prev")
+                    .child(Icon::new(IconName::ChevronLeft).xsmall())
+                    .child("Step")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let msgs = &this.view.messages;
                         if msgs.is_empty() {
@@ -162,19 +139,9 @@ impl Chamber {
                     })),
             )
             .child(
-                div()
-                    .id("tt-nav-next")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(theme::glass_card())
-                    .border_1()
-                    .border_color(theme::glass_highlight())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.text_color(theme::text()))
-                    .cursor_pointer()
-                    .child("Step ▶")
+                widgets::chip_button("tt-nav-next")
+                    .child("Step")
+                    .child(Icon::new(IconName::ChevronRight).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         let msgs = &this.view.messages;
                         if msgs.is_empty() {

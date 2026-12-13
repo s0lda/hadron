@@ -561,17 +561,10 @@ impl super::Chamber {
                             .child("Built on GPUI (Zed) and gpui-component (Longbridge), and speaks the Agent Client Protocol."),
                     )
                     .child(
-                        div()
-                            .id("about-close")
+                        widgets::chip_button("about-close")
                             .self_end()
                             .px_3()
                             .py_1()
-                            .rounded_md()
-                            .bg(theme::bg_surface_raised())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::glass_highlight()))
-                            .text_sm()
-                            .text_color(theme::text())
                             .child("Close")
                             .on_click(close),
                     ),
@@ -741,16 +734,16 @@ impl super::Chamber {
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("changelog-close-icon")
-                                    .flex()
-                                    .items_center()
+                                widgets::chip_button("changelog-close-icon")
                                     .justify_center()
                                     .size(px(24.0))
+                                    .px_0()
+                                    .py_0()
                                     .rounded_full()
-                                    .text_color(theme::text_secondary())
-                                    .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-                                    .child(Icon::new(IconName::WindowClose).small())
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Close (Esc)").build(window, cx)
+                                    })
+                                    .child(Icon::new(IconName::Close).xsmall())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.changelog_open = false;
                                         cx.notify();
@@ -771,16 +764,9 @@ impl super::Chamber {
                         h_flex()
                             .justify_end()
                             .child(
-                                div()
-                                    .id("changelog-close")
+                                widgets::chip_button("changelog-close")
                                     .px_3()
                                     .py_1()
-                                    .rounded_md()
-                                    .bg(theme::bg_surface_raised())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::glass_highlight()))
-                                    .text_sm()
-                                    .text_color(theme::text())
                                     .child("Close")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.changelog_open = false;
@@ -904,20 +890,16 @@ impl super::Chamber {
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("shortcuts-close-icon")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
+                                widgets::chip_button("shortcuts-close-icon")
                                     .justify_center()
                                     .size(px(24.0))
+                                    .px_0()
+                                    .py_0()
                                     .rounded_full()
-                                    .text_color(theme::text_secondary())
-                                    .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
                                     .tooltip(|window, cx| {
                                         Tooltip::new("Close (Esc)").build(window, cx)
                                     })
-                                    .child(Icon::new(IconName::WindowClose).small())
+                                    .child(Icon::new(IconName::Close).xsmall())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.shortcuts_open = false;
                                         cx.notify();
@@ -946,16 +928,9 @@ impl super::Chamber {
                                     .child("Press Esc or Ctrl+/ to close"),
                             )
                             .child(
-                                div()
-                                    .id("shortcuts-close")
+                                widgets::chip_button("shortcuts-close")
                                     .px_3()
                                     .py_1()
-                                    .rounded_md()
-                                    .bg(theme::bg_surface_raised())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::glass_highlight()))
-                                    .text_sm()
-                                    .text_color(theme::text())
                                     .child("Close")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.shortcuts_open = false;
@@ -1755,18 +1730,14 @@ impl super::Chamber {
                             ),
                     )
                     .child(
-                        div()
-                            .id("processes-close")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
+                        widgets::chip_button("processes-close")
                             .justify_center()
                             .size(px(24.0))
+                            .px_0()
+                            .py_0()
                             .rounded_full()
-                            .text_color(theme::text_secondary())
-                            .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
                             .tooltip(|window, cx| Tooltip::new("Close (Esc)").build(window, cx))
-                            .child(Icon::new(IconName::WindowClose).small())
+                            .child(Icon::new(IconName::Close).xsmall())
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_process_manager(cx))),
                     ),
             )

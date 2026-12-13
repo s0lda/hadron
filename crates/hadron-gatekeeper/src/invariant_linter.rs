@@ -184,38 +184,119 @@ fn is_bare_input_conflicting_keystroke(key: &str) -> bool {
         )
 }
 
-/// Detect added production bare-key `KeyBinding::new("<key>", ..., Some("...Rail"))` calls
-/// that omit `!Input` in their context predicate (hijacking nested text inputs).
-fn has_unguarded_rail_bare_key_binding(trimmed: &str) -> bool {
-    if !trimmed.contains("KeyBinding::new(") {
+fn is_raw_rail_context_const(expr: &str) -> bool {
+    let core = strip_string_expr_wrappers(expr);
+    let ident = core.rsplit("::").next().unwrap_or(core).trim();
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return false;
     }
-    let code = strip_line_comments_only(trimmed);
-    let Some(call_idx) = code.find("KeyBinding::new(") else {
-        return false;
-    };
-    let open_paren = call_idx + "KeyBinding::new".len();
-    let Some(close_paren) = find_matching_delim(&code, open_paren, b'(', b')') else {
-        return false;
-    };
-    let args = split_top_level_comma_items(&code[open_paren + 1..close_paren]);
-    if args.len() != 3 {
+    if ident.contains("BINDING") {
         return false;
     }
-    let Some(keystroke) = extract_quoted_string_literal(args[0]) else {
+    ident == "RAIL_CONTEXT"
+        || ident.ends_with("_RAIL_CONTEXT")
+        || ident.ends_with("_KEY_CONTEXT")
+}
+
+fn strip_rust_visibility_prefix(s: &str) -> &str {
+    let s = s.trim_start();
+    let Some(after_pub) = s.strip_prefix("pub") else {
+        return s;
+    };
+    if let Some(rest) = after_pub.strip_prefix('(') {
+        if let Some(close) = find_matching_delim(after_pub, 0, b'(', b')') {
+            return after_pub[close + 1..].trim_start();
+        }
+        return rest.trim_start();
+    }
+    if after_pub.starts_with(char::is_whitespace) {
+        return after_pub.trim_start();
+    }
+    s
+}
+
+/// Detect `const *_BINDING_CONTEXT: &str = "...Rail"` declarations that omit `!Input`.
+fn has_unguarded_rail_binding_context_const(code: &str) -> bool {
+    let decl = strip_rust_visibility_prefix(code);
+    let Some(after_const) = decl.strip_prefix("const") else {
         return false;
     };
-    if !is_bare_input_conflicting_keystroke(keystroke) {
+    if !after_const.starts_with(char::is_whitespace) {
         return false;
     }
-    let ctx_arg = args[2].trim();
-    let Some(inner) = ctx_arg.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) else {
+    let rest = after_const.trim_start();
+    let ident_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if ident_len == 0 {
+        return false;
+    }
+    let ident = &rest[..ident_len];
+    if !ident.ends_with("_BINDING_CONTEXT") {
+        return false;
+    }
+    let Some((_, rhs)) = rest[ident_len..].split_once('=') else {
         return false;
     };
-    let Some(predicate) = extract_quoted_string_literal(inner.trim()) else {
+    let rhs = rhs.trim().trim_end_matches(';').trim();
+    let Some(predicate) = extract_quoted_string_literal(rhs) else {
         return false;
     };
     predicate.contains("Rail") && !predicate.contains("!Input")
+}
+
+/// Detect added production bare-key `KeyBinding::new("<key>", ..., Some("...Rail" | <RAW_RAIL_CONST>))`
+/// calls or `const *_BINDING_CONTEXT = "...Rail"` declarations that omit `!Input` (hijacking nested text inputs).
+fn has_unguarded_rail_bare_key_binding(trimmed: &str) -> bool {
+    let code = strip_line_comments_only(trimmed);
+    if has_unguarded_rail_binding_context_const(&code) {
+        return true;
+    }
+    if !code.contains("KeyBinding::new(") {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_rust_literal_end(&code, i) {
+            i = end;
+            continue;
+        }
+        if code[i..].starts_with("KeyBinding::new(") {
+            let open_paren = i + "KeyBinding::new".len();
+            if let Some(close_paren) = find_matching_delim(&code, open_paren, b'(', b')') {
+                let args = split_top_level_comma_items(&code[open_paren + 1..close_paren]);
+                if args.len() == 3 {
+                    if let Some(keystroke) = extract_quoted_string_literal(args[0]) {
+                        if is_bare_input_conflicting_keystroke(keystroke) {
+                            let ctx_arg = args[2].trim();
+                            if let Some(inner) =
+                                ctx_arg.strip_prefix("Some(").and_then(|s| s.strip_suffix(')'))
+                            {
+                                let inner = inner.trim();
+                                if let Some(predicate) = extract_quoted_string_literal(inner) {
+                                    if predicate.contains("Rail") && !predicate.contains("!Input") {
+                                        return true;
+                                    }
+                                } else if is_raw_rail_context_const(inner) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        i += code[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 fn is_danger_token_exempt_path(path: &str) -> bool {
@@ -1588,7 +1669,9 @@ impl InvariantLinter {
                 }
 
                 // 14. GPUI Bare-Key Panel Binding Guard: bare-key shortcuts scoped to a `...Rail`
-                // context must exclude `!Input` (e.g. `"GitRail && !Input"`) so nested inputs work.
+                // context (string literal or raw `*_KEY_CONTEXT` / `*_RAIL_CONTEXT` constant) and
+                // `const *_BINDING_CONTEXT` Rail predicates must exclude `!Input` (e.g.
+                // `"GitRail && !Input"`) so nested inputs work.
                 if is_prod_rs
                     && is_chamber_source_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
@@ -1603,7 +1686,7 @@ impl InvariantLinter {
                             file_path: current_file.clone(),
                             line_number: current_line,
                             snippet: format!(
-                                "{trimmed} // add `&& !Input` to bare-key Rail KeyBinding predicates"
+                                "{trimmed} // use a `*_BINDING_CONTEXT` with `&& !Input` for bare-key Rail KeyBindings"
                             ),
                         },
                     );
@@ -3272,5 +3355,110 @@ diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/ap
         );
         assert!(violations[0].snippet.contains("PrevGitItem"));
         assert!(violations[1].snippet.contains("OpenGitItem"));
+    }
+
+    #[test]
+    fn test_gpui_bare_key_panel_binding_guard_catches_raw_rail_const_and_binding_const_declarations() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -285,1 +285,22 @@ const KEY_CONTEXT: &str = \"Chamber\";
++pub(super) const GIT_KEY_CONTEXT: &str = \"GitRail\";
++const GIT_KEY_BINDING_CONTEXT: &str = \"GitRail && !Input\";
++const CHAMBER_KEY_BINDING_CONTEXT: &str = \"Chamber\";
++const BAD_GIT_KEY_BINDING_CONTEXT: &str = \"GitRail\";
++pub(super) const BAD_MISSION_RAIL_BINDING_CONTEXT: &str = \"MissionRail\";
++pub const WAIVED_KEY_BINDING_CONTEXT: &str = \"GitRail\"; // hadron-allow(gpui-bare-key-panel-binding-guard): intentional
++// const COMMENTED_KEY_BINDING_CONTEXT: &str = \"GitRail\";
++let _doc_const = \"const FAKE_KEY_BINDING_CONTEXT: &str = \\\"GitRail\\\";\";
++let _doc_binding = r#\"KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_CONTEXT))\"#;
++KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
++KeyBinding::new(\"alt-j\", NextGitItem, Some(GIT_KEY_CONTEXT)),
++KeyBinding::new(\"f6\", CycleMode, Some(KEY_CONTEXT)),
++KeyBinding::new(\"j\", NextChamberItem, Some(KEY_CONTEXT)),
++// KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_CONTEXT)),
++KeyBinding::new(\"j\", NextGitItem, Some(GIT_KEY_CONTEXT)),
++KeyBinding::new(\"space\", OpenGitItem, Some(crate::app::GIT_KEY_CONTEXT)),
++KeyBinding::new(\"k\", PrevMissionItem, Some(MISSION_RAIL_CONTEXT)),
++KeyBinding::new(\"1\", SelectRoster, Some(ROSTER_KEY_CONTEXT)),
++KeyBinding::new(\"2\", SelectWaived, Some(GIT_KEY_CONTEXT)), // hadron-allow(gpui-bare-key-panel-binding-guard): intentional
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == "GPUI Bare-Key Panel Binding Guard")
+            .collect();
+        let snippets: Vec<&str> = violations.iter().map(|v| v.snippet.as_str()).collect();
+        assert_eq!(
+            violations.len(),
+            6,
+            "expected 2 bad *_BINDING_CONTEXT consts + 4 raw Rail const bindings blocked, got: {snippets:?}"
+        );
+        assert!(violations[0].snippet.contains("BAD_GIT_KEY_BINDING_CONTEXT"));
+        assert!(violations[1].snippet.contains("BAD_MISSION_RAIL_BINDING_CONTEXT"));
+        assert!(violations[2].snippet.contains("NextGitItem"));
+        assert!(violations[3].snippet.contains("OpenGitItem"));
+        assert!(violations[4].snippet.contains("PrevMissionItem"));
+        assert!(violations[5].snippet.contains("SelectRoster"));
+    }
+
+    #[test]
+    fn test_gpui_bare_key_panel_binding_guard_has_zero_false_positives_on_chamber_sources() {
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let chamber_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hadron-chamber/src");
+        let mut files = Vec::new();
+        collect_rs_files(&chamber_src, &mut files);
+        assert!(
+            !files.is_empty(),
+            "expected hadron-chamber source files under {}",
+            chamber_src.display()
+        );
+
+        let linter = InvariantLinter::new();
+        let mut all_violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&chamber_src)
+                .expect("relative chamber path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let diff_path = format!("crates/hadron-chamber/src/{rel}");
+            let content = std::fs::read_to_string(&path).expect("read chamber rs file");
+            let mut diff = format!(
+                "diff --git a/{diff_path} b/{diff_path}\n\
+                 +++ b/{diff_path}\n\
+                 @@ -1,0 +1,1 @@\n"
+            );
+            for line in content.lines() {
+                diff.push('+');
+                diff.push_str(line);
+                diff.push('\n');
+            }
+            all_violations.extend(
+                linter
+                    .lint_diff(&diff)
+                    .into_iter()
+                    .filter(|v| v.rule_name == "GPUI Bare-Key Panel Binding Guard"),
+            );
+        }
+        assert!(
+            all_violations.is_empty(),
+            "current hadron-chamber sources must produce zero GPUI Bare-Key Panel Binding Guard false positives, got: {all_violations:?}"
+        );
     }
 }

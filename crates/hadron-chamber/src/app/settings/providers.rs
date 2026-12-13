@@ -77,6 +77,14 @@ where
 
 
 
+/// SSOT back navigation chip for Settings provider wizard steps.
+fn wizard_back_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    widgets::chip_button(id)
+        .self_start()
+        .child(Icon::new(IconName::ArrowLeft).xsmall())
+        .child("Back")
+}
+
 const COLOR_THEME_PRESET_DESCRIPTION: &str =
     "8 curated presets (7 dark surfaces + Daylight Paper light) or custom themes.";
 
@@ -3000,7 +3008,7 @@ impl super::Chamber {
                 v_flex()
                     .size_full()
                     .gap_4()
-                    .child(text_button("back-wizard", "← Back").on_click(cx.listener(
+                    .child(wizard_back_button("back-wizard").on_click(cx.listener(
                         |this, _, _window, cx| {
                             this.wizard_state = WizardState::None;
                             cx.notify();
@@ -3125,7 +3133,7 @@ impl super::Chamber {
                 v_flex()
                     .size_full()
                     .gap_4()
-                    .child(text_button("back-presets", "← Back").on_click(cx.listener(
+                    .child(wizard_back_button("back-presets").on_click(cx.listener(
                         |this, _, _window, cx| {
                             this.wizard_state = WizardState::PickPreset;
                             cx.notify();
@@ -3227,7 +3235,7 @@ impl super::Chamber {
                 let mut form = v_flex()
                     .size_full()
                     .gap_4()
-                    .child(text_button("back-custom-cli", "← Back").on_click(cx.listener(
+                    .child(wizard_back_button("back-custom-cli").on_click(cx.listener(
                         |this, _, _window, cx| {
                             this.wizard_state = WizardState::PickPreset;
                             cx.notify();
@@ -3408,7 +3416,7 @@ impl super::Chamber {
                 v_flex()
                     .size_full()
                     .gap_4()
-                    .child(text_button("back-local-provider", "← Back").on_click(cx.listener(
+                    .child(wizard_back_button("back-local-provider").on_click(cx.listener(
                         |this, _, _window, cx| {
                             this.wizard_state = WizardState::PickPreset;
                             cx.notify();
