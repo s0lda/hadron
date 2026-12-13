@@ -5,6 +5,30 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.96] - 2026-12-13
+
+### Added
+- **`Visualizer > Features` Interactive Architecture & Blast-Radius Preview (`hadron-chamber`)**:
+  - Added headless-compatible `CachedFeatureGraph` parsing `.hadron/nucleus/features.md` tables (with brace-path expansion, owning crate extraction, `Component Logic & Details` linking, deterministic architectural tier layout, shared-crate/file coupling edges, and `matching_modified_features` git blast-radius matching) in `crates/hadron-chamber/src/workspace_io.rs`.
+  - Added `VisualizerMode::Features` (`"Features"`) with a persistent top search/filter/chips dock, zoom/pan Bezier coupling canvas (`canvas(...).size_full()`, live git-modified blast-radius highlights), and persistent bottom Feature Inspector featuring coupled feature jump chips, matched component notes, and traversal-safe `"Open"` / `"Copy Path"` entrypoint actions — hydrated strictly off-thread via `warm_visualizer_graphs` and `refresh_feature_graph` (`crates/hadron-chamber/src/app/{tabs,mod,reload,render/visualizer,render/features_graph}.rs`).
+- **`Git` Row Context Menus (`hadron-chamber`)**:
+  - Replaced cluttered per-row inline `"Copy"` buttons across `Git > Graph`, `Git > Branches`, and `Git > Worktrees` with native right-click `ContextMenuExt` menus (`Copy Hash`, `Copy Short Hash`, `Copy Commit Subject`, `Copy Commit Summary`, `Inspect Commit`; `Copy Branch Name`, `Compare in 3-Way Diff`, `Checkout Branch`; `Copy Worktree Path`, `Copy Branch Name`, `Open in File Manager`) wired through SSOT `ContextMenuAction` (`crates/hadron-chamber/src/app/{actions,render/git}.rs`).
+- **Promoted `GPUI ResizablePanel API Guard` (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Added `InvariantLinter` merge-gate guard blocking production `.input_size(` on `resizable_panel()` chains and `.input_size(...Size::Size(...))` in `crates/hadron-chamber/src/`, paired with a static source-guard regression test in `widgets.rs` (`crates/hadron-gatekeeper/src/invariant_linter.rs`, `crates/hadron-chamber/src/app/widgets.rs`).
+
+### Changed
+- **Virtualized Line-Aligned `Git > 3-Way Diff` for Large Diffs (`hadron-chamber`)**:
+  - Replaced `compute_three_way_diff`'s raw line-index zip with a prefix/suffix + unique-anchor + bounded Myers line-aligned 3-way diff (`compute_three_way_diff_changed`) so single-line insertions in 8k+ line files produce 1 clean hunk instead of thousands of false conflicts (`crates/hadron-chamber/src/app/render/diff_inspector.rs`).
+  - Removed the silent 5-file cap in favor of explicit 64-file / 30,000-line background caps with a truncation indicator, flattened visible files/hunks into cached `Arc<Vec<Diff3WayDisplayRow>>` rendered via virtualized `gpui::list` (`reset_with_uniform_height`), added auto-collapse for large diffs, filename search filter, `"Expand All"` / `"Collapse All"`, summary bar, and targeted cache invalidation (`crates/hadron-chamber/src/{vcs,app/mod,app/reload,app/render/diff_inspector,app/render/git}.rs`).
+
+### Fixed
+- **Persistent Visualizer Vertical Splits & Flush Dock Backgrounds (`hadron-chamber`)**:
+  - Replaced ephemeral `v_resizable` + broken `.input_size(...)` in `Visualizer > Dependencies` and `Visualizer > Nucleus Graph` with reusable `Chamber::visualizer_v_split` (`VisualizerSplitSlot`) backed by persistent `Chamber` heights (`~84px` compact top dock on `Dependencies`), flush backgrounds without framing artifacts, clamped drag deltas, and `.on_mouse_up_out` cleanup so split heights survive tab and sub-mode switches (`crates/hadron-chamber/src/app/{mod,render/visualizer,render/nucleus_graph}.rs`).
+- **`Swarm 3D` Preset Lag & Mouse-Move Spinning (`hadron-chamber`)**:
+  - Throttled `pump_visualizer` from `33ms` to `100ms` gated strictly to `VisualizerMode::Swarm3D`, replaced wall-clock `Utc::now()` animation time with frozen `visualizer_anim_secs` (advancing only when `auto_spin || has_excited_visualizer_nodes()`), required `visualizer_last_mouse.is_some()` during canvas drag moves, and cleared drag state on `Iso`/`Top`/`Focus Orch` presets and `.on_mouse_up_out` (`crates/hadron-chamber/src/app/{mod,render/visualizer}.rs`).
+- **Opaque `Jump to latest` Hover Surface (`hadron-chamber`)**:
+  - Replaced translucent `theme::surface_hover()` (`0.06` alpha) on the floating `Jump to latest` pill with opaque `theme::bg_surface_raised()` + `theme::accent()` border so hovering over scrolling chat text stays 100% legible (`crates/hadron-chamber/src/app/render/chat.rs`).
+
 ## [0.33.95] - 2026-12-13
 
 ### Added

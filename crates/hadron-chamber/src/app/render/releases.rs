@@ -23,6 +23,23 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.96",
+        date: Some("2026-12-13"),
+        added: &[
+            "Visualizer > Features Interactive Preview (hadron-chamber): Added headless CachedFeatureGraph parser for .hadron/nucleus/features.md (brace expansion, Component Logic linking, shared-crate coupling edges, git blast-radius matching) and interactive VisualizerMode::Features with persistent top/bottom splits, zoom/pan Bezier canvas, and traversal-safe Open/Copy Path entrypoint actions",
+            "Git Row Context Menus (hadron-chamber): Replaced cluttered per-row inline Copy buttons across Git Graph, Branches, and Worktrees with right-click ContextMenuExt menus (copy hash/short/subject/summary/inspect, copy branch/3-way compare/checkout, copy worktree path/branch/open folder)",
+            "GPUI ResizablePanel API Guard (hadron-gatekeeper, hadron-chamber): Added InvariantLinter merge-gate guard and widgets.rs static guard blocking .input_size() on resizable_panel() chains and Size::Size() pixel misuse",
+        ],
+        changed: &[
+            "Virtualized Line-Aligned Git > 3-Way Diff (hadron-chamber): Replaced raw index-zipped 3-way diffing with prefix/suffix + unique-anchor + bounded Myers alignment, raised caps to 64 files / 30k lines with truncation banner, and virtualized rows via gpui::list with auto-collapse, filename filter, Expand/Collapse All, and targeted cache invalidation",
+        ],
+        fixed: &[
+            "Persistent Visualizer Vertical Splits & Flush Dock Backgrounds (hadron-chamber): Replaced ephemeral v_resizable().input_size() in Dependencies and Nucleus Graph with persistent Chamber::visualizer_v_split (compact 84px Dependencies dock, flush backgrounds, heights preserved across tab switches)",
+            "Swarm 3D Preset Lag & Mouse-Move Spinning (hadron-chamber): Throttled pump_visualizer to 100ms gated on Swarm3D, froze visualizer_anim_secs when paused and idle, and hardened canvas drag-state hygiene across presets and mouse_up_out",
+            "Opaque Jump to latest Hover Surface (hadron-chamber): Replaced translucent surface_hover() on the floating Jump to latest pill with opaque bg_surface_raised() so hovering over scrolling chat messages remains fully legible",
+        ],
+    },
+    Release {
         version: "0.33.95",
         date: Some("2026-12-13"),
         added: &[
