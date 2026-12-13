@@ -5,7 +5,7 @@
 //! neural constellation wireframe lattices, glowing singularity core,
 //! traveling orbital photon belt, animated excitation halos, and dynamic delegation links.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
@@ -818,6 +818,37 @@ pub(crate) fn sorted_crate_names(crate_positions: &HashMap<String, (f32, f32)>) 
     let mut names: Vec<String> = crate_positions.keys().cloned().collect();
     names.sort();
     names
+}
+
+pub(crate) fn filter_crate_names(
+    all_crates: &[String],
+    query: &str,
+    only_modified: bool,
+    direct: &HashSet<String>,
+    impacted: &HashSet<String>,
+) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    all_crates
+        .iter()
+        .filter(|name| {
+            let matches_query = needle.is_empty() || name.to_lowercase().contains(&needle);
+            let matches_mod =
+                !only_modified || direct.contains(*name) || impacted.contains(*name);
+            matches_query && matches_mod
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn crate_copy_path_payload(crate_name: &str, rel_dir: &str) -> Option<(String, String)> {
+    let trimmed = rel_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((
+        trimmed.to_string(),
+        format!("Copied path for {crate_name}: {trimmed}"),
+    ))
 }
 
 pub(crate) fn sorted_crate_edges(
@@ -2844,6 +2875,108 @@ impl super::Chamber {
                 .into_any_element();
         }
 
+        // Filter state for crate chips dock + canvas node dimming
+        let sorted_crates = sorted_crate_names(&cached.crate_positions);
+        let crate_query = self.visualizer_crate_filter_query.as_str();
+        let trimmed_crate_query = crate_query.trim().to_string();
+        let has_crate_query = !trimmed_crate_query.is_empty();
+        let only_modified = self.visualizer_crates_only_modified;
+        let has_crate_filter = has_crate_query || only_modified;
+        let visible_crates = filter_crate_names(
+            &sorted_crates,
+            crate_query,
+            only_modified,
+            &cached.direct_modified_crates,
+            &cached.downstream_impacted_crates,
+        );
+        let visible_set: HashSet<String> = visible_crates.iter().cloned().collect();
+
+        let crate_filter_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme::hairline_border())
+            .bg(theme::glass_card().opacity(0.35))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .items_center()
+                    .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.visualizer_crate_filter_input).xsmall().w_full()),
+                    )
+                    .when(has_crate_query, |row| {
+                        row.child(
+                            widgets::chip_button("vis-crate-filter-clear")
+                                .px_1p5()
+                                .py_0p5()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear crate filter").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.visualizer_crate_filter_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.visualizer_crate_filter_query.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        widgets::filter_pill("vis-crates-only-modified", only_modified)
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "Show only direct modified or downstream impacted crates",
+                                )
+                                .build(window, cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(only_modified, |d| {
+                                        d.child(Icon::new(IconName::Check).xsmall())
+                                    })
+                                    .child("Modified / Impacted"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.visualizer_crates_only_modified =
+                                    !this.visualizer_crates_only_modified;
+                                cx.notify();
+                            })),
+                    )
+                    .when(has_crate_filter, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("{}/{}", visible_crates.len(), sorted_crates.len())),
+                        )
+                    }),
+            );
+
         // Canvas element with Bezier dependency curves and dynamically scaled layers
         let edges_list = cached.topology.edges.clone();
         let norm_coords = compute_normalized_crate_coords(&cached.crate_positions);
@@ -2851,6 +2984,7 @@ impl super::Chamber {
         let sel_crate = selected_crate.clone();
         let direct_mod = cached.direct_modified_crates.clone();
         let downstream_imp = cached.downstream_impacted_crates.clone();
+        let visible_set_for_paint = visible_set.clone();
 
         let canvas_elem = canvas(
             move |bounds, _, _| bounds,
@@ -2886,7 +3020,10 @@ impl super::Chamber {
                             if let Ok(path) = builder.build() {
                                 let is_sel_edge = sel_crate.as_deref() == Some(edge.source_id.as_str())
                                     || sel_crate.as_deref() == Some(edge.target_id.as_str());
-                                let edge_color = if is_sel_edge {
+                                let edge_matches = !has_crate_filter
+                                    || visible_set_for_paint.contains(&edge.source_id)
+                                    || visible_set_for_paint.contains(&edge.target_id);
+                                let base_edge_color = if is_sel_edge {
                                     palette.dep_edge_selected
                                 } else if direct_mod.contains(&edge.target_id) {
                                     palette.dep_edge_modified
@@ -2894,6 +3031,11 @@ impl super::Chamber {
                                     palette.dep_edge_impacted
                                 } else {
                                     palette.dep_edge_neutral
+                                };
+                                let edge_color = if edge_matches {
+                                    base_edge_color
+                                } else {
+                                    base_edge_color.opacity(0.22)
                                 };
                                 window.paint_path(path, edge_color);
                             }
@@ -2905,7 +3047,6 @@ impl super::Chamber {
         .size_full();
 
         // Positioned interactive crate node cards with package name, layer badge, and dependency count
-        let sorted_crates = sorted_crate_names(&cached.crate_positions);
         let node_cards = sorted_crates.iter().filter_map(|c_name| {
             let (u, v) = norm_coords.get(c_name).copied()?;
             let layer_ix = cached.crate_layers.get(c_name).copied().unwrap_or(0);
@@ -2925,6 +3066,7 @@ impl super::Chamber {
             let is_sel = selected_crate.as_deref() == Some(c_name.as_str());
             let is_direct = cached.direct_modified_crates.contains(c_name);
             let is_impacted = cached.downstream_impacted_crates.contains(c_name);
+            let is_match = !has_crate_filter || visible_set.contains(c_name);
 
             let card_bg: Hsla = if is_sel {
                 theme::bg_elevated().into()
@@ -2973,6 +3115,7 @@ impl super::Chamber {
                     .bg(card_bg)
                     .border_1()
                     .border_color(border_col)
+                    .when(!is_match, |card| card.opacity(0.28))
                     .hover(|s| s.border_color(theme::accent()))
                     .tooltip(move |window, cx| {
                         Tooltip::new(SharedString::from(card_tip.clone())).build(window, cx)
@@ -3070,7 +3213,8 @@ impl super::Chamber {
             .child(canvas_elem)
             .children(node_cards);
 
-        // Crate Chips Dock (top-anchored below header, alphabetically sorted, scrollable in v_resizable)
+        // Crate Chips Dock (top-anchored below filter bar, alphabetically sorted, scrollable in v_resizable)
+        let dock_is_empty = visible_crates.is_empty();
         let crate_chips_dock = div()
             .relative()
             .size_full()
@@ -3096,7 +3240,15 @@ impl super::Chamber {
                             .px_3()
                             .py_2()
                             .gap_1p5()
-                            .children(sorted_crates.into_iter().map(|name| {
+                            .when(dock_is_empty, |dock| {
+                                dock.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("No matching crates."),
+                                )
+                            })
+                            .children(visible_crates.into_iter().map(|name| {
                 let is_sel = selected_crate.as_deref() == Some(&name);
                 let is_direct = cached.direct_modified_crates.contains(&name);
                 let is_impacted = cached.downstream_impacted_crates.contains(&name);
@@ -3302,10 +3454,12 @@ impl super::Chamber {
                                                 .child(format!("Layer L{}", layer_ix)),
                                         ),
                                 )
-                                .child(
+                                .child({
+                                    let copy_payload =
+                                        crate_copy_path_payload(c_name, &crate_rel_dir);
                                     h_flex()
                                         .min_w_0()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .items_center()
                                         .child(
                                             div()
@@ -3315,6 +3469,37 @@ impl super::Chamber {
                                                 .text_color(theme::text_muted())
                                                 .child(crate_rel_dir),
                                         )
+                                        .when_some(copy_payload, |row, (copy_path, toast_msg)| {
+                                            row.child(
+                                                widgets::chip_button("copy-crate-path")
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("Copy relative crate path")
+                                                            .build(window, cx)
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::sys::copy_to_system_clipboard(
+                                                            &copy_path,
+                                                        );
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                copy_path.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast(
+                                                            ToastKind::Success,
+                                                            toast_msg.clone(),
+                                                            Some(2),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(Icon::new(IconName::Copy).xsmall())
+                                                    .child("Copy Path"),
+                                            )
+                                        })
                                         .child(
                                             widgets::chip_button("close-crate-inspector")
                                                 .tooltip(|window, cx| {
@@ -3325,8 +3510,8 @@ impl super::Chamber {
                                                     this.visualizer_selected_crate = None;
                                                     cx.notify();
                                                 })),
-                                        ),
-                                ),
+                                        )
+                                }),
                         )
                         .child(crate_inspector_links_row(deps_chips, dependents_chips))
                         .when(!modules.is_empty(), |this| {
@@ -3377,6 +3562,7 @@ impl super::Chamber {
             .size_full()
             .bg(theme::canvas_base())
             .child(header)
+            .child(crate_filter_bar)
             .child(
                 div()
                     .flex_1()
@@ -4252,5 +4438,57 @@ mod tests {
             swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, None),
             (orch_yaw, orch_pitch)
         );
+    }
+
+    #[test]
+    fn filter_crate_names_and_copy_path_payload_handle_queries_and_modified_flags() {
+        let all = vec![
+            "hadron".to_string(),
+            "hadron-chamber".to_string(),
+            "hadron-forge".to_string(),
+            "hadron-gatekeeper".to_string(),
+            "hadron-gluon".to_string(),
+            "hadron-lattice".to_string(),
+        ];
+        let direct: HashSet<String> = ["hadron-chamber".to_string()].into_iter().collect();
+        let impacted: HashSet<String> = ["hadron".to_string(), "hadron-gluon".to_string()]
+            .into_iter()
+            .collect();
+
+        // Unfiltered returns full slice in order.
+        assert_eq!(
+            filter_crate_names(&all, "   ", false, &direct, &impacted),
+            all
+        );
+
+        // Case-insensitive substring query.
+        assert_eq!(
+            filter_crate_names(&all, "  GATE ", false, &direct, &impacted),
+            vec!["hadron-gatekeeper".to_string()]
+        );
+
+        // Modified / Impacted toggle only.
+        assert_eq!(
+            filter_crate_names(&all, "", true, &direct, &impacted),
+            vec![
+                "hadron".to_string(),
+                "hadron-chamber".to_string(),
+                "hadron-gluon".to_string(),
+            ]
+        );
+
+        // Combined query + Modified / Impacted.
+        assert_eq!(
+            filter_crate_names(&all, "glu", true, &direct, &impacted),
+            vec!["hadron-gluon".to_string()]
+        );
+        assert!(filter_crate_names(&all, "gate", true, &direct, &impacted).is_empty());
+
+        // Crate inspector path copy payload helper.
+        let (path, toast) = crate_copy_path_payload("hadron-chamber", " crates/hadron-chamber ")
+            .expect("non-empty relative dir produces copy payload");
+        assert_eq!(path, "crates/hadron-chamber");
+        assert!(toast.contains("hadron-chamber") && toast.contains("crates/hadron-chamber"));
+        assert!(crate_copy_path_payload("hadron-chamber", "   ").is_none());
     }
 }

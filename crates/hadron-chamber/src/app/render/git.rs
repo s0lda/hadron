@@ -159,17 +159,14 @@ impl super::Chamber {
                                 .child("Hadron uses Git worktrees to isolate Quark execution and track swarm progress. This workspace is not yet a Git repository."),
                         )
                         .child(
-                            div()
-                                .id("init-git-btn")
+                            widgets::chip_button("init-git-btn")
+                                .justify_center()
                                 .px_3()
                                 .py_2()
-                                .rounded_md()
                                 .bg(theme::accent())
+                                .border_color(theme::accent())
                                 .text_color(theme::field_base())
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_xs()
-                                .text_center()
-                                .cursor_pointer()
                                 .hover(|s| s.opacity(0.85))
                                 .child(if self.git_initializing {
                                     "Initializing Git Workspace…"
@@ -1825,25 +1822,74 @@ impl super::Chamber {
 
     // ── Graph ────────────────────────────────────────────────────────────────────
 
+    /// Match a commit `GraphRow` against a trimmed case-insensitive query across
+    /// `hash`, `full_hash`, `subject`, `author`, and `decorations`. Connector-only
+    /// rows (`hash.is_none()`) return `false`.
+    pub(super) fn graph_row_matches_query(row: &crate::vcs::GraphRow, query: &str) -> bool {
+        if row.hash.is_none() {
+            return false;
+        }
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        row.hash
+            .as_deref()
+            .is_some_and(|h| h.to_lowercase().contains(&needle))
+            || row
+                .full_hash
+                .as_deref()
+                .is_some_and(|h| h.to_lowercase().contains(&needle))
+            || row.subject.to_lowercase().contains(&needle)
+            || row
+                .author
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle))
+            || row
+                .decorations
+                .iter()
+                .any(|d| d.name.to_lowercase().contains(&needle))
+    }
+
+    /// Parse and filter raw `git log --graph` output into rendered rows.
+    /// When `query` is empty, connector runs are collapsed cleanly; when `query`
+    /// is non-empty, connector-only rows are dropped so orphaned connectors never
+    /// clutter search results.
+    pub(super) fn build_graph_rows(
+        graph: &str,
+        show_snapshots: bool,
+        query: &str,
+    ) -> Vec<crate::vcs::GraphRow> {
+        if graph.trim().is_empty() {
+            return Vec::new();
+        }
+        let has_query = !query.trim().is_empty();
+        let kept: Vec<crate::vcs::GraphRow> = crate::vcs::parse_graph(graph)
+            .into_iter()
+            .filter(|r| show_snapshots || !Self::is_swarm_snapshot(r))
+            .filter(|r| !has_query || Self::graph_row_matches_query(r, query))
+            .collect();
+        if has_query {
+            kept
+        } else {
+            Self::collapse_connectors(kept)
+        }
+    }
+
     /// Recompute the Graph subtab's rows from the raw `git log --graph` string: parse,
-    /// drop swarm snapshots unless the toggle is on, collapse orphaned connector runs,
-    /// and size the rail gutter from the widest lane.
+    /// drop swarm snapshots unless the toggle is on, filter by the active search query,
+    /// collapse orphaned connector runs when unfiltered, and size the rail gutter.
     ///
     /// Derived state on purpose. GPUI re-renders the whole window on every hover
     /// transition, and doing this work *in* the render was what made the tab lag: an
     /// uncapped `git log` re-parsed per mouse-move. Call this wherever an input changes
-    /// — the graph string or the snapshot toggle — and never from a render path.
+    /// — the graph string, snapshot toggle, or search query — and never from a render path.
     pub(in crate::app) fn rebuild_graph_rows(&mut self) {
         let show_snapshots = self.git_show_snapshots;
+        let query = self.git_graph_filter_query.as_str();
         let rows = match self.git_log_graph.as_deref() {
-            Some(graph) if !graph.trim().is_empty() => {
-                let kept: Vec<crate::vcs::GraphRow> = crate::vcs::parse_graph(graph)
-                    .into_iter()
-                    .filter(|r| show_snapshots || !Self::is_swarm_snapshot(r))
-                    .collect();
-                Self::collapse_connectors(kept)
-            }
-            _ => Vec::new(),
+            Some(graph) => Self::build_graph_rows(graph, show_snapshots, query),
+            None => Vec::new(),
         };
         self.git_graph_max_lanes = rows
             .iter()
@@ -1851,6 +1897,12 @@ impl super::Chamber {
             .max()
             .map_or(1, |m| m + 1);
         self.git_graph_rows = rows;
+        if self
+            .git_cursor_graph
+            .is_some_and(|ix| ix >= self.git_graph_rows.len())
+        {
+            self.git_cursor_graph = None;
+        }
         // Every cached item height belongs to the old row set.
         self.git_graph_list.reset(self.git_graph_rows.len());
     }
@@ -1863,14 +1915,38 @@ impl super::Chamber {
 
     fn git_graph_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let show_snapshots = self.git_show_snapshots;
+        let trimmed_query = self.git_graph_filter_query.trim().to_string();
+        let has_query = !trimmed_query.is_empty();
+        let commit_count = self
+            .git_graph_rows
+            .iter()
+            .filter(|r| r.hash.is_some())
+            .count();
+
         let header = h_flex()
             .w_full()
-            .justify_end()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
             .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if has_query {
+                        let noun = if commit_count == 1 { "commit" } else { "commits" };
+                        format!("{commit_count} matching {noun}")
+                    } else {
+                        let noun = if commit_count == 1 { "commit" } else { "commits" };
+                        format!("{commit_count} {noun}")
+                    }),
+            )
             .child(
                 widgets::filter_pill("snapshot-toggle", show_snapshots)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.git_show_snapshots = !this.git_show_snapshots;
+                        this.git_cursor_graph = None;
                         this.rebuild_graph_rows();
                         cx.notify();
                     }))
@@ -1883,12 +1959,61 @@ impl super::Chamber {
                     ),
             );
 
-        // Rows come from `git_graph_rows` (rebuilt on load and on the snapshot toggle),
+        let search_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .pb_1()
+            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+            // and stealing focus back to `this.git_focus`.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.git_graph_filter_input).xsmall().w_full()),
+            )
+            .when(has_query, |row| {
+                row.child(
+                    widgets::chip_button("git-graph-filter-clear")
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Clear commit filter").build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_graph_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_graph_filter_query.clear();
+                            this.git_cursor_graph = None;
+                            this.rebuild_graph_rows();
+                            cx.notify();
+                        })),
+                )
+            });
+
+        // Rows come from `git_graph_rows` (rebuilt on load, snapshot toggle, and search),
         // never re-parsed here: this function runs on every hover transition.
         let body: gpui::AnyElement = if self.git_log_graph.is_none() {
             Self::muted("Failed to load commit graph.").into_any_element()
         } else if self.git_graph_rows.is_empty() {
-            Self::muted("No commits.").into_any_element()
+            if has_query {
+                widgets::empty_state(
+                    Some(IconName::Search),
+                    "No matching commits.",
+                    format!("No commits match \"{trimmed_query}\"."),
+                )
+                .into_any_element()
+            } else {
+                Self::muted("No commits.").into_any_element()
+            }
         } else {
             let weak_view = cx.entity().downgrade();
             div()
@@ -1911,6 +2036,7 @@ impl super::Chamber {
             .gap_1()
             .text_sm()
             .child(header.flex_none())
+            .child(search_bar.flex_none())
             .child(body)
     }
 
@@ -2340,6 +2466,40 @@ impl super::Chamber {
         cx.notify();
     }
 
+    /// Format an in-memory `FileDiff` into a unified diff patch (`git apply`-compatible).
+    pub(super) fn format_file_diff_patch(file: &crate::vcs::FileDiff) -> String {
+        let path = file.path.trim();
+        let display_path = if path.is_empty() { "unknown" } else { path };
+        let mut out = String::new();
+        out.push_str(&format!("diff --git a/{display_path} b/{display_path}\n"));
+        out.push_str(&format!("--- a/{display_path}\n"));
+        out.push_str(&format!("+++ b/{display_path}\n"));
+        for hunk in &file.hunks {
+            out.push_str(&hunk.header);
+            out.push('\n');
+            for line in &hunk.lines {
+                match line {
+                    crate::vcs::DiffLine::Context(text) => {
+                        out.push(' ');
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                    crate::vcs::DiffLine::Added(text) => {
+                        out.push('+');
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                    crate::vcs::DiffLine::Removed(text) => {
+                        out.push('-');
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// One collapsible row per changed file: `path  +A −R`, expanding to its hunks.
     /// Shared by the Changes rail and the per-branch diff so both render identically;
     /// `panel` only selects which open-row set a toggle click mutates.
@@ -2456,6 +2616,8 @@ impl super::Chamber {
             let mut right_actions = h_flex().flex_none().items_center().gap_1();
             if has_path {
                 let copy_path = clean_path.to_string();
+                let patch_path = clean_path.to_string();
+                let patch_file = file.clone();
                 let open_path = clean_path.to_string();
 
                 let copy_chip = widgets::chip_button(SharedString::from(format!(
@@ -2479,6 +2641,28 @@ impl super::Chamber {
                 .child(Icon::new(IconName::Copy).xsmall())
                 .child("Copy Path");
 
+                let copy_patch_chip = widgets::chip_button(SharedString::from(format!(
+                    "{prefix}-diff-copy-patch-{ix}"
+                )))
+                .px_1p5()
+                .py_0p5()
+                .tooltip(|window, cx| Tooltip::new("Copy unified diff patch").build(window, cx))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let patch = Self::format_file_diff_patch(&patch_file);
+                    crate::sys::copy_to_system_clipboard(&patch);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(patch));
+                    this.show_toast(
+                        ToastKind::Success,
+                        format!("Copied patch for {patch_path}"),
+                        Some(2),
+                        cx,
+                    );
+                }))
+                .child(Icon::new(IconName::Copy).xsmall())
+                .child("Copy Patch");
+
                 let open_chip = widgets::chip_button(SharedString::from(format!(
                     "{prefix}-diff-open-file-{ix}"
                 )))
@@ -2494,7 +2678,10 @@ impl super::Chamber {
                 .child(Icon::new(IconName::File).xsmall())
                 .child("Open File");
 
-                right_actions = right_actions.child(copy_chip).child(open_chip);
+                right_actions = right_actions
+                    .child(copy_chip)
+                    .child(copy_patch_chip)
+                    .child(open_chip);
             }
             right_actions = right_actions.child(
                 Icon::new(if is_open {
@@ -4126,5 +4313,111 @@ index 111..222 100644
             Chamber::changes_header_summary(Some(std::slice::from_ref(&one))),
             "1 changed file"
         );
+    }
+
+    #[test]
+    fn graph_row_matches_query_and_build_graph_rows_drops_connectors() {
+        use crate::vcs::{GraphRow, LaneSeg, RefDecoration, RefKind};
+
+        let commit = GraphRow {
+            rail: "* ".into(),
+            hash: Some("abc1234".into()),
+            full_hash: Some("abc1234567890fedcba".into()),
+            parents: vec!["0000001".into()],
+            author: Some("Alice Dev".into()),
+            relative_date: Some("2h ago".into()),
+            subject: "feat(chamber): add graph search".into(),
+            decorations: vec![RefDecoration {
+                name: "quark/acp-agy/01TEST".into(),
+                kind: RefKind::LocalBranch,
+            }],
+            lanes: vec![LaneSeg { from_col: 0, to_col: 0 }],
+            node_col: Some(0),
+        };
+        let connector = GraphRow {
+            rail: "|/".into(),
+            lanes: vec![LaneSeg { from_col: 1, to_col: 0 }],
+            ..Default::default()
+        };
+
+        assert!(Chamber::graph_row_matches_query(&commit, ""));
+        assert!(Chamber::graph_row_matches_query(&commit, "  ABC1234  "));
+        assert!(Chamber::graph_row_matches_query(&commit, "890fed"));
+        assert!(Chamber::graph_row_matches_query(&commit, "Graph Search"));
+        assert!(Chamber::graph_row_matches_query(&commit, "alice"));
+        assert!(Chamber::graph_row_matches_query(&commit, "acp-agy"));
+        assert!(!Chamber::graph_row_matches_query(&commit, "nonexistent"));
+
+        // Connector rows never match queries.
+        assert!(!Chamber::graph_row_matches_query(&connector, ""));
+        assert!(!Chamber::graph_row_matches_query(&connector, "feat"));
+
+        let raw_graph = "\
+* 1111111|1111111111111111||Alice|1h ago|HEAD -> main|feat(ui): graph search
+| * 2222222|2222222222222222|1111111|hadron|2h ago||before acp-agy
+|/
+* 3333333|3333333333333333||Bob|3h ago|tag: v1.0|fix(gate): race guard
+";
+        // Unfiltered without snapshots keeps commits + collapses connector row.
+        let unfiltered = Chamber::build_graph_rows(raw_graph, false, "");
+        assert_eq!(unfiltered.len(), 3);
+        assert!(unfiltered.iter().any(|r| r.hash.is_none()));
+
+        // Active query drops connector-only rows and respects snapshot toggle.
+        let filtered_bob = Chamber::build_graph_rows(raw_graph, false, "  BOB ");
+        assert_eq!(filtered_bob.len(), 1);
+        assert_eq!(filtered_bob[0].hash.as_deref(), Some("3333333"));
+        assert!(filtered_bob.iter().all(|r| r.hash.is_some()));
+
+        let filtered_tag = Chamber::build_graph_rows(raw_graph, false, "v1.0");
+        assert_eq!(filtered_tag.len(), 1);
+        assert_eq!(filtered_tag[0].hash.as_deref(), Some("3333333"));
+
+        let snapshot_hidden = Chamber::build_graph_rows(raw_graph, false, "before acp");
+        assert!(snapshot_hidden.is_empty());
+
+        let snapshot_shown = Chamber::build_graph_rows(raw_graph, true, "before acp");
+        assert_eq!(snapshot_shown.len(), 1);
+        assert_eq!(snapshot_shown[0].hash.as_deref(), Some("2222222"));
+    }
+
+    #[test]
+    fn format_file_diff_patch_produces_parseable_unified_diff() {
+        use crate::vcs::{DiffLine, FileDiff, Hunk};
+
+        let file = FileDiff {
+            path: "crates/hadron-chamber/src/app/render/git.rs".into(),
+            added: 2,
+            removed: 1,
+            hunks: vec![Hunk {
+                header: "@@ -10,3 +10,4 @@ fn demo()".into(),
+                lines: vec![
+                    DiffLine::Context("let a = 1;".into()),
+                    DiffLine::Removed("let b = 2;".into()),
+                    DiffLine::Added("let b = 3;".into()),
+                    DiffLine::Added("let c = 4;".into()),
+                ],
+            }],
+        };
+
+        let patch = Chamber::format_file_diff_patch(&file);
+        assert!(patch.starts_with("diff --git a/crates/hadron-chamber/src/app/render/git.rs b/crates/hadron-chamber/src/app/render/git.rs\n"));
+        assert!(patch.contains("--- a/crates/hadron-chamber/src/app/render/git.rs\n"));
+        assert!(patch.contains("+++ b/crates/hadron-chamber/src/app/render/git.rs\n"));
+        assert!(patch.contains("@@ -10,3 +10,4 @@ fn demo()\n"));
+        assert!(patch.contains(" let a = 1;\n-let b = 2;\n+let b = 3;\n+let c = 4;\n"));
+
+        // Round-trips cleanly through `vcs::parse_diff`.
+        let reparsed = crate::vcs::parse_diff(&patch);
+        assert_eq!(reparsed, vec![file]);
+
+        // Blank path falls back safely without panicking.
+        let empty_path = FileDiff {
+            path: "   ".into(),
+            added: 0,
+            removed: 0,
+            hunks: Vec::new(),
+        };
+        assert!(Chamber::format_file_diff_patch(&empty_path).contains("diff --git a/unknown b/unknown"));
     }
 }

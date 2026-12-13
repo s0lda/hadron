@@ -423,6 +423,9 @@ struct Chamber {
     visualizer_last_mouse: Option<gpui::Point<gpui::Pixels>>,
     pub(super) visualizer_mode: VisualizerMode,
     pub(super) visualizer_selected_crate: Option<String>,
+    pub(super) visualizer_crate_filter_input: Entity<InputState>,
+    pub(super) visualizer_crate_filter_query: String,
+    pub(super) visualizer_crates_only_modified: bool,
     pub(super) visualizer_selected_note: Option<String>,
     pub(super) visualizer_nucleus_filter: Option<String>,
     pub(super) nucleus_graph_zoom: f32,
@@ -468,6 +471,8 @@ struct Chamber {
     pub(super) git_branch_unmerged_only: bool,
     pub(super) git_branch_filter_input: Entity<InputState>,
     pub(super) git_branch_filter_query: String,
+    pub(super) git_graph_filter_input: Entity<InputState>,
+    pub(super) git_graph_filter_query: String,
     git_fetching_remotes: bool,
     git_worktrees: Option<Vec<crate::vcs::WorktreeInfo>>,
     git_log_graph: Option<String>,
@@ -1161,6 +1166,14 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter branches…")
         });
+        let git_graph_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter commits by hash, subject, author, ref…")
+        });
+        let visualizer_crate_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter crates…")
+        });
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1336,6 +1349,20 @@ impl Chamber {
                 if let InputEvent::Change = event {
                     this.git_branch_filter_query = input.read(cx).value().to_string();
                     this.git_cursor_branch = None;
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&git_graph_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.git_graph_filter_query = input.read(cx).value().to_string();
+                    this.git_cursor_graph = None;
+                    this.rebuild_graph_rows();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&visualizer_crate_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.visualizer_crate_filter_query = input.read(cx).value().to_string();
                 }
                 cx.notify();
             }),
@@ -2269,6 +2296,9 @@ impl Chamber {
             visualizer_last_mouse: None,
             visualizer_mode: VisualizerMode::Swarm3D,
             visualizer_selected_crate: None,
+            visualizer_crate_filter_input,
+            visualizer_crate_filter_query: String::new(),
+            visualizer_crates_only_modified: false,
             visualizer_selected_note: None,
             visualizer_nucleus_filter: None,
             nucleus_graph_zoom: 1.0,
@@ -2302,6 +2332,8 @@ impl Chamber {
             git_branch_unmerged_only: false,
             git_branch_filter_input,
             git_branch_filter_query: String::new(),
+            git_graph_filter_input,
+            git_graph_filter_query: String::new(),
             git_fetching_remotes: false,
             git_worktrees: None,
             git_log_graph: None,
