@@ -500,27 +500,63 @@ impl super::Chamber {
 
     // ── Branches ───────────────────────────────────────────────────────────────
 
-    /// Filter a branch slice by the unmerged-only toggle (SSOT between rendering and cursor navigation).
+    /// Filter a branch slice by the unmerged-only toggle and case-insensitive substring query
+    /// (SSOT between rendering and cursor navigation).
     pub(super) fn filter_branch_list<'a>(
         branches: &'a [crate::vcs::BranchInfo],
         unmerged_only: bool,
+        query: &str,
     ) -> Vec<&'a crate::vcs::BranchInfo> {
+        let needle = query.trim().to_lowercase();
         branches
             .iter()
-            .filter(|b| !unmerged_only || !b.merged)
+            .filter(|b| {
+                (!unmerged_only || !b.merged)
+                    && (needle.is_empty() || b.name.to_lowercase().contains(&needle))
+            })
             .collect()
     }
 
-    /// Return the ordered list of branch entries visible under the active [`BranchScope`]
-    /// and unmerged filter so cursor navigation (`j`/`k` and `Enter`) and row rendering share one index space.
+    /// Build `(clipboard_text, toast_message, tooltip)` for a worktree row's Copy action.
+    pub(super) fn worktree_copy_payload(
+        wt: &crate::vcs::WorktreeInfo,
+    ) -> Option<(String, String, String)> {
+        let path = wt.path.trim();
+        let branch = wt.branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
+        if !path.is_empty() {
+            let toast = match branch {
+                Some(b) => format!("Copied worktree path ({b}): {path}"),
+                None => format!("Copied worktree path: {path}"),
+            };
+            let tip = match branch {
+                Some(b) => format!("Copy path for {b}"),
+                None => "Copy worktree path".to_string(),
+            };
+            Some((path.to_string(), toast, tip))
+        } else {
+            branch.map(|b| {
+                (
+                    b.to_string(),
+                    format!("Copied worktree branch {b}"),
+                    format!("Copy branch {b}"),
+                )
+            })
+        }
+    }
+
+    /// Return the ordered list of branch entries visible under the active [`BranchScope`],
+    /// unmerged filter, and search query so cursor navigation (`j`/`k` and `Enter`) and row
+    /// rendering share one index space.
     pub(in crate::app) fn visible_branches(&self) -> Vec<&crate::vcs::BranchInfo> {
         let local = Self::filter_branch_list(
             self.git_branches.as_deref().unwrap_or(&[]),
             self.git_branch_unmerged_only,
+            &self.git_branch_filter_query,
         );
         let remote = Self::filter_branch_list(
             self.git_remote_branches.as_deref().unwrap_or(&[]),
             self.git_branch_unmerged_only,
+            &self.git_branch_filter_query,
         );
         match self.git_branch_scope {
             BranchScope::All => local.into_iter().chain(remote).collect(),
@@ -638,10 +674,13 @@ impl super::Chamber {
     fn git_branches_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let unmerged_only = self.git_branch_unmerged_only;
+        let query = self.git_branch_filter_query.as_str();
+        let trimmed_query = query.trim();
+        let has_query = !trimmed_query.is_empty();
         let local_all = self.git_branches.as_deref().unwrap_or(&[]);
         let remote_all = self.git_remote_branches.as_deref().unwrap_or(&[]);
-        let local = Self::filter_branch_list(local_all, unmerged_only);
-        let remote = Self::filter_branch_list(remote_all, unmerged_only);
+        let local = Self::filter_branch_list(local_all, unmerged_only, query);
+        let remote = Self::filter_branch_list(remote_all, unmerged_only, query);
         let local_count = local_all.len();
         let remote_count = remote_all.len();
         let total_count = local_count + remote_count;
@@ -746,7 +785,7 @@ impl super::Chamber {
             .justify_between()
             .items_center()
             .gap_2()
-            .pb_2()
+            .pb_1p5()
             .child(
                 h_flex()
                     .flex_wrap()
@@ -757,6 +796,40 @@ impl super::Chamber {
             )
             .child(fetch_btn);
 
+        let search_bar = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .pb_2()
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(theme::text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.git_branch_filter_input).xsmall().w_full()),
+            )
+            .when(has_query, |row| {
+                row.child(
+                    widgets::chip_button("git-branch-filter-clear")
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| Tooltip::new("Clear branch filter").build(window, cx))
+                        .child(Icon::new(IconName::Close).xsmall())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.git_branch_filter_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.git_branch_filter_query.clear();
+                            this.git_cursor_branch = None;
+                            cx.notify();
+                        })),
+                )
+            });
+
         let rows: gpui::AnyElement = if self.git_branches.is_none() && self.git_remote_branches.is_none() {
             Self::muted("Loading branches...").into_any_element()
         } else {
@@ -764,7 +837,12 @@ impl super::Chamber {
             match selected_scope {
                 BranchScope::Local => {
                     if local.is_empty() {
-                        let (title, detail) = if unmerged_only {
+                        let (title, detail) = if has_query {
+                            (
+                                "No Matching Local Branches",
+                                format!("No local branches match \"{trimmed_query}\"."),
+                            )
+                        } else if unmerged_only {
                             (
                                 "No Unmerged Local Branches",
                                 format!("All local branches are merged into `{base_name}`."),
@@ -792,7 +870,12 @@ impl super::Chamber {
                 }
                 BranchScope::Remote => {
                     if remote.is_empty() {
-                        let (title, detail) = if unmerged_only {
+                        let (title, detail) = if has_query {
+                            (
+                                "No Matching Remote Branches",
+                                format!("No remote branches match \"{trimmed_query}\"."),
+                            )
+                        } else if unmerged_only {
                             (
                                 "No Unmerged Remote Branches",
                                 format!("All remote branches are merged into `{base_name}`."),
@@ -820,7 +903,12 @@ impl super::Chamber {
                 }
                 BranchScope::All => {
                     if local.is_empty() && remote.is_empty() {
-                        let (title, detail) = if unmerged_only {
+                        let (title, detail) = if has_query {
+                            (
+                                "No Matching Branches",
+                                format!("No branches match \"{trimmed_query}\"."),
+                            )
+                        } else if unmerged_only {
                             (
                                 "No Unmerged Branches",
                                 format!("All local and remote branches are merged into `{base_name}`."),
@@ -846,7 +934,9 @@ impl super::Chamber {
                         );
                         if local.is_empty() {
                             local_sec = local_sec.child(div().px_2().py_1().child(Self::muted(
-                                if unmerged_only {
+                                if has_query {
+                                    "No matching local branches."
+                                } else if unmerged_only {
                                     "No unmerged local branches."
                                 } else {
                                     "No local branches."
@@ -877,7 +967,9 @@ impl super::Chamber {
                         );
                         if remote.is_empty() {
                             remote_sec = remote_sec.child(div().px_2().py_1().child(Self::muted(
-                                if unmerged_only {
+                                if has_query {
+                                    "No matching remote-tracking branches."
+                                } else if unmerged_only {
                                     "No unmerged remote-tracking branches."
                                 } else {
                                     "No remote-tracking branches."
@@ -906,6 +998,7 @@ impl super::Chamber {
             .w_full()
             .gap_1()
             .child(toolbar)
+            .child(search_bar)
             .child(rows)
     }
 
@@ -1557,6 +1650,7 @@ impl super::Chamber {
                         selects.is_some() && self.git_selected_branch == selects;
                     let is_cursor = self.git_cursor_worktree == Some(ix);
                     let collision_badge = Self::format_worktree_collision_badge(&wt.colliding_files);
+                    let copy_payload = Self::worktree_copy_payload(wt);
                     let mut card = v_flex()
                         .id(("worktree-row", ix))
                         .w_full()
@@ -1564,8 +1658,9 @@ impl super::Chamber {
                         .gap_1()
                         .py_1()
                         .px_2()
-                        .border_b_1()
-                        .border_color(theme::glass_highlight())
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .when_some(selects, |d, name| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_surface_raised()))
@@ -1578,7 +1673,6 @@ impl super::Chamber {
                         })
                         .when(is_cursor, |d| {
                             d.bg(theme::bg_surface_raised())
-                                .border_1()
                                 .border_color(theme::accent())
                         })
                         .when(is_selected && !is_cursor, |d| d.bg(theme::bg_surface_raised()))
@@ -1621,7 +1715,37 @@ impl super::Chamber {
                                         .text_right()
                                         .text_color(theme::text_muted())
                                         .child(branch_label),
-                                ),
+                                )
+                                .when_some(copy_payload, |row, (copy_text, copy_toast, copy_tip)| {
+                                    row.child(
+                                        widgets::chip_button(("worktree-copy-btn", ix))
+                                            .px_1p5()
+                                            .py_0()
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(copy_tip.clone()).build(window, cx)
+                                            })
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                crate::sys::copy_to_system_clipboard(&copy_text);
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        copy_text.clone(),
+                                                    ),
+                                                );
+                                                this.toast_manager.push(
+                                                    ToastKind::Info,
+                                                    copy_toast.clone(),
+                                                    Some(2),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::Copy).xsmall())
+                                            .child("Copy"),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -3903,7 +4027,7 @@ index 111..222 100644
     }
 
     #[test]
-    fn filter_branch_list_filters_unmerged_only_and_changes_summary_formats_count() {
+    fn filter_branch_list_filters_unmerged_and_query_and_worktree_copy_payload() {
         let branches = vec![
             crate::vcs::BranchInfo {
                 name: "main".into(),
@@ -3917,11 +4041,75 @@ index 111..222 100644
                 is_current: false,
                 merged: false,
             },
+            crate::vcs::BranchInfo {
+                name: "quark/Acp-Agy/01ABC".into(),
+                head: "3333333".into(),
+                is_current: false,
+                merged: false,
+            },
+            crate::vcs::BranchInfo {
+                name: "quark/cli-agy/01XYZ".into(),
+                head: "4444444".into(),
+                is_current: false,
+                merged: true,
+            },
         ];
-        assert_eq!(Chamber::filter_branch_list(&branches, false).len(), 2);
-        let unmerged = Chamber::filter_branch_list(&branches, true);
-        assert_eq!(unmerged.len(), 1);
+        assert_eq!(Chamber::filter_branch_list(&branches, false, "").len(), 4);
+        assert_eq!(Chamber::filter_branch_list(&branches, false, "   ").len(), 4);
+        let unmerged = Chamber::filter_branch_list(&branches, true, "");
+        assert_eq!(unmerged.len(), 2);
         assert_eq!(unmerged[0].name, "feat/ui");
+        assert_eq!(unmerged[1].name, "quark/Acp-Agy/01ABC");
+
+        // Case-insensitive trimmed search combined with unmerged toggle
+        let agy_all = Chamber::filter_branch_list(&branches, false, "  AGY ");
+        assert_eq!(agy_all.len(), 2);
+        let agy_unmerged = Chamber::filter_branch_list(&branches, true, "  AGY ");
+        assert_eq!(agy_unmerged.len(), 1);
+        assert_eq!(agy_unmerged[0].name, "quark/Acp-Agy/01ABC");
+
+        // Worktree copy payload helper (path primary, branch fallback, empty none)
+        let wt_full = crate::vcs::WorktreeInfo {
+            path: "/repo/.hadron/trees/acp-agy".into(),
+            head: "abc1234".into(),
+            branch: Some("quark/acp-agy/01ABC".into()),
+            colliding_files: Vec::new(),
+        };
+        let (target, toast, tip) =
+            Chamber::worktree_copy_payload(&wt_full).expect("worktree with path produces payload");
+        assert_eq!(target, "/repo/.hadron/trees/acp-agy");
+        assert!(toast.contains("quark/acp-agy/01ABC") && toast.contains("/repo/.hadron/trees/acp-agy"));
+        assert!(tip.contains("quark/acp-agy/01ABC"));
+
+        let wt_detached = crate::vcs::WorktreeInfo {
+            path: "/repo/.hadron/trees/detached".into(),
+            head: "def5678".into(),
+            branch: None,
+            colliding_files: Vec::new(),
+        };
+        let (target_d, toast_d, tip_d) = Chamber::worktree_copy_payload(&wt_detached).unwrap();
+        assert_eq!(target_d, "/repo/.hadron/trees/detached");
+        assert!(toast_d.contains("/repo/.hadron/trees/detached"));
+        assert_eq!(tip_d, "Copy worktree path");
+
+        let wt_branch_only = crate::vcs::WorktreeInfo {
+            path: "  ".into(),
+            head: "9999999".into(),
+            branch: Some("feat/fallback".into()),
+            colliding_files: Vec::new(),
+        };
+        let (target_b, toast_b, tip_b) = Chamber::worktree_copy_payload(&wt_branch_only).unwrap();
+        assert_eq!(target_b, "feat/fallback");
+        assert!(toast_b.contains("feat/fallback"));
+        assert!(tip_b.contains("feat/fallback"));
+
+        let wt_empty = crate::vcs::WorktreeInfo {
+            path: String::new(),
+            head: "0000000".into(),
+            branch: None,
+            colliding_files: Vec::new(),
+        };
+        assert!(Chamber::worktree_copy_payload(&wt_empty).is_none());
 
         assert_eq!(Chamber::changes_header_summary(None), "Working tree · Scanning…");
         assert_eq!(Chamber::changes_header_summary(Some(&[])), "0 changed files");

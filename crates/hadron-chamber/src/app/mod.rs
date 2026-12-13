@@ -415,6 +415,7 @@ struct Chamber {
     visualizer_auto_spin: bool,
     visualizer_selected_quark: Option<String>,
     pub(super) visualizer_hovered_quark: Option<String>,
+    pub(super) visualizer_show_catalogue: bool,
     visualizer_last_mouse: Option<gpui::Point<gpui::Pixels>>,
     pub(super) visualizer_mode: VisualizerMode,
     pub(super) visualizer_selected_crate: Option<String>,
@@ -461,6 +462,8 @@ struct Chamber {
     git_remote_branches: Option<Vec<crate::vcs::BranchInfo>>,
     git_branch_scope: BranchScope,
     pub(super) git_branch_unmerged_only: bool,
+    pub(super) git_branch_filter_input: Entity<InputState>,
+    pub(super) git_branch_filter_query: String,
     git_fetching_remotes: bool,
     git_worktrees: Option<Vec<crate::vcs::WorktreeInfo>>,
     git_log_graph: Option<String>,
@@ -1150,6 +1153,10 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter files…")
         });
+        let git_branch_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter branches…")
+        });
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1320,6 +1327,13 @@ impl Chamber {
             }),
             cx.subscribe_in(&file_tree_filter_input, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
+            }),
+            cx.subscribe_in(&git_branch_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.git_branch_filter_query = input.read(cx).value().to_string();
+                    this.git_cursor_branch = None;
+                }
+                cx.notify();
             }),
             cx.subscribe_in(&chat_search_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
@@ -2247,6 +2261,7 @@ impl Chamber {
             visualizer_auto_spin: true,
             visualizer_selected_quark: None,
             visualizer_hovered_quark: None,
+            visualizer_show_catalogue: true,
             visualizer_last_mouse: None,
             visualizer_mode: VisualizerMode::Swarm3D,
             visualizer_selected_crate: None,
@@ -2281,6 +2296,8 @@ impl Chamber {
             git_remote_branches: None,
             git_branch_scope: BranchScope::All,
             git_branch_unmerged_only: false,
+            git_branch_filter_input,
+            git_branch_filter_query: String::new(),
             git_fetching_remotes: false,
             git_worktrees: None,
             git_log_graph: None,

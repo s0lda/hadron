@@ -252,6 +252,46 @@ pub fn focus_angles_for_spherical(theta: f32, phi: f32) -> (f32, f32) {
     (yaw, pitch)
 }
 
+/// Quick camera orbit presets for `Swarm 3D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwarmCameraPreset {
+    Iso,
+    Top,
+    FocusOrch,
+}
+
+/// Compute `(yaw, pitch)` angles for a `Swarm 3D` camera orbit preset.
+pub(crate) fn swarm_camera_preset_angles(
+    preset: SwarmCameraPreset,
+    orch_spherical: Option<(f32, f32)>,
+) -> (f32, f32) {
+    match preset {
+        SwarmCameraPreset::Iso => (0.62, 0.42),
+        SwarmCameraPreset::Top => focus_angles_for_spherical(1.45, PI * 0.5),
+        SwarmCameraPreset::FocusOrch => {
+            let (th, ph) = orch_spherical.unwrap_or((1.12, 0.0));
+            focus_angles_for_spherical(th, ph)
+        }
+    }
+}
+
+/// Partition roster quarks into inner-shell seated nodes and optional outer-shell catalogue nodes.
+pub(crate) fn partition_swarm_roster<'a>(
+    roster: &'a [RosterRow],
+    show_catalogue: bool,
+) -> (Vec<&'a RosterRow>, Vec<&'a RosterRow>) {
+    let mut seated = Vec::new();
+    let mut catalogue = Vec::new();
+    for row in roster {
+        if row.enabled && row.adopted {
+            seated.push(row);
+        } else if show_catalogue {
+            catalogue.push(row);
+        }
+    }
+    (seated, catalogue)
+}
+
 /// Theme-polarity-aware palette for the `Swarm 3D` canvas and `Dependencies` graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SwarmCanvasPalette {
@@ -1009,7 +1049,6 @@ impl super::Chamber {
         let rot = Rotation3D::new(yaw, pitch);
 
         let roster = &self.view.roster;
-        let total_quarks = roster.len();
 
         // Calculate active and excited counts accurately:
         // A quark is excited ONLY if it currently has fresh activity (thinking/working/planning/speaking)
@@ -1057,22 +1096,16 @@ impl super::Chamber {
 
         // Dual-shell spherical distribution:
         // Inner shell (1.0 * base_radius): seated, active swarm quarks
-        // Outer shell (1.28 * base_radius): catalogue / unadopted quarks
-        let mut seated_quarks: Vec<&RosterRow> = Vec::new();
-        let mut catalogue_quarks: Vec<&RosterRow> = Vec::new();
-        for row in roster.iter() {
-            if row.enabled && row.adopted {
-                seated_quarks.push(row);
-            } else {
-                catalogue_quarks.push(row);
-            }
-        }
+        // Outer shell (1.28 * base_radius): catalogue / unadopted quarks (when enabled)
+        let show_catalogue = self.visualizer_show_catalogue;
+        let (seated_quarks, catalogue_quarks) = partition_swarm_roster(roster, show_catalogue);
 
         let seated_has_orch = seated_quarks.iter().any(|r| matches!(r.flavor, Some(hadron_lattice::Flavor::Orchestrator)));
         let non_orch_seated_count = seated_quarks.len().saturating_sub(if seated_has_orch { 1 } else { 0 }).max(1);
         let cat_count = catalogue_quarks.len().max(1);
 
-        let mut nodes: Vec<ProjectedQuarkNode> = Vec::with_capacity(total_quarks);
+        let mut nodes: Vec<ProjectedQuarkNode> =
+            Vec::with_capacity(seated_quarks.len() + catalogue_quarks.len());
         let mut seated_worker_idx = 0;
 
         for row in seated_quarks.iter() {
@@ -1170,8 +1203,9 @@ impl super::Chamber {
         let selected_quark = self.visualizer_selected_quark.clone();
         let hovered_quark = self.visualizer_hovered_quark.clone();
         let auto_spin = self.visualizer_auto_spin;
-        let active_count = roster.iter().filter(|r| r.enabled && r.adopted).count();
+        let active_count = seated_quarks.len();
         let excited_count = excited_quark_ids.len();
+        let orch_spherical = nodes.iter().find(|n| n.is_orchestrator).map(|n| (n.theta, n.phi));
         let palette = SwarmCanvasPalette::for_theme();
 
         // Top Status HUD with unambiguous stats and state chips
@@ -1251,13 +1285,82 @@ impl super::Chamber {
                 },
             );
 
-        // HUD Controls (Auto-Spin, Reset, Zoom In/Out)
+        // HUD Controls (Catalogue Filter, Camera Presets, Auto-Spin, Reset, Zoom In/Out)
+        let (iso_yaw, iso_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Iso, orch_spherical);
+        let (top_yaw, top_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Top, orch_spherical);
+        let (orch_yaw, orch_pitch) =
+            swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, orch_spherical);
+
         let hud_controls = h_flex()
             .flex_wrap()
             .min_w_0()
             .max_w_full()
             .gap_1p5()
             .items_center()
+            .child(
+                widgets::filter_pill("vis-toggle-catalogue", show_catalogue)
+                    .tooltip(move |window, cx| {
+                        let tip = if show_catalogue {
+                            "Hide unadopted catalogue quarks on outer 1.28x shell"
+                        } else {
+                            "Show unadopted catalogue quarks on outer 1.28x shell"
+                        };
+                        Tooltip::new(tip).build(window, cx)
+                    })
+                    .child("Catalogue")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.visualizer_show_catalogue = !this.visualizer_show_catalogue;
+                        this.visualizer_hovered_quark = None;
+                        if !this.visualizer_show_catalogue {
+                            if let Some(sel) = this.visualizer_selected_quark.as_deref() {
+                                let is_seated = this
+                                    .view
+                                    .roster
+                                    .iter()
+                                    .any(|r| r.id == sel && r.enabled && r.adopted);
+                                if !is_seated {
+                                    this.visualizer_selected_quark = None;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("vis-preset-iso")
+                    .tooltip(|window, cx| Tooltip::new("Isometric 3/4 orbit angle").build(window, cx))
+                    .child("Iso")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.visualizer_yaw = iso_yaw;
+                        this.visualizer_pitch = iso_pitch;
+                        this.visualizer_auto_spin = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("vis-preset-top")
+                    .tooltip(|window, cx| Tooltip::new("Top-down polar orbit angle").build(window, cx))
+                    .child("Top")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.visualizer_yaw = top_yaw;
+                        this.visualizer_pitch = top_pitch;
+                        this.visualizer_auto_spin = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("vis-preset-orch")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Focus camera on the orchestrator node").build(window, cx)
+                    })
+                    .child("Focus Orch")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.visualizer_yaw = orch_yaw;
+                        this.visualizer_pitch = orch_pitch;
+                        this.visualizer_auto_spin = false;
+                        cx.notify();
+                    })),
+            )
             .child(
                 widgets::chip_button("vis-zoom-out")
                     .tooltip(|window, cx| Tooltip::new("Zoom out (scroll down)").build(window, cx))
@@ -3765,6 +3868,10 @@ mod tests {
                     .flex_wrap()
                     .min_w_0()
                     .gap_1p5()
+                    .child(widgets::filter_pill("test-catalogue", true).child("Catalogue"))
+                    .child(widgets::chip_button("test-iso").child("Iso"))
+                    .child(widgets::chip_button("test-top").child("Top"))
+                    .child(widgets::chip_button("test-orch").child("Focus Orch"))
                     .child(widgets::chip_button("test-zoom-out").child(Icon::new(IconName::Minus).xsmall()))
                     .child(div().px_1p5().text_xs().child("100%"))
                     .child(widgets::chip_button("test-zoom-in").child(Icon::new(IconName::Plus).xsmall()))
@@ -4059,6 +4166,91 @@ mod tests {
         assert!(
             insp_check.max_offset().y > px(0.0),
             "crate inspector drawer must scroll cleanly inside resizable panel"
+        );
+    }
+
+    #[test]
+    fn swarm_3d_catalogue_filter_and_camera_presets() {
+        let roster = vec![
+            RosterRow {
+                id: "cli-agy".into(),
+                display_name: Some("Agy".into()),
+                state: hadron_lattice::QuarkState::Ground,
+                mode: hadron_lattice::Mode::Bypass,
+                mode_is_override: false,
+                vendor: "google".into(),
+                model: "gemini".into(),
+                flavor: Some(hadron_lattice::Flavor::Orchestrator),
+                transport: hadron_lattice::Transport::Cli,
+                effort: None,
+                enabled: true,
+                adopted: true,
+                tokens: 100,
+                unknown_turns: 0,
+            },
+            RosterRow {
+                id: "acp-claude".into(),
+                display_name: Some("Claude".into()),
+                state: hadron_lattice::QuarkState::Ground,
+                mode: hadron_lattice::Mode::Auto,
+                mode_is_override: false,
+                vendor: "anthropic".into(),
+                model: "claude".into(),
+                flavor: Some(hadron_lattice::Flavor::Worker),
+                transport: hadron_lattice::Transport::Acp,
+                effort: None,
+                enabled: true,
+                adopted: false,
+                tokens: 0,
+                unknown_turns: 0,
+            },
+            RosterRow {
+                id: "acp-codex".into(),
+                display_name: Some("Codex".into()),
+                state: hadron_lattice::QuarkState::Ground,
+                mode: hadron_lattice::Mode::Auto,
+                mode_is_override: false,
+                vendor: "openai".into(),
+                model: "codex".into(),
+                flavor: Some(hadron_lattice::Flavor::Worker),
+                transport: hadron_lattice::Transport::Acp,
+                effort: None,
+                enabled: false,
+                adopted: true,
+                tokens: 0,
+                unknown_turns: 0,
+            },
+        ];
+
+        let (seated_on, cat_on) = partition_swarm_roster(&roster, true);
+        assert_eq!(seated_on.len(), 1);
+        assert_eq!(seated_on[0].id, "cli-agy");
+        assert_eq!(cat_on.len(), 2);
+
+        let (seated_off, cat_off) = partition_swarm_roster(&roster, false);
+        assert_eq!(seated_off.len(), 1);
+        assert!(cat_off.is_empty());
+
+        // Camera presets: Iso is non-zero 3/4 orbit; Top aims down from north pole;
+        // FocusOrch centers the orchestrator in front hemisphere.
+        let (iso_yaw, iso_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Iso, None);
+        assert!(iso_yaw > 0.0 && iso_pitch > 0.0);
+
+        let (top_yaw, top_pitch) = swarm_camera_preset_angles(SwarmCameraPreset::Top, None);
+        let top_pole = Point3D::from_spherical(100.0, PI * 0.5, 0.0);
+        let rot_top = Rotation3D::new(top_yaw, top_pitch).transform(top_pole);
+        assert!(rot_top.z > 90.0, "Top preset must place north pole near viewer: {rot_top:?}");
+
+        let (orch_yaw, orch_pitch) =
+            swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, Some((1.12, 0.0)));
+        let orch_p = Point3D::from_spherical(100.0, 1.12, 0.0);
+        let rot_orch = Rotation3D::new(orch_yaw, orch_pitch).transform(orch_p);
+        assert!(rot_orch.z > 0.0 && rot_orch.x.abs() < 1e-2 && rot_orch.y.abs() < 1e-2);
+
+        // Fallback when no orchestrator is seated matches default apex (1.12, 0.0)
+        assert_eq!(
+            swarm_camera_preset_angles(SwarmCameraPreset::FocusOrch, None),
+            (orch_yaw, orch_pitch)
         );
     }
 }
