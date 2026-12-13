@@ -265,6 +265,56 @@ pub(super) fn gate_test_fix_message(quark: &str, test_name: &str) -> String {
     )
 }
 
+/// Format a copyable plain-text log snapshot for a single [`QuarkGateStream`].
+pub(super) fn format_gate_stream_log(stream: &QuarkGateStream) -> String {
+    let status = if stream.active {
+        "RUNNING"
+    } else if stream.last_verdict == Some(true) {
+        "PASSED"
+    } else {
+        "FAILED"
+    };
+    let mut out = format!(
+        "@{} merge gate [{}] — {} passed, {} failed, {} ignored",
+        stream.quark, status, stream.passed_count, stream.failed_count, stream.ignored_count
+    );
+    if !stream.lines.is_empty() {
+        out.push('\n');
+        for line in &stream.lines {
+            out.push('\n');
+            out.push_str(line);
+        }
+    } else if !stream.tests.is_empty() {
+        out.push('\n');
+        for row in &stream.tests {
+            let tag = match row.status {
+                GateTestStatus::Passed => "PASS",
+                GateTestStatus::Failed => "FAIL",
+                GateTestStatus::Ignored => "SKIP",
+            };
+            out.push_str(&format!("\n[{tag}] {}", row.name));
+        }
+    }
+    out
+}
+
+/// Remove finished (`!stream.active`) gate streams while keeping any active runs intact,
+/// and reconcile `selected_gate_quark` if the previously selected stream was pruned.
+pub(super) fn prune_finished_gate_streams(
+    gate_streams: &mut std::collections::BTreeMap<String, QuarkGateStream>,
+    selected_gate_quark: &mut Option<String>,
+) -> usize {
+    let before = gate_streams.len();
+    gate_streams.retain(|_, stream| stream.active);
+    let removed = before.saturating_sub(gate_streams.len());
+    if let Some(sel) = selected_gate_quark.as_ref() {
+        if !gate_streams.contains_key(sel) {
+            *selected_gate_quark = gate_streams.keys().next().cloned();
+        }
+    }
+    removed
+}
+
 impl Chamber {
     /// Buffer one live gate output line for `quark` and auto-select active stream.
     pub(in crate::app) fn ingest_gate_output_line(&mut self, quark: &str, stream: &str, line: &str) {
@@ -368,8 +418,12 @@ impl Chamber {
             return root;
         };
 
-        // Summary + Filter bar + [Retry Gate]
+        // Summary + Filter bar + [Copy Log] [Clear] [Retry Gate]
         let q_retry = stream.quark.clone();
+        let q_copy = stream.quark.clone();
+        let copy_log_text = format_gate_stream_log(stream);
+        let copy_line_count = stream.lines.len();
+        let finished_count = self.gate_streams.values().filter(|s| !s.active).count();
         let (badge_text, badge_color) = if stream.active {
             ("RUNNING", theme::info())
         } else if stream.last_verdict == Some(true) {
@@ -391,6 +445,82 @@ impl Chamber {
             );
         }
 
+        let mut action_buttons = h_flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(
+                widgets::chip_button("gate-explorer-copy-log-btn")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Copy gate output log to clipboard").build(window, cx)
+                    })
+                    .child(Icon::new(IconName::Copy).xsmall())
+                    .child("Copy Log")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        crate::sys::copy_to_system_clipboard(&copy_log_text);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            copy_log_text.clone(),
+                        ));
+                        this.toast_manager.push(
+                            ToastKind::Info,
+                            format!(
+                                "Copied gate log for @{q_copy} ({copy_line_count} line{})",
+                                if copy_line_count == 1 { "" } else { "s" }
+                            ),
+                            Some(2),
+                        );
+                        cx.notify();
+                    })),
+            );
+
+        if finished_count > 0 {
+            action_buttons = action_buttons.child(
+                widgets::chip_button("gate-explorer-clear-btn")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Clear finished gate runs (keeps active runs)")
+                            .build(window, cx)
+                    })
+                    .child(Icon::new(IconName::Close).xsmall())
+                    .child("Clear")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let removed = prune_finished_gate_streams(
+                            &mut this.gate_streams,
+                            &mut this.selected_gate_quark,
+                        );
+                        if removed > 0 {
+                            this.toast_manager.push(
+                                ToastKind::Info,
+                                format!(
+                                    "Cleared {removed} finished gate run{}",
+                                    if removed == 1 { "" } else { "s" }
+                                ),
+                                Some(2),
+                            );
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        action_buttons = action_buttons.child(
+            widgets::chip_button("gate-explorer-retry-btn")
+                .bg(theme::accent_soft())
+                .border_color(theme::accent().opacity(0.45))
+                .text_color(theme::accent())
+                .hover(|s| s.opacity(0.85))
+                .child("Retry Gate")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.chat_tab = ChatTab::Chat;
+                    this.post_chat_message(
+                        Actor::Human,
+                        crate::app::render::chat::gate_retry_message(&q_retry),
+                        cx,
+                    );
+                })),
+        );
+
         let header_card = v_flex()
             .w_full()
             .p_2p5()
@@ -404,6 +534,7 @@ impl Chamber {
                     .w_full()
                     .justify_between()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         h_flex()
@@ -432,22 +563,7 @@ impl Chamber {
                                     )),
                             ),
                     )
-                    .child(
-                        widgets::chip_button("gate-explorer-retry-btn")
-                            .bg(theme::accent_soft())
-                            .border_color(theme::accent().opacity(0.45))
-                            .text_color(theme::accent())
-                            .hover(|s| s.opacity(0.85))
-                            .child("Retry Gate")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.chat_tab = ChatTab::Chat;
-                                this.post_chat_message(
-                                    Actor::Human,
-                                    crate::app::render::chat::gate_retry_message(&q_retry),
-                                    cx,
-                                );
-                            })),
-                    ),
+                    .child(action_buttons),
             )
             .child(filter_pills);
         root = root.child(header_card);
@@ -761,5 +877,64 @@ mod tests {
         ));
         assert!(!streams["cli-agy"].active);
         assert_eq!(streams["cli-agy"].last_verdict, Some(true));
+    }
+
+    #[test]
+    fn test_format_gate_stream_log_includes_header_and_lines() {
+        let mut s = QuarkGateStream::new("cli-agy");
+        s.ingest_line("stdout", "test a::b ... ok");
+        s.ingest_line("stderr", "warning: unused variable");
+        s.mark_finished(Some(true));
+
+        let log = format_gate_stream_log(&s);
+        assert!(log.starts_with("@cli-agy merge gate [PASSED] — 1 passed, 0 failed, 0 ignored"));
+        assert!(log.contains("test a::b ... ok"));
+        assert!(log.contains("[stderr] warning: unused variable"));
+
+        // Running stream header reflects RUNNING status
+        let mut running = QuarkGateStream::new("acp-agy");
+        running.ingest_line("stdout", "test x::y ... FAILED");
+        let running_log = format_gate_stream_log(&running);
+        assert!(running_log.starts_with("@acp-agy merge gate [RUNNING] — 0 passed, 1 failed, 0 ignored"));
+    }
+
+    #[test]
+    fn test_prune_finished_gate_streams_preserves_active_and_reconciles_selection() {
+        let mut streams = std::collections::BTreeMap::new();
+
+        let mut active_stream = QuarkGateStream::new("acp-agy");
+        active_stream.ingest_line("stdout", "test a::ok ... ok");
+        streams.insert("acp-agy".to_string(), active_stream);
+
+        let mut passed_stream = QuarkGateStream::new("cli-agy");
+        passed_stream.ingest_line("stdout", "test b::ok ... ok");
+        passed_stream.mark_finished(Some(true));
+        streams.insert("cli-agy".to_string(), passed_stream);
+
+        let mut failed_stream = QuarkGateStream::new("opus");
+        failed_stream.ingest_line("stdout", "test c::bad ... FAILED");
+        failed_stream.mark_finished(Some(false));
+        streams.insert("opus".to_string(), failed_stream);
+
+        let mut selected = Some("cli-agy".to_string());
+        let removed = prune_finished_gate_streams(&mut streams, &mut selected);
+        assert_eq!(removed, 2);
+        assert_eq!(streams.len(), 1);
+        assert!(streams.contains_key("acp-agy"));
+        assert!(streams["acp-agy"].active);
+        assert_eq!(selected.as_deref(), Some("acp-agy"));
+
+        // Second prune when only active stream remains is a no-op.
+        let removed_again = prune_finished_gate_streams(&mut streams, &mut selected);
+        assert_eq!(removed_again, 0);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(selected.as_deref(), Some("acp-agy"));
+
+        // Finishing the last stream and pruning clears everything and resets selection to None.
+        streams.get_mut("acp-agy").unwrap().mark_finished(Some(true));
+        let removed_last = prune_finished_gate_streams(&mut streams, &mut selected);
+        assert_eq!(removed_last, 1);
+        assert!(streams.is_empty());
+        assert_eq!(selected, None);
     }
 }

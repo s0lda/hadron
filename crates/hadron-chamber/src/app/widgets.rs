@@ -2567,4 +2567,71 @@ mod draft_tests {
             "git.rs must use vector IconName::Copy and IconName::Redo"
         );
     }
+
+    #[test]
+    fn sprint3_render_files_ssot_widgets_and_no_raw_glyphs() {
+        let prod_code_only = |src: &'static str| -> String {
+            src.split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(src)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let stats = prod_code_only(include_str!("render/stats.rs"));
+        let gate_explorer = prod_code_only(include_str!("render/gate_explorer.rs"));
+        let artifacts = prod_code_only(include_str!("render/artifacts.rs"));
+        let dag_visualizer = prod_code_only(include_str!("render/dag_visualizer.rs"));
+        let pty_grid = prod_code_only(include_str!("render/pty_grid.rs"));
+        let terminal = prod_code_only(include_str!("render/terminal.rs"));
+
+        for (name, src) in [
+            ("stats", &stats),
+            ("gate_explorer", &gate_explorer),
+            ("artifacts", &artifacts),
+            ("dag_visualizer", &dag_visualizer),
+            ("pty_grid", &pty_grid),
+            ("terminal", &terminal),
+        ] {
+            assert!(
+                src.contains("widgets::chip_button("),
+                "{name} must route compact action/close buttons through SSOT widgets::chip_button"
+            );
+            assert!(
+                !src.contains('\u{2713}')
+                    && !src.contains('\u{2715}')
+                    && !src.contains('\u{00D7}')
+                    && !src.contains('\u{26A0}')
+                    && !src.contains('\u{21BB}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            stats.contains("IconName::Check"),
+            "stats.rs must use vector IconName::Check for milestone and healthy status icons"
+        );
+        assert!(
+            gate_explorer.contains("IconName::Copy") && gate_explorer.contains("IconName::Close"),
+            "gate_explorer.rs must use vector IconName::Copy and IconName::Close for Copy Log / Clear"
+        );
+        assert!(
+            artifacts.contains("IconName::Copy") && artifacts.contains("IconName::Close"),
+            "artifacts.rs must use vector IconName::Copy and IconName::Close for preview actions"
+        );
+        assert!(
+            dag_visualizer.contains("IconName::Check"),
+            "dag_visualizer.rs must use vector IconName::Check for completed/landed DAG steps"
+        );
+        assert!(
+            pty_grid.contains("IconName::Close"),
+            "pty_grid.rs must use vector IconName::Close for PTY tile close buttons"
+        );
+        assert!(
+            terminal.contains("IconName::Close") && terminal.contains(".checked(is_sel)"),
+            "terminal.rs must use vector IconName::Close for tab close and native PopupMenuItem::checked for plan items"
+        );
+    }
 }

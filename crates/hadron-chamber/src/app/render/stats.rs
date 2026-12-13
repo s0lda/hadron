@@ -388,7 +388,7 @@ impl super::Chamber {
                         .items_center()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child(div().text_color(theme::accent()).child("✓"))
+                        .child(Icon::new(IconName::Check).xsmall().text_color(theme::accent()))
                         .child(m.clone())
                 }));
         }
@@ -1370,6 +1370,162 @@ impl super::Chamber {
                         )),
                 );
             }
+
+            let per_quark_rows = per_quark_eval_rows(&report.per_quark);
+            if !per_quark_rows.is_empty() {
+                let mut per_quark_box = v_flex()
+                    .id("stats-per-quark-eval")
+                    .w_full()
+                    .min_w_0()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded_md()
+                    .bg(theme::glass_card())
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_secondary())
+                                    .child("Per-Quark Eval"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{} quark(s)", per_quark_rows.len())),
+                            ),
+                    );
+
+                for (ix, row) in per_quark_rows.iter().enumerate() {
+                    let identity = self.resolve_identity(&row.quark_id);
+                    let display_label = if identity.name.starts_with('@') {
+                        identity.name
+                    } else {
+                        format!("@{}", identity.name)
+                    };
+                    let gate_color = if row.gate_blocked > 0 {
+                        theme::warning()
+                    } else if row.gate_passed > 0 {
+                        theme::success()
+                    } else {
+                        theme::text_muted()
+                    };
+                    let cache_color = if row.cache_hit_label == "n/a" {
+                        theme::text_muted()
+                    } else {
+                        theme::accent_secondary()
+                    };
+                    let latency_color = if row.turn_p50_label == "n/a" {
+                        theme::text_muted()
+                    } else {
+                        theme::info()
+                    };
+
+                    let mut left = h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(identity.color),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(identity.color)
+                                .child(display_label),
+                        );
+
+                    if row.turn_errors > 0 {
+                        left = left.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::error().opacity(0.14))
+                                .border_1()
+                                .border_color(theme::error().opacity(0.45))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::error())
+                                .child(format!("{} err", row.turn_errors)),
+                        );
+                    }
+
+                    let right = h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme::text())
+                                .child(format!(
+                                    "{} {}",
+                                    row.turns,
+                                    if row.turns == 1 { "turn" } else { "turns" }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(gate_color)
+                                .child(format!("gate {}P/{}B", row.gate_passed, row.gate_blocked)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(cache_color)
+                                .child(format!("cache {}", row.cache_hit_label)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(latency_color)
+                                .child(format!("p50 {}", row.turn_p50_label)),
+                        );
+
+                    per_quark_box = per_quark_box.child(
+                        h_flex()
+                            .id(("stats-per-quark-eval-row", ix))
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::hairline_border())
+                            .child(left)
+                            .child(right),
+                    );
+                }
+
+                card = card.child(per_quark_box);
+            }
         } else {
             let evaluating_msg = match scope {
                 super::EvalScope::Current => "Evaluating live field trajectory off-thread…",
@@ -1404,12 +1560,24 @@ impl super::Chamber {
                     .child(dream_display.header),
             );
         for (is_actionable, line) in dream_display.lines {
-            let line_color = if is_actionable {
-                theme::warning()
+            if !is_actionable && line == DREAM_HEALTHY_LINE {
+                dream_box = dream_box.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(Icon::new(IconName::Check).xsmall().text_color(theme::success()))
+                        .child(line),
+                );
             } else {
-                theme::text_muted().into()
-            };
-            dream_box = dream_box.child(div().text_xs().text_color(line_color).child(line));
+                let line_color = if is_actionable {
+                    theme::warning()
+                } else {
+                    theme::text_muted().into()
+                };
+                dream_box = dream_box.child(div().text_xs().text_color(line_color).child(line));
+            }
         }
 
         card.child(dream_box)
@@ -1685,6 +1853,42 @@ fn eval_latency_note_and_tooltip(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct PerQuarkEvalRow {
+    quark_id: String,
+    turns: usize,
+    turn_errors: usize,
+    gate_passed: usize,
+    gate_blocked: usize,
+    cache_hit_label: String,
+    turn_p50_label: String,
+}
+
+fn per_quark_eval_rows(
+    per_quark: &std::collections::BTreeMap<String, hadron_gluon::eval::QuarkEvalSummary>,
+) -> Vec<PerQuarkEvalRow> {
+    let mut rows: Vec<PerQuarkEvalRow> = per_quark
+        .iter()
+        .map(|(quark_id, summary)| PerQuarkEvalRow {
+            quark_id: quark_id.clone(),
+            turns: summary.turns,
+            turn_errors: summary.turn_errors,
+            gate_passed: summary.gate_passed,
+            gate_blocked: summary.gate_blocked,
+            cache_hit_label: eval_cache_hit_label(summary.cache_hit_ratio),
+            turn_p50_label: eval_latency_p50_label(&summary.turn_latency),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.turns
+            .cmp(&a.turns)
+            .then_with(|| a.quark_id.cmp(&b.quark_id))
+    });
+    rows
+}
+
+const DREAM_HEALTHY_LINE: &str = "Nucleus index and worktrees healthy";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DreamHealthDisplay {
     header: String,
     lines: Vec<(bool, String)>,
@@ -1916,7 +2120,7 @@ fn dream_health_advisories(dream: Option<&hadron_lattice::dream::DreamSummary>) 
         ));
     }
     if actionable_count == 0 {
-        lines.push((false, "✓ Nucleus index and worktrees healthy".to_string()));
+        lines.push((false, DREAM_HEALTHY_LINE.to_string()));
     }
     if !d.cold_notes.is_empty() {
         lines.push((
@@ -3071,5 +3275,84 @@ mod tests {
             label: "Gate p50 +1.4s".into(),
             tone: EvalTrendTone::Warning,
         }));
+    }
+
+    #[test]
+    fn per_quark_eval_rows_sort_by_turns_desc_then_id_asc_and_format_metrics() {
+        use super::per_quark_eval_rows;
+        use hadron_gluon::eval::{LatencySummary, QuarkEvalSummary, SpendTotals};
+        use std::collections::BTreeMap;
+
+        let mut per_quark = BTreeMap::new();
+        per_quark.insert(
+            "zeta".to_string(),
+            QuarkEvalSummary {
+                turns: 4,
+                turn_errors: 0,
+                gate_passed: 2,
+                gate_blocked: 0,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: Some(0.5),
+                turn_latency: LatencySummary {
+                    samples: 2,
+                    p50_secs: Some(9.25),
+                    p90_secs: Some(12.0),
+                    max_secs: Some(12.0),
+                },
+            },
+        );
+        per_quark.insert(
+            "alpha".to_string(),
+            QuarkEvalSummary {
+                turns: 4,
+                turn_errors: 2,
+                gate_passed: 1,
+                gate_blocked: 1,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: None,
+                turn_latency: LatencySummary::default(),
+            },
+        );
+        per_quark.insert(
+            "cli-agy".to_string(),
+            QuarkEvalSummary {
+                turns: 11,
+                turn_errors: 0,
+                gate_passed: 5,
+                gate_blocked: 0,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: Some(0.842),
+                turn_latency: LatencySummary {
+                    samples: 6,
+                    p50_secs: Some(14.5),
+                    p90_secs: Some(25.0),
+                    max_secs: Some(40.0),
+                },
+            },
+        );
+
+        let rows = per_quark_eval_rows(&per_quark);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(|r| r.quark_id.as_str()).collect::<Vec<_>>(),
+            vec!["cli-agy", "alpha", "zeta"]
+        );
+
+        assert_eq!(rows[0].turns, 11);
+        assert_eq!(rows[0].turn_errors, 0);
+        assert_eq!(rows[0].gate_passed, 5);
+        assert_eq!(rows[0].gate_blocked, 0);
+        assert_eq!(rows[0].cache_hit_label, "84.2%");
+        assert_eq!(rows[0].turn_p50_label, "14.5s");
+
+        assert_eq!(rows[1].turns, 4);
+        assert_eq!(rows[1].turn_errors, 2);
+        assert_eq!(rows[1].gate_passed, 1);
+        assert_eq!(rows[1].gate_blocked, 1);
+        assert_eq!(rows[1].cache_hit_label, "n/a");
+        assert_eq!(rows[1].turn_p50_label, "n/a");
+
+        assert_eq!(rows[2].cache_hit_label, "50.0%");
+        assert_eq!(rows[2].turn_p50_label, "9.2s");
     }
 }

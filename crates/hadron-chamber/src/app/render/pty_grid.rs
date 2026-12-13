@@ -135,7 +135,7 @@ impl Chamber {
             (
                 if is_active { "Active" } else { "Running" },
                 if is_active { theme::accent() } else { theme::success() },
-                Some(format!("{cols}×{rows}")),
+                Some(format!("{cols}x{rows}")),
             )
         } else if tab.error.is_some() {
             ("Error", theme::error(), None)
@@ -257,42 +257,42 @@ impl Chamber {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("pty-grid-sigint-{tab_ix}")))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::glass_surface()).text_color(theme::warning()))
-                                    .text_color(theme::text_muted())
-                                    .text_size(px(10.0))
-                                    .child("^C")
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        if let Some(term) = this
-                                            .terminals
-                                            .get_mut(tab_ix)
-                                            .and_then(|t| t.term.as_mut())
-                                        {
-                                            term.scroll_to_bottom();
-                                            term.send_input(&[0x03]);
-                                            cx.notify();
-                                        }
-                                    })),
+                                widgets::chip_button(SharedString::from(format!(
+                                    "pty-grid-sigint-{tab_ix}"
+                                )))
+                                .px_1p5()
+                                .py_0p5()
+                                .hover(|s| s.bg(theme::glass_surface()).text_color(theme::warning()))
+                                .text_color(theme::text_muted())
+                                .text_size(px(10.0))
+                                .child("^C")
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(term) = this
+                                        .terminals
+                                        .get_mut(tab_ix)
+                                        .and_then(|t| t.term.as_mut())
+                                    {
+                                        term.scroll_to_bottom();
+                                        term.send_input(&[0x03]);
+                                        cx.notify();
+                                    }
+                                })),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("pty-grid-close-{tab_ix}")))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::glass_surface()).text_color(theme::text()))
-                                    .text_color(theme::text_muted())
-                                    .text_xs()
-                                    .child("×")
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.close_terminal(tab_ix, cx);
-                                    })),
+                                widgets::chip_button(SharedString::from(format!(
+                                    "pty-grid-close-{tab_ix}"
+                                )))
+                                .px_1()
+                                .py_0p5()
+                                .rounded_full()
+                                .hover(|s| s.bg(theme::glass_surface()).text_color(theme::text()))
+                                .text_color(theme::text_muted())
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_terminal(tab_ix, cx);
+                                })),
                             ),
                     ),
             )

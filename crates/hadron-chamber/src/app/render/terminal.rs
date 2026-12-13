@@ -176,20 +176,25 @@ impl super::Chamber {
                                 }))
                                 .child(tab.title.clone())
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!("close-terminal-tab-{ix}")))
-                                        .px_1()
-                                        .rounded_full()
-                                        .hover(|s| s.bg(theme::surface_hover()))
-                                        .text_color(theme::text_muted())
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Close terminal tab (Ctrl+Shift+W)")
-                                                .build(window, cx)
-                                        })
-                                        .child("×")
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.close_terminal(ix, cx);
-                                        })),
+                                    widgets::chip_button(SharedString::from(format!(
+                                        "close-terminal-tab-{ix}"
+                                    )))
+                                    .px_1()
+                                    .py_0()
+                                    .rounded_full()
+                                    .bg(gpui::transparent_black())
+                                    .border_color(gpui::transparent_black())
+                                    .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
+                                    .text_color(theme::text_muted())
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Close terminal tab (Ctrl+Shift+W)")
+                                            .build(window, cx)
+                                    })
+                                    .child(Icon::new(IconName::Close).xsmall())
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_terminal(ix, cx);
+                                    })),
                                 )
                             })),
                     )
@@ -1282,25 +1287,22 @@ impl super::Chamber {
                                             crate::app::reload::PlanDropdownItem::Plan { label, rel_path, is_active } => {
                                                 let is_sel = *is_active;
                                                 let target = rel_path.clone();
-                                                let item_label = if is_sel {
-                                                    format!("✓  {label}")
-                                                } else {
-                                                    format!("    {label}")
-                                                };
                                                 let view_click = view.clone();
                                                 menu = menu.item(
-                                                    PopupMenuItem::new(item_label).on_click(
-                                                        move |_, window, cx| {
-                                                            view_click.update(cx, |this, cx| {
-                                                                this.last_plan_path = Some(target.clone());
-                                                                this.manual_plan_override_at_message_len = Some(this.view.messages.len());
-                                                                this.update_active_plan();
-                                                                this.refresh_mission_plan(cx);
-                                                                cx.notify();
-                                                            });
-                                                            window.refresh();
-                                                        },
-                                                    ),
+                                                    PopupMenuItem::new(label.clone())
+                                                        .checked(is_sel)
+                                                        .on_click(
+                                                            move |_, window, cx| {
+                                                                view_click.update(cx, |this, cx| {
+                                                                    this.last_plan_path = Some(target.clone());
+                                                                    this.manual_plan_override_at_message_len = Some(this.view.messages.len());
+                                                                    this.update_active_plan();
+                                                                    this.refresh_mission_plan(cx);
+                                                                    cx.notify();
+                                                                });
+                                                                window.refresh();
+                                                            },
+                                                        ),
                                                 );
                                             }
                                         }
@@ -1674,25 +1676,22 @@ impl super::Chamber {
                                             crate::app::reload::PlanDropdownItem::Plan { label, rel_path, is_active } => {
                                                 let is_sel = *is_active;
                                                 let target = rel_path.clone();
-                                                let item_label = if is_sel {
-                                                    format!("✓  {label}")
-                                                } else {
-                                                    format!("    {label}")
-                                                };
                                                 let view_click = view.clone();
                                                 menu = menu.item(
-                                                    PopupMenuItem::new(item_label).on_click(
-                                                        move |_, window, cx| {
-                                                            view_click.update(cx, |this, cx| {
-                                                                this.last_plan_path = Some(target.clone());
-                                                                this.manual_plan_override_at_message_len = Some(this.view.messages.len());
-                                                                this.update_active_plan();
-                                                                this.refresh_mission_plan(cx);
-                                                                cx.notify();
-                                                            });
-                                                            window.refresh();
-                                                        },
-                                                    ),
+                                                    PopupMenuItem::new(label.clone())
+                                                        .checked(is_sel)
+                                                        .on_click(
+                                                            move |_, window, cx| {
+                                                                view_click.update(cx, |this, cx| {
+                                                                    this.last_plan_path = Some(target.clone());
+                                                                    this.manual_plan_override_at_message_len = Some(this.view.messages.len());
+                                                                    this.update_active_plan();
+                                                                    this.refresh_mission_plan(cx);
+                                                                    cx.notify();
+                                                                });
+                                                                window.refresh();
+                                                            },
+                                                        ),
                                                 );
                                             }
                                         }

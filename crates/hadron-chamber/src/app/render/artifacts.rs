@@ -454,17 +454,10 @@ impl Chamber {
         }
         actions = actions
             .child(
-                div()
-                    .id("artifact-delete-btn")
-                    .px_2()
+                widgets::chip_button("artifact-delete-btn")
                     .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
                     .bg(theme::error().opacity(0.14))
-                    .border_1()
                     .border_color(theme::error().opacity(0.45))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::error())
                     .hover(|s| s.bg(theme::error().opacity(0.24)))
                     .child("Delete")
@@ -473,16 +466,11 @@ impl Chamber {
                     })),
             )
             .child(
-                div()
-                    .id("artifact-close-preview-btn")
+                widgets::chip_button("artifact-close-preview-btn")
                     .px_1p5()
                     .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .hover(|s| s.bg(theme::bg_surface_raised()).text_color(theme::text()))
-                    .child("×")
+                    .tooltip(|window, cx| Tooltip::new("Close preview").build(window, cx))
+                    .child(Icon::new(IconName::Close).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.artifact_load_seq = this.artifact_load_seq.wrapping_add(1);
                         this.selected_artifact_id = None;

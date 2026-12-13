@@ -313,21 +313,13 @@ impl Chamber {
 
             if let Some((label, prompt)) = run_wave_btn {
                 wave_header = wave_header.child(
-                    div()
-                        .id(SharedString::from(format!("dag-run-wave-{}", wave_idx + 1)))
+                    widgets::chip_button(SharedString::from(format!("dag-run-wave-{}", wave_idx + 1)))
                         .w_full()
-                        .flex()
                         .justify_center()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
                         .bg(theme::bg_base())
-                        .border_1()
                         .border_color(theme::halo_active().opacity(0.45))
-                        .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(theme::halo_active())
-                        .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_elevated()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.post_chat_message(
@@ -350,39 +342,44 @@ impl Chamber {
                     task.completed
                 };
 
-                let (border_col, bg_col, status_icon, status_label, text_col) = if is_landed {
-                    (
-                        theme::halo_idle().opacity(0.45),
-                        Hsla::from(theme::bg_elevated()),
-                        "✓",
-                        task.commit_hash.as_deref().unwrap_or("landed"),
-                        theme::halo_idle(),
-                    )
-                } else if task.completed {
-                    (
-                        theme::info().opacity(0.45).into(),
-                        Hsla::from(theme::bg_elevated()),
-                        "✓",
-                        task.commit_hash.as_deref().unwrap_or("in-branch"),
-                        theme::info().into(),
-                    )
-                } else if is_ready {
-                    (
-                        theme::halo_active().opacity(0.45),
-                        Hsla::from(theme::bg_elevated()),
-                        "▶",
-                        "ready",
-                        theme::halo_active(),
-                    )
-                } else {
-                    (
-                        theme::hairline_border(),
-                        theme::glass_card(),
-                        "⏸",
-                        "blocked",
-                        theme::text_muted().into(),
-                    )
-                };
+                let (border_col, bg_col, status_icon, status_glyph, status_label, text_col) =
+                    if is_landed {
+                        (
+                            theme::halo_idle().opacity(0.45),
+                            Hsla::from(theme::bg_elevated()),
+                            Some(IconName::Check),
+                            None,
+                            task.commit_hash.as_deref().unwrap_or("landed"),
+                            theme::halo_idle(),
+                        )
+                    } else if task.completed {
+                        (
+                            theme::info().opacity(0.45).into(),
+                            Hsla::from(theme::bg_elevated()),
+                            Some(IconName::Check),
+                            None,
+                            task.commit_hash.as_deref().unwrap_or("in-branch"),
+                            theme::info().into(),
+                        )
+                    } else if is_ready {
+                        (
+                            theme::halo_active().opacity(0.45),
+                            Hsla::from(theme::bg_elevated()),
+                            None,
+                            Some("▶"),
+                            "ready",
+                            theme::halo_active(),
+                        )
+                    } else {
+                        (
+                            theme::hairline_border(),
+                            theme::glass_card(),
+                            None,
+                            Some("⏸"),
+                            "blocked",
+                            theme::text_muted().into(),
+                        )
+                    };
 
                 let mut card = v_flex()
                     .p_1p5()
@@ -394,21 +391,31 @@ impl Chamber {
                     .w_full()
                     .min_w_0();
 
+                let mut id_badge = h_flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(text_col);
+                if let Some(icon) = status_icon {
+                    id_badge = id_badge.child(Icon::new(icon).xsmall().text_color(text_col));
+                } else if let Some(glyph) = status_glyph {
+                    id_badge = id_badge.child(div().flex_shrink_0().child(glyph));
+                }
+                id_badge = id_badge.child(div().min_w_0().truncate().child(task.id.clone()));
+
                 card = card.child(
                     h_flex()
                         .justify_between()
                         .items_center()
+                        .gap_1()
                         .w_full()
+                        .min_w_0()
+                        .child(id_badge)
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(text_col)
-                                .truncate()
-                                .child(format!("{status_icon} {}", task.id)),
-                        )
-                        .child(
-                            div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_color(theme::text_muted())
@@ -443,27 +450,20 @@ impl Chamber {
                             .justify_end()
                             .pt_1()
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("dag-dispatch-step-{}", task_id)))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme::bg_elevated())
-                                    .border_1()
-                                    .border_color(theme::hairline_border())
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::accent())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::surface_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.post_chat_message(
-                                            hadron_lattice::Actor::Human,
-                                            format!("@orchestrator Execute {}: {}", task_id, task_title),
-                                            cx,
-                                        );
-                                    }))
-                                    .child("▶ Dispatch"),
+                                widgets::chip_button(SharedString::from(format!(
+                                    "dag-dispatch-step-{}",
+                                    task_id
+                                )))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::accent())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.post_chat_message(
+                                        hadron_lattice::Actor::Human,
+                                        format!("@orchestrator Execute {}: {}", task_id, task_title),
+                                        cx,
+                                    );
+                                }))
+                                .child("▶ Dispatch"),
                             ),
                     );
                 }
