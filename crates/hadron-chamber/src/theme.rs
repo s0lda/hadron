@@ -789,7 +789,6 @@ pub fn syntax_attribute() -> Rgba { resolve_color(|t| t.syntax_attribute, rgb(0x
 pub fn syntax_boolean() -> Rgba { resolve_color(|t| t.syntax_boolean, rgb(0x79b8ff)) }
 pub fn syntax_comment() -> Rgba { resolve_color(|t| t.syntax_comment, rgb(0x7e888c)) }
 pub fn syntax_constant() -> Rgba { resolve_color(|t| t.syntax_constant, rgb(0x79b8ff)) }
-pub fn syntax_embedded() -> Rgba { resolve_color(|t| t.text_primary, rgb(0xededed)) }
 pub fn syntax_function() -> Rgba { resolve_color(|t| t.syntax_function, rgb(0xb392f0)) }
 pub fn syntax_keyword() -> Rgba { resolve_color(|t| t.syntax_keyword, rgb(0xf97583)) }
 pub fn syntax_number() -> Rgba { resolve_color(|t| t.syntax_number, rgb(0x79b8ff)) }
@@ -1988,7 +1987,6 @@ mod tests {
         assert_eq!(syntax_keyword(), rgb(0xcf222e));
         assert_eq!(syntax_string(), rgb(0x0a3069));
         assert_eq!(syntax_variable(), rgb(0x24292f));
-        assert_eq!(syntax_embedded(), rgb(0x1f2328));
         assert_ne!(file_icon_color_for_path("src/main.rs"), rgb(0xb392f0));
 
         // A custom dark theme overrides Daylight's polarity back to dark.

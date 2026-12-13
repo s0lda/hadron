@@ -2264,6 +2264,7 @@ mod tests {
             reliability: hadron_gluon::eval::RuntimeReliabilitySummary::default(),
             turn_latency: Default::default(),
             gate_latency: Default::default(),
+            per_quark: Default::default(),
         };
 
         assert_eq!(
@@ -2427,6 +2428,7 @@ mod tests {
             reliability: RuntimeReliabilitySummary::default(),
             turn_latency: Default::default(),
             gate_latency: Default::default(),
+            per_quark: Default::default(),
         };
 
         let clean = eval_reliability_display(&report.reliability);
@@ -2586,6 +2588,7 @@ mod tests {
                 reliability: RuntimeReliabilitySummary::default(),
                 turn_latency: Default::default(),
                 gate_latency: Default::default(),
+                per_quark: Default::default(),
             },
             baseline_delta: None,
         };
@@ -2647,6 +2650,7 @@ mod tests {
                 reliability,
                 turn_latency: Default::default(),
                 gate_latency: Default::default(),
+                per_quark: Default::default(),
             }
         };
 
@@ -3028,6 +3032,7 @@ mod tests {
                 p90_secs: Some(4.0),
                 max_secs: Some(6.0),
             },
+            per_quark: Default::default(),
         };
         let mut cur = arch.clone();
         cur.turn_latency.p50_secs = Some(7.5); // -2.5s Improved

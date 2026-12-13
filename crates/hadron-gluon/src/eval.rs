@@ -144,6 +144,20 @@ pub struct RuntimeReliabilitySummary {
     pub evidence_claim_advisories: usize,
 }
 
+/// Per-quark trajectory breakdown metrics extracted from `field.jsonl`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuarkEvalSummary {
+    pub turns: usize,
+    pub turn_errors: usize,
+    pub gate_passed: usize,
+    pub gate_blocked: usize,
+    pub spend: SpendTotals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub turn_latency: LatencySummary,
+}
+
 /// Deterministic evaluation summary for a `field.jsonl` trajectory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrajectoryEvalReport {
@@ -168,6 +182,8 @@ pub struct TrajectoryEvalReport {
     pub turn_latency: LatencySummary,
     #[serde(default)]
     pub gate_latency: LatencySummary,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_quark: BTreeMap<String, QuarkEvalSummary>,
 }
 
 /// Signed metric delta between a baseline [`TrajectoryEvalReport`] and a candidate report.
@@ -299,6 +315,34 @@ impl TrajectoryEvalReport {
             "| Advisories (Rule 1 liveness / evidence claim) | {} / {} |\n",
             self.reliability.liveness_advisories, self.reliability.evidence_claim_advisories
         ));
+
+        if !self.per_quark.is_empty() {
+            out.push_str("\n## Per-Quark Breakdown\n\n");
+            out.push_str(
+                "| Quark | Turns | Errors | Gate (P / B) | Cache Hit | Turn p50 | Spend (in / out) |\n",
+            );
+            out.push_str("|---|---|---|---|---|---|---|\n");
+            for (quark_id, q) in &self.per_quark {
+                let q_cache = q
+                    .cache_hit_ratio
+                    .map(|r| format!("{:.1}%", r * 100.0))
+                    .unwrap_or_else(|| "n/a".to_string());
+                let q_p50 = q
+                    .turn_latency
+                    .p50_secs
+                    .map(|s| format!("{s:.1}s"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                out.push_str(&format!(
+                    "| `{quark_id}` | {} | {} | {} / {} | {q_cache} | {q_p50} | {} / {} |\n",
+                    q.turns,
+                    q.turn_errors,
+                    q.gate_passed,
+                    q.gate_blocked,
+                    q.spend.input_tokens,
+                    q.spend.output_tokens,
+                ));
+            }
+        }
 
         out.push_str("\n## Skill Histogram\n\n");
         if self.skill_histogram.is_empty() {
@@ -518,10 +562,21 @@ pub fn evaluate_field_events(
     let mut excited_count = 0usize;
     let mut assign_count = 0usize;
     let mut quark_message_count = 0usize;
+    let mut quark_unique_turns: BTreeMap<String, HashSet<Ulid>> = BTreeMap::new();
+    let mut quark_excited: BTreeMap<String, usize> = BTreeMap::new();
+    let mut quark_assigns: BTreeMap<String, usize> = BTreeMap::new();
+    let mut quark_messages: BTreeMap<String, usize> = BTreeMap::new();
+    let mut quark_errors: BTreeMap<String, usize> = BTreeMap::new();
 
     for e in events {
         if let Some(turn_id) = e.turn {
             unique_turns.insert(turn_id);
+            if let Actor::Quark(q) = &e.from {
+                quark_unique_turns
+                    .entry(q.as_str().to_string())
+                    .or_default()
+                    .insert(turn_id);
+            }
         }
         match &e.kind {
             Kind::Message { body } => {
@@ -530,14 +585,31 @@ pub fn evaluate_field_events(
                     if is_broadcast_turn(body) {
                         broadcast_ids.insert(e.id);
                     }
-                } else if matches!(e.from, Actor::Quark(_)) {
+                } else if let Actor::Quark(q) = &e.from {
                     quark_message_count += 1;
+                    *quark_messages.entry(q.as_str().to_string()).or_insert(0) += 1;
                 }
             }
-            Kind::Status {
-                state: QuarkState::Excited,
-            } => excited_count += 1,
-            Kind::Assign { .. } => assign_count += 1,
+            Kind::Status { state } => match state {
+                QuarkState::Excited => {
+                    excited_count += 1;
+                    if let Actor::Quark(q) = &e.from {
+                        *quark_excited.entry(q.as_str().to_string()).or_insert(0) += 1;
+                    }
+                }
+                QuarkState::Error => {
+                    if let Actor::Quark(q) = &e.from {
+                        *quark_errors.entry(q.as_str().to_string()).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            },
+            Kind::Assign { .. } => {
+                assign_count += 1;
+                if let Some(target) = &e.to {
+                    *quark_assigns.entry(target.as_str().to_string()).or_insert(0) += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -556,17 +628,60 @@ pub fn evaluate_field_events(
         selector_version_drift,
         legacy_misfires_prevented,
     ) = evaluate_skills(events, &by_id, &broadcast_ids, roster, skills);
-    let spend = aggregate_spend(events);
-    let cache_hit_ratio = if spend.turns_with_cache_telemetry > 0 {
-        let denom = spend.input_tokens + spend.cache_read_tokens;
-        (denom > 0).then(|| spend.cache_read_tokens as f64 / denom as f64)
-    } else {
-        None
-    };
-    let gate = evaluate_gate_outcomes(events);
+    let (spend, per_quark_spend) = aggregate_spend_with_per_quark(events);
+    let cache_hit_ratio = compute_cache_hit_ratio(&spend);
+    let (gate, per_quark_gates) = evaluate_gate_outcomes_with_per_quark(events);
     let reliability = evaluate_reliability(events);
-    let turn_latency = LatencySummary::from_samples(&extract_turn_latency_samples(events));
+    let (turn_samples, per_quark_turn_samples) = extract_turn_latency_samples_by_quark(events);
+    let turn_latency = LatencySummary::from_samples(&turn_samples);
     let gate_latency = LatencySummary::from_samples(&extract_gate_latency_samples(events));
+
+    let mut quark_ids: BTreeMap<String, ()> = BTreeMap::new();
+    for id in quark_unique_turns
+        .keys()
+        .chain(quark_excited.keys())
+        .chain(quark_assigns.keys())
+        .chain(quark_messages.keys())
+        .chain(quark_errors.keys())
+        .chain(per_quark_spend.keys())
+        .chain(per_quark_gates.keys())
+        .chain(per_quark_turn_samples.keys())
+    {
+        quark_ids.entry(id.clone()).or_insert(());
+    }
+
+    let mut per_quark = BTreeMap::new();
+    for id in quark_ids.into_keys() {
+        let u_turns = quark_unique_turns.get(&id).map_or(0, HashSet::len);
+        let q_exc = quark_excited.get(&id).copied().unwrap_or(0);
+        let q_ass = quark_assigns.get(&id).copied().unwrap_or(0);
+        let q_msg = quark_messages.get(&id).copied().unwrap_or(0);
+        let turns = if u_turns > 0 || q_exc > 0 {
+            u_turns.max(q_exc)
+        } else {
+            q_ass.max(q_msg)
+        };
+        let turn_errors = quark_errors.get(&id).copied().unwrap_or(0);
+        let (gate_passed, gate_blocked) = per_quark_gates.get(&id).copied().unwrap_or((0, 0));
+        let q_spend = per_quark_spend.get(&id).cloned().unwrap_or_default();
+        let q_cache_hit_ratio = compute_cache_hit_ratio(&q_spend);
+        let q_turn_latency = per_quark_turn_samples
+            .get(&id)
+            .map(|samples| LatencySummary::from_samples(samples))
+            .unwrap_or_default();
+        per_quark.insert(
+            id,
+            QuarkEvalSummary {
+                turns,
+                turn_errors,
+                gate_passed,
+                gate_blocked,
+                spend: q_spend,
+                cache_hit_ratio: q_cache_hit_ratio,
+                turn_latency: q_turn_latency,
+            },
+        );
+    }
 
     TrajectoryEvalReport {
         schema_version: EVAL_SCHEMA_VERSION,
@@ -586,6 +701,7 @@ pub fn evaluate_field_events(
         reliability,
         turn_latency,
         gate_latency,
+        per_quark,
     }
 }
 
@@ -738,15 +854,47 @@ fn evaluate_field_files(
     let mut merged = merge_reports(&reports);
     if session_events.len() > 1 {
         let mut all_turn_samples = Vec::new();
+        let mut all_per_quark_turn_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut all_gate_samples = Vec::new();
         for events in &session_events {
-            all_turn_samples.extend(extract_turn_latency_samples(events));
+            let (turn_samples, by_quark) = extract_turn_latency_samples_by_quark(events);
+            all_turn_samples.extend(turn_samples);
+            for (quark_id, q_samples) in by_quark {
+                all_per_quark_turn_samples
+                    .entry(quark_id)
+                    .or_default()
+                    .extend(q_samples);
+            }
             all_gate_samples.extend(extract_gate_latency_samples(events));
         }
         merged.turn_latency = LatencySummary::from_samples(&all_turn_samples);
         merged.gate_latency = LatencySummary::from_samples(&all_gate_samples);
+        for (quark_id, summary) in &mut merged.per_quark {
+            summary.turn_latency = all_per_quark_turn_samples
+                .get(quark_id)
+                .map(|samples| LatencySummary::from_samples(samples))
+                .unwrap_or_default();
+        }
     }
     Ok(merged)
+}
+
+fn compute_cache_hit_ratio(spend: &SpendTotals) -> Option<f64> {
+    if spend.turns_with_cache_telemetry > 0 {
+        let denom = spend.input_tokens + spend.cache_read_tokens;
+        (denom > 0).then(|| spend.cache_read_tokens as f64 / denom as f64)
+    } else {
+        None
+    }
+}
+
+fn add_spend_totals(dst: &mut SpendTotals, src: &SpendTotals) {
+    dst.input_tokens += src.input_tokens;
+    dst.output_tokens += src.output_tokens;
+    dst.cache_read_tokens += src.cache_read_tokens;
+    dst.cache_write_tokens += src.cache_write_tokens;
+    dst.turns_with_usage += src.turns_with_usage;
+    dst.turns_with_cache_telemetry += src.turns_with_cache_telemetry;
 }
 
 fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
@@ -771,7 +919,9 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         reliability: RuntimeReliabilitySummary::default(),
         turn_latency: LatencySummary::default(),
         gate_latency: LatencySummary::default(),
+        per_quark: BTreeMap::new(),
     };
+    let mut per_quark_latencies: BTreeMap<String, Vec<&LatencySummary>> = BTreeMap::new();
 
     for r in reports {
         merged.total_events += r.total_events;
@@ -790,12 +940,7 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
             .selector_version_drift
             .extend(r.selector_version_drift.iter().cloned());
         merged.legacy_misfires_prevented += r.legacy_misfires_prevented;
-        merged.spend.input_tokens += r.spend.input_tokens;
-        merged.spend.output_tokens += r.spend.output_tokens;
-        merged.spend.cache_read_tokens += r.spend.cache_read_tokens;
-        merged.spend.cache_write_tokens += r.spend.cache_write_tokens;
-        merged.spend.turns_with_usage += r.spend.turns_with_usage;
-        merged.spend.turns_with_cache_telemetry += r.spend.turns_with_cache_telemetry;
+        add_spend_totals(&mut merged.spend, &r.spend);
         merged.gate.passed += r.gate.passed;
         merged.gate.blocked += r.gate.blocked;
         merged.gate.red_team_blocks += r.gate.red_team_blocks;
@@ -809,17 +954,32 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         merged.reliability.worktree_errors += r.reliability.worktree_errors;
         merged.reliability.liveness_advisories += r.reliability.liveness_advisories;
         merged.reliability.evidence_claim_advisories += r.reliability.evidence_claim_advisories;
+
+        for (quark_id, q) in &r.per_quark {
+            let dst = merged.per_quark.entry(quark_id.clone()).or_default();
+            dst.turns += q.turns;
+            dst.turn_errors += q.turn_errors;
+            dst.gate_passed += q.gate_passed;
+            dst.gate_blocked += q.gate_blocked;
+            add_spend_totals(&mut dst.spend, &q.spend);
+            per_quark_latencies
+                .entry(quark_id.clone())
+                .or_default()
+                .push(&q.turn_latency);
+        }
     }
 
-    if merged.spend.turns_with_cache_telemetry > 0 {
-        let denom = merged.spend.input_tokens + merged.spend.cache_read_tokens;
-        merged.cache_hit_ratio =
-            (denom > 0).then(|| merged.spend.cache_read_tokens as f64 / denom as f64);
-    }
+    merged.cache_hit_ratio = compute_cache_hit_ratio(&merged.spend);
     let gate_total = merged.gate.passed + merged.gate.blocked;
     merged.gate.pass_rate = (gate_total > 0).then(|| merged.gate.passed as f64 / gate_total as f64);
     merged.turn_latency = merge_latency_summaries(reports.iter().map(|r| &r.turn_latency));
     merged.gate_latency = merge_latency_summaries(reports.iter().map(|r| &r.gate_latency));
+    for (quark_id, summary) in &mut merged.per_quark {
+        summary.cache_hit_ratio = compute_cache_hit_ratio(&summary.spend);
+        if let Some(lats) = per_quark_latencies.get(quark_id) {
+            summary.turn_latency = merge_latency_summaries(lats.iter().copied());
+        }
+    }
     merged
 }
 
@@ -1407,8 +1567,11 @@ pub(crate) fn extract_recorded_skill_header(text: &str) -> Option<&str> {
     None
 }
 
-fn aggregate_spend(events: &[Event]) -> SpendTotals {
+fn aggregate_spend_with_per_quark(
+    events: &[Event],
+) -> (SpendTotals, BTreeMap<String, SpendTotals>) {
     let mut totals = SpendTotals::default();
+    let mut per_quark: BTreeMap<String, SpendTotals> = BTreeMap::new();
     let mut seen_turns: HashSet<Ulid> = HashSet::new();
 
     for e in events {
@@ -1421,17 +1584,26 @@ fn aggregate_spend(events: &[Event]) -> SpendTotals {
         if usage.spend.is_empty() {
             continue;
         }
-        totals.turns_with_usage += 1;
-        totals.input_tokens += usage.spend.input.unwrap_or(0) as u64;
-        totals.output_tokens += usage.spend.output.unwrap_or(0) as u64;
+        let mut delta = SpendTotals {
+            turns_with_usage: 1,
+            input_tokens: usage.spend.input.unwrap_or(0) as u64,
+            output_tokens: usage.spend.output.unwrap_or(0) as u64,
+            cache_read_tokens: 0,
+            cache_write_tokens: usage.spend.cache_write.unwrap_or(0) as u64,
+            turns_with_cache_telemetry: 0,
+        };
         if let Some(cr) = usage.spend.cache_read {
-            totals.turns_with_cache_telemetry += 1;
-            totals.cache_read_tokens += cr as u64;
+            delta.turns_with_cache_telemetry = 1;
+            delta.cache_read_tokens = cr as u64;
         }
-        totals.cache_write_tokens += usage.spend.cache_write.unwrap_or(0) as u64;
+        add_spend_totals(&mut totals, &delta);
+        if let Actor::Quark(q) = &e.from {
+            let entry = per_quark.entry(q.as_str().to_string()).or_default();
+            add_spend_totals(entry, &delta);
+        }
     }
 
-    totals
+    (totals, per_quark)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1570,8 +1742,32 @@ fn extract_prose_gate_branch(body: &str) -> Option<&str> {
     None
 }
 
-fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
+fn quark_id_from_branch(branch: &str) -> Option<&str> {
+    let rest = branch.strip_prefix("quark/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+fn record_quark_gate_outcome(
+    per_quark: &mut BTreeMap<String, (usize, usize)>,
+    quark_id: Option<&str>,
+    outcome: GateOutcomeKind,
+) {
+    let Some(id) = quark_id.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let entry = per_quark.entry(id.to_string()).or_insert((0, 0));
+    match outcome {
+        GateOutcomeKind::Passed => entry.0 += 1,
+        GateOutcomeKind::Blocked => entry.1 += 1,
+    }
+}
+
+fn evaluate_gate_outcomes_with_per_quark(
+    events: &[Event],
+) -> (GateSummary, BTreeMap<String, (usize, usize)>) {
     let mut summary = GateSummary::default();
+    let mut per_quark: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut pending_gluon_ack: HashMap<
         (String, GateOutcomeKind),
         Vec<(Option<GateBlockReasonKind>, bool)>,
@@ -1592,6 +1788,11 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
                         r
                     }
                 };
+                let quark_id = match &e.from {
+                    Actor::Quark(q) => Some(q.as_str()),
+                    _ => quark_id_from_branch(&receipt.branch),
+                };
+                record_quark_gate_outcome(&mut per_quark, quark_id, outcome);
                 if !receipt.branch.trim().is_empty() {
                     let from_legacy_conflicted = receipt_verdict_is_legacy_conflicted(receipt);
                     pending_gluon_ack
@@ -1611,7 +1812,8 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
         let Some(outcome) = classify_legacy_gate_prose(body) else {
             continue;
         };
-        if let Some(branch) = extract_prose_gate_branch(body) {
+        let prose_branch = extract_prose_gate_branch(body);
+        if let Some(branch) = prose_branch {
             if let Some(pending) = pending_gluon_ack.get_mut(&(branch.to_string(), outcome)) {
                 if !pending.is_empty() {
                     let (prior_reason, from_legacy_conflicted) = pending.remove(0);
@@ -1639,6 +1841,10 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
                 }
             }
         }
+        let quark_id = prose_branch
+            .and_then(quark_id_from_branch)
+            .or_else(|| e.to.as_ref().map(|q| q.as_str()));
+        record_quark_gate_outcome(&mut per_quark, quark_id, outcome);
         match outcome {
             GateOutcomeKind::Passed => summary.passed += 1,
             GateOutcomeKind::Blocked => {
@@ -1650,11 +1856,12 @@ fn evaluate_gate_outcomes(events: &[Event]) -> GateSummary {
 
     let total = summary.passed + summary.blocked;
     summary.pass_rate = (total > 0).then(|| summary.passed as f64 / total as f64);
-    summary
+    (summary, per_quark)
 }
 
-fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
+fn extract_turn_latency_samples_by_quark(events: &[Event]) -> (Vec<f64>, BTreeMap<String, Vec<f64>>) {
     let mut samples = Vec::new();
+    let mut per_quark: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     // Exact (quark, turn_id) pairings take priority when Status::Excited carries a turn ULID.
     let mut pending_by_turn: HashMap<(&str, Ulid), chrono::DateTime<chrono::Utc>> = HashMap::new();
     // Real-world Status::Excited events typically omit `turn` (minted on reply/ground).
@@ -1669,14 +1876,19 @@ fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
             chrono::DateTime<chrono::Utc>,
             chrono::DateTime<chrono::Utc>,
             usize,
+            Option<&str>,
         ),
     > = HashMap::new();
 
     for e in events {
         if let Some(turn_id) = e.turn {
+            let sender_quark = match &e.from {
+                Actor::Quark(q) => Some(q.as_str()),
+                _ => None,
+            };
             turn_bounds
                 .entry(turn_id)
-                .and_modify(|(min_ts, max_ts, count)| {
+                .and_modify(|(min_ts, max_ts, count, quark)| {
                     if e.ts < *min_ts {
                         *min_ts = e.ts;
                     }
@@ -1684,8 +1896,11 @@ fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
                         *max_ts = e.ts;
                     }
                     *count += 1;
+                    if quark.is_none() {
+                        *quark = sender_quark;
+                    }
                 })
-                .or_insert((e.ts, e.ts, 1));
+                .or_insert((e.ts, e.ts, 1, sender_quark));
         }
 
         // Reboot clears any dangling untagged Excited slot for the targeted quark(s).
@@ -1719,7 +1934,12 @@ fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
                     if let Some(start) = start {
                         let millis = e.ts.signed_duration_since(start).num_milliseconds();
                         if millis >= 0 {
-                            samples.push(millis as f64 / 1000.0);
+                            let secs = millis as f64 / 1000.0;
+                            samples.push(secs);
+                            per_quark
+                                .entry(q.as_str().to_string())
+                                .or_default()
+                                .push(secs);
                             if let Some(turn_id) = e.turn {
                                 measured_turns.insert(turn_id);
                             }
@@ -1733,16 +1953,20 @@ fn extract_turn_latency_samples(events: &[Event]) -> Vec<f64> {
     }
 
     // Fallback for synthetic transcripts carrying turn ULIDs without Status::Excited/Ground pairs.
-    for (turn_id, (min_ts, max_ts, count)) in turn_bounds {
+    for (turn_id, (min_ts, max_ts, count, quark)) in turn_bounds {
         if count >= 2 && !measured_turns.contains(&turn_id) {
             let millis = max_ts.signed_duration_since(min_ts).num_milliseconds();
             if millis > 0 {
-                samples.push(millis as f64 / 1000.0);
+                let secs = millis as f64 / 1000.0;
+                samples.push(secs);
+                if let Some(q) = quark {
+                    per_quark.entry(q.to_string()).or_default().push(secs);
+                }
             }
         }
     }
 
-    samples
+    (samples, per_quark)
 }
 
 fn extract_gate_latency_samples(events: &[Event]) -> Vec<f64> {
@@ -3375,5 +3599,262 @@ mod tests {
         // Sorted samples: [5.0, 25.0, 40.0] -> p50 = 25.0, max = 40.0.
         assert!((report.turn_latency.p50_secs.unwrap() - 25.0).abs() < 1e-6);
         assert!((report.turn_latency.max_secs.unwrap() - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn per_quark_breakdown_attributes_turns_errors_gates_spend_latency_and_v1_compat() {
+        let roster = test_roster();
+        let skills = builtins();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let human = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@orch ship it".into(),
+            },
+        );
+        let t_orch = Ulid::new();
+        let t_opus_1 = Ulid::new();
+        let t_opus_2 = Ulid::new();
+
+        let mut orch_exc = Event::new(
+            Actor::Quark(QuarkId::new("orch")),
+            None,
+            Kind::Status {
+                state: QuarkState::Excited,
+            },
+        )
+        .with_turn(t_orch);
+        orch_exc.ts = base;
+
+        let mut orch_msg = usage_event("orch", t_orch, human.id, Some(200), Some(50), Some(800), None);
+        orch_msg.receipt = Some(WorkerReceipt {
+            branch: "quark/orch/01A".into(),
+            head: Some("aaaa1111".into()),
+            files: vec!["src/a.rs".into()],
+            extra_files: 0,
+            gate: GateVerdict::Passed,
+            gate_secs: Some(4.2),
+        });
+        orch_msg.ts = base + chrono::Duration::seconds(10);
+
+        let mut orch_ground = Event::new(
+            Actor::Quark(QuarkId::new("orch")),
+            None,
+            Kind::Status {
+                state: QuarkState::Ground,
+            },
+        )
+        .with_turn(t_orch);
+        orch_ground.ts = base + chrono::Duration::seconds(10);
+
+        // Matching Gluon ack for orch must not double-count orch's gate.
+        let gluon_ack_orch = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: "merged `quark/orch/01A` -> `main` (fast-forward).".into(),
+            },
+        );
+
+        let mut opus_exc_1 = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            None,
+            Kind::Status {
+                state: QuarkState::Excited,
+            },
+        )
+        .with_turn(t_opus_1);
+        opus_exc_1.ts = base + chrono::Duration::seconds(20);
+
+        let mut opus_msg_1 = usage_event("opus", t_opus_1, human.id, Some(100), Some(40), Some(300), None);
+        opus_msg_1.receipt = Some(WorkerReceipt {
+            branch: "quark/opus/01B".into(),
+            head: Some("bbbb2222".into()),
+            files: vec!["src/b.rs".into()],
+            extra_files: 0,
+            gate: GateVerdict::Red,
+            gate_secs: Some(9.5),
+        });
+        opus_msg_1.ts = base + chrono::Duration::seconds(50);
+
+        let mut opus_ground_1 = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            None,
+            Kind::Status {
+                state: QuarkState::Ground,
+            },
+        )
+        .with_turn(t_opus_1);
+        opus_ground_1.ts = base + chrono::Duration::seconds(50);
+
+        // Second opus turn errors out after 20s and has a legacy prose-only merge line.
+        let mut opus_exc_2 = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            None,
+            Kind::Status {
+                state: QuarkState::Excited,
+            },
+        )
+        .with_turn(t_opus_2);
+        opus_exc_2.ts = base + chrono::Duration::seconds(60);
+
+        let mut opus_err_2 = Event::new(
+            Actor::Quark(QuarkId::new("opus")),
+            None,
+            Kind::Status {
+                state: QuarkState::Error,
+            },
+        )
+        .with_turn(t_opus_2);
+        opus_err_2.ts = base + chrono::Duration::seconds(80);
+
+        let legacy_opus_merge = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: "merged `quark/opus/01C` -> `main` (fast-forward).".into(),
+            },
+        );
+
+        let events = vec![
+            human,
+            orch_exc,
+            orch_msg,
+            orch_ground,
+            gluon_ack_orch,
+            opus_exc_1,
+            opus_msg_1,
+            opus_ground_1,
+            opus_exc_2,
+            opus_err_2,
+            legacy_opus_merge,
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.per_quark.len(), 2);
+
+        let orch = report.per_quark.get("orch").expect("orch breakdown");
+        assert_eq!(orch.turns, 1);
+        assert_eq!(orch.turn_errors, 0);
+        assert_eq!(orch.gate_passed, 1);
+        assert_eq!(orch.gate_blocked, 0);
+        assert_eq!(orch.spend.input_tokens, 200);
+        assert_eq!(orch.spend.output_tokens, 50);
+        assert_eq!(orch.spend.cache_read_tokens, 800);
+        assert!((orch.cache_hit_ratio.unwrap() - 0.8).abs() < 1e-6);
+        assert!((orch.turn_latency.p50_secs.unwrap() - 10.0).abs() < 1e-6);
+
+        let opus = report.per_quark.get("opus").expect("opus breakdown");
+        assert_eq!(opus.turns, 2);
+        assert_eq!(opus.turn_errors, 1);
+        assert_eq!(opus.gate_passed, 1);
+        assert_eq!(opus.gate_blocked, 1);
+        assert_eq!(opus.spend.input_tokens, 100);
+        assert_eq!(opus.spend.output_tokens, 40);
+        assert!((opus.cache_hit_ratio.unwrap() - 0.75).abs() < 1e-6);
+        // Samples [20.0, 30.0] -> p50 = 25.0
+        assert!((opus.turn_latency.p50_secs.unwrap() - 25.0).abs() < 1e-6);
+
+        let md = report.to_markdown();
+        assert!(md.contains("## Per-Quark Breakdown"), "{md}");
+        assert!(md.contains("| `orch` | 1 | 0 | 1 / 0 | 80.0% | 10.0s | 200 / 50 |"), "{md}");
+        assert!(md.contains("| `opus` | 2 | 1 | 1 / 1 | 75.0% | 25.0s | 100 / 40 |"), "{md}");
+
+        // v1 schema compatibility: JSON missing `per_quark` deserializes cleanly.
+        let mut raw = serde_json::to_value(&report).unwrap();
+        raw.as_object_mut().unwrap().remove("per_quark");
+        let parsed: TrajectoryEvalReport = serde_json::from_value(raw).unwrap();
+        assert!(parsed.per_quark.is_empty());
+    }
+
+    #[test]
+    fn evaluate_field_with_recent_merges_per_quark_breakdown_with_exact_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let sess_dir = hadron_dir.join("sessions").join("20261213_090000");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let archived_field = sess_dir.join("field.jsonl");
+        let active_field = hadron_dir.join("field.jsonl");
+
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-13T09:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let mk_turn = |quark: &str, start_off: i64, dur_secs: i64, inp: u32, cr: u32, passed: bool| {
+            let tid = Ulid::new();
+            let mut exc = Event::new(
+                Actor::Quark(QuarkId::new(quark)),
+                None,
+                Kind::Status {
+                    state: QuarkState::Excited,
+                },
+            )
+            .with_turn(tid);
+            exc.ts = base + chrono::Duration::seconds(start_off);
+
+            let mut msg = usage_event(quark, tid, Ulid::new(), Some(inp), Some(10), Some(cr), None);
+            msg.receipt = Some(WorkerReceipt {
+                branch: format!("quark/{quark}/{tid}"),
+                head: Some("deadbeef".into()),
+                files: vec!["src/lib.rs".into()],
+                extra_files: 0,
+                gate: if passed { GateVerdict::Passed } else { GateVerdict::Red },
+                gate_secs: Some(2.0),
+            });
+            msg.ts = base + chrono::Duration::seconds(start_off + dur_secs);
+
+            let mut gnd = Event::new(
+                Actor::Quark(QuarkId::new(quark)),
+                None,
+                Kind::Status {
+                    state: QuarkState::Ground,
+                },
+            )
+            .with_turn(tid);
+            gnd.ts = base + chrono::Duration::seconds(start_off + dur_secs);
+
+            vec![exc, msg, gnd]
+        };
+
+        // Session 1: opus has 10s & 20s turns; orch has 5s turn.
+        let mut s1 = Vec::new();
+        s1.extend(mk_turn("opus", 0, 10, 100, 300, true));
+        s1.extend(mk_turn("opus", 30, 20, 100, 300, false));
+        s1.extend(mk_turn("orch", 60, 5, 50, 150, true));
+        for ev in &s1 {
+            hadron_lattice::io::append_event(&archived_field, ev).unwrap();
+        }
+
+        // Session 2 (active): opus has 90s turn (combined sorted samples [10, 20, 90] -> exact p50 = 20.0, max = 90.0).
+        let s2 = mk_turn("opus", 200, 90, 200, 600, true);
+        for ev in &s2 {
+            hadron_lattice::io::append_event(&active_field, ev).unwrap();
+        }
+
+        let report = evaluate_field_with_recent(&active_field, None, 1).unwrap();
+        let opus = report.per_quark.get("opus").expect("opus merged");
+        assert_eq!(opus.turns, 3);
+        assert_eq!(opus.gate_passed, 2);
+        assert_eq!(opus.gate_blocked, 1);
+        assert_eq!(opus.spend.input_tokens, 400);
+        assert_eq!(opus.spend.cache_read_tokens, 1200);
+        assert!((opus.cache_hit_ratio.unwrap() - 0.75).abs() < 1e-6);
+        assert_eq!(opus.turn_latency.samples, 3);
+        // True combined median of [10.0, 20.0, 90.0] is 20.0 (weighted average of [15.0 (n=2), 90.0 (n=1)] would be 40.0!).
+        assert!(
+            (opus.turn_latency.p50_secs.unwrap() - 20.0).abs() < 1e-6,
+            "expected exact combined median 20.0, got {:?}",
+            opus.turn_latency
+        );
+        assert!((opus.turn_latency.max_secs.unwrap() - 90.0).abs() < 1e-6);
+
+        let orch = report.per_quark.get("orch").expect("orch merged");
+        assert_eq!(orch.turns, 1);
+        assert_eq!(orch.gate_passed, 1);
+        assert!((orch.turn_latency.p50_secs.unwrap() - 5.0).abs() < 1e-6);
     }
 }
