@@ -4367,7 +4367,7 @@ impl Chamber {
             }
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let full_path = repo_root.join(path);
+                let full_path = resolve_open_in_folder_target(&repo_root, &path);
                 cx.background_executor()
                     .spawn(async move {
                         let target = if full_path.is_file() {
@@ -8674,6 +8674,17 @@ pub(super) fn should_clear_composer_on_chat_find_dismiss(composer_text: &str) ->
     crate::text::find_query(composer_text).is_some()
 }
 
+/// Resolve a relative, absolute, or WSL-Linux path for `ContextMenuAction::OpenInFolder`.
+pub(super) fn resolve_open_in_folder_target(repo_root: &std::path::Path, path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if trimmed.starts_with('/') {
+        if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
+            return hadron_lattice::wsl::format_wsl_unc_path(&distro, std::path::Path::new(trimmed));
+        }
+    }
+    repo_root.join(trimmed)
+}
+
 /// Pure polarity toggle target: dark -> `Daylight`, light -> remembered dark preset
 /// (falling back to `Obsidian` if `last_dark_preset` was somehow non-dark).
 pub(super) fn next_theme_polarity_preset(
@@ -8708,5 +8719,26 @@ mod theme_polarity_tests {
             next_theme_polarity_preset(false, ThemePreset::Daylight),
             ThemePreset::Obsidian
         );
+    }
+
+    #[test]
+    fn resolve_open_in_folder_target_handles_relative_and_wsl_paths() {
+        let linux_repo = std::path::Path::new("/home/user/repo");
+        assert_eq!(
+            resolve_open_in_folder_target(linux_repo, "src/lib.rs"),
+            PathBuf::from("/home/user/repo/src/lib.rs")
+        );
+        assert_eq!(
+            resolve_open_in_folder_target(linux_repo, "/home/user/repo/.hadron/trees/a"),
+            PathBuf::from("/home/user/repo/.hadron/trees/a")
+        );
+
+        let wsl_repo = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\user\repo");
+        let resolved_wsl = resolve_open_in_folder_target(wsl_repo, "/home/user/repo/.hadron/trees/a");
+        let expected = hadron_lattice::wsl::format_wsl_unc_path(
+            "Ubuntu",
+            std::path::Path::new("/home/user/repo/.hadron/trees/a"),
+        );
+        assert_eq!(resolved_wsl, expected);
     }
 }

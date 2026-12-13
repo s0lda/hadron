@@ -538,6 +538,15 @@ struct Chamber {
     pub(super) cached_three_way_diff:
         std::cell::RefCell<Option<render::diff_inspector::CachedDiffInspector>>,
     pub(super) cached_three_way_diff_loading: std::cell::Cell<bool>,
+    pub(super) cached_three_way_diff_seq: std::cell::Cell<u64>,
+    pub(super) cached_three_way_diff_loading_key:
+        std::cell::RefCell<Option<(PathBuf, String, String, Vec<String>)>>,
+    pub(super) diff3way_filter_input: Entity<InputState>,
+    pub(super) diff3way_filter_query: String,
+    pub(super) diff3way_collapsed_files: std::collections::HashSet<String>,
+    pub(super) diff3way_auto_collapse_key: Option<(String, String)>,
+    pub(super) diff3way_rows: std::sync::Arc<Vec<render::diff_inspector::Diff3WayDisplayRow>>,
+    pub(super) diff3way_list: gpui::ListState,
     /// Active drag state for the borderless Chat <-> Inspector splitter `(start_x, start_width)`.
     pub(super) inspector_resize_drag: Option<(f32, f32)>,
     /// Scroll position of the Tasks pane.
@@ -1180,6 +1189,10 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter changed files…")
         });
+        let diff3way_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter 3-way diff files…")
+        });
         let visualizer_crate_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter crates…")
@@ -1381,6 +1394,13 @@ impl Chamber {
             cx.subscribe_in(&git_diff_filter_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.git_diff_filter_query = input.read(cx).value().to_string();
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&diff3way_filter_input, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.diff3way_filter_query = input.read(cx).value().to_string();
+                    this.rebuild_diff3way_rows();
                 }
                 cx.notify();
             }),
@@ -2140,6 +2160,7 @@ impl Chamber {
         // or per frame, so the cost lands on Git-tab entry and nowhere else.
         let git_graph_list = gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.))
             .measure_all();
+        let diff3way_list = gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.));
 
         let stats_scroll = ScrollHandle::new();
         // The Configured Providers list is every ADOPTED quark (resolved), so a
@@ -2420,6 +2441,14 @@ impl Chamber {
             cached_plan_dag: std::cell::RefCell::new(None),
             cached_three_way_diff: std::cell::RefCell::new(None),
             cached_three_way_diff_loading: std::cell::Cell::new(false),
+            cached_three_way_diff_seq: std::cell::Cell::new(0),
+            cached_three_way_diff_loading_key: std::cell::RefCell::new(None),
+            diff3way_filter_input,
+            diff3way_filter_query: String::new(),
+            diff3way_collapsed_files: std::collections::HashSet::new(),
+            diff3way_auto_collapse_key: None,
+            diff3way_rows: std::sync::Arc::new(Vec::new()),
+            diff3way_list,
             inspector_resize_drag: None,
             tasks_scroll: ScrollHandle::new(),
             time_travel_scroll: ScrollHandle::new(),

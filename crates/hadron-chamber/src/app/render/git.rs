@@ -116,6 +116,28 @@ const LANE_W: f32 = 16.0;
 /// Cap for a `--decorate` ref chip so it cannot squeeze the subject out.
 const DECO_CHIP_MAX_W: f32 = 190.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommitContextPayloads {
+    pub full_hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BranchContextActions {
+    pub copy_name: String,
+    pub compare_target: String,
+    pub checkout_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorktreeContextPayloads {
+    pub path: Option<String>,
+    pub branch: Option<String>,
+    pub open_folder_path: Option<String>,
+}
+
 impl super::Chamber {
     /// The Git rail: local branches (with merged-into-`main` status and click-to-diff),
     /// every worktree of this repo, and a coloured commit graph — so "is it merged?",
@@ -374,10 +396,7 @@ impl super::Chamber {
                 .child(self.git_graph_section(cx))
                 .into_any_element(),
             GitSubtab::Diff3Way => div()
-                .id("git-scroll")
                 .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.git_scroll)
                 .px_3()
                 .pb_3()
                 .child(self.git_diff_inspector_section(cx))
@@ -402,6 +421,7 @@ impl super::Chamber {
 
         let git_pane = match selected {
             GitSubtab::Graph => git_pane.vertical_scrollbar(&self.git_graph_list),
+            GitSubtab::Diff3Way => git_pane.vertical_scrollbar(&self.diff3way_list),
             GitSubtab::Changes => git_pane.vertical_scrollbar(&self.changes_scroll),
             _ => git_pane.vertical_scrollbar(&self.git_scroll),
         };
@@ -514,30 +534,69 @@ impl super::Chamber {
             .collect()
     }
 
-    /// Build `(clipboard_text, toast_message, tooltip)` for a worktree row's Copy action.
-    pub(super) fn worktree_copy_payload(
-        wt: &crate::vcs::WorktreeInfo,
-    ) -> Option<(String, String, String)> {
-        let path = wt.path.trim();
-        let branch = wt.branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
-        if !path.is_empty() {
-            let toast = match branch {
-                Some(b) => format!("Copied worktree path ({b}): {path}"),
-                None => format!("Copied worktree path: {path}"),
-            };
-            let tip = match branch {
-                Some(b) => format!("Copy path for {b}"),
-                None => "Copy worktree path".to_string(),
-            };
-            Some((path.to_string(), toast, tip))
+    /// Build clipboard payloads for a commit row's right-click context menu.
+    pub(super) fn commit_context_payloads(
+        row: &crate::vcs::GraphRow,
+    ) -> Option<CommitContextPayloads> {
+        let hash = row.hash.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let full_hash = row
+            .full_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(hash)
+            .to_string();
+        let short_hash: String = if full_hash.chars().count() >= 7 {
+            full_hash.chars().take(7).collect()
         } else {
-            branch.map(|b| {
-                (
-                    b.to_string(),
-                    format!("Copied worktree branch {b}"),
-                    format!("Copy branch {b}"),
-                )
-            })
+            hash.to_string()
+        };
+        let subject = row.subject.trim().to_string();
+        let summary = if subject.is_empty() {
+            short_hash.clone()
+        } else {
+            format!("{short_hash} {subject}")
+        };
+        Some(CommitContextPayloads {
+            full_hash,
+            short_hash,
+            subject,
+            summary,
+        })
+    }
+
+    /// Build context-menu action payloads for a branch row.
+    /// `Checkout Branch` is offered only for local non-current branches so remote
+    /// refs cannot inadvertently detach `HEAD`.
+    pub(super) fn branch_context_actions(
+        branch: &crate::vcs::BranchInfo,
+        is_remote: bool,
+    ) -> BranchContextActions {
+        BranchContextActions {
+            copy_name: branch.name.clone(),
+            compare_target: branch.name.clone(),
+            checkout_target: (!branch.is_current && !is_remote).then(|| branch.name.clone()),
+        }
+    }
+
+    /// Build context-menu payloads for a worktree row.
+    pub(super) fn worktree_context_payloads(
+        wt: &crate::vcs::WorktreeInfo,
+    ) -> WorktreeContextPayloads {
+        let path = {
+            let trimmed = wt.path.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let branch = wt
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
+        WorktreeContextPayloads {
+            open_folder_path: path.clone(),
+            path,
+            branch,
         }
     }
 
@@ -573,8 +632,9 @@ impl super::Chamber {
         let color = Self::branch_status_color(Some(branch.merged));
         let is_selected = self.git_selected_branch.as_deref() == Some(branch.name.as_str());
         let name = branch.name.clone();
-        let copy_name = branch.name.clone();
+        let actions = Self::branch_context_actions(branch, is_remote);
         let is_cursor = self.git_cursor_branch == Some(cursor_ix);
+        let view = cx.entity().clone();
         let row = h_flex()
             .id(("branch-row", cursor_ix))
             .w_full()
@@ -598,6 +658,46 @@ impl super::Chamber {
                 this.select_branch(name.clone(), cx);
                 cx.notify();
             }))
+            .context_menu(move |mut menu, _, _| {
+                let copy_name = actions.copy_name.clone();
+                let view_copy = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Branch Name").on_click(
+                    move |_, window, cx| {
+                        view_copy.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(copy_name.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                let compare_name = actions.compare_target.clone();
+                let view_compare = view.clone();
+                menu = menu.item(PopupMenuItem::new("Compare in 3-Way Diff").on_click(
+                    move |_, window, cx| {
+                        view_compare.update(cx, |this, cx| {
+                            this.compare_branch_in_3way(compare_name.clone(), cx);
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                if let Some(checkout_name) = actions.checkout_target.clone() {
+                    let view_checkout = view.clone();
+                    menu = menu.item(PopupMenuItem::new("Checkout Branch").on_click(
+                        move |_, window, cx| {
+                            view_checkout.update(cx, |this, cx| {
+                                this.checkout_git_branch(checkout_name.clone(), cx);
+                            });
+                            window.refresh();
+                        },
+                    ));
+                }
+
+                menu
+            })
             .child(Self::commit_token(&branch.head, color, mono_font))
             .child(
                 div()
@@ -636,27 +736,7 @@ impl super::Chamber {
                         .text_color(theme::text_muted())
                         .child("remote"),
                 )
-            })
-            .child(
-                widgets::chip_button(("branch-copy-btn", cursor_ix))
-                    .px_1p5()
-                    .py_0()
-                    .tooltip(|window, cx| Tooltip::new("Copy branch name").build(window, cx))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        crate::sys::copy_to_system_clipboard(&copy_name);
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_name.clone()));
-                        this.toast_manager.push(
-                            ToastKind::Info,
-                            format!("Copied branch {copy_name}"),
-                            Some(2),
-                        );
-                        cx.notify();
-                    }))
-                    .child(Icon::new(IconName::Copy).xsmall())
-                    .child("Copy"),
-            );
+            });
 
         // The diff panel is an accordion under the row that was clicked.
         // Appending it after the whole list instead put it thousands of
@@ -1038,6 +1118,40 @@ impl super::Chamber {
                     chamber.git_branch_diff_loading = false;
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Select `branch` (without toggling off if already selected) and switch to `Git > 3-Way Diff`.
+    pub(crate) fn compare_branch_in_3way(&mut self, branch: String, cx: &mut Context<Self>) {
+        if self.git_selected_branch.as_deref() != Some(branch.as_str()) {
+            self.select_branch(branch, cx);
+        }
+        self.select_git_subtab(GitSubtab::Diff3Way, cx);
+    }
+
+    /// Check out an existing local branch asynchronously off the UI thread.
+    pub(crate) fn checkout_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let branch_bg = branch.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::vcs::checkout_branch(&root, &branch_bg) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                match res {
+                    Ok(msg) => {
+                        chamber.show_toast(ToastKind::Success, msg, Some(3), cx);
+                        chamber.refresh_git_worktrees(cx);
+                        chamber.refresh_working_diff(cx);
+                    }
+                    Err(err) => {
+                        chamber.show_toast(ToastKind::Error, err, Some(5), cx);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1650,7 +1764,9 @@ impl super::Chamber {
                         selects.is_some() && self.git_selected_branch == selects;
                     let is_cursor = self.git_cursor_worktree == Some(ix);
                     let collision_badge = Self::format_worktree_collision_badge(&wt.colliding_files);
-                    let copy_payload = Self::worktree_copy_payload(wt);
+                    let wt_payloads = Self::worktree_context_payloads(wt);
+                    let has_wt_menu = wt_payloads.path.is_some() || wt_payloads.branch.is_some();
+                    let wt_view = cx.entity().clone();
                     let mut card = v_flex()
                         .id(("worktree-row", ix))
                         .w_full()
@@ -1715,37 +1831,7 @@ impl super::Chamber {
                                         .text_right()
                                         .text_color(theme::text_muted())
                                         .child(branch_label),
-                                )
-                                .when_some(copy_payload, |row, (copy_text, copy_toast, copy_tip)| {
-                                    row.child(
-                                        widgets::chip_button(("worktree-copy-btn", ix))
-                                            .px_1p5()
-                                            .py_0()
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(copy_tip.clone()).build(window, cx)
-                                            })
-                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                crate::sys::copy_to_system_clipboard(&copy_text);
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(
-                                                        copy_text.clone(),
-                                                    ),
-                                                );
-                                                this.toast_manager.push(
-                                                    ToastKind::Info,
-                                                    copy_toast.clone(),
-                                                    Some(2),
-                                                );
-                                                cx.notify();
-                                            }))
-                                            .child(Icon::new(IconName::Copy).xsmall())
-                                            .child("Copy"),
-                                    )
-                                }),
+                                ),
                         )
                         .child(
                             div()
@@ -1791,10 +1877,62 @@ impl super::Chamber {
                         }
                         card = card.child(detail_box);
                     }
+                    let card_el: gpui::AnyElement = if has_wt_menu {
+                        let payloads = wt_payloads.clone();
+                        let view = wt_view.clone();
+                        card.context_menu(move |mut menu, _, _| {
+                            if let Some(path) = payloads.path.clone() {
+                                let view_p = view.clone();
+                                menu = menu.item(PopupMenuItem::new("Copy Worktree Path").on_click(
+                                    move |_, window, cx| {
+                                        view_p.update(cx, |this, cx| {
+                                            this.handle_context_menu_action(
+                                                ContextMenuAction::CopyText(path.clone()),
+                                                cx,
+                                            );
+                                        });
+                                        window.refresh();
+                                    },
+                                ));
+                            }
+                            if let Some(branch) = payloads.branch.clone() {
+                                let view_b = view.clone();
+                                menu = menu.item(PopupMenuItem::new("Copy Branch Name").on_click(
+                                    move |_, window, cx| {
+                                        view_b.update(cx, |this, cx| {
+                                            this.handle_context_menu_action(
+                                                ContextMenuAction::CopyText(branch.clone()),
+                                                cx,
+                                            );
+                                        });
+                                        window.refresh();
+                                    },
+                                ));
+                            }
+                            if let Some(folder) = payloads.open_folder_path.clone() {
+                                let view_o = view.clone();
+                                menu = menu.item(PopupMenuItem::new("Open in File Manager").on_click(
+                                    move |_, window, cx| {
+                                        view_o.update(cx, |this, cx| {
+                                            this.handle_context_menu_action(
+                                                ContextMenuAction::OpenInFolder(folder.clone()),
+                                                cx,
+                                            );
+                                        });
+                                        window.refresh();
+                                    },
+                                ));
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                    } else {
+                        card.into_any_element()
+                    };
                     // The diff panel goes UNDER the row that was clicked, not after the
                     // whole list — the same accordion the branch rows use, and the same
                     // reason (a panel below 100 rows reads as a dead click).
-                    let mut entry = v_flex().w_full().child(card);
+                    let mut entry = v_flex().w_full().child(card_el);
                     if let (true, Some(name)) = (is_selected, wt.branch.as_deref()) {
                         entry = entry.child(self.branch_diff_panel(name, cx));
                     }
@@ -2144,32 +2282,10 @@ impl super::Chamber {
             );
         }
 
-        let copy_hash = full_hash.clone();
-        let short_hash = hash.clone();
-        let copy_tip = format!("Copy commit hash {short_hash}");
-        line = line.child(
-            widgets::chip_button(("graph-copy-hash-btn", ix))
-                .px_1p5()
-                .py_0()
-                .tooltip(move |window, cx| Tooltip::new(copy_tip.clone()).build(window, cx))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    crate::sys::copy_to_system_clipboard(&copy_hash);
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_hash.clone()));
-                    this.toast_manager.push(
-                        ToastKind::Info,
-                        format!("Copied commit {short_hash}"),
-                        Some(2),
-                    );
-                    cx.notify();
-                }))
-                .child(Icon::new(IconName::Copy).xsmall())
-                .child("Copy"),
-        );
-
         let is_cursor = self.git_cursor_graph == Some(ix);
         let click_hash = full_hash.clone();
+        let payloads = Self::commit_context_payloads(row);
+        let view = cx.entity().clone();
         line = line
             .cursor_pointer()
             .hover(|s| s.bg(theme::border()))
@@ -2185,7 +2301,89 @@ impl super::Chamber {
                 cx.notify();
             }));
 
-        let mut entry = v_flex().w_full().child(line);
+        let line_el: gpui::AnyElement = if let Some(p) = payloads {
+            line.context_menu(move |mut menu, _, _| {
+                let full = p.full_hash.clone();
+                let view_full = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Hash").on_click(
+                    move |_, window, cx| {
+                        view_full.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(full.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                let short = p.short_hash.clone();
+                let view_short = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Short Hash").on_click(
+                    move |_, window, cx| {
+                        view_short.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(short.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                if !p.subject.is_empty() {
+                    let subj = p.subject.clone();
+                    let view_subj = view.clone();
+                    menu = menu.item(PopupMenuItem::new("Copy Commit Subject").on_click(
+                        move |_, window, cx| {
+                            view_subj.update(cx, |this, cx| {
+                                this.handle_context_menu_action(
+                                    ContextMenuAction::CopyText(subj.clone()),
+                                    cx,
+                                );
+                            });
+                            window.refresh();
+                        },
+                    ));
+                }
+
+                let summary = p.summary.clone();
+                let view_sum = view.clone();
+                menu = menu.item(PopupMenuItem::new("Copy Commit Summary").on_click(
+                    move |_, window, cx| {
+                        view_sum.update(cx, |this, cx| {
+                            this.handle_context_menu_action(
+                                ContextMenuAction::CopyText(summary.clone()),
+                                cx,
+                            );
+                        });
+                        window.refresh();
+                    },
+                ));
+
+                let inspect_hash = p.full_hash.clone();
+                let view_inspect = view.clone();
+                menu.item(PopupMenuItem::new("Inspect Commit").on_click(
+                    move |_, window, cx| {
+                        view_inspect.update(cx, |this, cx| {
+                            this.git_cursor_graph = Some(ix);
+                            if this.git_selected_commit.as_deref()
+                                != Some(inspect_hash.as_str())
+                            {
+                                this.select_commit(inspect_hash.clone(), cx);
+                            }
+                            cx.notify();
+                        });
+                        window.refresh();
+                    },
+                ))
+            })
+            .into_any_element()
+        } else {
+            line.into_any_element()
+        };
+
+        let mut entry = v_flex().w_full().child(line_el);
         if is_selected {
             let continuation_rail = Self::render_rail_continuation_canvas(row, max_lanes);
             let expanded_panel = h_flex()
@@ -4313,7 +4511,7 @@ index 111..222 100644
     }
 
     #[test]
-    fn filter_branch_list_filters_unmerged_and_query_and_worktree_copy_payload() {
+    fn filter_branch_list_filters_unmerged_and_query_and_git_context_menu_payloads() {
         let branches = vec![
             crate::vcs::BranchInfo {
                 name: "main".into(),
@@ -4354,18 +4552,47 @@ index 111..222 100644
         assert_eq!(agy_unmerged.len(), 1);
         assert_eq!(agy_unmerged[0].name, "quark/Acp-Agy/01ABC");
 
-        // Worktree copy payload helper (path primary, branch fallback, empty none)
+        // Branch context actions: current local cannot checkout; non-current local can; remote cannot.
+        let main_actions = Chamber::branch_context_actions(&branches[0], false);
+        assert_eq!(main_actions.copy_name, "main");
+        assert_eq!(main_actions.compare_target, "main");
+        assert_eq!(main_actions.checkout_target, None);
+
+        let feat_actions = Chamber::branch_context_actions(&branches[1], false);
+        assert_eq!(feat_actions.copy_name, "feat/ui");
+        assert_eq!(feat_actions.compare_target, "feat/ui");
+        assert_eq!(feat_actions.checkout_target.as_deref(), Some("feat/ui"));
+
+        let remote_branch = crate::vcs::BranchInfo {
+            name: "origin/feat/ui".into(),
+            head: "2222222".into(),
+            is_current: false,
+            merged: false,
+        };
+        let remote_actions = Chamber::branch_context_actions(&remote_branch, true);
+        assert_eq!(remote_actions.copy_name, "origin/feat/ui");
+        assert_eq!(remote_actions.checkout_target, None);
+
+        // Worktree context payloads (path, branch, open_folder_path)
         let wt_full = crate::vcs::WorktreeInfo {
-            path: "/repo/.hadron/trees/acp-agy".into(),
+            path: " /repo/.hadron/trees/acp-agy ".into(),
             head: "abc1234".into(),
-            branch: Some("quark/acp-agy/01ABC".into()),
+            branch: Some(" quark/acp-agy/01ABC ".into()),
             colliding_files: Vec::new(),
         };
-        let (target, toast, tip) =
-            Chamber::worktree_copy_payload(&wt_full).expect("worktree with path produces payload");
-        assert_eq!(target, "/repo/.hadron/trees/acp-agy");
-        assert!(toast.contains("quark/acp-agy/01ABC") && toast.contains("/repo/.hadron/trees/acp-agy"));
-        assert!(tip.contains("quark/acp-agy/01ABC"));
+        let payloads_full = Chamber::worktree_context_payloads(&wt_full);
+        assert_eq!(
+            payloads_full.path.as_deref(),
+            Some("/repo/.hadron/trees/acp-agy")
+        );
+        assert_eq!(
+            payloads_full.branch.as_deref(),
+            Some("quark/acp-agy/01ABC")
+        );
+        assert_eq!(
+            payloads_full.open_folder_path.as_deref(),
+            Some("/repo/.hadron/trees/acp-agy")
+        );
 
         let wt_detached = crate::vcs::WorktreeInfo {
             path: "/repo/.hadron/trees/detached".into(),
@@ -4373,21 +4600,12 @@ index 111..222 100644
             branch: None,
             colliding_files: Vec::new(),
         };
-        let (target_d, toast_d, tip_d) = Chamber::worktree_copy_payload(&wt_detached).unwrap();
-        assert_eq!(target_d, "/repo/.hadron/trees/detached");
-        assert!(toast_d.contains("/repo/.hadron/trees/detached"));
-        assert_eq!(tip_d, "Copy worktree path");
-
-        let wt_branch_only = crate::vcs::WorktreeInfo {
-            path: "  ".into(),
-            head: "9999999".into(),
-            branch: Some("feat/fallback".into()),
-            colliding_files: Vec::new(),
-        };
-        let (target_b, toast_b, tip_b) = Chamber::worktree_copy_payload(&wt_branch_only).unwrap();
-        assert_eq!(target_b, "feat/fallback");
-        assert!(toast_b.contains("feat/fallback"));
-        assert!(tip_b.contains("feat/fallback"));
+        let payloads_detached = Chamber::worktree_context_payloads(&wt_detached);
+        assert_eq!(
+            payloads_detached.path.as_deref(),
+            Some("/repo/.hadron/trees/detached")
+        );
+        assert_eq!(payloads_detached.branch, None);
 
         let wt_empty = crate::vcs::WorktreeInfo {
             path: String::new(),
@@ -4395,7 +4613,30 @@ index 111..222 100644
             branch: None,
             colliding_files: Vec::new(),
         };
-        assert!(Chamber::worktree_copy_payload(&wt_empty).is_none());
+        let payloads_empty = Chamber::worktree_context_payloads(&wt_empty);
+        assert_eq!(payloads_empty.path, None);
+        assert_eq!(payloads_empty.branch, None);
+        assert_eq!(payloads_empty.open_folder_path, None);
+
+        // Commit context menu payload formatter
+        let commit = crate::vcs::GraphRow {
+            rail: "* ".into(),
+            hash: Some("abc12345".into()),
+            full_hash: Some("abc1234567890fedcba".into()),
+            subject: "  feat(git): context menus  ".into(),
+            ..Default::default()
+        };
+        let commit_p = Chamber::commit_context_payloads(&commit).expect("commit row has payloads");
+        assert_eq!(commit_p.full_hash, "abc1234567890fedcba");
+        assert_eq!(commit_p.short_hash, "abc1234");
+        assert_eq!(commit_p.subject, "feat(git): context menus");
+        assert_eq!(commit_p.summary, "abc1234 feat(git): context menus");
+
+        let connector = crate::vcs::GraphRow {
+            rail: "|/".into(),
+            ..Default::default()
+        };
+        assert!(Chamber::commit_context_payloads(&connector).is_none());
 
         assert_eq!(Chamber::changes_header_summary(None), "Working tree · Scanning…");
         assert_eq!(Chamber::changes_header_summary(Some(&[])), "0 changed files");

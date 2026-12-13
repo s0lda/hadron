@@ -262,6 +262,32 @@ pub fn show_file_at_ref(repo_root: &Path, git_ref: &str, file_path: &str) -> Opt
     run_git_raw_stdout_bounded(repo_root, &["show", &spec])
 }
 
+/// Check out an existing local branch in `repo_root`.
+pub fn checkout_branch(repo_root: &Path, branch: &str) -> Result<String, String> {
+    if !hadron_gatekeeper::is_safe_git_ref(branch) {
+        return Err(format!("Unsafe branch ref `{branch}`."));
+    }
+    let mut cmd = hadron_lattice::wsl::git_command(repo_root);
+    cmd.args(["checkout", branch]);
+    cmd.stdin(std::process::Stdio::null());
+    let out = hadron_forge::exec::run_bounded(cmd, GIT_QUERY_DEADLINE, "git checkout")
+        .map_err(|e| format!("Failed to run git checkout: {e}"))?;
+    if out.timed_out {
+        return Err(format!("Timed out checking out `{branch}`."));
+    }
+    if out.success() {
+        Ok(format!("Checked out branch `{branch}`."))
+    } else {
+        let stderr = hadron_lattice::wsl::strip_wsl_noise(&String::from_utf8_lossy(&out.stderr));
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            Err(format!("Failed to checkout `{branch}`."))
+        } else {
+            Err(msg.to_string())
+        }
+    }
+}
+
 pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
     let mut files = Vec::new();
     let mut current_file: Option<FileDiff> = None;
@@ -4461,6 +4487,33 @@ index a1b2c3d..e4f5g6h 100644
                 peer_worktrees: vec!["alpha".into()],
             }]
         );
+    }
+
+    #[test]
+    fn checkout_branch_switches_local_branch_and_rejects_unsafe_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        git(&["branch", "feat/demo"]);
+
+        assert!(checkout_branch(&repo, "--orphan=evil").is_err());
+        let msg = checkout_branch(&repo, "feat/demo").expect("checkout feat/demo");
+        assert!(msg.contains("feat/demo"));
+        let branches = list_branches(&repo, "main");
+        assert!(branches.iter().any(|b| b.name == "feat/demo" && b.is_current));
     }
 }
 

@@ -1226,8 +1226,16 @@ impl super::Chamber {
                     && scan.working_diff.is_some()
                     && scan.working_diff != self.working_diff
                 {
+                    let invalidate_3way = should_invalidate_three_way_on_working_diff(
+                        self.git_selected_branch.as_deref(),
+                        self.working_diff.as_deref(),
+                        scan.working_diff.as_deref(),
+                        self.git_branch_diff.as_deref(),
+                    );
                     self.working_diff = scan.working_diff;
-                    *self.cached_three_way_diff.borrow_mut() = None;
+                    if invalidate_3way {
+                        self.clear_three_way_diff_cache();
+                    }
                     changed = true;
                 }
 
@@ -1242,7 +1250,16 @@ impl super::Chamber {
                     if fp_changed {
                         crate::vcs::clear_unmerged_commit_cache();
                         *self.cached_plan_dag.borrow_mut() = None;
-                        *self.cached_three_way_diff.borrow_mut() = None;
+                        if should_invalidate_three_way_on_branch_scan(
+                            self.git_selected_branch.as_deref(),
+                            &self.git_base_branch,
+                            self.git_branches.as_deref(),
+                            self.git_remote_branches.as_deref(),
+                            scan.git_branches.as_deref(),
+                            scan.git_remote_branches.as_deref(),
+                        ) {
+                            self.clear_three_way_diff_cache();
+                        }
                     }
                     if let Some(branches) = scan.git_branches {
                         self.git_branches = Some(branches);
@@ -1269,10 +1286,12 @@ impl super::Chamber {
                     ) {
                         if self.git_selected_branch.as_deref() != Some(branch.as_str()) {
                             self.git_selected_branch = Some(branch);
+                            self.clear_three_way_diff_cache();
                             changed = true;
                         }
                         if self.git_branch_diff != diff {
                             self.git_branch_diff = diff;
+                            self.clear_three_way_diff_cache();
                             changed = true;
                         }
                     }
@@ -1971,6 +1990,79 @@ pub(in crate::app) fn should_apply_mission_plan_refresh(
 
 fn gluon_running_edge(last: bool, now: bool) -> Option<bool> {
     (last != now).then_some(now)
+}
+
+pub(super) fn branch_head_oid(
+    local: Option<&[crate::vcs::BranchInfo]>,
+    remote: Option<&[crate::vcs::BranchInfo]>,
+    target: &str,
+) -> Option<String> {
+    if target == "HEAD" {
+        return local
+            .and_then(|branches| branches.iter().find(|b| b.is_current))
+            .map(|b| b.head.clone());
+    }
+    local
+        .and_then(|branches| branches.iter().find(|b| b.name == target))
+        .or_else(|| remote.and_then(|branches| branches.iter().find(|b| b.name == target)))
+        .map(|b| b.head.clone())
+}
+
+/// Only invalidate `cached_three_way_diff` on a branch fingerprint change when
+/// either `base_branch` or the active 3-way target ref (`selected_branch` or
+/// `HEAD`) actually moved. Unrelated sibling branch commits leave the cache warm.
+pub(super) fn should_invalidate_three_way_on_branch_scan(
+    selected_branch: Option<&str>,
+    base_branch: &str,
+    old_local: Option<&[crate::vcs::BranchInfo]>,
+    old_remote: Option<&[crate::vcs::BranchInfo]>,
+    new_local: Option<&[crate::vcs::BranchInfo]>,
+    new_remote: Option<&[crate::vcs::BranchInfo]>,
+) -> bool {
+    if old_local.is_none() || new_local.is_none() {
+        return true;
+    }
+    let old_base = branch_head_oid(old_local, old_remote, base_branch);
+    let new_base = branch_head_oid(new_local, new_remote, base_branch);
+    if old_base != new_base {
+        return true;
+    }
+    let target = selected_branch.unwrap_or("HEAD");
+    let old_target = branch_head_oid(old_local, old_remote, target);
+    let new_target = branch_head_oid(new_local, new_remote, target);
+    old_target != new_target
+}
+
+/// Only invalidate `cached_three_way_diff` on a `working_diff` change when
+/// comparing the working tree (`selected_branch.is_none()`) or when an inspected
+/// branch file's working-tree diff changed.
+pub(super) fn should_invalidate_three_way_on_working_diff(
+    selected_branch: Option<&str>,
+    old_working: Option<&[crate::vcs::FileDiff]>,
+    new_working: Option<&[crate::vcs::FileDiff]>,
+    branch_diff: Option<&[crate::vcs::FileDiff]>,
+) -> bool {
+    if selected_branch.is_none() {
+        return true;
+    }
+    let Some(branch_files) = branch_diff else {
+        return true;
+    };
+    let branch_paths: std::collections::HashSet<&str> =
+        branch_files.iter().map(|f| f.path.as_str()).collect();
+    let old_by_path: std::collections::HashMap<&str, &crate::vcs::FileDiff> = old_working
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| branch_paths.contains(f.path.as_str()))
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    let new_by_path: std::collections::HashMap<&str, &crate::vcs::FileDiff> = new_working
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| branch_paths.contains(f.path.as_str()))
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    old_by_path != new_by_path
 }
 
 #[cfg(test)]
@@ -2761,5 +2853,82 @@ mod tests {
 
         q.run_sync_for_test(|| Err("after poison".to_string()));
         assert_eq!(q.drain_errors(), vec!["after poison".to_string()]);
+    }
+
+    #[test]
+    fn three_way_diff_cache_survives_unrelated_branch_and_working_tree_updates() {
+        use crate::vcs::{BranchInfo, FileDiff};
+
+        let mk_branch = |name: &str, head: &str, is_current: bool| BranchInfo {
+            name: name.into(),
+            head: head.into(),
+            is_current,
+            merged: name == "main",
+        };
+        let old_local = vec![
+            mk_branch("main", "1111111", true),
+            mk_branch("feat/target", "2222222", false),
+            mk_branch("quark/other/01A", "3333333", false),
+        ];
+        // Sibling branch moved, but `main` and `feat/target` did not -> do NOT invalidate.
+        let new_local_unrelated = vec![
+            mk_branch("main", "1111111", true),
+            mk_branch("feat/target", "2222222", false),
+            mk_branch("quark/other/01A", "4444444", false),
+        ];
+        assert!(!should_invalidate_three_way_on_branch_scan(
+            Some("feat/target"),
+            "main",
+            Some(&old_local),
+            None,
+            Some(&new_local_unrelated),
+            None,
+        ));
+
+        // Target branch moved -> invalidate.
+        let new_local_target_moved = vec![
+            mk_branch("main", "1111111", true),
+            mk_branch("feat/target", "5555555", false),
+            mk_branch("quark/other/01A", "3333333", false),
+        ];
+        assert!(should_invalidate_three_way_on_branch_scan(
+            Some("feat/target"),
+            "main",
+            Some(&old_local),
+            None,
+            Some(&new_local_target_moved),
+            None,
+        ));
+
+        // Unrelated file modified in working tree while comparing `feat/target` -> keep cache.
+        let mk_fd = |path: &str, added: usize| FileDiff {
+            path: path.into(),
+            added,
+            removed: 0,
+            hunks: Vec::new(),
+        };
+        let branch_diff = vec![mk_fd("src/a.rs", 2)];
+        let old_wt = vec![mk_fd("src/unrelated.rs", 1)];
+        let new_wt = vec![mk_fd("src/unrelated.rs", 2)];
+        assert!(!should_invalidate_three_way_on_working_diff(
+            Some("feat/target"),
+            Some(&old_wt),
+            Some(&new_wt),
+            Some(&branch_diff),
+        ));
+        // Working tree mode (`None`) or overlap with `branch_diff` -> invalidate.
+        assert!(should_invalidate_three_way_on_working_diff(
+            None,
+            Some(&old_wt),
+            Some(&new_wt),
+            Some(&branch_diff),
+        ));
+        let new_wt_overlap = vec![mk_fd("src/a.rs", 1)];
+        assert!(should_invalidate_three_way_on_working_diff(
+            Some("feat/target"),
+            Some(&old_wt),
+            Some(&new_wt_overlap),
+            Some(&branch_diff),
+        ));
     }
 }
