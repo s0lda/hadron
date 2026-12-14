@@ -516,100 +516,25 @@ impl super::Chamber {
     }
 
     pub(super) fn github_monitor_pill(&self, _cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if !self.prefs.repo_monitor {
-            return None;
-        }
-        let info = self.git_remote_info.as_ref()?;
-        if info.remote_url.is_empty() {
-            return None;
-        }
-
-        let (label, tip, bg_color, text_color, icon) = if info.is_github {
-            let slug = info.repo_slug.as_deref().unwrap_or("GitHub");
-            let sec_alerts = self.github_security_alerts.as_ref().map(|a| a.len()).unwrap_or(0);
-            let failed_runs = self
-                .github_actions
-                .as_ref()
-                .map(|r| r.iter().filter(|run| run.is_failed()).count())
-                .unwrap_or(0);
-            if sec_alerts > 0 {
-                (
-                    format!("GH: {sec_alerts} alert{}", if sec_alerts == 1 { "" } else { "s" }),
-                    format!("{slug} has {sec_alerts} open security warning(s). Click to inspect."),
-                    theme::accent_soft(),
-                    theme::error(),
-                    IconName::TriangleAlert,
-                )
-            } else if failed_runs > 0 {
-                (
-                    format!("GH: {failed_runs} failed"),
-                    format!("{slug} has {failed_runs} failed GitHub Actions run(s). Click to inspect."),
-                    theme::accent_soft(),
-                    theme::error(),
-                    IconName::TriangleAlert,
-                )
-            } else if let Some(issues) = &self.github_issues {
-                if !issues.is_empty() {
-                    (
-                        format!("GH: {} issues", issues.len()),
-                        format!("{slug} has {} open issue(s). Click to inspect.", issues.len()),
-                        theme::accent_soft(),
-                        theme::accent(),
-                        IconName::Inbox,
-                    )
-                } else if info.ahead > 0 || info.behind > 0 {
-                    (
-                        format!("GH: {}↑ {}↓", info.ahead, info.behind),
-                        format!("{slug} is {} commits ahead, {} behind origin. Click to inspect.", info.ahead, info.behind),
-                        theme::bg_surface_raised(),
-                        theme::accent(),
-                        IconName::Globe,
-                    )
-                } else {
-                    (
-                        "GH: Synced".to_string(),
-                        format!("{slug} is up to date. Click to view GitHub activity."),
-                        theme::bg_surface_raised(),
-                        theme::text_muted(),
-                        IconName::CircleCheck,
-                    )
-                }
-            } else if info.ahead > 0 || info.behind > 0 {
-                (
-                    format!("GH: {}↑ {}↓", info.ahead, info.behind),
-                    format!("{slug} is {} commits ahead, {} behind origin. Click to inspect.", info.ahead, info.behind),
-                    theme::bg_surface_raised(),
-                    theme::accent(),
-                    IconName::Globe,
-                )
-            } else {
-                (
-                    "GitHub: Connected".to_string(),
-                    format!("{slug} connected. Click to view GitHub activity."),
-                    theme::bg_surface_raised(),
-                    theme::text_muted(),
-                    IconName::Globe,
-                )
-            }
-        } else {
-            let name = if info.remote_name.is_empty() { "Remote" } else { &info.remote_name };
-            if info.ahead > 0 || info.behind > 0 {
-                (
-                    format!("{name}: {}↑ {}↓", info.ahead, info.behind),
-                    format!("{name} is {} commits ahead, {} behind origin. Click to inspect.", info.ahead, info.behind),
-                    theme::bg_surface_raised(),
-                    theme::accent(),
-                    IconName::Globe,
-                )
-            } else {
-                (
-                    format!("{name}: Synced"),
-                    format!("{name} is up to date. Click to inspect."),
-                    theme::bg_surface_raised(),
-                    theme::text_muted(),
-                    IconName::CircleCheck,
-                )
-            }
+        let (label, tip, tone, pill_icon) = github_monitor_pill_spec(
+            self.prefs.repo_monitor,
+            self.git_remote_info.as_ref(),
+            self.github_issues.as_deref(),
+            self.github_prs.as_deref(),
+            self.github_actions.as_deref(),
+            self.github_security_alerts.as_deref(),
+        )?;
+        let (bg_color, text_color) = match tone {
+            GithubPillTone::Error => (theme::accent_soft(), theme::error()),
+            GithubPillTone::Accent => (theme::accent_soft(), theme::accent()),
+            GithubPillTone::AheadBehind => (theme::bg_surface_raised(), theme::accent()),
+            GithubPillTone::Muted => (theme::bg_surface_raised(), theme::text_muted()),
+        };
+        let icon = match pill_icon {
+            GithubPillIcon::TriangleAlert => IconName::TriangleAlert,
+            GithubPillIcon::Inbox => IconName::Inbox,
+            GithubPillIcon::Globe => IconName::Globe,
+            GithubPillIcon::CircleCheck => IconName::CircleCheck,
         };
 
         Some(
@@ -640,6 +565,142 @@ impl super::Chamber {
                 .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx)),
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GithubPillTone {
+    Error,
+    Accent,
+    AheadBehind,
+    Muted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GithubPillIcon {
+    TriangleAlert,
+    Inbox,
+    Globe,
+    CircleCheck,
+}
+
+pub(super) fn github_monitor_pill_spec(
+    repo_monitor: bool,
+    git_remote_info: Option<&crate::vcs::RemoteTrackingInfo>,
+    github_issues: Option<&[crate::vcs::GitHubIssueInfo]>,
+    github_prs: Option<&[crate::vcs::GitHubPrInfo]>,
+    github_actions: Option<&[crate::vcs::GitHubWorkflowRunInfo]>,
+    github_security_alerts: Option<&[crate::vcs::GitHubSecurityAlertInfo]>,
+) -> Option<(String, String, GithubPillTone, GithubPillIcon)> {
+    if !repo_monitor {
+        return None;
+    }
+    let info = git_remote_info?;
+    if info.remote_url.is_empty() {
+        return None;
+    }
+
+    if !info.is_github {
+        let name = if info.remote_name.is_empty() {
+            "Remote"
+        } else {
+            &info.remote_name
+        };
+        return Some(if info.ahead > 0 || info.behind > 0 {
+            (
+                format!("{name}: {}↑ {}↓", info.ahead, info.behind),
+                format!(
+                    "{name} is {} commits ahead, {} behind origin. Click to inspect.",
+                    info.ahead, info.behind
+                ),
+                GithubPillTone::AheadBehind,
+                GithubPillIcon::Globe,
+            )
+        } else {
+            (
+                format!("{name}: Synced"),
+                format!("{name} is up to date. Click to inspect."),
+                GithubPillTone::Muted,
+                GithubPillIcon::CircleCheck,
+            )
+        });
+    }
+
+    let slug = info.repo_slug.as_deref().unwrap_or("GitHub");
+    let sec_alerts = github_security_alerts.map(|a| a.len()).unwrap_or(0);
+    let failed_runs = github_actions
+        .map(|r| r.iter().filter(|run| run.is_failed()).count())
+        .unwrap_or(0);
+    let open_issues = github_issues.map(|i| i.len()).unwrap_or(0);
+    let open_prs = github_prs.map(|p| p.len()).unwrap_or(0);
+    let has_github_data = github_issues.is_some()
+        || github_prs.is_some()
+        || github_actions.is_some()
+        || github_security_alerts.is_some();
+
+    Some(if sec_alerts > 0 {
+        (
+            format!("GH: {sec_alerts} alert{}", if sec_alerts == 1 { "" } else { "s" }),
+            format!("{slug} has {sec_alerts} open security warning(s). Click to inspect."),
+            GithubPillTone::Error,
+            GithubPillIcon::TriangleAlert,
+        )
+    } else if failed_runs > 0 {
+        (
+            format!("GH: {failed_runs} failed"),
+            format!("{slug} has {failed_runs} failed GitHub Actions run(s). Click to inspect."),
+            GithubPillTone::Error,
+            GithubPillIcon::TriangleAlert,
+        )
+    } else if open_issues > 0 && open_prs > 0 {
+        let issue_word = if open_issues == 1 { "issue" } else { "issues" };
+        let pr_word = if open_prs == 1 { "PR" } else { "PRs" };
+        (
+            format!("GH: {open_issues} {issue_word} · {open_prs} {pr_word}"),
+            format!("{slug} has {open_issues} open issue(s) and {open_prs} open PR(s). Click to inspect."),
+            GithubPillTone::Accent,
+            GithubPillIcon::Inbox,
+        )
+    } else if open_issues > 0 {
+        let issue_word = if open_issues == 1 { "issue" } else { "issues" };
+        (
+            format!("GH: {open_issues} {issue_word}"),
+            format!("{slug} has {open_issues} open issue(s). Click to inspect."),
+            GithubPillTone::Accent,
+            GithubPillIcon::Inbox,
+        )
+    } else if open_prs > 0 {
+        let pr_word = if open_prs == 1 { "PR" } else { "PRs" };
+        (
+            format!("GH: {open_prs} {pr_word}"),
+            format!("{slug} has {open_prs} open PR(s). Click to inspect."),
+            GithubPillTone::Accent,
+            GithubPillIcon::Inbox,
+        )
+    } else if info.ahead > 0 || info.behind > 0 {
+        (
+            format!("GH: {}↑ {}↓", info.ahead, info.behind),
+            format!(
+                "{slug} is {} commits ahead, {} behind origin. Click to inspect.",
+                info.ahead, info.behind
+            ),
+            GithubPillTone::AheadBehind,
+            GithubPillIcon::Globe,
+        )
+    } else if has_github_data {
+        (
+            "GH: Synced".to_string(),
+            format!("{slug} is up to date. Click to view GitHub activity."),
+            GithubPillTone::Muted,
+            GithubPillIcon::CircleCheck,
+        )
+    } else {
+        (
+            "GitHub: Connected".to_string(),
+            format!("{slug} connected. Click to view GitHub activity."),
+            GithubPillTone::Muted,
+            GithubPillIcon::Globe,
+        )
+    })
 }
 
 fn update_pill_spec(
@@ -842,5 +903,118 @@ mod tests {
             titlebar_workspace_pill_parts("  ", Some("   "), 1),
             ("workspace".to_string(), Some("1 active".to_string()))
         );
+    }
+
+    #[test]
+    fn github_monitor_pill_spec_surfaces_alerts_failed_runs_issues_prs_and_sync_state() {
+        let remote = crate::vcs::RemoteTrackingInfo {
+            remote_name: "origin".into(),
+            remote_url: "https://github.com/org/repo.git".into(),
+            repo_slug: Some("org/repo".into()),
+            current_branch: "main".into(),
+            tracking_branch: Some("origin/main".into()),
+            ahead: 0,
+            behind: 0,
+            is_github: true,
+        };
+        let issue = crate::vcs::GitHubIssueInfo {
+            number: 1,
+            title: "Bug".into(),
+            author: "alice".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/issues/1".into(),
+            created_at: "2026-12-14".into(),
+        };
+        let pr = crate::vcs::GitHubPrInfo {
+            number: 2,
+            title: "Fix".into(),
+            author: "bob".into(),
+            state: "OPEN".into(),
+            url: "https://example.invalid/pull/2".into(),
+            head_branch: "fix/bug".into(),
+        };
+        let failed_run = crate::vcs::GitHubWorkflowRunInfo {
+            id: 3,
+            title: "CI".into(),
+            workflow_name: "CI".into(),
+            head_branch: "main".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            event: "push".into(),
+            url: "https://example.invalid/actions/runs/3".into(),
+            created_at: "2026-12-14".into(),
+        };
+        let alert = crate::vcs::GitHubSecurityAlertInfo {
+            number: 4,
+            source: "Dependabot".into(),
+            rule_id: "RUSTSEC-1".into(),
+            severity: "high".into(),
+            summary: "Vuln".into(),
+            location: Some("Cargo.lock".into()),
+            state: "open".into(),
+            url: "https://example.invalid/security/4".into(),
+            created_at: "2026-12-14".into(),
+        };
+
+        assert!(github_monitor_pill_spec(false, Some(&remote), None, None, None, None).is_none());
+        assert!(github_monitor_pill_spec(true, None, None, None, None, None).is_none());
+
+        // Before initial GitHub fetch completes -> Connected.
+        let (label, _, tone, _) =
+            github_monitor_pill_spec(true, Some(&remote), None, None, None, None).unwrap();
+        assert_eq!(label, "GitHub: Connected");
+        assert_eq!(tone, GithubPillTone::Muted);
+
+        // After startup fetch with zero issues/PRs/alerts/failures -> Synced.
+        let (label, _, tone, _) =
+            github_monitor_pill_spec(true, Some(&remote), Some(&[]), Some(&[]), Some(&[]), Some(&[]))
+                .unwrap();
+        assert_eq!(label, "GH: Synced");
+        assert_eq!(tone, GithubPillTone::Muted);
+
+        // Open PRs alone (0 issues).
+        let (label, _, tone, _) =
+            github_monitor_pill_spec(true, Some(&remote), Some(&[]), Some(&[pr.clone()]), None, None)
+                .unwrap();
+        assert_eq!(label, "GH: 1 PR");
+        assert_eq!(tone, GithubPillTone::Accent);
+
+        // Open issues alone.
+        let (label, _, _, _) =
+            github_monitor_pill_spec(true, Some(&remote), Some(&[issue.clone(), issue.clone()]), Some(&[]), None, None)
+                .unwrap();
+        assert_eq!(label, "GH: 2 issues");
+
+        // Open issues + open PRs combined cleanly.
+        let (label, _, _, _) =
+            github_monitor_pill_spec(true, Some(&remote), Some(&[issue.clone()]), Some(&[pr.clone()]), None, None)
+                .unwrap();
+        assert_eq!(label, "GH: 1 issue · 1 PR");
+
+        // Failed Actions overrides issues/PRs.
+        let (label, _, tone, _) = github_monitor_pill_spec(
+            true,
+            Some(&remote),
+            Some(&[issue.clone()]),
+            Some(&[pr.clone()]),
+            Some(&[failed_run.clone()]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(label, "GH: 1 failed");
+        assert_eq!(tone, GithubPillTone::Error);
+
+        // Security alerts override failed runs, issues, and PRs.
+        let (label, _, tone, _) = github_monitor_pill_spec(
+            true,
+            Some(&remote),
+            Some(&[issue]),
+            Some(&[pr]),
+            Some(&[failed_run]),
+            Some(&[alert]),
+        )
+        .unwrap();
+        assert_eq!(label, "GH: 1 alert");
+        assert_eq!(tone, GithubPillTone::Error);
     }
 }

@@ -1307,6 +1307,14 @@ impl super::Chamber {
 
                 if let Some(remote) = scan.remote_tracking {
                     if self.git_remote_info.as_ref() != Some(&remote) {
+                        let remote_identity_changed =
+                            self.git_remote_info.as_ref().is_some_and(|prev| {
+                                prev.remote_url != remote.remote_url
+                                    || prev.is_github != remote.is_github
+                            });
+                        if remote_identity_changed {
+                            self.reset_github_monitor_state();
+                        }
                         self.git_remote_info = Some(remote);
                         changed = true;
                     }
@@ -1406,11 +1414,24 @@ impl super::Chamber {
                 self.last_live_timer_sec = None;
             }
 
-            if self.right_rail_tab == RightRailTab::Git
+            let now = std::time::Instant::now();
+            let auto_refresh_github = super::actions::should_auto_refresh_github(
+                self.prefs.repo_monitor,
+                self.workspace_mode,
+                self.git_remote_info.as_ref(),
+                self.github_refresh_in_flight_seq,
+                self.last_github_refresh,
+                self.prefs.repo_monitor_interval_secs,
+                now,
+            );
+            let remote_tab_initial_refresh = self.workspace_mode != super::WorkspaceMode::Selector
+                && self.right_rail_tab == RightRailTab::Git
                 && self.git_subtab == GitSubtab::Remote
                 && self.github_issues.is_none()
                 && self.github_status_msg.is_none()
-            {
+                && self.github_refresh_in_flight_seq.is_none()
+                && self.last_github_refresh.is_none();
+            if auto_refresh_github || remote_tab_initial_refresh {
                 self.refresh_remote_and_github(cx);
             }
 

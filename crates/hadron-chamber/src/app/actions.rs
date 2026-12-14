@@ -816,10 +816,27 @@ impl Chamber {
         self.github_refresh_seq
     }
 
+    /// Clears all cached remote/GitHub monitor state and invalidates any in-flight refresh.
+    pub(super) fn reset_github_monitor_state(&mut self) {
+        self.next_github_refresh_seq();
+        clear_github_monitor_fields(
+            &mut self.git_remote_info,
+            &mut self.github_issues,
+            &mut self.github_prs,
+            &mut self.github_actions,
+            &mut self.github_security_alerts,
+            &mut self.github_status_msg,
+            &mut self.github_refresh_in_flight_seq,
+            &mut self.last_github_refresh,
+        );
+    }
+
     /// Asynchronously refresh local repository health, git remote tracking, GitHub Actions, Security Alerts, and Issues/PRs.
     pub(super) fn refresh_remote_and_github(&mut self, cx: &mut Context<Self>) {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let seq = self.next_github_refresh_seq();
+        self.github_refresh_in_flight_seq = Some(seq);
+        self.last_github_refresh = Some(std::time::Instant::now());
         self.github_status_msg = Some("Refreshing remote & GitHub...".to_string());
         let repo_bg = repo_root.clone();
         cx.spawn(async move |this, cx| {
@@ -840,6 +857,9 @@ impl Chamber {
                 .await;
 
             let _ = this.update(cx, |chamber, cx| {
+                if chamber.github_refresh_in_flight_seq == Some(seq) {
+                    chamber.github_refresh_in_flight_seq = None;
+                }
                 let current_root = crate::vcs::repo_root_of(&chamber.path);
                 if !should_apply_github_refresh(
                     chamber.github_refresh_seq,
@@ -849,6 +869,7 @@ impl Chamber {
                 ) {
                     return;
                 }
+                chamber.last_github_refresh = Some(std::time::Instant::now());
                 chamber.repo_health_report = Some(health);
                 chamber.git_remote_info = Some(remote_info);
                 apply_github_refresh_results(
@@ -8477,6 +8498,168 @@ error: could not compile `hadron` (lib test) due to 1 previous error
     }
 
     #[test]
+    fn should_auto_refresh_github_handles_startup_cadence_and_guards() {
+        let now = std::time::Instant::now();
+        let github_remote = crate::vcs::RemoteTrackingInfo {
+            remote_name: "origin".into(),
+            remote_url: "https://github.com/org/repo.git".into(),
+            repo_slug: Some("org/repo".into()),
+            current_branch: "main".into(),
+            tracking_branch: Some("origin/main".into()),
+            ahead: 0,
+            behind: 0,
+            is_github: true,
+        };
+        let non_github_remote = crate::vcs::RemoteTrackingInfo {
+            is_github: false,
+            remote_url: "https://gitlab.example/org/repo.git".into(),
+            repo_slug: None,
+            ..github_remote.clone()
+        };
+
+        // Startup: triggers immediately once git_remote_info identifies a GitHub remote.
+        assert!(should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+
+        // Selector mode, disabled monitor, missing remote, non-GitHub remote, and in-flight guard all block.
+        assert!(!should_auto_refresh_github(
+            false,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Selector,
+            Some(&github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            None,
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&non_github_remote),
+            None,
+            None,
+            300,
+            now,
+        ));
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            Some(1),
+            None,
+            300,
+            now,
+        ));
+
+        // Backoff / periodic cadence: refuses to spin-loop immediately after attempt (including errors).
+        let five_secs_ago = now - std::time::Duration::from_secs(5);
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(five_secs_ago),
+            1, // clamped to min 10s
+            now,
+        ));
+
+        let ten_secs_ago = now - std::time::Duration::from_secs(10);
+        assert!(should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(ten_secs_ago),
+            1, // clamped to min 10s
+            now,
+        ));
+
+        assert!(!should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(now - std::time::Duration::from_secs(299)),
+            300,
+            now,
+        ));
+        assert!(should_auto_refresh_github(
+            true,
+            super::WorkspaceMode::Chamber,
+            Some(&github_remote),
+            None,
+            Some(now - std::time::Duration::from_secs(300)),
+            300,
+            now,
+        ));
+    }
+
+    #[test]
+    fn clear_github_monitor_fields_resets_all_cached_state_on_workspace_switch() {
+        let mut remote = Some(crate::vcs::RemoteTrackingInfo {
+            remote_name: "origin".into(),
+            remote_url: "https://github.com/org/repo.git".into(),
+            repo_slug: Some("org/repo".into()),
+            current_branch: "main".into(),
+            tracking_branch: Some("origin/main".into()),
+            ahead: 1,
+            behind: 0,
+            is_github: true,
+        });
+        let mut issues = Some(vec![]);
+        let mut prs = Some(vec![]);
+        let mut actions = Some(vec![]);
+        let mut alerts = Some(vec![]);
+        let mut status = Some("Refreshing".to_string());
+        let mut in_flight_seq = Some(7);
+        let mut last_refresh = Some(std::time::Instant::now());
+
+        clear_github_monitor_fields(
+            &mut remote,
+            &mut issues,
+            &mut prs,
+            &mut actions,
+            &mut alerts,
+            &mut status,
+            &mut in_flight_seq,
+            &mut last_refresh,
+        );
+
+        assert!(remote.is_none());
+        assert!(issues.is_none());
+        assert!(prs.is_none());
+        assert!(actions.is_none());
+        assert!(alerts.is_none());
+        assert!(status.is_none());
+        assert!(in_flight_seq.is_none());
+        assert!(last_refresh.is_none());
+    }
+
+    #[test]
     fn should_apply_git_hooks_refresh_rejects_stale_seq_or_project_switch() {
         let repo_a = std::path::Path::new("/tmp/repo-a");
         let repo_b = std::path::Path::new("/tmp/repo-b");
@@ -8779,6 +8962,62 @@ pub(super) fn should_apply_github_refresh(
     request_repo_root: &std::path::Path,
 ) -> bool {
     current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+/// Pure decision predicate for startup and periodic background GitHub/remote refreshes.
+///
+/// Triggers on initial launch once `git_remote_info` identifies a GitHub repository
+/// (`last_refresh.is_none()`), then repeats on `interval_secs.max(10)` without spin-looping
+/// on `gh` errors or spawning overlapping refreshes while one is already in flight.
+pub(super) fn should_auto_refresh_github(
+    repo_monitor: bool,
+    workspace_mode: super::WorkspaceMode,
+    git_remote_info: Option<&crate::vcs::RemoteTrackingInfo>,
+    in_flight_seq: Option<u64>,
+    last_refresh: Option<std::time::Instant>,
+    interval_secs: u64,
+    now: std::time::Instant,
+) -> bool {
+    if !repo_monitor || workspace_mode == super::WorkspaceMode::Selector {
+        return false;
+    }
+    if in_flight_seq.is_some() {
+        return false;
+    }
+    let Some(info) = git_remote_info else {
+        return false;
+    };
+    if !info.is_github {
+        return false;
+    }
+    match last_refresh {
+        None => true,
+        Some(last) => {
+            let min_interval = std::time::Duration::from_secs(interval_secs.max(10));
+            now.saturating_duration_since(last) >= min_interval
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clear_github_monitor_fields(
+    git_remote_info: &mut Option<crate::vcs::RemoteTrackingInfo>,
+    github_issues: &mut Option<Vec<crate::vcs::GitHubIssueInfo>>,
+    github_prs: &mut Option<Vec<crate::vcs::GitHubPrInfo>>,
+    github_actions: &mut Option<Vec<crate::vcs::GitHubWorkflowRunInfo>>,
+    github_security_alerts: &mut Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
+    github_status_msg: &mut Option<String>,
+    github_refresh_in_flight_seq: &mut Option<u64>,
+    last_github_refresh: &mut Option<std::time::Instant>,
+) {
+    *git_remote_info = None;
+    *github_issues = None;
+    *github_prs = None;
+    *github_actions = None;
+    *github_security_alerts = None;
+    *github_status_msg = None;
+    *github_refresh_in_flight_seq = None;
+    *last_github_refresh = None;
 }
 
 #[allow(clippy::too_many_arguments)]
