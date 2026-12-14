@@ -369,12 +369,17 @@ pub(super) fn check_quark_dispatch_eligibility_with_global(
     let quota_dir = hadron_lattice::quota::quota_dir(field);
     let now = chrono::Utc::now();
     if let Ok(store) = hadron_lattice::quota::load_cooldowns(&quota_dir) {
-        if let Some(cooldown) = store.cooldowns.get(quark).filter(|entry| entry.until > now) {
+        if let Some(cooldown) = store.cooldowns.get(quark).filter(|entry| entry.is_active(now)) {
             let reason_suffix = if cooldown.reason.trim().is_empty() {
                 String::new()
             } else {
                 format!(": {}", cooldown.reason.trim())
             };
+            if cooldown.sticky {
+                return Err(format!(
+                    "Quark '{quark}' is quota-depleted/benched (sticky until /unbench){reason_suffix}"
+                ));
+            }
             return Err(format!(
                 "Quark '{quark}' is quota-depleted/benched until {}{}",
                 cooldown.until.to_rfc3339(),
@@ -402,5 +407,39 @@ pub(super) fn check_quark_dispatch_eligibility_with_global(
 
 fn check_quark_dispatch_eligibility(field: &Path, quark: &str) -> Result<(), String> {
     check_quark_dispatch_eligibility_with_global(field, quark, || load_global_team(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_eligibility_blocks_sticky_cooldown_even_with_past_until() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        let field = hadron_dir.join("field.jsonl");
+        std::fs::write(&field, "").unwrap();
+
+        let mut team = hadron_lattice::Team::default();
+        team.quarks.push(hadron_lattice::Seat::cli(
+            hadron_lattice::QuarkId::new("cli-agy-2"),
+            "agy",
+            "claude-opus-4-6-high",
+            hadron_lattice::Flavor::Worker,
+        ));
+        let quota_dir = hadron_lattice::quota::quota_dir(&field);
+        hadron_lattice::quota::set_sticky_cooldown(
+            &quota_dir,
+            &hadron_lattice::QuarkId::new("cli-agy-2"),
+            "credits exhausted",
+        )
+        .unwrap();
+
+        let err = check_quark_dispatch_eligibility_with_global(&field, "cli-agy-2", || team)
+            .expect_err("sticky cooldown must reject dispatch");
+        assert!(err.contains("sticky until /unbench"), "got: {err}");
+        assert!(err.contains("credits exhausted"), "got: {err}");
+    }
 }
 

@@ -394,38 +394,66 @@ fn format_cooldown_duration_label(secs: u64) -> String {
 
 impl super::Engine {
     fn auto_bench_on_hard_quota(&mut self, target: &QuarkId, err_str: &str) -> Option<String> {
-        if !crate::adapter::cli::is_hard_quota_error(err_str) {
-            return None;
-        }
+        let kind = crate::adapter::cli::classify_hard_quota_error(err_str)?;
         let now = chrono::Utc::now();
-        let cooldown_secs = hadron_lattice::quota::parse_quota_reset_duration_at(err_str, now)
-            .unwrap_or(hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS);
-        let until = now + chrono::Duration::seconds(cooldown_secs as i64);
         let quota_dir = hadron_lattice::quota::quota_dir(&self.field_path);
-        match hadron_lattice::quota::set_cooldown(
-            &quota_dir,
-            target,
-            until,
-            "auto-benched: hard quota / credits exhausted",
-        ) {
-            Ok(()) => {
-                self.refresh_roster_energy();
-                let dur_label = format_cooldown_duration_label(cooldown_secs);
-                let eta = super::format_reset_eta(until, now);
-                Some(format!(
-                    "Auto-benched `{id}` for {dur_label} (resets {eta}). Run `/unbench {id}` to clear early.",
-                    id = target.as_str(),
-                ))
+        match kind {
+            crate::adapter::cli::HardQuotaKind::CreditsExhausted => {
+                match hadron_lattice::quota::set_sticky_cooldown(
+                    &quota_dir,
+                    target,
+                    "auto-benched: credits exhausted (sticky until /unbench)",
+                ) {
+                    Ok(()) => {
+                        self.refresh_roster_energy();
+                        Some(format!(
+                            "Auto-benched `{id}` (sticky: AI credits/billing exhausted). Restore credits and run `/unbench {id}` to re-enable.",
+                            id = target.as_str(),
+                        ))
+                    }
+                    Err(persist_err) => {
+                        term::warn(
+                            Source::Gluon,
+                            &format!(
+                                "failed to persist sticky auto-bench cooldown for {}: {persist_err}",
+                                target.as_str()
+                            ),
+                        );
+                        None
+                    }
+                }
             }
-            Err(persist_err) => {
-                term::warn(
-                    Source::Gluon,
-                    &format!(
-                        "failed to persist auto-bench cooldown for {}: {persist_err}",
-                        target.as_str()
-                    ),
-                );
-                None
+            crate::adapter::cli::HardQuotaKind::RollingWindow => {
+                let cooldown_secs =
+                    hadron_lattice::quota::parse_quota_reset_duration_at(err_str, now)
+                        .unwrap_or(hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS);
+                let until = now + chrono::Duration::seconds(cooldown_secs as i64);
+                match hadron_lattice::quota::set_cooldown(
+                    &quota_dir,
+                    target,
+                    until,
+                    "auto-benched: hard quota limit reached",
+                ) {
+                    Ok(()) => {
+                        self.refresh_roster_energy();
+                        let dur_label = format_cooldown_duration_label(cooldown_secs);
+                        let eta = super::format_reset_eta(until, now);
+                        Some(format!(
+                            "Auto-benched `{id}` for {dur_label} (resets {eta}). Run `/unbench {id}` to clear early.",
+                            id = target.as_str(),
+                        ))
+                    }
+                    Err(persist_err) => {
+                        term::warn(
+                            Source::Gluon,
+                            &format!(
+                                "failed to persist auto-bench cooldown for {}: {persist_err}",
+                                target.as_str()
+                            ),
+                        );
+                        None
+                    }
+                }
             }
         }
     }
@@ -890,10 +918,11 @@ impl super::Engine {
                     }
 
                     // A `@team` broadcast fans out across the whole roster; disabled or
-                    // depleted seats that were NOT named explicitly should be skipped
-                    // silently instead of spamming `Status{Blocked}` and
-                    // `quota_depleted_skips` warnings into `field.jsonl`. Direct mentions
-                    // keep explicit `Blocked` + warning behavior.
+                    // depleted seats that were NOT named explicitly must not emit
+                    // `Status{Blocked}` or wake any quark. For depleted/benched seats,
+                    // emit a passive `Severity::Info` skip notice (backtick-wrapped so
+                    // `parse_all_addressees` wakes nobody) so `eval.rs` counts broadcast
+                    // skips accurately. Direct mentions keep explicit `Blocked` + warning.
                     let broadcast_assignment = driver.as_ref().and_then(|d| {
                         let is_human_broadcast = events.iter().any(|e| {
                             e.id == d.assignment && e.from == Actor::Human && e.to.is_none()
@@ -959,6 +988,24 @@ impl super::Engine {
                                         target.as_str()
                                     ),
                                 );
+                                let target_tag = format!("`@{}`", target.as_str());
+                                let already_logged = events.iter().any(|e| {
+                                    e.from == Actor::Gluon
+                                        && e.answers == Some(assign_id)
+                                        && matches!(&e.kind, Kind::Message { body } if body.contains(&target_tag) && body.contains("Skipped depleted/benched"))
+                                });
+                                if !already_logged {
+                                    let body = format!(
+                                        "Skipped depleted/benched `@{}` on `@team` broadcast ({reason}).",
+                                        target.as_str(),
+                                    );
+                                    self.append(
+                                        Event::new(Actor::Gluon, None, Kind::Message { body })
+                                            .with_severity(hadron_lattice::Severity::Info)
+                                            .answering(Some(assign_id)),
+                                    )
+                                    .await?;
+                                }
                             }
                             continue;
                         }
@@ -3321,7 +3368,22 @@ mod tests {
                     && e.severity == Some(hadron_lattice::Severity::Warning)
                     && matches!(&e.kind, Kind::Message { body } if body.contains("is depleted/benched"))
             }),
-            "@team broadcast must not emit quota_depleted_skips warning: {events:?}"
+            "@team broadcast must not emit Warning quota_depleted_skips alert: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.from == Actor::Gluon
+                    && e.severity == Some(hadron_lattice::Severity::Info)
+                    && e.answers == Some(broadcast.id)
+                    && matches!(&e.kind, Kind::Message { body } if body.contains("Skipped depleted/benched") && body.contains("`@worker-depleted`"))
+            }),
+            "@team broadcast must emit passive Info skip marker for eval telemetry: {events:?}"
+        );
+        assert_eq!(
+            crate::eval::evaluate_field_events(&events, &engine.roster, &[])
+                .reliability
+                .quota_depleted_skips,
+            1
         );
 
         // Directly naming a disabled or depleted seat (even alongside @team) preserves Blocked + warning.
@@ -3358,6 +3420,12 @@ mod tests {
                     && matches!(&e.kind, Kind::Message { body } if body.contains("worker-depleted") && body.contains("is depleted/benched"))
             }),
             "directly naming a depleted seat must still emit Gluon warning"
+        );
+        assert_eq!(
+            crate::eval::evaluate_field_events(&events_after, &engine.roster, &[])
+                .reliability
+                .quota_depleted_skips,
+            2
         );
     }
 
@@ -3396,12 +3464,14 @@ mod tests {
         let orch = QuarkId::new("orch");
         let w_hard = QuarkId::new("cli-agy-2");
         let w_default_dur = QuarkId::new("cli-agy-3");
+        let w_credits = QuarkId::new("cli-agy-credits");
         let w_429 = QuarkId::new("w-429");
         let w_tpm = QuarkId::new("w-tpm");
         let w_503 = QuarkId::new("w-503");
 
         let hard_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let default_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let credits_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let c429 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ctpm = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let c503 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3417,11 +3487,16 @@ mod tests {
                 Box::new(ErrorQuark {
                     id: w_hard.clone(),
                     calls: hard_calls.clone(),
-                    error_msg: "Your AI credits balance is too low to continue. Resets in 6 days and 30 min.".to_string(),
+                    error_msg: "You've hit your weekly limit. Resets in 6 days and 30 min.".to_string(),
                 }),
                 Box::new(ErrorQuark {
                     id: w_default_dur.clone(),
                     calls: default_calls.clone(),
+                    error_msg: "Usage limit exceeded.".to_string(),
+                }),
+                Box::new(ErrorQuark {
+                    id: w_credits.clone(),
+                    calls: credits_calls.clone(),
                     error_msg: "Your AI credits balance is too low to continue.".to_string(),
                 }),
                 Box::new(ErrorQuark {
@@ -3443,7 +3518,7 @@ mod tests {
             16,
         );
 
-        for target in [&w_hard, &w_default_dur, &w_429, &w_tpm, &w_503] {
+        for target in [&w_hard, &w_default_dur, &w_credits, &w_429, &w_tpm, &w_503] {
             crate::field::append_event(
                 &field,
                 &Event::new(
@@ -3464,6 +3539,7 @@ mod tests {
         let now = chrono::Utc::now();
         let cd_hard = hadron_lattice::quota::active_cooldown(&quota_dir, &w_hard, now)
             .expect("hard quota error must auto-bench");
+        assert!(!cd_hard.sticky);
         let rem_hard = (cd_hard.until - now).num_seconds();
         assert!(
             (6 * 86_400 + 29 * 60..=6 * 86_400 + 31 * 60).contains(&rem_hard),
@@ -3471,13 +3547,23 @@ mod tests {
         );
 
         let cd_default = hadron_lattice::quota::active_cooldown(&quota_dir, &w_default_dur, now)
-            .expect("hard quota without reset window must auto-bench with 6h default");
+            .expect("rolling hard quota without reset window must auto-bench with 6h default");
+        assert!(!cd_default.sticky);
         let rem_default = (cd_default.until - now).num_seconds();
         let expected_default = hadron_lattice::quota::DEFAULT_HARD_QUOTA_COOLDOWN_SECS as i64;
         assert!(
             (expected_default - 60..=expected_default + 60).contains(&rem_default),
             "expected ~6h default cooldown, got {rem_default}s"
         );
+
+        // Credit exhaustion must produce a sticky cooldown that remains active past any window.
+        let cd_credits = hadron_lattice::quota::active_cooldown(
+            &quota_dir,
+            &w_credits,
+            now + chrono::Duration::days(365),
+        )
+        .expect("credit exhaustion must create a sticky cooldown");
+        assert!(cd_credits.sticky);
 
         // Transient 429, TPM, and 503 capacity errors must NEVER auto-bench.
         for transient in [&w_429, &w_tpm, &w_503] {
@@ -3493,14 +3579,12 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            engine.roster.iter().find(|c| c.id == w_hard).unwrap().energy,
-            hadron_lattice::EnergyState::Depleted
-        );
-        assert_eq!(
-            engine.roster.iter().find(|c| c.id == w_default_dur).unwrap().energy,
-            hadron_lattice::EnergyState::Depleted
-        );
+        for benched in [&w_hard, &w_default_dur, &w_credits] {
+            assert_eq!(
+                engine.roster.iter().find(|c| &c.id == benched).unwrap().energy,
+                hadron_lattice::EnergyState::Depleted
+            );
+        }
 
         let events = read_events(&field).unwrap();
         let hard_notice = events
@@ -3518,9 +3602,24 @@ mod tests {
         assert!(hard_notice.contains("6d 30m"), "{hard_notice}");
         assert!(hard_notice.contains("/unbench cli-agy-2"), "{hard_notice}");
 
+        let credits_notice = events
+            .iter()
+            .find_map(|e| match (&e.from, e.severity, &e.kind) {
+                (Actor::Gluon, Some(hadron_lattice::Severity::Error), Kind::Message { body })
+                    if body.contains("cli-agy-credits") =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .expect("error notice for cli-agy-credits");
+        assert!(credits_notice.contains("sticky"), "{credits_notice}");
+        assert!(credits_notice.contains("/unbench cli-agy-credits"), "{credits_notice}");
+
         // Subsequent @team broadcast skips the auto-benched seats without exciting them again.
         let before_hard_calls = hard_calls.load(std::sync::atomic::Ordering::SeqCst);
         let before_default_calls = default_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let before_credits_calls = credits_calls.load(std::sync::atomic::Ordering::SeqCst);
         crate::field::append_event(
             &field,
             &Event::new(
@@ -3543,6 +3642,10 @@ mod tests {
         assert_eq!(
             default_calls.load(std::sync::atomic::Ordering::SeqCst),
             before_default_calls
+        );
+        assert_eq!(
+            credits_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before_credits_calls
         );
     }
 }

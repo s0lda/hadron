@@ -784,11 +784,19 @@ impl Engine {
         for card in &mut self.roster {
             if let Some(cooldown) = active_cooldowns.get(card.id.as_str()) {
                 card.energy = hadron_lattice::EnergyState::Depleted;
-                let eta = format_reset_eta(cooldown.until, now);
-                let detail = if cooldown.reason.trim().is_empty() {
-                    format!("benched until {eta}")
+                let detail = if cooldown.sticky {
+                    if cooldown.reason.trim().is_empty() {
+                        "benched (sticky until /unbench)".to_string()
+                    } else {
+                        format!("benched (sticky): {}", cooldown.reason.trim())
+                    }
                 } else {
-                    format!("benched until {eta}: {}", cooldown.reason.trim())
+                    let eta = format_reset_eta(cooldown.until, now);
+                    if cooldown.reason.trim().is_empty() {
+                        format!("benched until {eta}")
+                    } else {
+                        format!("benched until {eta}: {}", cooldown.reason.trim())
+                    }
                 };
                 self.depletion_reasons.insert(card.id.clone(), detail);
                 continue;

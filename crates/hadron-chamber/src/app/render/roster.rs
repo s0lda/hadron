@@ -261,7 +261,7 @@ impl super::Chamber {
         let active_cooldown = self
             .active_cooldowns
             .get(&r.id)
-            .filter(|entry| entry.until > now);
+            .filter(|entry| entry.is_active(now));
 
         let model_label = r.model_label();
         let branch_badge = RosterBranchBadge::resolve(is_gating, has_unmerged_branch);
@@ -399,15 +399,23 @@ impl super::Chamber {
                     ),
             )
         } else if let Some(cooldown) = active_cooldown {
-            let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
             let reason = cooldown.reason.trim();
-            let detail_str = if reason.is_empty() {
-                format!(
-                    "resets in {remaining} ({})",
-                    cooldown.until.format("%Y-%m-%d %H:%M UTC")
-                )
+            let detail_str = if cooldown.sticky {
+                if reason.is_empty() {
+                    "sticky until /unbench".to_string()
+                } else {
+                    format!("{reason} · sticky until /unbench")
+                }
             } else {
-                format!("{reason} · resets in {remaining}")
+                let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
+                if reason.is_empty() {
+                    format!(
+                        "resets in {remaining} ({})",
+                        cooldown.until.format("%Y-%m-%d %H:%M UTC")
+                    )
+                } else {
+                    format!("{reason} · resets in {remaining}")
+                }
             };
             let badge_color = theme::warning();
             Some(
@@ -753,12 +761,24 @@ impl RosterBranchBadge {
     }
 }
 
-/// Formats the roster card `BENCHED <remaining>` badge label and hover tooltip.
+/// Formats the roster card `BENCHED <remaining>` (or `BENCHED STICKY`) badge label and hover tooltip.
 fn benched_badge_copy(
     cooldown: &hadron_lattice::quota::CooldownEntry,
     quark_id: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> (String, String) {
+    if cooldown.sticky {
+        let label = "BENCHED STICKY".to_string();
+        let tip = if cooldown.reason.trim().is_empty() {
+            format!("Benched (sticky). Run `/unbench @{quark_id}` once restored to clear.")
+        } else {
+            format!(
+                "Benched (sticky): {}. Run `/unbench @{quark_id}` once restored to clear.",
+                cooldown.reason.trim(),
+            )
+        };
+        return (label, tip);
+    }
     let remaining = crate::text::format_cooldown_remaining(cooldown.until, now);
     let label = format!("BENCHED {remaining}");
     let tip = if cooldown.reason.trim().is_empty() {
@@ -1033,6 +1053,7 @@ mod tests {
         let no_reason = hadron_lattice::quota::CooldownEntry {
             until,
             reason: "   ".to_string(),
+            sticky: false,
         };
         let (lbl1, tip1) = benched_badge_copy(&no_reason, "opus", now);
         assert!(lbl1.starts_with("BENCHED "));
@@ -1042,11 +1063,32 @@ mod tests {
         let with_reason = hadron_lattice::quota::CooldownEntry {
             until,
             reason: "quota window".to_string(),
+            sticky: false,
         };
         let (lbl2, tip2) = benched_badge_copy(&with_reason, "opus", now);
         assert_eq!(lbl1, lbl2);
         assert!(tip2.contains("quota window"));
         assert!(tip2.contains("resets 2026-12-11 18:30 UTC"));
+
+        let sticky_no_reason = hadron_lattice::quota::CooldownEntry {
+            until: now - chrono::Duration::hours(1),
+            reason: String::new(),
+            sticky: true,
+        };
+        let (slbl1, stip1) = benched_badge_copy(&sticky_no_reason, "opus", now);
+        assert_eq!(slbl1, "BENCHED STICKY");
+        assert!(stip1.contains("sticky"));
+        assert!(stip1.contains("`/unbench @opus`"));
+
+        let sticky_with_reason = hadron_lattice::quota::CooldownEntry {
+            until: now - chrono::Duration::hours(1),
+            reason: "credits exhausted".to_string(),
+            sticky: true,
+        };
+        let (slbl2, stip2) = benched_badge_copy(&sticky_with_reason, "opus", now);
+        assert_eq!(slbl2, "BENCHED STICKY");
+        assert!(stip2.contains("credits exhausted"));
+        assert!(stip2.contains("`/unbench @opus`"));
     }
 
     #[test]

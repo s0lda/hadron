@@ -482,24 +482,51 @@ fn stream_error_cause(
         .unwrap_or_else(|| "quark stream entered error state".to_string())
 }
 
-/// Returns `true` if an error string indicates explicit subscription/window
-/// quota exhaustion (multi-hour or multi-day limit) rather than a transient
-/// network drop or per-minute 429 burst.
-pub fn is_hard_quota_error(msg: &str) -> bool {
+/// Classification of a hard quota or billing/credit exhaustion failure.
+///
+/// Rolling windows reset automatically after a cooldown duration, whereas
+/// billing/credit exhaustion stays broken until credits are restored and
+/// therefore warrants a sticky bench until `/unbench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardQuotaKind {
+    RollingWindow,
+    CreditsExhausted,
+}
+
+/// Classify an error string into [`HardQuotaKind`], returning `None` for
+/// transient network drops, model capacity 503s, or per-minute 429 bursts.
+pub fn classify_hard_quota_error(msg: &str) -> Option<HardQuotaKind> {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("quota exceeded")
+    if lower.contains("credits balance is too low")
+        || lower.contains("credit balance")
+        || lower.contains("insufficient credits")
+        || lower.contains("out of credits")
+        || lower.contains("payment required")
+    {
+        return Some(HardQuotaKind::CreditsExhausted);
+    }
+    if lower.contains("quota exceeded")
         || lower.contains("hit your limit")
         || lower.contains("usage limit")
         || lower.contains("daily limit")
         || lower.contains("weekly limit")
         || lower.contains("out of quota")
         || lower.contains("rate limit resets")
-        || lower.contains("credits balance is too low")
-        || lower.contains("credit balance")
-        || lower.contains("insufficient credits")
-        || lower.contains("out of credits")
         || lower.contains("check quota")
-        || lower.contains("billing limit")
+    {
+        return Some(HardQuotaKind::RollingWindow);
+    }
+    if lower.contains("billing") {
+        return Some(HardQuotaKind::CreditsExhausted);
+    }
+    None
+}
+
+/// Returns `true` if an error string indicates explicit subscription/window
+/// quota exhaustion (multi-hour or multi-day limit) or billing/credit depletion
+/// rather than a transient network drop or per-minute 429 burst.
+pub fn is_hard_quota_error(msg: &str) -> bool {
+    classify_hard_quota_error(msg).is_some()
 }
 
 /// Returns `true` if an error string indicates server-side model capacity or
@@ -2316,7 +2343,7 @@ mod tests {
 
     #[test]
     fn detects_hard_quota_errors_and_excludes_them_from_retries() {
-        for hard in [
+        for rolling in [
             "Quota exceeded for model claude-opus-5-5-high",
             "You've hit your limit · resets 3pm",
             "Usage limit reached for this billing window",
@@ -2325,18 +2352,38 @@ mod tests {
             "Out of quota — please try again later",
             "Rate limit resets at 2026-12-02T15:00:00Z",
             "429 Too Many Requests: RESOURCE_EXHAUSTED: quota exceeded",
+            "Resource has been exhausted (e.g. check quota).",
+        ] {
+            assert_eq!(
+                classify_hard_quota_error(rolling),
+                Some(HardQuotaKind::RollingWindow),
+                "expected RollingWindow match for: {rolling}"
+            );
+            assert!(is_hard_quota_error(rolling), "expected hard quota match for: {rolling}");
+            assert!(!is_retryable_cli_error(rolling), "hard quota must not retry: {rolling}");
+        }
+
+        for credits in [
             "Your AI credits balance is too low to continue.",
             "Insufficient credit balance for this workspace",
             "Insufficient credits to run request",
             "Out of credits for current billing period",
-            "Resource has been exhausted (e.g. check quota).",
+            "HTTP 402 Payment Required",
             "Monthly billing limit reached",
+            "Billing disabled for workspace",
         ] {
-            assert!(is_hard_quota_error(hard), "expected hard quota match for: {hard}");
-            assert!(!is_retryable_cli_error(hard), "hard quota must not retry: {hard}");
+            assert_eq!(
+                classify_hard_quota_error(credits),
+                Some(HardQuotaKind::CreditsExhausted),
+                "expected CreditsExhausted match for: {credits}"
+            );
+            assert!(is_hard_quota_error(credits), "expected hard quota match for: {credits}");
+            assert!(!is_retryable_cli_error(credits), "credit exhaustion must not retry: {credits}");
         }
 
         // Transient 429 TPM bursts stay retryable.
+        assert_eq!(classify_hard_quota_error("429 Too Many Requests"), None);
+        assert_eq!(classify_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"), None);
         assert!(!is_hard_quota_error("429 Too Many Requests"));
         assert!(!is_hard_quota_error("RESOURCE_EXHAUSTED: tokens per minute"));
         assert!(is_retryable_cli_error("429 Too Many Requests"));
@@ -2346,6 +2393,10 @@ mod tests {
     #[test]
     fn detects_agy_credit_exhaustion_and_explicit_non_retryable_envelopes() {
         let agy_credit_envelope = "quark stream failed with error steps: agy exited with 3: error: Your AI credits balance is too low to continue.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"code_kind\":\"http\",\"retryable\":false,\"error_id\":\"23078bca-cb02-4644-8171-f64fade40ee7-1-2008\"}";
+        assert_eq!(
+            classify_hard_quota_error(agy_credit_envelope),
+            Some(HardQuotaKind::CreditsExhausted)
+        );
         assert!(is_hard_quota_error(agy_credit_envelope));
         assert!(!is_retryable_cli_error(agy_credit_envelope));
 

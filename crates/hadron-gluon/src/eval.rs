@@ -1998,6 +1998,7 @@ fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
                     summary.stream_error_retries += 1;
                 }
                 if body.contains("is depleted/benched")
+                    || body.contains("Skipped depleted/benched")
                     || (body.contains("is depleted (exceeded ") && body.contains("tokens)"))
                 {
                     summary.quota_depleted_skips += 1;
@@ -2669,6 +2670,43 @@ mod tests {
         assert!(delta_md.contains("| Turn errors / stream retries | -1 / -2 |"));
         assert!(delta_md.contains("| Quota-depleted skips / worktree errors | -2 / -1 |"));
         assert!(delta_md.contains("| Advisories (Rule 1 liveness / evidence claim) | -2 / -1 |"));
+    }
+
+    #[test]
+    fn eval_counts_both_direct_and_broadcast_quota_depleted_skips() {
+        let roster = test_roster();
+        let skills = builtins();
+        let events = vec![
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Skipped depleted/benched `@cli-agy-2` on `@team` broadcast (benched (sticky): credits exhausted)."
+                        .to_string(),
+                },
+            )
+            .with_severity(hadron_lattice::Severity::Info),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("orch")),
+                Kind::Message {
+                    body: "Quark `@opus` is depleted/benched (benched until 2026-12-02 17:03Z); skipping dispatch — available peers: @Agy."
+                        .to_string(),
+                },
+            )
+            .with_severity(hadron_lattice::Severity::Warning),
+            // Negative control: non-Gluon prose mentioning the marker must not count.
+            Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "Skipped depleted/benched `@cli-agy-2` on `@team` broadcast".to_string(),
+                },
+            ),
+        ];
+
+        let report = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(report.reliability.quota_depleted_skips, 2);
     }
 
     #[test]

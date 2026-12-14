@@ -42,6 +42,17 @@ pub struct CooldownEntry {
     pub until: DateTime<Utc>,
     #[serde(default)]
     pub reason: String,
+    /// When `true` (e.g., billing/credit exhaustion), the bench stays active
+    /// regardless of `until` until explicitly removed via [`clear_cooldown`].
+    #[serde(default)]
+    pub sticky: bool,
+}
+
+impl CooldownEntry {
+    /// Whether this cooldown is still active at `now`.
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        self.sticky || self.until > now
+    }
 }
 
 /// Persisted cooldown table stored at `<quota_dir>/cooldowns.json`.
@@ -175,6 +186,28 @@ pub fn set_cooldown(
         CooldownEntry {
             until,
             reason: reason.into(),
+            sticky: false,
+        },
+    );
+    crate::json_store::write_json_atomic(&cooldowns_file(dir), &store)
+}
+
+/// Atomically persist a sticky cooldown for `quark` that remains active until
+/// explicitly removed via [`clear_cooldown`] (`/unbench`).
+/// Refuses to overwrite a file written by a newer schema version.
+pub fn set_sticky_cooldown(
+    dir: &Path,
+    quark: &QuarkId,
+    reason: impl Into<String>,
+) -> Result<(), String> {
+    let mut store = load_cooldowns(dir)?;
+    store.schema_version = COOLDOWN_SCHEMA_VERSION;
+    store.cooldowns.insert(
+        quark.as_str().to_string(),
+        CooldownEntry {
+            until: Utc::now(),
+            reason: reason.into(),
+            sticky: true,
         },
     );
     crate::json_store::write_json_atomic(&cooldowns_file(dir), &store)
@@ -191,17 +224,17 @@ pub fn clear_cooldown(dir: &Path, quark: &QuarkId) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Return `quark`'s active cooldown at `now` (`entry.until > now`), if any.
+/// Return `quark`'s active cooldown at `now` (`entry.is_active(now)`), if any.
 pub fn active_cooldown(dir: &Path, quark: &QuarkId, now: DateTime<Utc>) -> Option<CooldownEntry> {
     let store = load_cooldowns(dir).ok()?;
     store
         .cooldowns
         .get(quark.as_str())
-        .filter(|entry| entry.until > now)
+        .filter(|entry| entry.is_active(now))
         .cloned()
 }
 
-/// Return all active cooldowns at `now` (`entry.until > now`).
+/// Return all active cooldowns at `now` (`entry.is_active(now)`).
 pub fn active_cooldowns_map(dir: &Path, now: DateTime<Utc>) -> BTreeMap<String, CooldownEntry> {
     let Ok(store) = load_cooldowns(dir) else {
         return BTreeMap::new();
@@ -209,7 +242,7 @@ pub fn active_cooldowns_map(dir: &Path, now: DateTime<Utc>) -> BTreeMap<String, 
     store
         .cooldowns
         .into_iter()
-        .filter(|(_, entry)| entry.until > now)
+        .filter(|(_, entry)| entry.is_active(now))
         .collect()
 }
 
@@ -591,7 +624,19 @@ mod tests {
         .unwrap();
         let migrated = load_cooldowns(&dir).unwrap();
         assert_eq!(migrated.schema_version, COOLDOWN_SCHEMA_VERSION);
-        assert_eq!(migrated.cooldowns.get("cli-agy-2").unwrap().reason, "legacy");
+        let legacy_entry = migrated.cooldowns.get("cli-agy-2").unwrap();
+        assert_eq!(legacy_entry.reason, "legacy");
+        assert!(!legacy_entry.sticky);
+
+        // Sticky cooldown stays active indefinitely until explicitly cleared.
+        set_sticky_cooldown(&dir, &opus, "AI credits exhausted").unwrap();
+        let far_future = now + Duration::days(3650);
+        let sticky = active_cooldown(&dir, &opus, far_future).expect("sticky cooldown must stay active");
+        assert!(sticky.sticky);
+        assert_eq!(sticky.reason, "AI credits exhausted");
+        assert!(active_cooldowns_map(&dir, far_future).contains_key("cli-agy-2"));
+        assert!(clear_cooldown(&dir, &opus).unwrap());
+        assert_eq!(active_cooldown(&dir, &opus, far_future), None);
     }
 
     #[test]
