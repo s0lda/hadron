@@ -638,6 +638,159 @@ fn update_resizable_panel_chain_on_line(
     triggered
 }
 
+const CANVAS_SIZING_GUARD_RULE: &str = "GPUI Canvas Explicit Sizing Guard";
+
+struct PendingCanvas {
+    line_number: usize,
+    raw_line: String,
+    waived: bool,
+    paren_depth: usize,
+    args_closed: bool,
+    chain_paren_depth: usize,
+    has_size_full: bool,
+    has_size: bool,
+    has_w: bool,
+    has_h: bool,
+}
+
+impl PendingCanvas {
+    fn has_explicit_sizing(&self) -> bool {
+        self.has_size_full || self.has_size || (self.has_w && self.has_h)
+    }
+}
+
+/// Tracks added `canvas(...)` / `gpui::canvas(...)` builder chains in
+/// `crates/hadron-chamber/src/app/render/` and flags canvases whose completed chain omits
+/// explicit sizing (`.size_full()`, `.size(...)`, or both width and height).
+#[derive(Default)]
+struct CanvasSizingTracker {
+    active: Option<PendingCanvas>,
+}
+
+impl CanvasSizingTracker {
+    fn flush_closed(&mut self, file_path: &str, out: &mut Vec<InvariantViolation>) {
+        if let Some(pending) = self.active.take() {
+            if pending.args_closed && !pending.has_explicit_sizing() && !pending.waived {
+                out.push(InvariantViolation {
+                    rule_name: CANVAS_SIZING_GUARD_RULE.to_string(),
+                    file_path: file_path.to_string(),
+                    line_number: pending.line_number,
+                    snippet: format!(
+                        "{} // GPUI canvas() has zero intrinsic height without .size_full(), .size(...), or .w(...).h(...)",
+                        pending.raw_line
+                    ),
+                });
+            }
+        }
+    }
+
+    fn process_line(
+        &mut self,
+        file_path: &str,
+        line_number: usize,
+        is_added: bool,
+        raw_trimmed: &str,
+        out: &mut Vec<InvariantViolation>,
+    ) {
+        if self.active.is_none() && !is_added {
+            return;
+        }
+        let waived_on_line = crate::waiver::line_waives_rule(raw_trimmed, CANVAS_SIZING_GUARD_RULE);
+        let code = strip_line_comments_and_strings(raw_trimmed);
+        if code.is_empty() {
+            if let Some(pending) = self.active.as_mut() {
+                pending.waived |= waived_on_line;
+            }
+            return;
+        }
+
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let rest = &code[i..];
+            if self.active.is_none() {
+                if !is_added {
+                    break;
+                }
+                let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
+                let prev_is_ident_or_colon = prev_byte
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':');
+                let prev_is_ident_dot_or_colon = prev_is_ident_or_colon || prev_byte == Some(b'.');
+
+                let open_len = if !prev_is_ident_or_colon && rest.starts_with("gpui::canvas(") {
+                    Some("gpui::canvas(".len())
+                } else if !prev_is_ident_dot_or_colon && rest.starts_with("canvas(") {
+                    Some("canvas(".len())
+                } else {
+                    None
+                };
+                if let Some(len) = open_len {
+                    self.active = Some(PendingCanvas {
+                        line_number,
+                        raw_line: raw_trimmed.to_string(),
+                        waived: waived_on_line,
+                        paren_depth: 1,
+                        args_closed: false,
+                        chain_paren_depth: 0,
+                        has_size_full: false,
+                        has_size: false,
+                        has_w: false,
+                        has_h: false,
+                    });
+                    i += len;
+                    continue;
+                }
+                i += rest.chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+
+            let pending = self.active.as_mut().expect("checked active");
+            pending.waived |= waived_on_line;
+
+            if !pending.args_closed {
+                if bytes[i] == b'(' {
+                    pending.paren_depth += 1;
+                } else if bytes[i] == b')' {
+                    pending.paren_depth -= 1;
+                    if pending.paren_depth == 0 {
+                        pending.args_closed = true;
+                    }
+                }
+                i += rest.chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+
+            if rest.starts_with(".size_full(") {
+                pending.has_size_full = true;
+            } else if rest.starts_with(".size(") {
+                pending.has_size = true;
+            } else if rest.starts_with(".w(") || rest.starts_with(".w_full(") {
+                pending.has_w = true;
+            } else if rest.starts_with(".h(") || rest.starts_with(".h_full(") {
+                pending.has_h = true;
+            }
+
+            if pending.chain_paren_depth == 0
+                && (matches!(bytes[i], b';' | b',' | b'}' | b')')
+                    || rest.starts_with(".into_any_element(")
+                    || rest.starts_with("let ")
+                    || rest.starts_with("return "))
+            {
+                self.flush_closed(file_path, out);
+                i += rest.chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+
+            if bytes[i] == b'(' {
+                pending.chain_paren_depth += 1;
+            } else if bytes[i] == b')' {
+                pending.chain_paren_depth = pending.chain_paren_depth.saturating_sub(1);
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+}
+
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
     let mut search = haystack;
     while let Some(idx) = search.find(needle) {
@@ -1292,9 +1445,11 @@ impl InvariantLinter {
         let mut seen_tmp_path_in_fn = false;
         let mut in_absolute_chain = false;
         let mut in_resizable_panel_chain = false;
+        let mut canvas_sizing = CanvasSizingTracker::default();
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
+                canvas_sizing.flush_closed(&current_file, &mut violations);
                 current_file = raw_path.trim().to_string();
                 current_line = 0;
                 cfg_test.reset();
@@ -1317,6 +1472,7 @@ impl InvariantLinter {
             }
 
             if line.starts_with("@@ ") {
+                canvas_sizing.flush_closed(&current_file, &mut violations);
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
                     let num_str = num_part.split([',', ' ']).next().unwrap_or("0");
@@ -1349,6 +1505,7 @@ impl InvariantLinter {
             // never trip production rules without suppressing rules for items below them.
             let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(code_line);
             if brace_scan_text.is_empty() && trimmed.starts_with("#[cfg(test)]") {
+                canvas_sizing.flush_closed(&current_file, &mut violations);
                 continue;
             }
 
@@ -1358,6 +1515,7 @@ impl InvariantLinter {
             let mut opened_bg_exec_on_line = false;
             if !is_comment_or_string_line(trimmed) {
                 if is_ui_render_signature(trimmed) {
+                    canvas_sizing.flush_closed(&current_file, &mut violations);
                     in_ui_render_fn = true;
                     bg_exec.reset();
                     event_handler.reset();
@@ -1365,6 +1523,7 @@ impl InvariantLinter {
                     in_absolute_chain = false;
                     in_resizable_panel_chain = false;
                 } else if is_fn_boundary(trimmed) {
+                    canvas_sizing.flush_closed(&current_file, &mut violations);
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
@@ -1403,6 +1562,17 @@ impl InvariantLinter {
                 && is_chamber_source_path(&current_file)
                 && !is_comment_or_string_line(trimmed)
                 && update_resizable_panel_chain_on_line(trimmed, &mut in_resizable_panel_chain);
+            if is_prod_rs && is_chamber_render_path(&current_file) {
+                canvas_sizing.process_line(
+                    &current_file,
+                    current_line,
+                    is_added,
+                    trimmed,
+                    &mut violations,
+                );
+            } else {
+                canvas_sizing.flush_closed(&current_file, &mut violations);
+            }
 
             if is_added {
 
@@ -1848,6 +2018,7 @@ impl InvariantLinter {
 
             cfg_test.finish_line(brace_scan_text);
         }
+        canvas_sizing.flush_closed(&current_file, &mut violations);
 
         CustomRuleEvaluation {
             blocks: violations,
@@ -3489,20 +3660,6 @@ diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/ap
 
     #[test]
     fn test_gpui_bare_key_panel_binding_guard_has_zero_false_positives_on_chamber_sources() {
-        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    collect_rs_files(&path, out);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    out.push(path);
-                }
-            }
-        }
-
         let chamber_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../hadron-chamber/src");
         let mut files = Vec::new();
@@ -3544,6 +3701,20 @@ diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/ap
             all_violations.is_empty(),
             "current hadron-chamber sources must produce zero GPUI Bare-Key Panel Binding Guard false positives, got: {all_violations:?}"
         );
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
     }
 
     #[test]
@@ -3599,5 +3770,102 @@ diff --git a/crates/hadron-gluon/src/lib.rs b/crates/hadron-gluon/src/lib.rs
         assert!(violations[2].snippet.contains("Size::Large"));
         assert!(violations[3].snippet.contains("gpui_component::Size::Size(px(120.0))"));
         assert!(violations[4].snippet.contains("Size::Size(px(80.0))"));
+    }
+
+    #[test]
+    fn test_gpui_canvas_explicit_sizing_guard_blocks_unsized_and_allows_sized_and_existing_render_files() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/demo.rs b/crates/hadron-chamber/src/app/render/demo.rs
++++ b/crates/hadron-chamber/src/app/render/demo.rs
+@@ -10,1 +10,36 @@ fn render_panel()
++    // canvas(|_, _, _| {}, |_, _, _, _| {})
++    let _doc = \"canvas(|_, _, _| {}, |_, _, _, _| {})\";
++    let _raw = r#\"gpui::canvas(|_, _, _| {}, |_, _, _, _| {})\"#;
++    let ok_full = canvas(|_, _, _| {}, |_, _, _, _| {}).size_full();
++    let ok_size = gpui::canvas(|_, _, _| {}, |_, _, _, _| {}).size(px(18.0));
++    let ok_wh = gpui::canvas(|_, _, _| {}, |_, _, _, _| {})
++        .w(px(10.0))
++        .h(px(20.0));
++    let ok_helper = self.render_rail_canvas(row, max_lanes, row_h);
++    let bad_inline = canvas(|_, _, _| {}, |_, _, _, _| {});
++    let bad_gpui = div().child(
++        gpui::canvas(
++            |bounds, _, _| bounds,
++            |_, _, _, _| {},
++        ),
++    );
++    let bad_w_only = canvas(|_, _, _| {}, |_, _, _, _| {})
++        .w(px(24.0))
++        .flex_none();
++    let waived = canvas(|_, _, _| {}, |_, _, _, _| {}); // hadron-allow(gpui-canvas-explicit-sizing-guard): measured externally
++    #[cfg(test)]
++    mod tests {
++        fn check() {
++            let _in_test = canvas(|_, _, _| {}, |_, _, _, _| {});
++        }
++    }
+@@ -500,1 +536,4 @@ fn render_existing_huge_canvas()
++    let partial_hunk_canvas = canvas(
++        move |bounds, _, _| bounds,
++        move |bounds, _, window, cx| {
++            let _x = bounds.size.width;
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -1,1 +1,2 @@ fn non_render_file()
++    let _non_render = canvas(|_, _, _| {}, |_, _, _, _| {});
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == CANVAS_SIZING_GUARD_RULE)
+            .collect();
+        let snippets: Vec<&str> = violations.iter().map(|v| v.snippet.as_str()).collect();
+        assert_eq!(
+            violations.len(),
+            3,
+            "expected exactly 3 unsized production render canvas violations (bad_inline, bad_gpui, bad_w_only), got: {snippets:?}"
+        );
+        assert!(violations[0].snippet.contains("bad_inline"));
+        assert!(violations[1].snippet.contains("gpui::canvas("));
+        assert!(violations[2].snippet.contains("bad_w_only"));
+
+        // Verify zero false positives across all existing Chamber render/*.rs files.
+        let render_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hadron-chamber/src/app/render");
+        let mut files = Vec::new();
+        collect_rs_files(&render_dir, &mut files);
+        assert!(!files.is_empty(), "expected render/*.rs files");
+
+        let mut existing_violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&render_dir)
+                .expect("relative render path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let diff_path = format!("crates/hadron-chamber/src/app/render/{rel}");
+            let content = std::fs::read_to_string(&path).expect("read render rs file");
+            let mut full_diff = format!(
+                "diff --git a/{diff_path} b/{diff_path}\n\
+                 +++ b/{diff_path}\n\
+                 @@ -1,0 +1,1 @@\n"
+            );
+            for line in content.lines() {
+                full_diff.push('+');
+                full_diff.push_str(line);
+                full_diff.push('\n');
+            }
+            existing_violations.extend(
+                linter
+                    .lint_diff(&full_diff)
+                    .into_iter()
+                    .filter(|v| v.rule_name == CANVAS_SIZING_GUARD_RULE),
+            );
+        }
+        assert!(
+            existing_violations.is_empty(),
+            "existing render/*.rs files must produce zero {CANVAS_SIZING_GUARD_RULE} false positives, got: {existing_violations:?}"
+        );
     }
 }

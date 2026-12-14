@@ -2520,201 +2520,375 @@ mod draft_tests {
         );
     }
 
+    /// Returns the production portion of a Rust source file before its trailing `#[cfg(test)]`
+    /// test module, preserving top-level `#[cfg(test)]` imports/helpers so subsequent
+    /// production code is still scanned.
+    fn prod_code_slice(src: &str) -> &str {
+        if let Some((head, _)) = src.split_once("\n#[cfg(test)]\nmod ") {
+            return head;
+        }
+        if let Some((head, _)) = src.split_once("\r\n#[cfg(test)]\r\nmod ") {
+            return head;
+        }
+        src
+    }
+
+    /// Strips `//` line comments, `/* ... */` block comments, and optionally Rust string
+    /// literals (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`) from `src`.
+    ///
+    /// - `strip_strings = true`: for code/identifier/chain checks so release prose or
+    ///   tooltip strings (e.g. `releases.rs`) cannot trigger false positives or spoof API calls.
+    /// - `strip_strings = false`: for raw-glyph and literal-ID checks so comments cannot
+    ///   false-positive while UI string literals remain inspected.
+    fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Line comment: skip until newline.
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Block comment: skip until `*/`, preserving newlines.
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            // Char or byte literal (`'a'`, `'\''`, `'"'`, `'\u{...}'`, `b'"'`): keep verbatim
+            // (and prevent `'"'` from opening a string literal), while ignoring lifetimes (`'a`).
+            let char_quote = if bytes[i] == b'\'' {
+                Some(i)
+            } else if !prev_is_ident
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'\''
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q_idx) = char_quote {
+                let char_end = if q_idx + 1 < bytes.len() && bytes[q_idx + 1] == b'\\' {
+                    let mut j = q_idx + 2;
+                    if j < bytes.len() {
+                        let esc = src[j..].chars().next().expect("valid utf-8");
+                        j += esc.len_utf8();
+                        while j < bytes.len()
+                            && bytes[j] != b'\''
+                            && bytes[j] != b'\n'
+                            && j - q_idx <= 12
+                        {
+                            let ch = src[j..].chars().next().expect("valid utf-8");
+                            j += ch.len_utf8();
+                        }
+                        if j < bytes.len() && bytes[j] == b'\'' {
+                            Some(j + 1)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if q_idx + 1 < bytes.len() {
+                    let ch = src[q_idx + 1..].chars().next().expect("valid utf-8");
+                    let after = q_idx + 1 + ch.len_utf8();
+                    if ch != '\'' && ch != '\n' && ch != '\r' && bytes.get(after) == Some(&b'\'') {
+                        Some(after + 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(end) = char_end {
+                    out.push_str(&src[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+            // Raw or byte-raw string literal: r"...", r#"..."#, br"...", br#"..."#.
+            let raw_start = if !prev_is_ident && bytes[i] == b'r' {
+                Some(i + 1)
+            } else if !prev_is_ident
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'r'
+            {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                j = k;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if strip_strings {
+                        out.push_str("\"\"");
+                    } else {
+                        out.push_str(&src[i..j]);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            // Byte string literal `b"..."` or normal string literal `"..."`.
+            let str_quote = if bytes[i] == b'"' {
+                Some(i)
+            } else if !prev_is_ident
+                && bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'"'
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q_idx) = str_quote {
+                let start = i;
+                i = q_idx + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if strip_strings {
+                    out.push_str("\"\"");
+                } else {
+                    out.push_str(&src[start..i]);
+                }
+                continue;
+            }
+            let ch = src[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn prod_code_only(src: &str) -> String {
+        strip_comments_and_string_literals(prod_code_slice(src), true)
+    }
+
+    fn prod_code_with_strings(src: &str) -> String {
+        strip_comments_and_string_literals(prod_code_slice(src), false)
+    }
+
     #[test]
     fn git_and_diff_inspector_ssot_widgets_and_no_raw_glyphs() {
-        let prod_code_only = |src: &'static str| -> String {
-            src.split("\n#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap_or(src)
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let git_code = prod_code_only(include_str!("render/git.rs"));
+        let diff_code = prod_code_only(include_str!("render/diff_inspector.rs"));
+        let git_str = prod_code_with_strings(include_str!("render/git.rs"));
+        let diff_str = prod_code_with_strings(include_str!("render/diff_inspector.rs"));
 
-        let git = prod_code_only(include_str!("render/git.rs"));
-        let diff_inspector = prod_code_only(include_str!("render/diff_inspector.rs"));
-
-        for (name, src) in [("git", &git), ("diff_inspector", &diff_inspector)] {
+        for (name, code, with_str) in [
+            ("git", &git_code, &git_str),
+            ("diff_inspector", &diff_code, &diff_str),
+        ] {
             assert!(
-                src.contains("widgets::chip_button("),
+                code.contains("widgets::chip_button("),
                 "{name} must route action/close/refresh chips through SSOT widgets::chip_button"
             );
             assert!(
-                src.contains("widgets::empty_state("),
+                code.contains("widgets::empty_state("),
                 "{name} must route empty states through SSOT widgets::empty_state"
             );
             assert!(
-                src.contains("IconName::Close") && src.contains("IconName::Check"),
+                code.contains("IconName::Close") && code.contains("IconName::Check"),
                 "{name} must use vector IconName::Close and IconName::Check"
             );
             assert!(
-                !src.contains('\u{2713}')
-                    && !src.contains('\u{2715}')
-                    && !src.contains('\u{00D7}')
-                    && !src.contains('\u{26A0}')
-                    && !src.contains('\u{21BB}'),
+                !with_str.contains('\u{2713}')
+                    && !with_str.contains('\u{2715}')
+                    && !with_str.contains('\u{00D7}')
+                    && !with_str.contains('\u{26A0}')
+                    && !with_str.contains('\u{21BB}'),
                 "{name} must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
             );
         }
 
         assert!(
-            git.contains("widgets::filter_pill("),
+            git_code.contains("widgets::filter_pill("),
             "git.rs must route branch/snapshot toggles through SSOT widgets::filter_pill"
         );
         assert!(
-            git.contains("IconName::Copy") && git.contains("IconName::Redo"),
+            git_code.contains("IconName::Copy") && git_code.contains("IconName::Redo"),
             "git.rs must use vector IconName::Copy and IconName::Redo"
         );
     }
 
     #[test]
     fn sprint3_render_files_ssot_widgets_and_no_raw_glyphs() {
-        let prod_code_only = |src: &'static str| -> String {
-            src.split("\n#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap_or(src)
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let stats_code = prod_code_only(include_str!("render/stats.rs"));
+        let gate_code = prod_code_only(include_str!("render/gate_explorer.rs"));
+        let artifacts_code = prod_code_only(include_str!("render/artifacts.rs"));
+        let dag_code = prod_code_only(include_str!("render/dag_visualizer.rs"));
+        let pty_code = prod_code_only(include_str!("render/pty_grid.rs"));
+        let term_code = prod_code_only(include_str!("render/terminal.rs"));
 
-        let stats = prod_code_only(include_str!("render/stats.rs"));
-        let gate_explorer = prod_code_only(include_str!("render/gate_explorer.rs"));
-        let artifacts = prod_code_only(include_str!("render/artifacts.rs"));
-        let dag_visualizer = prod_code_only(include_str!("render/dag_visualizer.rs"));
-        let pty_grid = prod_code_only(include_str!("render/pty_grid.rs"));
-        let terminal = prod_code_only(include_str!("render/terminal.rs"));
+        let stats_str = prod_code_with_strings(include_str!("render/stats.rs"));
+        let gate_str = prod_code_with_strings(include_str!("render/gate_explorer.rs"));
+        let artifacts_str = prod_code_with_strings(include_str!("render/artifacts.rs"));
+        let dag_str = prod_code_with_strings(include_str!("render/dag_visualizer.rs"));
+        let pty_str = prod_code_with_strings(include_str!("render/pty_grid.rs"));
+        let term_str = prod_code_with_strings(include_str!("render/terminal.rs"));
 
-        for (name, src) in [
-            ("stats", &stats),
-            ("gate_explorer", &gate_explorer),
-            ("artifacts", &artifacts),
-            ("dag_visualizer", &dag_visualizer),
-            ("pty_grid", &pty_grid),
-            ("terminal", &terminal),
+        for (name, code, with_str) in [
+            ("stats", &stats_code, &stats_str),
+            ("gate_explorer", &gate_code, &gate_str),
+            ("artifacts", &artifacts_code, &artifacts_str),
+            ("dag_visualizer", &dag_code, &dag_str),
+            ("pty_grid", &pty_code, &pty_str),
+            ("terminal", &term_code, &term_str),
         ] {
             assert!(
-                src.contains("widgets::chip_button("),
+                code.contains("widgets::chip_button("),
                 "{name} must route compact action/close buttons through SSOT widgets::chip_button"
             );
             assert!(
-                !src.contains('\u{2713}')
-                    && !src.contains('\u{2715}')
-                    && !src.contains('\u{00D7}')
-                    && !src.contains('\u{26A0}')
-                    && !src.contains('\u{21BB}'),
+                !with_str.contains('\u{2713}')
+                    && !with_str.contains('\u{2715}')
+                    && !with_str.contains('\u{00D7}')
+                    && !with_str.contains('\u{26A0}')
+                    && !with_str.contains('\u{21BB}'),
                 "{name} must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
             );
         }
 
         assert!(
-            stats.contains("IconName::Check"),
+            stats_code.contains("IconName::Check"),
             "stats.rs must use vector IconName::Check for milestone and healthy status icons"
         );
         assert!(
-            gate_explorer.contains("IconName::Copy") && gate_explorer.contains("IconName::Close"),
+            gate_code.contains("IconName::Copy") && gate_code.contains("IconName::Close"),
             "gate_explorer.rs must use vector IconName::Copy and IconName::Close for Copy Log / Clear"
         );
         assert!(
-            artifacts.contains("IconName::Copy") && artifacts.contains("IconName::Close"),
+            artifacts_code.contains("IconName::Copy") && artifacts_code.contains("IconName::Close"),
             "artifacts.rs must use vector IconName::Copy and IconName::Close for preview actions"
         );
         assert!(
-            dag_visualizer.contains("IconName::Check"),
+            dag_code.contains("IconName::Check"),
             "dag_visualizer.rs must use vector IconName::Check for completed/landed DAG steps"
         );
         assert!(
-            pty_grid.contains("IconName::Close"),
+            pty_code.contains("IconName::Close"),
             "pty_grid.rs must use vector IconName::Close for PTY tile close buttons"
         );
         assert!(
-            terminal.contains("IconName::Close") && terminal.contains(".checked(is_sel)"),
+            term_code.contains("IconName::Close") && term_code.contains(".checked(is_sel)"),
             "terminal.rs must use vector IconName::Close for tab close and native PopupMenuItem::checked for plan items"
         );
     }
 
     #[test]
     fn sprint4_render_files_ssot_widgets_and_no_raw_glyphs() {
-        let prod_code_only = |src: &'static str| -> String {
-            src.split("\n#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap_or(src)
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let nucleus_code = prod_code_only(include_str!("render/nucleus_graph.rs"));
+        let diff_code = prod_code_only(include_str!("render/diff_inspector.rs"));
+        let dag_code = prod_code_only(include_str!("render/dag_visualizer.rs"));
 
-        let nucleus_graph = prod_code_only(include_str!("render/nucleus_graph.rs"));
-        let diff_inspector = prod_code_only(include_str!("render/diff_inspector.rs"));
-        let dag_visualizer = prod_code_only(include_str!("render/dag_visualizer.rs"));
+        let nucleus_str = prod_code_with_strings(include_str!("render/nucleus_graph.rs"));
+        let diff_str = prod_code_with_strings(include_str!("render/diff_inspector.rs"));
+        let dag_str = prod_code_with_strings(include_str!("render/dag_visualizer.rs"));
 
-        for (name, src) in [
-            ("nucleus_graph", &nucleus_graph),
-            ("diff_inspector", &diff_inspector),
-            ("dag_visualizer", &dag_visualizer),
+        for (name, code, with_str) in [
+            ("nucleus_graph", &nucleus_code, &nucleus_str),
+            ("diff_inspector", &diff_code, &diff_str),
+            ("dag_visualizer", &dag_code, &dag_str),
         ] {
             assert!(
-                src.contains("widgets::chip_button("),
+                code.contains("widgets::chip_button("),
                 "{name} must route compact action buttons through SSOT widgets::chip_button"
             );
             assert!(
-                !src.contains('\u{2713}')
-                    && !src.contains('\u{2715}')
-                    && !src.contains('\u{00D7}')
-                    && !src.contains('\u{26A0}')
-                    && !src.contains('\u{21BB}')
-                    && !src.contains('\u{25B6}')
-                    && !src.contains('\u{23F8}'),
+                !with_str.contains('\u{2713}')
+                    && !with_str.contains('\u{2715}')
+                    && !with_str.contains('\u{00D7}')
+                    && !with_str.contains('\u{26A0}')
+                    && !with_str.contains('\u{21BB}')
+                    && !with_str.contains('\u{25B6}')
+                    && !with_str.contains('\u{23F8}'),
                 "{name} must not use raw ✓/✕/×/⚠/↻/▶/⏸ glyphs in production UI"
             );
         }
 
         assert!(
-            nucleus_graph.contains("IconName::Minus")
-                && nucleus_graph.contains("IconName::Plus")
-                && nucleus_graph.contains("IconName::Copy")
-                && nucleus_graph.contains("IconName::File"),
+            nucleus_code.contains("IconName::Minus")
+                && nucleus_code.contains("IconName::Plus")
+                && nucleus_code.contains("IconName::Copy")
+                && nucleus_code.contains("IconName::File"),
             "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/File for note inspector actions"
         );
         assert!(
-            !nucleus_graph.contains(".child(\"−\")") && !nucleus_graph.contains(".child(\"+\")"),
+            !nucleus_str.contains(".child(\"−\")") && !nucleus_str.contains(".child(\"+\")"),
             "nucleus_graph.rs must not use raw string zoom labels instead of IconName::Minus/Plus"
         );
         assert!(
-            diff_inspector.contains("widgets::chip_button(\"diff-steer-dispatch-btn\")"),
+            diff_str.contains("widgets::chip_button(\"diff-steer-dispatch-btn\")"),
             "diff_inspector.rs must route diff-steer-dispatch-btn through SSOT widgets::chip_button"
         );
         assert!(
-            dag_visualizer.contains("IconName::Play") && dag_visualizer.contains("IconName::Pause"),
+            dag_code.contains("IconName::Play") && dag_code.contains("IconName::Pause"),
             "dag_visualizer.rs must use vector IconName::Play and IconName::Pause for ready/blocked/dispatch states"
         );
     }
 
     #[test]
     fn sprint5_render_files_ssot_widgets_and_no_raw_glyphs() {
-        let prod_code_only = |src: &'static str| -> String {
-            src.split("\n#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap_or(src)
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let scrubber_code = prod_code_only(include_str!("render/scrubber.rs"));
+        let overlays_code = prod_code_only(include_str!("render/overlays.rs"));
+        let providers_code = prod_code_only(include_str!("settings/providers.rs"));
+        let git_code = prod_code_only(include_str!("render/git.rs"));
 
-        let scrubber = prod_code_only(include_str!("render/scrubber.rs"));
-        let overlays = prod_code_only(include_str!("render/overlays.rs"));
-        let providers = prod_code_only(include_str!("settings/providers.rs"));
-        let git = prod_code_only(include_str!("render/git.rs"));
+        let scrubber_str = prod_code_with_strings(include_str!("render/scrubber.rs"));
+        let overlays_str = prod_code_with_strings(include_str!("render/overlays.rs"));
+        let providers_str = prod_code_with_strings(include_str!("settings/providers.rs"));
+        let git_str = prod_code_with_strings(include_str!("render/git.rs"));
 
         for (name, src) in [
-            ("scrubber", &scrubber),
-            ("overlays", &overlays),
-            ("providers", &providers),
-            ("git", &git),
+            ("scrubber", &scrubber_code),
+            ("overlays", &overlays_code),
+            ("providers", &providers_code),
+            ("git", &git_code),
         ] {
             assert!(
                 src.contains("widgets::chip_button("),
@@ -2723,36 +2897,36 @@ mod draft_tests {
         }
 
         assert!(
-            !scrubber.contains('\u{25B6}')
-                && !scrubber.contains('\u{25C0}')
-                && !scrubber.contains('\u{23EE}')
-                && !scrubber.contains('\u{2713}')
-                && !scrubber.contains('\u{2715}')
-                && !scrubber.contains('\u{00D7}')
-                && !scrubber.contains('\u{26A0}')
-                && !scrubber.contains('\u{21BB}'),
+            !scrubber_str.contains('\u{25B6}')
+                && !scrubber_str.contains('\u{25C0}')
+                && !scrubber_str.contains('\u{23EE}')
+                && !scrubber_str.contains('\u{2713}')
+                && !scrubber_str.contains('\u{2715}')
+                && !scrubber_str.contains('\u{00D7}')
+                && !scrubber_str.contains('\u{26A0}')
+                && !scrubber_str.contains('\u{21BB}'),
             "scrubber.rs must not use raw ▶/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
         );
         for id in ["tt-jump-live", "tt-nav-start", "tt-nav-prev", "tt-nav-next"] {
             assert!(
-                scrubber.contains(&format!("widgets::chip_button(\"{id}\")")),
+                scrubber_str.contains(&format!("widgets::chip_button(\"{id}\")")),
                 "scrubber.rs must route {id} through SSOT widgets::chip_button"
             );
         }
         assert!(
-            scrubber.contains("IconName::Play")
-                && scrubber.contains("IconName::ArrowLeft")
-                && scrubber.contains("IconName::ChevronLeft")
-                && scrubber.contains("IconName::ChevronRight"),
+            scrubber_code.contains("IconName::Play")
+                && scrubber_code.contains("IconName::ArrowLeft")
+                && scrubber_code.contains("IconName::ChevronLeft")
+                && scrubber_code.contains("IconName::ChevronRight"),
             "scrubber.rs must use vector IconName::Play/ArrowLeft/ChevronLeft/ChevronRight for Time Travel controls"
         );
 
         assert!(
-            !overlays.contains('\u{2713}')
-                && !overlays.contains('\u{2715}')
-                && !overlays.contains('\u{00D7}')
-                && !overlays.contains('\u{26A0}')
-                && !overlays.contains('\u{21BB}'),
+            !overlays_str.contains('\u{2713}')
+                && !overlays_str.contains('\u{2715}')
+                && !overlays_str.contains('\u{00D7}')
+                && !overlays_str.contains('\u{26A0}')
+                && !overlays_str.contains('\u{21BB}'),
             "overlays.rs must not use raw ✓/✕/×/⚠/↻ glyphs in production UI"
         );
         for id in [
@@ -2765,23 +2939,122 @@ mod draft_tests {
             "processes-close-footer",
         ] {
             assert!(
-                overlays.contains(&format!("widgets::chip_button(\"{id}\")")),
+                overlays_str.contains(&format!("widgets::chip_button(\"{id}\")")),
                 "overlays.rs must route modal close button {id} through SSOT widgets::chip_button"
             );
         }
         assert!(
-            overlays.contains("IconName::Close"),
+            overlays_code.contains("IconName::Close"),
             "overlays.rs must use vector IconName::Close for modal close icons"
         );
 
         assert!(
-            providers.contains("IconName::ArrowLeft")
-                && !providers.contains("\u{2190} Back"),
+            providers_code.contains("IconName::ArrowLeft")
+                && !providers_str.contains("\u{2190} Back"),
             "settings/providers.rs must use vector IconName::ArrowLeft + \"Back\" instead of raw \"← Back\""
         );
         assert!(
-            git.contains("widgets::chip_button(\"init-git-btn\")"),
+            git_str.contains("widgets::chip_button(\"init-git-btn\")"),
             "git.rs must route init-git-btn through SSOT widgets::chip_button"
+        );
+    }
+
+    #[test]
+    fn render_chrome_and_graph_files_ssot_widgets_and_no_raw_glyphs() {
+        let fg_code = prod_code_only(include_str!("render/features_graph.rs"));
+        let chat_code = prod_code_only(include_str!("render/chat.rs"));
+        let roster_code = prod_code_only(include_str!("render/roster.rs"));
+        let titlebar_code = prod_code_only(include_str!("render/titlebar.rs"));
+        let selector_code = prod_code_only(include_str!("render/selector.rs"));
+
+        let fg_str = prod_code_with_strings(include_str!("render/features_graph.rs"));
+        let chat_str = prod_code_with_strings(include_str!("render/chat.rs"));
+        let roster_str = prod_code_with_strings(include_str!("render/roster.rs"));
+        let titlebar_str = prod_code_with_strings(include_str!("render/titlebar.rs"));
+        let selector_str = prod_code_with_strings(include_str!("render/selector.rs"));
+
+        for (name, with_str) in [
+            ("features_graph", &fg_str),
+            ("chat", &chat_str),
+            ("roster", &roster_str),
+            ("titlebar", &titlebar_str),
+            ("selector", &selector_str),
+        ] {
+            assert!(
+                !with_str.contains('\u{2713}')
+                    && !with_str.contains('\u{2715}')
+                    && !with_str.contains('\u{00D7}')
+                    && !with_str.contains('\u{26A0}')
+                    && !with_str.contains('\u{21BB}')
+                    && !with_str.contains('\u{25B6}')
+                    && !with_str.contains('\u{25C0}')
+                    && !with_str.contains('\u{23EE}')
+                    && !with_str.contains('\u{23F8}'),
+                "{name} must not use raw ✓/✕/×/⚠/↻/▶/◀/⏮/⏸ glyphs in production UI"
+            );
+        }
+
+        assert!(
+            fg_code.contains("widgets::chip_button(")
+                && fg_code.contains("widgets::empty_state(")
+                && fg_code.contains("widgets::filter_pill(")
+                && fg_code.contains("IconName::Close")
+                && fg_code.contains("IconName::Check")
+                && fg_code.contains("IconName::Redo")
+                && fg_code.contains("IconName::Minus")
+                && fg_code.contains("IconName::Plus")
+                && fg_code.contains("IconName::Copy")
+                && fg_code.contains("IconName::File")
+                && fg_code.contains("IconName::Search"),
+            "features_graph.rs must route widgets and icons through SSOT primitives"
+        );
+        assert!(
+            !fg_str.contains(".child(\"−\")") && !fg_str.contains(".child(\"+\")"),
+            "features_graph.rs must not use raw string zoom labels instead of IconName::Minus/Plus"
+        );
+
+        assert!(
+            chat_code.contains("widgets::capsule_tab_bar(")
+                && chat_code.contains("widgets::capsule_tab_pill(")
+                && chat_code.contains("widgets::chip_button(")
+                && chat_code.contains("widgets::empty_state(")
+                && chat_code.contains("IconName::Close")
+                && chat_code.contains("IconName::Search")
+                && chat_code.contains("IconName::Copy")
+                && chat_code.contains("IconName::ArrowDown"),
+            "chat.rs must route tabs, actions, and icons through SSOT primitives"
+        );
+
+        assert!(
+            roster_code.contains("widgets::capsule_tab_bar(")
+                && roster_code.contains("widgets::capsule_tab_pill(")
+                && roster_code.contains("widgets::orchestrator_badge(")
+                && roster_code.contains("IconName::TriangleAlert")
+                && roster_code.contains("IconName::PanelLeftClose"),
+            "roster.rs must route tabs, orchestrator badges, and icons through SSOT primitives"
+        );
+
+        assert!(
+            titlebar_code.contains("control_button(")
+                && titlebar_code.contains("IconName::WindowMinimize")
+                && titlebar_code.contains("IconName::WindowMaximize")
+                && titlebar_code.contains("IconName::WindowRestore")
+                && titlebar_code.contains("IconName::WindowClose")
+                && titlebar_code.contains("IconName::Sun")
+                && titlebar_code.contains("IconName::Moon")
+                && titlebar_code.contains("IconName::Settings"),
+            "titlebar.rs must route window controls through control_button and use vector icons"
+        );
+
+        assert!(
+            selector_code.contains("control_button(")
+                && selector_code.contains("unread_dot(")
+                && selector_code.contains("IconName::WindowMinimize")
+                && selector_code.contains("IconName::WindowMaximize")
+                && selector_code.contains("IconName::WindowRestore")
+                && selector_code.contains("IconName::WindowClose")
+                && selector_code.contains("IconName::Folder"),
+            "selector.rs must route window controls/unread dot through SSOT primitives and use vector icons"
         );
     }
 
@@ -2799,86 +3072,36 @@ mod draft_tests {
             }
         }
 
-        /// Strips `//` line comments and double-quoted Rust string literals so prose
-        /// (such as release notes in `releases.rs` or tooltip text) cannot trigger
-        /// false positives while real code chains remain intact.
-        fn strip_comments_and_strings(src: &str) -> String {
-            let mut out = String::with_capacity(src.len());
-            let bytes = src.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                // Line comment: skip until newline.
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    continue;
-                }
-                // Raw string literal: r"..." or r#"..."# (not preceded by an identifier char).
-                let prev_is_ident = i > 0
-                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if !prev_is_ident && bytes[i] == b'r' {
-                    let mut j = i + 1;
-                    let mut hashes = 0usize;
-                    while j < bytes.len() && bytes[j] == b'#' {
-                        hashes += 1;
-                        j += 1;
-                    }
-                    if j < bytes.len() && bytes[j] == b'"' {
-                        j += 1;
-                        out.push_str("\"\"");
-                        while j < bytes.len() {
-                            if bytes[j] == b'"' {
-                                let mut k = j + 1;
-                                let mut matched = 0usize;
-                                while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
-                                    matched += 1;
-                                    k += 1;
-                                }
-                                if matched == hashes {
-                                    j = k;
-                                    break;
-                                }
-                            }
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
-                    }
-                }
-                // Normal string literal: "...".
-                if bytes[i] == b'"' {
-                    out.push_str("\"\"");
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i] == b'"' {
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                let ch = src[i..].chars().next().expect("valid utf-8");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            out
-        }
-
-        // Self-check: prose inside string literals is ignored; real code is preserved.
+        // Self-check: prose inside string literals/comments is ignored when strip_strings=true,
+        // while comments are stripped and string literals preserved when strip_strings=false.
         assert!(
-            !strip_comments_and_strings(r#"let s = "resizable_panel().input_size(Size::Size(px(80.0)))";"#)
-                .contains("resizable_panel(")
+            !strip_comments_and_string_literals(
+                r#"/* resizable_panel() */ let s = "resizable_panel().input_size(Size::Size(px(80.0)))"; // ✓"#,
+                true
+            )
+            .contains("resizable_panel(")
         );
         assert!(
-            strip_comments_and_strings("resizable_panel().input_size(Size::Size(px(80.0)))")
-                .contains(".input_size(")
+            strip_comments_and_string_literals(
+                "resizable_panel().input_size(Size::Size(px(80.0)))",
+                true
+            )
+            .contains(".input_size(")
         );
+        let kept_str = strip_comments_and_string_literals(
+            r#"let url = "https://example.com"; let x = "tt-jump-live"; // ✓ comment"#,
+            false,
+        );
+        assert!(
+            kept_str.contains("https://example.com")
+                && kept_str.contains("tt-jump-live")
+                && !kept_str.contains('\u{2713}')
+        );
+        let char_quote_code = strip_comments_and_string_literals(
+            r#"let q = '"'; control_button("close");"#,
+            true,
+        );
+        assert!(char_quote_code.contains("control_button("));
 
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut rs_files = Vec::new();
@@ -2888,8 +3111,7 @@ mod draft_tests {
 
         for path in rs_files {
             let content = std::fs::read_to_string(&path).expect("read .rs source");
-            let prod_raw = content.split("\n#[cfg(test)]").next().unwrap_or(&content);
-            let prod = strip_comments_and_strings(prod_raw);
+            let prod = prod_code_only(&content);
 
             assert!(
                 !prod.contains(".input_size(gpui_component::Size::Size(")

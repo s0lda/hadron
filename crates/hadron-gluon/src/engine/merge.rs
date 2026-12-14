@@ -689,11 +689,21 @@ pub(super) fn format_gate_advisory(
         }
     }
     if let Some(clm) = claim {
-        if clm.verdict == hadron_gatekeeper::ClaimVerdict::Contradicted {
-            notes.push(format!(
-                "- **Evidence Claim Advisory**: {} (non-blocking).",
-                clm.detail
-            ));
+        match clm.verdict {
+            hadron_gatekeeper::ClaimVerdict::Contradicted => {
+                notes.push(format!(
+                    "- **Evidence Claim Advisory**: {} (non-blocking).",
+                    clm.detail
+                ));
+            }
+            hadron_gatekeeper::ClaimVerdict::StaleEvidence => {
+                notes.push(format!(
+                    "- **Evidence Claim Advisory (StaleEvidence)**: {} (non-blocking).",
+                    clm.detail
+                ));
+            }
+            hadron_gatekeeper::ClaimVerdict::Verified
+            | hadron_gatekeeper::ClaimVerdict::Unverified => {}
         }
     }
     if !project_rule_warnings.is_empty() {
@@ -727,6 +737,13 @@ pub(super) fn format_gate_advisory(
             notes.join("\n")
         ))
     }
+}
+
+/// Read the worktree's `HEAD` commit timestamp (Unix epoch seconds) via bounded `snapshot::git`.
+fn head_commit_epoch_secs(wt_path: &std::path::Path) -> Option<u64> {
+    crate::snapshot::git(wt_path, &["show", "-s", "--format=%ct", "HEAD"])
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
 /// Format an actionable remediation block when a failing merge gate (`tests_passed == false`)
@@ -1277,9 +1294,10 @@ impl super::Engine {
 
         let advisory_diff_range = safe_branch_diff_range(&t.base, &t.wt.branch);
         let wt_path = t.wt.path.clone();
-        let liveness_report = if let Some(advisory_diff_range) = advisory_diff_range {
-            match tokio::task::spawn_blocking(move || {
-                crate::snapshot::git(&wt_path, &["diff", &advisory_diff_range, "--"])
+        let (liveness_report, head_commit_ts) = match tokio::task::spawn_blocking(move || {
+            let head_ts = head_commit_epoch_secs(&wt_path);
+            let liveness = advisory_diff_range.and_then(|range| {
+                crate::snapshot::git(&wt_path, &["diff", &range, "--"])
                     .ok()
                     .filter(|d| !d.is_empty())
                     .map(|diff_str| {
@@ -1289,27 +1307,27 @@ impl super::Engine {
                             Some(&hadron_forge::ast_symbols::ast_reference_lines),
                         )
                     })
-            })
-            .await
-            {
-                Ok(report) => report,
-                Err(e) => {
-                    self.warn_state_io_failure(&format!(
-                        "Rule 1 liveness audit task failed (non-fatal): {e}"
-                    ))
-                    .await;
-                    None
-                }
+            });
+            (liveness, head_ts)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                self.warn_state_io_failure(&format!(
+                    "Rule 1 liveness / HEAD timestamp audit task failed (non-fatal): {e}"
+                ))
+                .await;
+                (None, None)
             }
-        } else {
-            None
         };
         let claim_report = find_turn_claim_message(&events, target, t.assignment).map(|body| {
-            hadron_gatekeeper::audit_evidence_claims_with_ledger(
+            hadron_gatekeeper::claim_auditor::audit_evidence_claims_with_ledger_and_head(
                 body,
                 tests_passed,
                 &gate_cmd,
                 &evidence_entries,
+                head_commit_ts,
             )
         });
         let op = hadron_gatekeeper::merge_op(&t.wt.branch, &t.base);
@@ -2278,6 +2296,16 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
         assert!(msg.contains("gate FAILED"));
         assert!(msg.contains("Project Gate Rule Advisory"));
         assert!(msg.contains("Flag FIXME"));
+
+        let stale_claim = hadron_gatekeeper::ClaimAuditReport {
+            verdict: hadron_gatekeeper::ClaimVerdict::StaleEvidence,
+            claimed_command: Some("cargo test --workspace".into()),
+            detail: "evidence [ev-1] predates HEAD commit (100s < 200s)".into(),
+        };
+        let stale_msg = format_gate_advisory("q", Some(&clean_liv), Some(&stale_claim), &[])
+            .expect("stale evidence advisory expected");
+        assert!(stale_msg.contains("Evidence Claim Advisory (StaleEvidence)"));
+        assert!(stale_msg.contains("evidence [ev-1] predates HEAD commit"));
     }
 
     #[test]
