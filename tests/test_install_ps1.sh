@@ -15,16 +15,32 @@ run_ps() {
     powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$@" < /dev/null
 }
 
+# Capture PowerShell stdout completely before matching so grep never closes the
+# pipe early under `set -euo pipefail`.
+assert_ps_output_contains() {
+    local desc="$1"
+    local needle="$2"
+    local cmd="$3"
+    local out
+    out=$(run_ps "$cmd")
+    if ! grep -Fq -- "$needle" <<< "$out"; then
+        echo "FAIL ($desc): expected output to contain '$needle'" >&2
+        echo "--- actual output ---" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+}
+
 WIN_SCRIPT_PATH=$(wslpath -w "$REPO_ROOT/install.ps1")
 
 echo "==> 1. Testing install.ps1 -Help"
-run_ps "& '$WIN_SCRIPT_PATH' -Help" | grep "Hadron Windows Installer" >/dev/null
+assert_ps_output_contains "install.ps1 -Help" "Hadron Windows Installer" "& '$WIN_SCRIPT_PATH' -Help"
 echo "install.ps1 -Help check passed"
 
 echo "==> 2. Testing install.ps1 -DryRun"
-run_ps "& '$WIN_SCRIPT_PATH' -DryRun -Version 0.31.1" | grep "Would install Hadron v0.31.1" >/dev/null
-run_ps "& '$WIN_SCRIPT_PATH' -DryRun -Latest" | grep "Would install Hadron" >/dev/null
-run_ps "& '$WIN_SCRIPT_PATH' -DryRun -Version 0.31.1 -DesktopShortcut" | grep "Desktop Shortcut: True" >/dev/null
+assert_ps_output_contains "install.ps1 -DryRun -Version" "Would install Hadron v0.31.1" "& '$WIN_SCRIPT_PATH' -DryRun -Version 0.31.1"
+assert_ps_output_contains "install.ps1 -DryRun -Latest" "Would install Hadron" "& '$WIN_SCRIPT_PATH' -DryRun -Latest"
+assert_ps_output_contains "install.ps1 -DryRun -DesktopShortcut" "Desktop Shortcut: True" "& '$WIN_SCRIPT_PATH' -DryRun -Version 0.31.1 -DesktopShortcut"
 echo "install.ps1 -DryRun checks passed"
 
 echo "==> 3. Testing end-to-end extraction and SHA256 checksum verification"

@@ -1,26 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Capture stdout completely before matching so grep never closes the pipe early
+# and triggers SIGPIPE / EPIPE on /bin/sh (dash) under `set -euo pipefail`.
+assert_output_contains() {
+    local desc="$1"
+    local needle="$2"
+    shift 2
+    local out
+    out=$("$@")
+    if ! grep -Fq -- "$needle" <<< "$out"; then
+        echo "FAIL ($desc): expected output to contain '$needle'" >&2
+        echo "--- actual output ---" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+}
+
 # 1. Syntax check with sh (POSIX compliance)
 sh -n install.sh
 echo "install.sh syntax check passed"
 
 # 2. Test install.sh help
-./install.sh --help | grep -q "Hadron Installer"
+assert_output_contains "install.sh --help" "Hadron Installer" ./install.sh --help
 echo "install.sh --help check passed"
 
 # 3. Test argument parsing & dry run
 TMP_TEST_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_TEST_DIR"' EXIT
 
-./install.sh --dry-run --prefix "$TMP_TEST_DIR/bin" --version 0.31.1 | grep -q "Would install Hadron v0.31.1"
+assert_output_contains \
+    "dry-run --version" \
+    "Would install Hadron v0.31.1" \
+    ./install.sh --dry-run --prefix "$TMP_TEST_DIR/bin" --version 0.31.1
 echo "install.sh dry-run with --version check passed"
 
-./install.sh --dry-run --prefix "$TMP_TEST_DIR/bin" --latest | grep -q "Would install Hadron"
+# Deterministic offline --latest resolution via HADRON_LATEST_URL
+assert_output_contains \
+    "dry-run --latest with HADRON_LATEST_URL" \
+    "Would install Hadron v0.99.0" \
+    env HADRON_LATEST_URL="https://github.com/s0lda/hadron/releases/tag/v0.99.0" \
+    ./install.sh --dry-run --prefix "$TMP_TEST_DIR/bin" --latest
+
+# Deterministic offline fallback when HADRON_LATEST_URL resolves empty
+assert_output_contains \
+    "dry-run --latest offline fallback" \
+    "Would install Hadron v" \
+    env HADRON_LATEST_URL="" \
+    ./install.sh --dry-run --prefix "$TMP_TEST_DIR/bin" --latest
 echo "install.sh dry-run with --latest check passed"
 
-./install.sh --dry-run -b "$TMP_TEST_DIR/bin" --version 0.31.1 | grep -q "Target directory: $TMP_TEST_DIR/bin"
+assert_output_contains \
+    "dry-run -b prefix" \
+    "Target directory: $TMP_TEST_DIR/bin" \
+    ./install.sh --dry-run -b "$TMP_TEST_DIR/bin" --version 0.31.1
 echo "install.sh dry-run with -b check passed"
+
+# Multi-iteration dry-run pipe-safety stress check (guards against SIGPIPE/EPIPE flakes)
+for _ in $(seq 1 20); do
+    dry_out=$(./install.sh --dry-run --prefix "$TMP_TEST_DIR/bin" --version 0.31.1)
+    if ! grep -Fq -- "Would install Hadron v0.31.1" <<< "$dry_out" \
+        || ! grep -Fq -- "Checksums URL:" <<< "$dry_out"; then
+        echo "FAIL (dry-run stress): truncated or unexpected output:" >&2
+        printf '%s\n' "$dry_out" >&2
+        exit 1
+    fi
+done
+echo "install.sh dry-run 20x pipe-safety stress check passed"
 
 # 4. End-to-end installation test with mock release archive and checksum verification
 MOCK_STAGE="$TMP_TEST_DIR/mock_release"
@@ -63,7 +109,7 @@ HADRON_CHECKSUMS_URL="file://$MOCK_STAGE/SHA256SUMS" \
 test -x "$INSTALL_DEST/hadron"
 test -x "$INSTALL_DEST/hadron-gluon"
 test -x "$INSTALL_DEST/hadron-forge-mcp"
-"$INSTALL_DEST/hadron" | grep -q "hadron 0.31.1"
+assert_output_contains "installed hadron binary" "hadron 0.31.1" "$INSTALL_DEST/hadron"
 echo "install.sh end-to-end install and extraction passed"
 
 # 5. Verify checksum mismatch causes failure

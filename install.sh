@@ -113,19 +113,24 @@ fi
 
 # Resolve version if "latest"
 if [ "$VERSION" = "latest" ]; then
-    # In dry-run mode, if offline or API unavailable, provide default fallback
+    # In dry-run mode, if offline or API unavailable, provide default fallback.
+    # HADRON_LATEST_URL allows deterministic offline testing without hitting GitHub.
     RESOLVED_VERSION=""
-    if command -v curl >/dev/null 2>&1; then
-        LATEST_URL=$(curl -sIL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
-        case "$LATEST_URL" in
-            */tag/v*)
-                RESOLVED_VERSION="${LATEST_URL##*/tag/v}"
-                ;;
-            */tag/*)
-                RESOLVED_VERSION="${LATEST_URL##*/tag/}"
-                ;;
-        esac
+    if [ "${HADRON_LATEST_URL+set}" = "set" ]; then
+        LATEST_URL="$HADRON_LATEST_URL"
+    elif command -v curl >/dev/null 2>&1; then
+        LATEST_URL=$(curl -sIL --max-time 10 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
+    else
+        LATEST_URL=""
     fi
+    case "$LATEST_URL" in
+        */tag/v*)
+            RESOLVED_VERSION="${LATEST_URL##*/tag/v}"
+            ;;
+        */tag/*)
+            RESOLVED_VERSION="${LATEST_URL##*/tag/}"
+            ;;
+    esac
     if [ -z "$RESOLVED_VERSION" ]; then
         RESOLVED_VERSION="0.33.8"
     fi
@@ -137,12 +142,14 @@ DOWNLOAD_URL="${HADRON_DOWNLOAD_URL:-https://github.com/${REPO}/releases/downloa
 CHECKSUMS_URL="${HADRON_CHECKSUMS_URL:-${DOWNLOAD_URL}.sha256}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    echo "Hadron Installer (Dry Run)"
-    echo "Would install Hadron v${VERSION}"
-    echo "Target architecture: ${TARGET}"
-    echo "Target directory: ${INSTALL_DIR}"
-    echo "Download URL: ${DOWNLOAD_URL}"
-    echo "Checksums URL: ${CHECKSUMS_URL}"
+    cat <<EOF
+Hadron Installer (Dry Run)
+Would install Hadron v${VERSION}
+Target architecture: ${TARGET}
+Target directory: ${INSTALL_DIR}
+Download URL: ${DOWNLOAD_URL}
+Checksums URL: ${CHECKSUMS_URL}
+EOF
     exit 0
 fi
 
