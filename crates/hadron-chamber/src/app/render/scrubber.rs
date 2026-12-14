@@ -2,6 +2,34 @@ use super::*;
 use chrono::{DateTime, Utc};
 use gpui_component::ActiveTheme;
 
+/// Maximum number of timeline cards rendered simultaneously in the Time-Travel
+/// scrubber so large multi-thousand-event sessions stay O(1) under Lavapipe.
+pub const SCRUBBER_WINDOW_SIZE: usize = 80;
+
+/// Computes a bounded `[start, end)` window of at most `max_rows` events centered
+/// around `active_ix` so `active_ix` is always inside the rendered range.
+pub fn compute_scrub_window(
+    total: usize,
+    active_ix: usize,
+    max_rows: usize,
+) -> std::ops::Range<usize> {
+    if total == 0 || max_rows == 0 {
+        return 0..0;
+    }
+    if total <= max_rows {
+        return 0..total;
+    }
+    let clamped_active = active_ix.min(total - 1);
+    let half = max_rows / 2;
+    let mut start = clamped_active.saturating_sub(half);
+    let mut end = start.saturating_add(max_rows);
+    if end > total {
+        end = total;
+        start = total.saturating_sub(max_rows);
+    }
+    start..end
+}
+
 /// Computes the current scrub index, total events, and percentage progress.
 pub fn compute_scrub_progress(
     scrub_ts: Option<DateTime<Utc>>,
@@ -88,7 +116,10 @@ impl Chamber {
                     .border_color(theme::accent())
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::field_base())
-                    .hover(|s| s.opacity(0.9))
+                    .hover(|s| {
+                        s.bg(theme::accent_secondary())
+                            .border_color(theme::accent_secondary())
+                    })
                     .child("Jump to Live")
                     .child(Icon::new(IconName::Play).xsmall())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -247,11 +278,52 @@ impl Chamber {
         };
         let active_msg = self.view.messages.get(active_ix);
 
-        // Vertical timeline stream of events
+        // Bounded vertical timeline window around `active_ix` (O(1) per frame).
+        let window = compute_scrub_window(total, active_ix, SCRUBBER_WINDOW_SIZE);
         let mut timeline_col = v_flex().gap_2().p_3().w_full();
 
+        if window.start > 0 {
+            let earlier_target_ix = window.start.saturating_sub(1);
+            let earlier_ts = self.view.messages.get(earlier_target_ix).map(|m| m.ts);
+            let hidden_earlier = window.start;
+            timeline_col = timeline_col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::glass_highlight())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "Showing #{}–#{} of {total} ({hidden_earlier} earlier)",
+                                window.start + 1,
+                                window.end
+                            )),
+                    )
+                    .child(
+                        widgets::chip_button("tt-window-earlier")
+                            .child(Icon::new(IconName::ChevronLeft).xsmall())
+                            .child("Earlier")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ts) = earlier_ts {
+                                    this.task_scrub = Some(ts);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
         let local_offset = *chrono::Local::now().offset();
-        for (ix, m) in self.view.messages.iter().enumerate() {
+        for (offset, m) in self.view.messages[window.clone()].iter().enumerate() {
+            let ix = window.start + offset;
             let is_active_step = ix == active_ix;
             let is_past_or_current = ix < cursor;
             let time_str = crate::model::format_timestamp(m.ts.with_timezone(&local_offset), self.prefs.timestamp_format);
@@ -388,6 +460,54 @@ impl Chamber {
                 );
 
             timeline_col = timeline_col.child(row_element);
+        }
+
+        if window.end < total {
+            let later_target_ix = window.end.min(total.saturating_sub(1));
+            let later_ts = self.view.messages.get(later_target_ix).map(|m| m.ts);
+            let hidden_later = total - window.end;
+            timeline_col = timeline_col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::glass_highlight())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("{hidden_later} later events")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                widgets::chip_button("tt-window-later")
+                                    .child("Later")
+                                    .child(Icon::new(IconName::ChevronRight).xsmall())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ts) = later_ts {
+                                            this.task_scrub = Some(ts);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                widgets::chip_button("tt-window-latest")
+                                    .child("Latest")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.task_scrub = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
         }
 
         // Selected Inspector Detail Pane
@@ -556,5 +676,31 @@ mod tests {
         assert_eq!(cur, 2);
         assert_eq!(total, 3);
         assert!((ratio - 66.66).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_compute_scrub_window_bounds_and_centering() {
+        assert_eq!(compute_scrub_window(0, 0, SCRUBBER_WINDOW_SIZE), 0..0);
+        assert_eq!(compute_scrub_window(50, 10, 0), 0..0);
+        assert_eq!(compute_scrub_window(12, 5, SCRUBBER_WINDOW_SIZE), 0..12);
+        assert_eq!(compute_scrub_window(80, 79, SCRUBBER_WINDOW_SIZE), 0..80);
+
+        // Large 5000-event session: pinned at start, centered in middle, pinned at end.
+        let at_start = compute_scrub_window(5000, 0, SCRUBBER_WINDOW_SIZE);
+        assert_eq!(at_start, 0..80);
+        assert!(at_start.contains(&0));
+
+        let at_mid = compute_scrub_window(5000, 2500, SCRUBBER_WINDOW_SIZE);
+        assert_eq!(at_mid.len(), SCRUBBER_WINDOW_SIZE);
+        assert_eq!(at_mid, 2460..2540);
+        assert!(at_mid.contains(&2500));
+
+        let at_end = compute_scrub_window(5000, 4999, SCRUBBER_WINDOW_SIZE);
+        assert_eq!(at_end, 4920..5000);
+        assert!(at_end.contains(&4999));
+
+        // Out-of-bounds active index clamps safely to the tail window.
+        let clamped = compute_scrub_window(5000, 99999, SCRUBBER_WINDOW_SIZE);
+        assert_eq!(clamped, 4920..5000);
     }
 }

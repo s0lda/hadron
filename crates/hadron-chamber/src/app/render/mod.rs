@@ -264,6 +264,14 @@ impl Chamber {
                     .min_w(px(CHAT_MIN))
                     .h_full()
                     .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if this.inspector_focus.contains_focused(window, cx) {
+                                window.focus(&this.focus_handle, cx);
+                            }
+                        }),
+                    )
                     .child(self.chat_pane(window, cx)),
             );
 
@@ -291,6 +299,15 @@ impl Chamber {
                 )
                 .child(
                     div()
+                        .track_focus(&self.inspector_focus)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if !this.inspector_focus.contains_focused(window, cx) {
+                                    window.focus(&this.inspector_focus, cx);
+                                }
+                            }),
+                        )
                         .flex_none()
                         .w(px(self.prefs.inspector_width))
                         .h_full()

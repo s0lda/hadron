@@ -319,20 +319,69 @@ impl Chamber {
         self.log_search_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Ctrl+F: on Chat, toggle/focus the dedicated inline Chat Find bar without
-    /// clobbering any unsent composer draft in `self.input`; on Log, focus the
-    /// Log search box. Inside the terminal the chord belongs to the shell.
+    /// Ctrl+F: context-aware find across Chat, Event Log, and the active Inspector
+    /// rail (`Files`, `Git` subtabs, `Mission > Artifacts`, and `Visualizer` modes).
+    /// Inside the terminal PTY the chord belongs to the shell.
     pub(super) fn find_in_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_focus.is_focused(window) {
-            cx.propagate();
-            return;
-        }
-        match self.chat_tab {
-            ChatTab::Log => {
+        let terminal_focused = self.terminal_focus.is_focused(window);
+        let inspector_focused = self.inspector_focus.contains_focused(window, cx)
+            || self.git_focus.contains_focused(window, cx);
+        let target = resolve_find_target(
+            terminal_focused,
+            self.prefs.inspector_collapsed,
+            inspector_focused,
+            self.chat_tab,
+            self.right_rail_tab,
+            self.git_subtab,
+            self.mission_subtab,
+            self.visualizer_mode,
+            self.file_tree_open.is_some(),
+        );
+        match target {
+            FindTarget::TerminalPassthrough => {
+                cx.propagate();
+            }
+            FindTarget::InspectorFileTree => {
+                window.focus(&self.file_tree_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitBranches => {
+                window.focus(&self.git_branch_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitChanges => {
+                window.focus(&self.git_diff_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitGraph => {
+                window.focus(&self.git_graph_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorGitDiff3Way => {
+                window.focus(&self.diff3way_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorArtifacts => {
+                window.focus(&self.artifact_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorVisualizerDependencies => {
+                window.focus(&self.visualizer_crate_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorVisualizerFeatures => {
+                window.focus(&self.visualizer_features_filter_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::InspectorVisualizerNucleus => {
+                window.focus(&self.nucleus_search_input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            FindTarget::Log => {
                 window.focus(&self.log_search_input.focus_handle(cx), cx);
                 cx.notify();
             }
-            ChatTab::Chat | ChatTab::Stats => {
+            FindTarget::Chat => {
                 self.chat_tab = ChatTab::Chat;
                 let is_focused = self.chat_search_input.focus_handle(cx).is_focused(window);
                 match chat_search_toggle_action(self.chat_search_open, is_focused) {
@@ -360,6 +409,126 @@ impl Chamber {
                 }
             }
         }
+    }
+
+    /// If focus is currently inside any right-rail Inspector filter/search input,
+    /// clear its active query (when non-empty) and return focus to the enclosing
+    /// Inspector/Git rail handle instead of yanking focus back to Chat.
+    pub(super) fn dismiss_focused_inspector_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.file_tree_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.file_tree_filter_input.read(cx).value().is_empty() {
+                self.file_tree_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.git_branch_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.git_branch_filter_input.read(cx).value().is_empty()
+                || !self.git_branch_filter_query.is_empty()
+            {
+                self.git_branch_filter_query.clear();
+                self.git_cursor_branch = None;
+                self.git_branch_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.git_diff_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.git_diff_filter_input.read(cx).value().is_empty()
+                || !self.git_diff_filter_query.is_empty()
+            {
+                self.git_diff_filter_query.clear();
+                self.git_diff_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.git_graph_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.git_graph_filter_input.read(cx).value().is_empty()
+                || !self.git_graph_filter_query.is_empty()
+            {
+                self.git_graph_filter_query.clear();
+                self.git_cursor_graph = None;
+                self.git_graph_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.rebuild_graph_rows();
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.diff3way_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.diff3way_filter_input.read(cx).value().is_empty()
+                || !self.diff3way_filter_query.is_empty()
+            {
+                self.diff3way_filter_query.clear();
+                self.diff3way_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.rebuild_diff3way_rows();
+            }
+            window.focus(&self.git_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.artifact_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.artifact_filter_input.read(cx).value().is_empty()
+                || !self.artifact_filter_query.is_empty()
+            {
+                self.artifact_filter_query.clear();
+                self.artifact_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.visualizer_crate_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.visualizer_crate_filter_input.read(cx).value().is_empty()
+                || !self.visualizer_crate_filter_query.is_empty()
+            {
+                self.visualizer_crate_filter_query.clear();
+                self.visualizer_crate_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.visualizer_features_filter_input.focus_handle(cx).is_focused(window) {
+            if !self.visualizer_features_filter_input.read(cx).value().is_empty()
+                || !self.visualizer_features_query.is_empty()
+            {
+                self.visualizer_features_query.clear();
+                self.visualizer_features_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.nucleus_search_input.focus_handle(cx).is_focused(window) {
+            if !self.nucleus_search_input.read(cx).value().is_empty()
+                || !self.visualizer_nucleus_query.is_empty()
+            {
+                self.visualizer_nucleus_query.clear();
+                self.nucleus_search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// Whether a chat search is active — the inline Chat Find bar is open, a non-empty
@@ -4188,6 +4357,9 @@ impl Chamber {
             return;
         }
         if self.terminal_focus.is_focused(window) {
+            return;
+        }
+        if self.dismiss_focused_inspector_search(window, cx) {
             return;
         }
         if self.chat_tab == ChatTab::Chat && self.has_active_chat_find(cx) {
@@ -8644,6 +8816,87 @@ pub(super) fn apply_github_refresh_results(
     };
 }
 
+/// Pure target resolution for `Ctrl+F` / `Cmd+F` (`FindInView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindTarget {
+    /// Terminal PTY has focus — pass `Ctrl+F` through to the shell.
+    TerminalPassthrough,
+    /// Center Event Log search input.
+    Log,
+    /// Center Chat inline Find bar.
+    Chat,
+    /// Inspector: File Tree filter input.
+    InspectorFileTree,
+    /// Inspector: Git -> Branches filter input.
+    InspectorGitBranches,
+    /// Inspector: Git -> Changes (working diff) filter input.
+    InspectorGitChanges,
+    /// Inspector: Git -> Graph filter input.
+    InspectorGitGraph,
+    /// Inspector: Git -> 3-Way Diff filter input.
+    InspectorGitDiff3Way,
+    /// Inspector: Mission -> Artifacts filter input.
+    InspectorArtifacts,
+    /// Inspector: Visualizer -> Dependencies (Crates & Modules) filter input.
+    InspectorVisualizerDependencies,
+    /// Inspector: Visualizer -> Features filter input.
+    InspectorVisualizerFeatures,
+    /// Inspector: Visualizer -> Nucleus Graph search input.
+    InspectorVisualizerNucleus,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_find_target(
+    terminal_focused: bool,
+    inspector_collapsed: bool,
+    inspector_focused: bool,
+    chat_tab: ChatTab,
+    right_rail_tab: RightRailTab,
+    git_subtab: GitSubtab,
+    mission_subtab: MissionSubtab,
+    visualizer_mode: VisualizerMode,
+    file_preview_open: bool,
+) -> FindTarget {
+    if terminal_focused {
+        return FindTarget::TerminalPassthrough;
+    }
+
+    if !inspector_collapsed && inspector_focused {
+        let inspector_target = match right_rail_tab {
+            RightRailTab::FileTree if !file_preview_open => Some(FindTarget::InspectorFileTree),
+            RightRailTab::Git => match git_subtab {
+                GitSubtab::Branches => Some(FindTarget::InspectorGitBranches),
+                GitSubtab::Changes => Some(FindTarget::InspectorGitChanges),
+                GitSubtab::Graph => Some(FindTarget::InspectorGitGraph),
+                GitSubtab::Diff3Way => Some(FindTarget::InspectorGitDiff3Way),
+                GitSubtab::Worktrees | GitSubtab::Remote => None,
+            },
+            RightRailTab::Mission => match mission_subtab {
+                MissionSubtab::Artifacts => Some(FindTarget::InspectorArtifacts),
+                MissionSubtab::Plan
+                | MissionSubtab::Tasks
+                | MissionSubtab::Gate
+                | MissionSubtab::TimeTravel => None,
+            },
+            RightRailTab::Visualizer => match visualizer_mode {
+                VisualizerMode::CratesAndModules => Some(FindTarget::InspectorVisualizerDependencies),
+                VisualizerMode::Features => Some(FindTarget::InspectorVisualizerFeatures),
+                VisualizerMode::NucleusGraph => Some(FindTarget::InspectorVisualizerNucleus),
+                VisualizerMode::Swarm3D => None,
+            },
+            RightRailTab::Terminal | RightRailTab::FileTree => None,
+        };
+        if let Some(target) = inspector_target {
+            return target;
+        }
+    }
+
+    match chat_tab {
+        ChatTab::Log => FindTarget::Log,
+        ChatTab::Chat | ChatTab::Stats => FindTarget::Chat,
+    }
+}
+
 /// Pure state transition for `Ctrl+F` in the Chat tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChatSearchToggleAction {
@@ -8740,5 +8993,164 @@ mod theme_polarity_tests {
             std::path::Path::new("/home/user/repo/.hadron/trees/a"),
         );
         assert_eq!(resolved_wsl, expected);
+    }
+
+    #[test]
+    fn find_in_view_resolves_inspector_rail_targets_and_fallbacks() {
+        // Terminal always passes Ctrl+F through to the shell.
+        assert_eq!(
+            resolve_find_target(
+                true,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::Terminal,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::NucleusGraph,
+                false,
+            ),
+            FindTarget::TerminalPassthrough
+        );
+
+        // When focus is outside Inspector (or Inspector is collapsed), preserve Chat/Log behavior.
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                false,
+                ChatTab::Chat,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::CratesAndModules,
+                false,
+            ),
+            FindTarget::Chat
+        );
+        assert_eq!(
+            resolve_find_target(
+                false,
+                true,
+                true,
+                ChatTab::Log,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::CratesAndModules,
+                false,
+            ),
+            FindTarget::Log
+        );
+
+        // File Tree focuses its filter when browsing, falls back when file preview is open.
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Plan,
+                VisualizerMode::Swarm3D,
+                false,
+            ),
+            FindTarget::InspectorFileTree
+        );
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::FileTree,
+                GitSubtab::Branches,
+                MissionSubtab::Plan,
+                VisualizerMode::Swarm3D,
+                true,
+            ),
+            FindTarget::Chat
+        );
+
+        // Git subtabs with search inputs route to their respective filter inputs; others fall back.
+        for (subtab, expected) in [
+            (GitSubtab::Branches, FindTarget::InspectorGitBranches),
+            (GitSubtab::Changes, FindTarget::InspectorGitChanges),
+            (GitSubtab::Graph, FindTarget::InspectorGitGraph),
+            (GitSubtab::Diff3Way, FindTarget::InspectorGitDiff3Way),
+            (GitSubtab::Worktrees, FindTarget::Log),
+            (GitSubtab::Remote, FindTarget::Log),
+        ] {
+            assert_eq!(
+                resolve_find_target(
+                    false,
+                    false,
+                    true,
+                    ChatTab::Log,
+                    RightRailTab::Git,
+                    subtab,
+                    MissionSubtab::Plan,
+                    VisualizerMode::Swarm3D,
+                    false,
+                ),
+                expected,
+                "Git subtab {subtab:?}"
+            );
+        }
+
+        // Mission -> Artifacts routes to artifact filter; other Mission subtabs fall back.
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::Mission,
+                GitSubtab::Branches,
+                MissionSubtab::Artifacts,
+                VisualizerMode::Swarm3D,
+                false,
+            ),
+            FindTarget::InspectorArtifacts
+        );
+        assert_eq!(
+            resolve_find_target(
+                false,
+                false,
+                true,
+                ChatTab::Chat,
+                RightRailTab::Mission,
+                GitSubtab::Branches,
+                MissionSubtab::Plan,
+                VisualizerMode::Swarm3D,
+                false,
+            ),
+            FindTarget::Chat
+        );
+
+        // Visualizer searchable modes route to their search inputs; Swarm3D falls back.
+        for (mode, expected) in [
+            (VisualizerMode::CratesAndModules, FindTarget::InspectorVisualizerDependencies),
+            (VisualizerMode::Features, FindTarget::InspectorVisualizerFeatures),
+            (VisualizerMode::NucleusGraph, FindTarget::InspectorVisualizerNucleus),
+            (VisualizerMode::Swarm3D, FindTarget::Chat),
+        ] {
+            assert_eq!(
+                resolve_find_target(
+                    false,
+                    false,
+                    true,
+                    ChatTab::Chat,
+                    RightRailTab::Visualizer,
+                    GitSubtab::Branches,
+                    MissionSubtab::Plan,
+                    mode,
+                    false,
+                ),
+                expected,
+                "Visualizer mode {mode:?}"
+            );
+        }
     }
 }

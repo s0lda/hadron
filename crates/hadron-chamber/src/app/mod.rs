@@ -520,6 +520,7 @@ struct Chamber {
     pub(super) github_security_alerts: Option<Vec<crate::vcs::GitHubSecurityAlertInfo>>,
     pub(super) github_status_msg: Option<String>,
     pub(super) github_refresh_seq: u64,
+    pub(super) inspector_focus: FocusHandle,
     pub(super) git_focus: FocusHandle,
     pub(super) git_cursor_branch: Option<usize>,
     pub(super) git_cursor_worktree: Option<usize>,
@@ -2470,6 +2471,7 @@ impl Chamber {
             github_security_alerts: None,
             github_status_msg: None,
             github_refresh_seq: 0,
+            inspector_focus: cx.focus_handle(),
             git_focus: cx.focus_handle(),
             git_cursor_branch: None,
             git_cursor_worktree: None,
@@ -2938,7 +2940,7 @@ pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry { keys: "F6", description: "Cycle global permission mode" },
             ShortcutEntry { keys: "F7", description: "Cycle sandbox confinement mode" },
             ShortcutEntry { keys: "Alt+Left / Alt+Right", description: "Switch Chat / Event Log / Stats tabs" },
-            ShortcutEntry { keys: "Alt+Shift+Left / Right", description: "Switch Roster Active / All or Git subtabs" },
+            ShortcutEntry { keys: "Alt+Shift+Left / Right", description: "Switch Roster Active / All tabs" },
             ShortcutEntry { keys: "Alt+PageUp / PageDown", description: "Switch Inspector right-rail tabs" },
             ShortcutEntry { keys: "Alt+Up / Alt+Down", description: "Switch Stats time window" },
             ShortcutEntry { keys: "Ctrl+J / Ctrl+K", description: "Move Quark roster selection" },
@@ -2955,7 +2957,7 @@ pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         entries: &[
             ShortcutEntry { keys: "Ctrl+L / Cmd+L", description: "Focus chat composer input" },
             ShortcutEntry { keys: "Ctrl+Tab / Ctrl+`", description: "Toggle focus between Chat and Terminal" },
-            ShortcutEntry { keys: "Ctrl+F / Cmd+F", description: "Find in Chat or Event Log" },
+            ShortcutEntry { keys: "Ctrl+F / Cmd+F", description: "Find in Chat, Event Log, or active Inspector rail" },
             ShortcutEntry { keys: "Cmd+K / Ctrl+Shift+K", description: "Toggle Quick REPL & Nucleus scratchpad" },
             ShortcutEntry { keys: "Ctrl+C / Cmd+C", description: "Copy selected text" },
             ShortcutEntry { keys: "Enter", description: "Send message or accept completion" },
@@ -2977,7 +2979,7 @@ pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry { keys: "Alt+1 .. Alt+5", description: "Jump to Git subtab (1..5 when Git rail focused)" },
             ShortcutEntry { keys: "Alt+J / Alt+K", description: "Move Git cursor (J / K / Arrows when focused)" },
             ShortcutEntry { keys: "Alt+Enter", description: "Open selected Git item (Enter / Space when focused)" },
-            ShortcutEntry { keys: "[ / ]", description: "Cycle Git subtabs (when Git rail focused)" },
+            ShortcutEntry { keys: "Alt+[ / Alt+]", description: "Cycle Git subtabs ([ / ] when Git rail focused)" },
         ],
     },
 ];
@@ -3069,8 +3071,8 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-3", SelectGitGraph, None),
         KeyBinding::new("alt-4", SelectGitDiff3Way, None),
         KeyBinding::new("alt-5", SelectGitRemote, None),
-        KeyBinding::new("alt-shift-right", NextGitSubtab, None),
-        KeyBinding::new("alt-shift-left", PrevGitSubtab, None),
+        KeyBinding::new("alt-]", NextGitSubtab, None),
+        KeyBinding::new("alt-[", PrevGitSubtab, None),
         KeyBinding::new("alt-j", NextGitItem, None),
         KeyBinding::new("alt-k", PrevGitItem, None),
         KeyBinding::new("alt-enter", OpenGitItem, None),
@@ -4136,5 +4138,49 @@ mod tests {
                 "GitRail binding {binding:?} must exclude nested Input focus"
             );
         }
+    }
+
+    #[test]
+    fn default_key_bindings_has_no_duplicate_keystroke_context_pairs() {
+        use std::collections::HashMap;
+
+        let mut seen: HashMap<(String, Option<String>), String> = HashMap::new();
+        let bindings = default_key_bindings();
+        for binding in &bindings {
+            let keystrokes = format!("{:?}", binding.keystrokes());
+            let predicate = binding.predicate().map(|p| format!("{p:?}"));
+            let debug = format!("{binding:?}");
+            if let Some(prev) = seen.insert((keystrokes.clone(), predicate.clone()), debug.clone()) {
+                panic!(
+                    "duplicate (keystrokes, context) keybinding detected:\n  first:  {prev}\n  second: {debug}"
+                );
+            }
+        }
+
+        // Verify Roster tabs retain Alt+Shift+Left/Right and Git subtabs use global Alt+[/Alt+]
+        // (plus scoped [/] inside GitRail), with zero collision.
+        let debug_strings: Vec<String> = bindings.iter().map(|b| format!("{b:?}")).collect();
+        assert!(debug_strings.iter().any(|b| {
+            b.contains("NextRosterTab")
+                && b.contains("alt: true")
+                && b.contains("shift: true")
+                && b.contains(r#"key: "right""#)
+        }));
+        assert!(debug_strings.iter().any(|b| {
+            b.contains("PrevRosterTab")
+                && b.contains("alt: true")
+                && b.contains("shift: true")
+                && b.contains(r#"key: "left""#)
+        }));
+        assert!(debug_strings.iter().any(|b| {
+            b.contains("NextGitSubtab")
+                && b.contains("alt: true")
+                && b.contains(r#"key: "]""#)
+        }));
+        assert!(debug_strings.iter().any(|b| {
+            b.contains("PrevGitSubtab")
+                && b.contains("alt: true")
+                && b.contains(r#"key: "[""#)
+        }));
     }
 }
