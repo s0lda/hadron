@@ -239,20 +239,13 @@ impl Chamber {
         }
 
         let list_section: gpui::AnyElement = if all_artifacts.is_empty() {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .items_center()
-                .p_2()
-                .child(widgets::empty_state(
-                    Some(IconName::Inbox),
-                    "No Shared Artifacts",
-                    "No typed artifacts published yet. Quarks can publish diagrams, markdown, OpenAPI contracts, and diffs via `hadron_forge_artifact_publish`.",
-                ))
-                .into_any_element()
+            widgets::empty_state(
+                Some(IconName::Inbox),
+                "No Shared Artifacts",
+                "No typed artifacts published yet. Quarks can publish diagrams, markdown, OpenAPI contracts, and diffs via `hadron_forge_artifact_publish`.",
+            )
+            .flex_shrink_0()
+            .into_any_element()
         } else if filtered.is_empty() {
             widgets::empty_state(
                 None,
@@ -882,5 +875,37 @@ mod tests {
             vec!["arch-flow"]
         );
         assert!(filter_artifacts_with_query(&items, Some("diff"), "@architect").is_empty());
+    }
+
+    #[test]
+    fn test_artifacts_empty_state_is_top_aligned_without_centering_wrapper() {
+        let src = include_str!("artifacts.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let rail_fn = prod
+            .split("fn render_artifacts_rail(")
+            .nth(1)
+            .and_then(|s| s.split("fn render_artifact_card(").next())
+            .expect("render_artifacts_rail must exist in production code");
+
+        let empty_branch = rail_fn
+            .split("if all_artifacts.is_empty() {")
+            .nth(1)
+            .and_then(|s| s.split("} else if filtered.is_empty()").next())
+            .expect("all_artifacts.is_empty() branch must exist");
+
+        assert!(
+            empty_branch.contains("widgets::empty_state("),
+            "No Shared Artifacts state must route through SSOT widgets::empty_state"
+        );
+        assert!(
+            empty_branch.contains(".flex_shrink_0()"),
+            "No Shared Artifacts empty state must stay top-aligned with .flex_shrink_0()"
+        );
+        assert!(
+            !empty_branch.contains(".justify_center()")
+                && !empty_branch.contains(".items_center()")
+                && !empty_branch.contains(".flex_1()"),
+            "No Shared Artifacts empty state must not wrap empty_state in a centered flex_1 container"
+        );
     }
 }
