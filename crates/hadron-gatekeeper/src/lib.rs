@@ -55,5 +55,9 @@ pub use repo_monitor::*;
 pub mod liveness;
 pub use liveness::{audit_diff_liveness, LivenessReport, ReferenceFinder, UnwiredSymbol};
 pub mod claim_auditor;
-pub use claim_auditor::{audit_evidence_claims, audit_evidence_claims_with_ledger, ClaimAuditReport, ClaimVerdict};
+pub use claim_auditor::{
+    audit_evidence_claims, audit_evidence_claims_with_ledger,
+    audit_evidence_claims_with_ledger_and_head, ClaimAuditReport, ClaimVerdict,
+    STALE_EVIDENCE_COMMIT_GRACE_SECS,
+};
 

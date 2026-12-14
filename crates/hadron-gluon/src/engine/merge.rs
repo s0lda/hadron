@@ -739,9 +739,11 @@ pub(super) fn format_gate_advisory(
     }
 }
 
-/// Read the worktree's `HEAD` commit timestamp (Unix epoch seconds) via bounded `snapshot::git`.
+/// Read the worktree's `HEAD` commit author timestamp (Unix epoch seconds) via bounded `snapshot::git`.
+/// Uses `%at` (author time) rather than `%ct` (committer time) so rebasing onto `main` at the merge
+/// gate does not rewrite the timestamp and trigger false-positive `StaleEvidence` advisories.
 fn head_commit_epoch_secs(wt_path: &std::path::Path) -> Option<u64> {
-    crate::snapshot::git(wt_path, &["show", "-s", "--format=%ct", "HEAD"])
+    crate::snapshot::git(wt_path, &["show", "-s", "--format=%at", "HEAD"])
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
