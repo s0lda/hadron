@@ -142,6 +142,10 @@ pub struct RuntimeReliabilitySummary {
     pub worktree_errors: usize,
     pub liveness_advisories: usize,
     pub evidence_claim_advisories: usize,
+    #[serde(default)]
+    pub orchestrator_recoveries: usize,
+    #[serde(default)]
+    pub orchestrator_halts: usize,
 }
 
 /// Per-quark trajectory breakdown metrics extracted from `field.jsonl`.
@@ -220,6 +224,10 @@ pub struct EvalDelta {
     pub liveness_advisories_delta: isize,
     #[serde(default)]
     pub evidence_claim_advisories_delta: isize,
+    #[serde(default)]
+    pub orchestrator_recoveries_delta: isize,
+    #[serde(default)]
+    pub orchestrator_halts_delta: isize,
     #[serde(default)]
     pub turn_latency_p50_delta: Option<f64>,
     #[serde(default)]
@@ -314,6 +322,10 @@ impl TrajectoryEvalReport {
         out.push_str(&format!(
             "| Advisories (Rule 1 liveness / evidence claim) | {} / {} |\n",
             self.reliability.liveness_advisories, self.reliability.evidence_claim_advisories
+        ));
+        out.push_str(&format!(
+            "| Orchestrator (recoveries / halts) | {} / {} |\n",
+            self.reliability.orchestrator_recoveries, self.reliability.orchestrator_halts
         ));
 
         if !self.per_quark.is_empty() {
@@ -467,6 +479,10 @@ impl EvalDelta {
             evidence_claim_advisories_delta: candidate.reliability.evidence_claim_advisories
                 as isize
                 - baseline.reliability.evidence_claim_advisories as isize,
+            orchestrator_recoveries_delta: candidate.reliability.orchestrator_recoveries as isize
+                - baseline.reliability.orchestrator_recoveries as isize,
+            orchestrator_halts_delta: candidate.reliability.orchestrator_halts as isize
+                - baseline.reliability.orchestrator_halts as isize,
             turn_latency_p50_delta: match (
                 baseline.turn_latency.p50_secs,
                 candidate.turn_latency.p50_secs,
@@ -531,6 +547,10 @@ impl EvalDelta {
         out.push_str(&format!(
             "| Advisories (Rule 1 liveness / evidence claim) | {:+} / {:+} |\n",
             self.liveness_advisories_delta, self.evidence_claim_advisories_delta
+        ));
+        out.push_str(&format!(
+            "| Orchestrator (recoveries / halts) | {:+} / {:+} |\n",
+            self.orchestrator_recoveries_delta, self.orchestrator_halts_delta
         ));
         if let Some(d) = self.turn_latency_p50_delta {
             out.push_str(&format!("| Turn latency p50 | {:+.1}s |\n", d));
@@ -954,6 +974,8 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         merged.reliability.worktree_errors += r.reliability.worktree_errors;
         merged.reliability.liveness_advisories += r.reliability.liveness_advisories;
         merged.reliability.evidence_claim_advisories += r.reliability.evidence_claim_advisories;
+        merged.reliability.orchestrator_recoveries += r.reliability.orchestrator_recoveries;
+        merged.reliability.orchestrator_halts += r.reliability.orchestrator_halts;
 
         for (quark_id, q) in &r.per_quark {
             let dst = merged.per_quark.entry(quark_id.clone()).or_default();
@@ -2016,6 +2038,14 @@ fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
                 if body.contains("Evidence Claim Advisory") {
                     summary.evidence_claim_advisories += 1;
                 }
+                if body.contains("(orchestrator recovery ")
+                    || (body.contains("Orchestrator `") && body.contains("recovering assignment"))
+                {
+                    summary.orchestrator_recoveries += 1;
+                }
+                if body.contains("ORCHESTRATOR HALTED — SWARM STOPPED") {
+                    summary.orchestrator_halts += 1;
+                }
             }
             _ => {}
         }
@@ -2646,6 +2676,8 @@ mod tests {
                 worktree_errors: 1,
                 liveness_advisories: 2,
                 evidence_claim_advisories: 1,
+                orchestrator_recoveries: 0,
+                orchestrator_halts: 0,
             }
         );
 
@@ -2707,6 +2739,71 @@ mod tests {
 
         let report = evaluate_field_events(&events, &roster, &skills);
         assert_eq!(report.reliability.quota_depleted_skips, 2);
+    }
+
+    #[test]
+    fn eval_counts_orchestrator_recoveries_and_halts_and_merges_reports() {
+        let roster = test_roster();
+        let skills = builtins();
+        let events = vec![
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Orchestrator `orch` hit a turn timeout/stall (print_timeout); worktree checkpointed, session reset, and auto-retrying assignment (orchestrator recovery 1/2)…".to_string(),
+                },
+            )
+            .with_severity(hadron_lattice::Severity::Warning),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Orchestrator `orch` crashed unexpectedly (exit 137); worktree checkpointed, session reset, and recovering assignment (orchestrator recovery 1/1)…".to_string(),
+                },
+            )
+            .with_severity(hadron_lattice::Severity::Warning),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "ORCHESTRATOR HALTED — SWARM STOPPED\nOrchestrator `orch` hit an unrecoverable `HardQuota(CreditsExhausted)` failure".to_string(),
+                },
+            )
+            .with_severity(hadron_lattice::Severity::Error),
+            // Negative controls: non-Gluon prose and gate handback logs must not count.
+            Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "ORCHESTRATOR HALTED — SWARM STOPPED (orchestrator recovery 1/1)".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Message {
+                    body: format!(
+                        "@opus {GATE_HANDBACK_MARKER}\ntest output: ORCHESTRATOR HALTED — SWARM STOPPED"
+                    ),
+                },
+            ),
+        ];
+
+        let r1 = evaluate_field_events(&events, &roster, &skills);
+        assert_eq!(r1.reliability.stream_error_retries, 1);
+        assert_eq!(r1.reliability.orchestrator_recoveries, 2);
+        assert_eq!(r1.reliability.orchestrator_halts, 1);
+
+        let r2 = evaluate_field_events(&events[..1], &roster, &skills);
+        let merged = merge_reports(&[r1.clone(), r2.clone()]);
+        assert_eq!(merged.reliability.orchestrator_recoveries, 3);
+        assert_eq!(merged.reliability.orchestrator_halts, 1);
+
+        let delta = EvalDelta::diff(&r2, &r1);
+        assert_eq!(delta.orchestrator_recoveries_delta, 1);
+        assert_eq!(delta.orchestrator_halts_delta, 1);
+        assert!(r1.to_markdown().contains("| Orchestrator (recoveries / halts) | 2 / 1 |"));
+        assert!(delta.to_markdown().contains("| Orchestrator (recoveries / halts) | +1 / +1 |"));
     }
 
     #[test]

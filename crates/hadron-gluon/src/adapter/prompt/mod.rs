@@ -231,6 +231,38 @@ pub fn frame_interrupted_resumption(interrupted_task: &str, new_message: &str) -
     )
 }
 
+/// Frame a task whose previous attempt timed out or crashed unexpectedly after
+/// best-effort worktree checkpointing and session reset, so the resumed quark
+/// inspects its branch state (`git status` / `git log`) and avoids repeating
+/// blocking long waits (such as `gh run watch`).
+pub fn frame_error_recovery_resumption(
+    original_task: &str,
+    err_summary: &str,
+    attempt: usize,
+    max_attempts: usize,
+    is_timeout: bool,
+) -> String {
+    let reason_label = if is_timeout {
+        "timed out"
+    } else {
+        "failed unexpectedly"
+    };
+    let clipped_err = hadron_lattice::session_title::truncate_title(err_summary, 800);
+    format!(
+        "Your previous attempt on this assignment {reason_label} (recovery attempt \
+         {attempt}/{max_attempts}). Your session was reset and any dirty worktree \
+         changes from that attempt were checkpointed as a WIP commit on this branch.\n\
+         - Inspect `git status` and `git log -n 5` first so you build on already-committed \
+           progress instead of repeating finished work.\n\
+         - Do NOT repeat long-running blocking waits (for example `gh run watch`, long \
+           `sleep` loops, or unbounded background polling); use non-blocking status checks \
+           such as `gh run list` / `gh run view` instead.\n\
+         - Complete the original task below and report your outcome.\n\n\
+         ## Previous attempt failure\n{clipped_err}\n\n\
+         ## Original task\n{original_task}"
+    )
+}
+
 /// Description of available forge tools.
 pub(crate) const AVAILABLE_FORGE_TOOLS_DESCRIPTION: &str =
     "# Available Hadron Forge Tools\n\
@@ -1179,5 +1211,33 @@ mod roster_energy_tests {
         let with_rules = build(&proj, &q);
         assert!(with_rules.contains("# Project Gate Rules"));
         assert!(with_rules.contains("[BLOCK] `no-todo`"));
+    }
+
+    #[test]
+    fn frame_error_recovery_resumption_distinguishes_timeout_and_crash() {
+        let timeout_prompt = frame_error_recovery_resumption(
+            "Ship v0.33.98",
+            "AGY_ERROR: print timeout after 29m0s",
+            1,
+            2,
+            true,
+        );
+        assert!(timeout_prompt.contains("timed out (recovery attempt 1/2)"));
+        assert!(timeout_prompt.contains("git status"));
+        assert!(timeout_prompt.contains("git log"));
+        assert!(timeout_prompt.contains("gh run watch"));
+        assert!(timeout_prompt.contains("Ship v0.33.98"));
+        assert!(timeout_prompt.contains("print timeout after 29m0s"));
+
+        let crash_prompt = frame_error_recovery_resumption(
+            "Coordinate wave 5",
+            "unexpected exit status 137",
+            1,
+            1,
+            false,
+        );
+        assert!(crash_prompt.contains("failed unexpectedly (recovery attempt 1/1)"));
+        assert!(crash_prompt.contains("Coordinate wave 5"));
+        assert!(crash_prompt.contains("unexpected exit status 137"));
     }
 }

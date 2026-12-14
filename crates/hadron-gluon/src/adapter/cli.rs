@@ -529,6 +529,73 @@ pub fn is_hard_quota_error(msg: &str) -> bool {
     classify_hard_quota_error(msg).is_some()
 }
 
+/// Typed classification of a quark turn failure for engine auto-retry,
+/// orchestrator crash recovery, and halt diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnFailureClass {
+    HardQuota(HardQuotaKind),
+    ModelCapacity,
+    TurnTimeout,
+    TransientRetryable,
+    NonRetryable,
+    Unknown,
+}
+
+impl std::fmt::Display for TurnFailureClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HardQuota(HardQuotaKind::RollingWindow) => {
+                f.write_str("HardQuota(RollingWindow)")
+            }
+            Self::HardQuota(HardQuotaKind::CreditsExhausted) => {
+                f.write_str("HardQuota(CreditsExhausted)")
+            }
+            Self::ModelCapacity => f.write_str("ModelCapacity"),
+            Self::TurnTimeout => f.write_str("TurnTimeout"),
+            Self::TransientRetryable => f.write_str("TransientRetryable"),
+            Self::NonRetryable => f.write_str("NonRetryable"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+/// Returns `true` when a CLI turn failed due to a CLI turn-execution deadline
+/// (for example `agy --print-timeout` exiting with `reason: "print_timeout"` or
+/// `DEADLINE_EXCEEDED` timeout), even if the envelope also carries `"retryable":false`.
+pub fn is_cli_turn_timeout_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("\"reason\":\"print_timeout\"")
+        || lower.contains("\"reason\": \"print_timeout\"")
+        || lower.contains("print timeout after")
+        || (lower.contains("deadline_exceeded")
+            && (lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("print_timeout")))
+}
+
+/// Single-source-of-truth classifier for quark turn failures.
+///
+/// Precedence: `HardQuota` > `ModelCapacity` > `TurnTimeout` > `NonRetryable`
+/// > `TransientRetryable` > `Unknown`.
+pub fn classify_turn_failure(msg: &str) -> TurnFailureClass {
+    if let Some(kind) = classify_hard_quota_error(msg) {
+        return TurnFailureClass::HardQuota(kind);
+    }
+    if is_model_capacity_error(msg) {
+        return TurnFailureClass::ModelCapacity;
+    }
+    if is_cli_turn_timeout_error(msg) {
+        return TurnFailureClass::TurnTimeout;
+    }
+    if is_explicitly_non_retryable_cli_error(msg) {
+        return TurnFailureClass::NonRetryable;
+    }
+    if is_retryable_cli_error(msg) {
+        return TurnFailureClass::TransientRetryable;
+    }
+    TurnFailureClass::Unknown
+}
+
 /// Returns `true` if an error string indicates server-side model capacity or
 /// overload exhaustion (`"no capacity available"`, `"503"` + `"unavailable"`,
 /// or `"overloaded"`). Distinct from [`is_hard_quota_error`] so it never writes
@@ -2408,6 +2475,60 @@ mod tests {
         assert!(!is_hard_quota_error(spaced_non_retryable));
         assert!(!is_retryable_cli_error(compact_non_retryable));
         assert!(!is_retryable_cli_error(spaced_non_retryable));
+    }
+
+    #[test]
+    fn classifies_print_timeout_and_turn_failure_precedence() {
+        let real_print_timeout = r#"agy exited with 3: root agent idle; waiting up to 29m0s for 1 background task(s)
+[agy] print timeout after 29m0s with 1 background task(s) still running; terminating them
+AGY_ERROR: {"short_error":"print timeout after 29m0s while the agent was waiting on 1 background task(s); the response may be incomplete","status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}"#;
+        assert!(is_cli_turn_timeout_error(real_print_timeout));
+        assert_eq!(
+            classify_turn_failure(real_print_timeout),
+            TurnFailureClass::TurnTimeout
+        );
+        // Existing helper preserves `"retryable":false` rejection.
+        assert!(!is_retryable_cli_error(real_print_timeout));
+
+        // Precedence: HardQuota > ModelCapacity > TurnTimeout > NonRetryable > TransientRetryable > Unknown.
+        assert_eq!(
+            classify_turn_failure(
+                r#"Your AI credits balance is too low to continue; "reason":"print_timeout" "retryable":false"#
+            ),
+            TurnFailureClass::HardQuota(HardQuotaKind::CreditsExhausted)
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"Quota exceeded for model; "reason":"print_timeout" "retryable":false"#
+            ),
+            TurnFailureClass::HardQuota(HardQuotaKind::RollingWindow)
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"503 UNAVAILABLE: No capacity available; "reason":"print_timeout" "retryable":false"#
+            ),
+            TurnFailureClass::ModelCapacity
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"AGY_ERROR: {"status":"DEADLINE_EXCEEDED","short_error":"request timed out","retryable":false}"#
+            ),
+            TurnFailureClass::TurnTimeout
+        );
+        assert_eq!(
+            classify_turn_failure(
+                r#"AGY_ERROR: {"status":"DEADLINE_EXCEEDED","short_error":"invalid payload","retryable":false}"#
+            ),
+            TurnFailureClass::NonRetryable
+        );
+        assert_eq!(
+            classify_turn_failure("429 Too Many Requests"),
+            TurnFailureClass::TransientRetryable
+        );
+        assert_eq!(
+            classify_turn_failure("unexpected exit status 42"),
+            TurnFailureClass::Unknown
+        );
     }
 
     #[tokio::test]

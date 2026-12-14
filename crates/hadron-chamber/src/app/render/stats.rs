@@ -2658,6 +2658,7 @@ mod tests {
             worktree_errors: 0,
             liveness_advisories: 3,
             evidence_claim_advisories: 1,
+            ..Default::default()
         };
         assert_eq!(reliability_issue_count(&report.reliability), 7);
         assert!(!has_severe_reliability_error(&report.reliability));

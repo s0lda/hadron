@@ -6935,6 +6935,7 @@ mod tests {
                 worktree_errors: 1,
                 liveness_advisories: 3,
                 evidence_claim_advisories: 5,
+                ..Default::default()
             },
             turn_latency: Default::default(),
             gate_latency: Default::default(),
