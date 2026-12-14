@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.98",
+        date: Some("2026-12-14"),
+        added: &[
+            "Typed TurnFailureClass, Resumable print_timeout Auto-Retry & Orchestrator Crash Recovery (hadron-gluon): Added TurnFailureClass (HardQuota > ModelCapacity > TurnTimeout > NonRetryable > TransientRetryable > Unknown), frame_error_recovery_resumption, resumable TurnTimeout auto-retry for worktree and orchestrator turns, bounded Unknown crash recovery (1 retry), ORCHESTRATOR HALTED diagnostics with unlanded commits and /reboot or /unbench guidance, and eval recovery/halt telemetry",
+        ],
+        changed: &[
+            "Parallel Linux CI Split & Non-Blocking Release Verification (ci.yml, hadron-gluon): Split Linux CI into parallel headless-and-backend and linux-gui jobs with isolated Rust caches preserving every check, and updated release.md to require non-blocking gh run list/view checks instead of blocking gh run watch",
+        ],
+        fixed: &[
+            "Startup & Periodic GitHub Title Bar Badge Auto-Refresh (hadron-chamber): Added should_auto_refresh_github, in-flight/cadence tracking, remote-change reset, and github_monitor_pill_spec so GitHub security alerts, failed Actions, open issues, and open PRs load automatically off-thread at launch without opening Git > Remote & Issues",
+        ],
+    },
+    Release {
         version: "0.33.97",
         date: Some("2026-12-14"),
         added: &[
