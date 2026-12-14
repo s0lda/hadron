@@ -5,6 +5,17 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.99] - 2026-12-14
+
+### Added
+- **On-Disk Caching & Instant Startup Hydration for `Visualizer > Features` (`hadron-chamber`)**:
+  - Extended `VisualizerGraphsDiskCache` (`.hadron/cache/visualizer_graphs.json`) in `crates/hadron-chamber/src/workspace_io.rs` with backwards-compatible `feature_fingerprint` and `feature_graph` (`CachedFeatureGraph`) fields, serialized cache writes via `visualizer_cache_io_lock()`, updated `revalidate(...)` to skip rebuilding unchanged feature graphs, and added atomic `CachedFeatureGraph::build_and_save`.
+  - Updated `Chamber::warm_visualizer_graphs` and `Chamber::refresh_feature_graph` in `crates/hadron-chamber/src/app/render/visualizer.rs` so Phase 1 hydrates `cached_feature_graph` immediately on startup from disk (matching `Dependencies` and `Nucleus Graph`) and Phase 2 revalidates `.hadron/nucleus/features.md` in the background, keeping `crates/hadron-chamber/src/app/render/features_graph.rs` strictly `UI Is Display Only`.
+
+### Fixed
+- **Top-Aligned `Mission > Artifacts` Empty State (`hadron-chamber`)**:
+  - Removed the vertically centering `flex_1` wrapper around `widgets::empty_state` in `crates/hadron-chamber/src/app/render/artifacts.rs` so `"No Shared Artifacts"` aligns cleanly at the top of the panel matching `"No Matching Artifacts"` and sibling Mission/Git tabs.
+
 ## [0.33.98] - 2026-12-14
 
 ### Added

@@ -23,6 +23,17 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.33.99",
+        date: Some("2026-12-14"),
+        added: &[
+            "On-Disk Caching & Instant Startup Hydration for Visualizer > Features (hadron-chamber): Extended VisualizerGraphsDiskCache (.hadron/cache/visualizer_graphs.json) with backwards-compatible feature_fingerprint and CachedFeatureGraph persistence, serialized cache saves via visualizer_cache_io_lock(), hydrated cached_feature_graph immediately on launch in warm_visualizer_graphs Phase 1, and persisted background/manual refreshes via CachedFeatureGraph::build_and_save",
+        ],
+        changed: &[],
+        fixed: &[
+            "Top-Aligned Mission > Artifacts Empty State (hadron-chamber): Removed the centered flex_1 wrapper around widgets::empty_state in render_artifacts_rail so No Shared Artifacts sits cleanly at the top of the panel matching sibling tabs",
+        ],
+    },
+    Release {
         version: "0.33.98",
         date: Some("2026-12-14"),
         added: &[
