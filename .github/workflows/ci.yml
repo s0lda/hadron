@@ -18,9 +18,9 @@ env:
 
 jobs:
   headless-and-backend:
-    name: Linux build, GUI & backend tests & installer scripts
+    name: Linux headless, backend tests & installer scripts
     runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -30,27 +30,16 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux GUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev
-
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-headless-backend
 
       - name: Headless check, build & lib tests (no GPUI/Vulkan)
         run: |
           cargo check -p hadron --no-default-features --bins
           cargo build -p hadron --no-default-features --bins
           cargo test -p hadron --no-default-features --lib
-
-      - name: Chamber GUI check & lib tests
-        env:
-          DISPLAY: ""
-          WAYLAND_DISPLAY: ""
-        run: |
-          cargo check -p hadron --features gui --all-targets
-          cargo test --no-fail-fast -p hadron --features gui --lib
 
       - name: Backend crate tests
         run: |
@@ -69,6 +58,37 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           ./target/debug/hadron-gluon audit-diff --base "origin/${BASE_REF}" --format github
+
+  linux-gui:
+    name: Linux Chamber GUI check & lib tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-gui
+
+      - name: Chamber GUI check & lib tests
+        env:
+          DISPLAY: ""
+          WAYLAND_DISPLAY: ""
+        run: |
+          cargo check -p hadron --features gui --all-targets
+          cargo test --no-fail-fast -p hadron --features gui --lib
 
   windows-headless-and-backend:
     name: Windows headless build & backend tests
