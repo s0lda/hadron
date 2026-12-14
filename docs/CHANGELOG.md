@@ -5,6 +5,33 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.97] - 2026-12-14
+
+### Added
+- **Context-Aware Inspector `Ctrl+F` Search & `Escape` Dismissal (`hadron-chamber`)**:
+  - Added pure `FindTarget` / `resolve_find_target` routing so `Ctrl+F` / `Cmd+F` focuses the active Inspector rail search input (`Files`, `Git` Branches/Graph/Diff/3-Way, `Mission > Artifacts`, and `Visualizer` Dependencies/Nucleus Graph/Features) when focus is in the Inspector rail while preserving Chat inline Find, Event Log search, and Terminal pass-through (`crates/hadron-chamber/src/app/{mod,actions,render/mod}.rs`).
+  - Extended `handle_escape_dismiss` (`dismiss_focused_inspector_search`) so pressing `Esc` inside a focused Inspector search input clears its query (rebuilding filtered rows) and returns focus cleanly.
+- **Sticky Billing/Credit-Exhaustion Benching & Broadcast Depleted-Skip Telemetry (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`)**:
+  - Typed `HardQuotaKind::{RollingWindow, CreditsExhausted}` (`classify_hard_quota_error`) in `crates/hadron-gluon/src/adapter/cli.rs` and added backwards-compatible `#[serde(default)] pub sticky: bool`, `CooldownEntry::is_active`, and `set_sticky_cooldown` (preserving `COOLDOWN_SCHEMA_VERSION = 1`) in `crates/hadron-lattice/src/quota.rs`.
+  - Auto-benches credit-exhaustion errors stickily until explicitly cleared via `/unbench <id>`, surfaces `BENCHED STICKY` status across Roster/engine/RPC (`crates/hadron-gluon/src/{engine,engine/run,rpc_server/dispatcher}.rs`, `crates/hadron-chamber/src/app/render/roster.rs`), and records non-waking broadcast depleted-skip telemetry counted by `eval.rs::quota_depleted_skips`.
+- **`GPUI Canvas Explicit Sizing Guard`, Stale Pre-`HEAD` Evidence Auditing & One-Command Windows Cross-Check (`hadron-gatekeeper`, `hadron-gluon`, `scripts/`)**:
+  - Added `CanvasSizingTracker` (`GPUI Canvas Explicit Sizing Guard`) in `InvariantLinter` flagging production `canvas(` / `gpui::canvas(` chains in `crates/hadron-chamber/src/app/render/` that omit explicit sizing (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+  - Added `ClaimVerdict::StaleEvidence` and `audit_evidence_claims_with_ledger_and_head` (using `HEAD` author timestamp `%at` and a 120s test-then-commit grace when the gate passes, with strict pre-`HEAD` diagnostics on gate failure) wired through `engine/merge.rs` (`crates/hadron-gatekeeper/src/{claim_auditor,lib}.rs`, `crates/hadron-gluon/src/engine/merge.rs`).
+  - Added executable `scripts/check-windows.sh` wrapping `x86_64-pc-windows-msvc` `CC`/`AR`/`RC` stubs with `trap` cleanup for one-command Linux cross-target verification.
+
+### Changed
+- **Windowed `Mission > Time Travel` Scrubber & Consolidated SSOT `widgets.rs` Source Scanner (`hadron-chamber`)**:
+  - Bounded `time_travel_inspector` rendering via `compute_scrub_window` (`SCRUBBER_WINDOW_SIZE = 80`) with Earlier/Later/Latest jump controls for O(1) Lavapipe frame times on large sessions, and replaced translucent hover on `"Jump to Live"` with opaque `theme::accent_secondary()` (`crates/hadron-chamber/src/app/render/scrubber.rs`).
+  - Consolidated duplicated `prod_code_only` source scanners in `crates/hadron-chamber/src/app/widgets.rs` onto a single comment- and string-literal-stripping SSOT helper (`strip_comments_and_string_literals`) expanding coverage across `features_graph.rs`, `chat.rs`, `roster.rs`, `titlebar.rs`, and `selector.rs`.
+- **Linux GUI CI Coverage & Aligned Release Skill (`ci.yml`, `hadron-gluon`)**:
+  - Updated `.github/workflows/ci.yml` with `timeout-minutes: 35`, Linux GUI dependencies (`libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libvulkan-dev`), and `cargo check -p hadron --features gui --all-targets` + `cargo test --no-fail-fast -p hadron --features gui --lib`, and updated `crates/hadron-gluon/invariants/skills/release.md` to reference `releases.rs`, `--cleanup=verbatim`, mandatory post-edit full gates, and post-push CI checks.
+
+### Fixed
+- **GitHub CI `test_install_script.sh` `SIGPIPE` Race & Installer Test Determinism (`tests/`, `install.sh`)**:
+  - Eliminated the `set -euo pipefail` + `dash` + `| grep -q` `SIGPIPE` race (`echo: I/O error`) by capturing stdout before matching in `tests/test_install_script.sh` and `tests/test_install_ps1.sh`, added a 20x pipe-safety stress check, and added `HADRON_LATEST_URL` offline `--latest` support and heredoc dry-run output in `install.sh`.
+- **Global `Alt+Shift+Left/Right` Keybinding Collision (`hadron-chamber`)**:
+  - Rebound global `NextGitSubtab` / `PrevGitSubtab` from `alt-shift-right` / `alt-shift-left` to `alt-]` / `alt-[` so `NextRosterTab` / `PrevRosterTab` are no longer shadowed, synchronized `SHORTCUT_GROUPS` and `docs/commands.md`, and added `default_key_bindings_has_no_duplicate_keystroke_context_pairs` regression coverage (`crates/hadron-chamber/src/app/mod.rs`).
+
 ## [0.33.96] - 2026-12-13
 
 ### Added
