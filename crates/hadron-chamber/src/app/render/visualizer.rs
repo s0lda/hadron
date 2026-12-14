@@ -2873,7 +2873,10 @@ pub use crate::workspace_io::{
     compute_nucleus_graph_fingerprint, CachedCrateGraph, VisualizerGraphsDiskCache,
 };
 #[cfg(test)]
-use crate::workspace_io::{compute_crate_graph_fingerprint, VISUALIZER_GRAPHS_CACHE_VERSION};
+use crate::workspace_io::{
+    compute_crate_graph_fingerprint, compute_features_fingerprint, CachedFeatureGraph,
+    VISUALIZER_GRAPHS_CACHE_VERSION,
+};
 
 /// Computes normalized viewport coordinates `(u, v)` in `[0.16, 0.84]` for each crate position
 /// so that both the Bezier dependency canvas and the positioned crate node cards share the exact
@@ -2952,9 +2955,16 @@ impl super::Chamber {
 
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let need_hydration = self.cached_crate_graph.borrow().is_none()
-            || self.cached_nucleus_graph.borrow().is_none();
-        let had_feature_in_mem = self.cached_feature_graph.borrow().is_some();
-        let prev_features_fp = self.cached_features_fingerprint;
+            || self.cached_nucleus_graph.borrow().is_none()
+            || self.cached_feature_graph.borrow().is_none();
+
+        let mut had_crate_in_mem = self.cached_crate_graph.borrow().is_some();
+        let mut had_nucleus_in_mem = self
+            .cached_nucleus_graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|ng| ng.nodes.is_empty() || !ng.note_bodies.is_empty());
+        let mut had_feature_in_mem = self.cached_feature_graph.borrow().is_some();
 
         cx.spawn(async move |this, cx| {
             // Phase 1: Fast disk cache load so tabs render immediately at startup
@@ -2964,12 +2974,11 @@ impl super::Chamber {
                 .spawn(async move { VisualizerGraphsDiskCache::load(&repo_for_load) })
                 .await;
 
-            let mut had_crate_in_mem = !need_hydration;
-            let mut had_nucleus_in_mem = !need_hydration;
-
             if need_hydration {
                 let hydrated_crate = disk_cache.crate_graph.clone();
                 let hydrated_nucleus = disk_cache.nucleus_graph.clone();
+                let hydrated_feature = disk_cache.feature_graph.clone();
+                let hydrated_feature_fp = disk_cache.feature_fingerprint;
                 let _ = this.update(cx, |chamber, cx| {
                     let mut hydrated = false;
                     if chamber.cached_crate_graph.borrow().is_none() {
@@ -2984,12 +2993,22 @@ impl super::Chamber {
                             hydrated = true;
                         }
                     }
+                    if chamber.cached_feature_graph.borrow().is_none() {
+                        if let Some(fg) = hydrated_feature {
+                            *chamber.cached_feature_graph.borrow_mut() = Some(fg);
+                            if let Some(fp) = hydrated_feature_fp {
+                                chamber.cached_features_fingerprint = fp;
+                            }
+                            hydrated = true;
+                        }
+                    }
                     had_crate_in_mem = chamber.cached_crate_graph.borrow().is_some();
                     had_nucleus_in_mem = chamber
                         .cached_nucleus_graph
                         .borrow()
                         .as_ref()
                         .is_some_and(|ng| ng.nodes.is_empty() || !ng.note_bodies.is_empty());
+                    had_feature_in_mem = chamber.cached_feature_graph.borrow().is_some();
                     if hydrated {
                         cx.notify();
                     }
@@ -2998,24 +3017,18 @@ impl super::Chamber {
 
             // Phase 2: Check metadata fingerprints in background and rebuild only stale graphs
             let repo_for_revalidate = repo_root.clone();
-            let (rebuilt_crate, rebuilt_nucleus, nucleus_fp, rebuilt_features, features_fp) = cx
+            let (rebuilt_crate, rebuilt_nucleus, rebuilt_features, nucleus_fp, features_fp) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (cg, ng) = disk_cache.revalidate(
+                    let (cg, ng, fg) = disk_cache.revalidate(
                         &repo_for_revalidate,
                         !had_crate_in_mem,
                         !had_nucleus_in_mem,
+                        !had_feature_in_mem,
                     );
                     let fp = compute_nucleus_graph_fingerprint(&repo_for_revalidate);
                     let f_fp = crate::workspace_io::compute_features_fingerprint(&repo_for_revalidate);
-                    let fg = if !had_feature_in_mem || f_fp != prev_features_fp {
-                        Some(crate::workspace_io::CachedFeatureGraph::build(
-                            &repo_for_revalidate,
-                        ))
-                    } else {
-                        None
-                    };
-                    (cg, ng, fp, fg, f_fp)
+                    (cg, ng, fg, fp, f_fp)
                 })
                 .await;
 
@@ -3041,7 +3054,8 @@ impl super::Chamber {
     }
 
     /// Forces an asynchronous background rebuild of `CachedFeatureGraph` from
-    /// `.hadron/nucleus/features.md` without blocking the UI thread.
+    /// `.hadron/nucleus/features.md` and persists it to `.hadron/cache/visualizer_graphs.json`
+    /// without blocking the UI thread.
     pub(crate) fn refresh_feature_graph(&self, cx: &mut Context<Self>) {
         if self.cached_feature_graph_loading.get() {
             return;
@@ -3053,7 +3067,7 @@ impl super::Chamber {
             let (rebuilt, fp) = cx
                 .background_executor()
                 .spawn(async move {
-                    let built = crate::workspace_io::CachedFeatureGraph::build(&repo_for_build);
+                    let built = crate::workspace_io::CachedFeatureGraph::build_and_save(&repo_for_build);
                     let fp = crate::workspace_io::compute_features_fingerprint(&repo_for_build);
                     (built, fp)
                 })
@@ -4210,6 +4224,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            root.join(".hadron/nucleus/features.md"),
+            "| Feature | Description | Status | Entrypoint Files |\n|---|---|---|---|\n| **Alpha** | Alpha feature | Active | `crates/alpha/src/lib.rs` |\n",
+        )
+        .unwrap();
+        std::fs::write(
             notes_dir.join("note-a.md"),
             "---\nname: note-a\ndescription: First note\n---\nHello world.\n",
         )
@@ -4217,26 +4236,33 @@ mod tests {
 
         let crate_fp_1 = compute_crate_graph_fingerprint(root);
         let nucleus_fp_1 = compute_nucleus_graph_fingerprint(root);
+        let feature_fp_1 = compute_features_fingerprint(root);
         assert_eq!(crate_fp_1, compute_crate_graph_fingerprint(root));
         assert_eq!(nucleus_fp_1, compute_nucleus_graph_fingerprint(root));
+        assert_eq!(feature_fp_1, compute_features_fingerprint(root));
 
         // Initial revalidate populates .hadron/cache/visualizer_graphs.json
         let mut cache = VisualizerGraphsDiskCache::load(root);
-        let (cg_1_opt, ng_1_opt) = cache.revalidate(root, false, false);
+        let (cg_1_opt, ng_1_opt, fg_1_opt) = cache.revalidate(root, false, false, false);
         let cg_1 = cg_1_opt.expect("cold cache must build crate graph");
         let ng_1 = ng_1_opt.expect("cold cache must build nucleus graph");
+        let fg_1 = fg_1_opt.expect("cold cache must build feature graph");
+        assert_eq!(fg_1.nodes.len(), 1);
         assert!(VisualizerGraphsDiskCache::cache_path(root).is_file());
 
-        // Second revalidate with unchanged files is a pure cache hit (returns None, None)
+        // Second revalidate with unchanged files is a pure cache hit (returns None, None, None)
         let mut disk = VisualizerGraphsDiskCache::load(root);
         assert_eq!(disk.version, VISUALIZER_GRAPHS_CACHE_VERSION);
         assert_eq!(disk.crate_fingerprint, Some(crate_fp_1));
         assert_eq!(disk.nucleus_fingerprint, Some(nucleus_fp_1));
+        assert_eq!(disk.feature_fingerprint, Some(feature_fp_1));
         assert_eq!(disk.crate_graph.as_ref(), Some(&cg_1));
         assert_eq!(disk.nucleus_graph.as_ref(), Some(&ng_1));
-        let (hit_cg, hit_ng) = disk.revalidate(root, false, false);
+        assert_eq!(disk.feature_graph.as_ref(), Some(&fg_1));
+        let (hit_cg, hit_ng, hit_fg) = disk.revalidate(root, false, false, false);
         assert!(hit_cg.is_none(), "unchanged crate graph should not rebuild");
         assert!(hit_ng.is_none(), "unchanged nucleus graph should not rebuild");
+        assert!(hit_fg.is_none(), "unchanged feature graph should not rebuild");
 
         // Mutating a note invalidates only the nucleus fingerprint and rebuilds only Nucleus Graph
         std::fs::write(
@@ -4247,14 +4273,17 @@ mod tests {
         let nucleus_fp_2 = compute_nucleus_graph_fingerprint(root);
         assert_ne!(nucleus_fp_1, nucleus_fp_2);
         assert_eq!(crate_fp_1, compute_crate_graph_fingerprint(root));
+        assert_eq!(feature_fp_1, compute_features_fingerprint(root));
 
-        let (rebuilt_cg, rebuilt_ng) = disk.revalidate(root, false, false);
+        let (rebuilt_cg, rebuilt_ng, rebuilt_fg) = disk.revalidate(root, false, false, false);
         assert!(rebuilt_cg.is_none(), "crate graph should stay cached when only notes change");
+        assert!(rebuilt_fg.is_none(), "feature graph should stay cached when only notes change");
         let ng_2 = rebuilt_ng.expect("nucleus graph must rebuild when a note is added");
         assert_eq!(ng_2.nodes.len(), 2);
         let disk_after_note = VisualizerGraphsDiskCache::load(root);
         assert_eq!(disk_after_note.nucleus_fingerprint, Some(nucleus_fp_2));
         assert_eq!(disk_after_note.crate_fingerprint, Some(crate_fp_1));
+        assert_eq!(disk_after_note.feature_fingerprint, Some(feature_fp_1));
 
         // Mutating invariants/always.md also invalidates the nucleus fingerprint
         let inv_dir = root.join(".hadron/nucleus/invariants");
@@ -4269,19 +4298,81 @@ mod tests {
 
         // Mutating a crate source file invalidates only the crate fingerprint and rebuilds only Crate Graph
         let mut disk_inv = VisualizerGraphsDiskCache::load(root);
-        let (_, rebuilt_ng_inv) = disk_inv.revalidate(root, false, false);
+        let (_, rebuilt_ng_inv, rebuilt_fg_inv) = disk_inv.revalidate(root, false, false, false);
         assert!(rebuilt_ng_inv.is_some(), "nucleus graph must rebuild when invariants/always.md changes");
+        assert!(rebuilt_fg_inv.is_none(), "feature graph should stay cached when invariants change");
         std::fs::write(crate_src.join("extra.rs"), "use crate::sub;\n").unwrap();
         let crate_fp_2 = compute_crate_graph_fingerprint(root);
         assert_ne!(crate_fp_1, crate_fp_2);
 
         let mut disk_2 = VisualizerGraphsDiskCache::load(root);
-        let (rebuilt_cg_2, rebuilt_ng_2) = disk_2.revalidate(root, false, false);
+        let (rebuilt_cg_2, rebuilt_ng_2, rebuilt_fg_2) =
+            disk_2.revalidate(root, false, false, false);
         assert!(rebuilt_ng_2.is_none(), "nucleus graph should stay cached when only crate src changes");
+        assert!(rebuilt_fg_2.is_none(), "feature graph should stay cached when only crate src changes");
         let cg_2 = rebuilt_cg_2.expect("crate graph must rebuild when src changes");
         assert_eq!(cg_2.topology.crate_modules.len(), 2);
         let disk_after_crate = VisualizerGraphsDiskCache::load(root);
         assert_eq!(disk_after_crate.crate_fingerprint, Some(crate_fp_2));
+
+        // Mutating features.md invalidates feature graph (and nucleus graph) without rebuilding crate graph,
+        // and CachedFeatureGraph::build_and_save persists updates directly to disk.
+        std::fs::write(
+            root.join(".hadron/nucleus/features.md"),
+            "| Feature | Description | Status | Entrypoint Files |\n|---|---|---|---|\n| **Alpha** | Alpha feature | Active | `crates/alpha/src/lib.rs` |\n| **Beta** | Beta feature | Active | `crates/alpha/src/extra.rs` |\n",
+        )
+        .unwrap();
+        let feature_fp_2 = compute_features_fingerprint(root);
+        assert_ne!(feature_fp_1, feature_fp_2);
+        let mut disk_3 = VisualizerGraphsDiskCache::load(root);
+        let (rebuilt_cg_3, _, rebuilt_fg_3) = disk_3.revalidate(root, false, false, false);
+        assert!(rebuilt_cg_3.is_none(), "crate graph must stay cached when features.md changes");
+        let fg_2 = rebuilt_fg_3.expect("feature graph must rebuild when features.md changes");
+        assert_eq!(fg_2.nodes.len(), 2);
+        assert_eq!(
+            VisualizerGraphsDiskCache::load(root).feature_fingerprint,
+            Some(feature_fp_2)
+        );
+
+        let _ = CachedFeatureGraph::build_and_save(root);
+    }
+
+    #[test]
+    fn warm_visualizer_graphs_and_refresh_feature_graph_use_disk_cache() {
+        let src = include_str!("visualizer.rs");
+        let prod = src
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(src);
+
+        let warm_fn = prod
+            .split("pub(crate) fn warm_visualizer_graphs(")
+            .nth(1)
+            .and_then(|s| s.split("pub(crate) fn refresh_feature_graph(").next())
+            .expect("warm_visualizer_graphs must exist in production code");
+        assert!(
+            warm_fn.contains("self.cached_feature_graph.borrow().is_none()"),
+            "warm_visualizer_graphs must include cached_feature_graph in need_hydration"
+        );
+        assert!(
+            warm_fn.contains("disk_cache.feature_graph.clone()")
+                && warm_fn.contains("chamber.cached_features_fingerprint = fp;"),
+            "Phase 1 must hydrate cached_feature_graph and cached_features_fingerprint from disk cache"
+        );
+        assert!(
+            warm_fn.contains("disk_cache.revalidate(") && warm_fn.contains("!had_feature_in_mem"),
+            "Phase 2 must revalidate feature graph via VisualizerGraphsDiskCache::revalidate"
+        );
+
+        let refresh_fn = prod
+            .split("pub(crate) fn refresh_feature_graph(")
+            .nth(1)
+            .and_then(|s| s.split("pub(crate) fn refresh_nucleus_graph(").next())
+            .expect("refresh_feature_graph must exist in production code");
+        assert!(
+            refresh_fn.contains("CachedFeatureGraph::build_and_save("),
+            "refresh_feature_graph must persist updates via CachedFeatureGraph::build_and_save"
+        );
     }
 
     #[test]

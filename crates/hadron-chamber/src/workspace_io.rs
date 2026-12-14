@@ -363,9 +363,16 @@ pub struct CachedNucleusGraph {
     pub note_bodies: HashMap<String, String>,
 }
 
-/// On-disk cache for `Dependencies` (`CachedCrateGraph`) and `Nucleus Graph` (`CachedNucleusGraph`)
-/// stored at `.hadron/cache/visualizer_graphs.json` for instant startup hydration while Hadron
-/// checks for workspace changes in the background.
+/// Serializes read-modify-write updates to `.hadron/cache/visualizer_graphs.json` across
+/// concurrent background graph refreshes (e.g. `refresh_nucleus_graph` + `refresh_feature_graph`).
+fn visualizer_cache_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// On-disk cache for `Dependencies` (`CachedCrateGraph`), `Nucleus Graph` (`CachedNucleusGraph`),
+/// and `Features` (`CachedFeatureGraph`) stored at `.hadron/cache/visualizer_graphs.json` for
+/// instant startup hydration while Hadron checks for workspace changes in the background.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VisualizerGraphsDiskCache {
     #[serde(default)]
@@ -378,6 +385,10 @@ pub struct VisualizerGraphsDiskCache {
     pub nucleus_fingerprint: Option<u64>,
     #[serde(default)]
     pub nucleus_graph: Option<CachedNucleusGraph>,
+    #[serde(default)]
+    pub feature_fingerprint: Option<u64>,
+    #[serde(default)]
+    pub feature_graph: Option<CachedFeatureGraph>,
 }
 
 impl VisualizerGraphsDiskCache {
@@ -414,15 +425,24 @@ impl VisualizerGraphsDiskCache {
         repo_root: &std::path::Path,
         force_crate: bool,
         force_nucleus: bool,
-    ) -> (Option<CachedCrateGraph>, Option<CachedNucleusGraph>) {
+        force_feature: bool,
+    ) -> (
+        Option<CachedCrateGraph>,
+        Option<CachedNucleusGraph>,
+        Option<CachedFeatureGraph>,
+    ) {
         let crate_fp = compute_crate_graph_fingerprint(repo_root);
         let nucleus_fp = compute_nucleus_graph_fingerprint(repo_root);
+        let feature_fp = compute_features_fingerprint(repo_root);
 
         let crate_stale =
             force_crate || self.crate_fingerprint != Some(crate_fp) || self.crate_graph.is_none();
         let nucleus_stale = force_nucleus
             || self.nucleus_fingerprint != Some(nucleus_fp)
             || self.nucleus_graph.is_none();
+        let feature_stale = force_feature
+            || self.feature_fingerprint != Some(feature_fp)
+            || self.feature_graph.is_none();
 
         let new_crate = if crate_stale {
             Some(CachedCrateGraph::build(repo_root))
@@ -434,8 +454,13 @@ impl VisualizerGraphsDiskCache {
         } else {
             None
         };
+        let new_feature = if feature_stale {
+            Some(CachedFeatureGraph::build(repo_root))
+        } else {
+            None
+        };
 
-        if new_crate.is_some() || new_nucleus.is_some() {
+        if new_crate.is_some() || new_nucleus.is_some() || new_feature.is_some() {
             if let Some(ref cg) = new_crate {
                 self.crate_fingerprint = Some(crate_fp);
                 self.crate_graph = Some(cg.clone());
@@ -444,14 +469,19 @@ impl VisualizerGraphsDiskCache {
                 self.nucleus_fingerprint = Some(nucleus_fp);
                 self.nucleus_graph = Some(ng.clone());
             }
+            if let Some(ref fg) = new_feature {
+                self.feature_fingerprint = Some(feature_fp);
+                self.feature_graph = Some(fg.clone());
+            }
             if repo_root.join(".hadron").is_dir() {
+                let _guard = visualizer_cache_io_lock();
                 if let Err(e) = self.save(repo_root) {
                     eprintln!("chamber: failed to save visualizer graphs cache: {e}");
                 }
             }
         }
 
-        (new_crate, new_nucleus)
+        (new_crate, new_nucleus, new_feature)
     }
 }
 
@@ -667,6 +697,7 @@ impl CachedNucleusGraph {
         let built = Self::build(repo_root);
         if repo_root.join(".hadron").is_dir() {
             let fp = compute_nucleus_graph_fingerprint(repo_root);
+            let _guard = visualizer_cache_io_lock();
             let mut disk_cache = VisualizerGraphsDiskCache::load(repo_root);
             disk_cache.nucleus_fingerprint = Some(fp);
             disk_cache.nucleus_graph = Some(built.clone());
@@ -1672,6 +1703,23 @@ pub fn parse_features_markdown(md: &str) -> CachedFeatureGraph {
 }
 
 impl CachedFeatureGraph {
+    /// Reads `.hadron/nucleus/features.md` off the UI thread, builds the feature graph,
+    /// and persists it to `.hadron/cache/visualizer_graphs.json`.
+    pub fn build_and_save(repo_root: &std::path::Path) -> Self {
+        let built = Self::build(repo_root);
+        if repo_root.join(".hadron").is_dir() {
+            let fp = compute_features_fingerprint(repo_root);
+            let _guard = visualizer_cache_io_lock();
+            let mut disk_cache = VisualizerGraphsDiskCache::load(repo_root);
+            disk_cache.feature_fingerprint = Some(fp);
+            disk_cache.feature_graph = Some(built.clone());
+            if let Err(e) = disk_cache.save(repo_root) {
+                eprintln!("chamber: failed to save feature graph cache: {e}");
+            }
+        }
+        built
+    }
+
     /// Reads `.hadron/nucleus/features.md` off the UI thread and builds the feature graph.
     pub fn build(repo_root: &std::path::Path) -> Self {
         let features_path = repo_root.join(".hadron").join("nucleus").join("features.md");
@@ -1903,5 +1951,139 @@ mod tests {
         assert_ne!(compute_features_fingerprint(&tmp), 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn visualizer_graphs_disk_cache_feature_roundtrip_and_legacy_deserialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus_dir = root.join(".hadron/nucleus");
+        std::fs::create_dir_all(&nucleus_dir).unwrap();
+        std::fs::write(nucleus_dir.join("features.md"), SAMPLE_FEATURES_MD).unwrap();
+
+        let fg = CachedFeatureGraph::build(root);
+        let fp = compute_features_fingerprint(root);
+        let crate_graph = CachedCrateGraph::build(root);
+        let nucleus_graph = CachedNucleusGraph::build(root);
+        let crate_fp = compute_crate_graph_fingerprint(root);
+        let nucleus_fp = compute_nucleus_graph_fingerprint(root);
+
+        let full_cache = VisualizerGraphsDiskCache {
+            version: VISUALIZER_GRAPHS_CACHE_VERSION,
+            crate_fingerprint: Some(crate_fp),
+            crate_graph: Some(crate_graph.clone()),
+            nucleus_fingerprint: Some(nucleus_fp),
+            nucleus_graph: Some(nucleus_graph.clone()),
+            feature_fingerprint: Some(fp),
+            feature_graph: Some(fg.clone()),
+        };
+        full_cache.save(root).unwrap();
+
+        let loaded = VisualizerGraphsDiskCache::load(root);
+        assert_eq!(loaded.version, VISUALIZER_GRAPHS_CACHE_VERSION);
+        assert_eq!(loaded.feature_fingerprint, Some(fp));
+        assert_eq!(loaded.feature_graph.as_ref(), Some(&fg));
+        assert_eq!(loaded.crate_graph.as_ref(), Some(&crate_graph));
+        assert_eq!(loaded.nucleus_graph.as_ref(), Some(&nucleus_graph));
+
+        // Legacy v2 cache JSON lacking `feature_fingerprint` and `feature_graph` must deserialize
+        // cleanly, preserve crate/nucleus entries, and rebuild only the missing feature graph.
+        let legacy_json = serde_json::json!({
+            "version": VISUALIZER_GRAPHS_CACHE_VERSION,
+            "crate_fingerprint": crate_fp,
+            "crate_graph": crate_graph,
+            "nucleus_fingerprint": nucleus_fp,
+            "nucleus_graph": nucleus_graph,
+        });
+        hadron_lattice::json_store::write_json_atomic(
+            &VisualizerGraphsDiskCache::cache_path(root),
+            &legacy_json,
+        )
+        .unwrap();
+
+        let mut legacy_loaded = VisualizerGraphsDiskCache::load(root);
+        assert_eq!(legacy_loaded.version, VISUALIZER_GRAPHS_CACHE_VERSION);
+        assert!(legacy_loaded.crate_graph.is_some());
+        assert!(legacy_loaded.nucleus_graph.is_some());
+        assert_eq!(legacy_loaded.feature_fingerprint, None);
+        assert_eq!(legacy_loaded.feature_graph, None);
+
+        let (rebuilt_cg, rebuilt_ng, rebuilt_fg) =
+            legacy_loaded.revalidate(root, false, false, false);
+        assert!(rebuilt_cg.is_none(), "legacy crate graph should stay cached");
+        assert!(rebuilt_ng.is_none(), "legacy nucleus graph should stay cached");
+        let built_fg = rebuilt_fg.expect("missing feature graph must be rebuilt");
+        assert_eq!(built_fg, fg);
+
+        let after_legacy = VisualizerGraphsDiskCache::load(root);
+        assert_eq!(after_legacy.feature_fingerprint, Some(fp));
+        assert_eq!(after_legacy.feature_graph.as_ref(), Some(&fg));
+    }
+
+    #[test]
+    fn visualizer_graphs_disk_cache_feature_revalidate_stale_fresh_and_build_and_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus_dir = root.join(".hadron/nucleus");
+        std::fs::create_dir_all(&nucleus_dir).unwrap();
+        std::fs::write(nucleus_dir.join("features.md"), SAMPLE_FEATURES_MD).unwrap();
+
+        // Cold revalidate builds all three graphs and writes disk cache.
+        let mut cache = VisualizerGraphsDiskCache::load(root);
+        let (_, _, cold_fg) = cache.revalidate(root, false, false, false);
+        let fg_1 = cold_fg.expect("cold cache must build feature graph");
+        assert_eq!(fg_1.nodes.len(), 4);
+        assert!(VisualizerGraphsDiskCache::cache_path(root).is_file());
+
+        // Fresh revalidate skips rebuild for all unchanged graphs.
+        let mut fresh = VisualizerGraphsDiskCache::load(root);
+        let (hit_cg, hit_ng, hit_fg) = fresh.revalidate(root, false, false, false);
+        assert!(hit_cg.is_none());
+        assert!(hit_ng.is_none());
+        assert!(hit_fg.is_none(), "unchanged features.md must skip rebuild");
+
+        // Force flag rebuilds feature graph even when fingerprint matches.
+        let (_, _, forced_fg) = fresh.revalidate(root, false, false, true);
+        assert!(forced_fg.is_some(), "force_feature must rebuild");
+
+        // Updating features.md invalidates feature fingerprint and rebuilds on revalidate.
+        let updated_md = SAMPLE_FEATURES_MD.replacen(
+            "\n\n## Component Logic & Details",
+            "\n| **New Feature** | Added feature row | Active | `crates/hadron-lattice/src/lib.rs` |\n\n## Component Logic & Details",
+            1,
+        );
+        std::fs::write(nucleus_dir.join("features.md"), &updated_md).unwrap();
+        let new_fp = compute_features_fingerprint(root);
+        assert_ne!(fresh.feature_fingerprint, Some(new_fp));
+
+        let (cg_after_edit, _, fg_after_edit) = fresh.revalidate(root, false, false, false);
+        assert!(cg_after_edit.is_none(), "crate graph must remain cached");
+        let fg_2 = fg_after_edit.expect("stale features.md must trigger rebuild");
+        assert_eq!(fg_2.nodes.len(), 5);
+        assert_eq!(
+            VisualizerGraphsDiskCache::load(root).feature_graph.as_ref(),
+            Some(&fg_2)
+        );
+
+        // CachedFeatureGraph::build_and_save updates disk cache while preserving crate/nucleus graphs.
+        let extra_md = updated_md.replacen(
+            "\n\n## Component Logic & Details",
+            "\n| **Second Extra** | Another feature | Active | `crates/hadron-gluon/src/lib.rs` |\n\n## Component Logic & Details",
+            1,
+        );
+        std::fs::write(nucleus_dir.join("features.md"), &extra_md).unwrap();
+        let saved_fg = CachedFeatureGraph::build_and_save(root);
+        assert_eq!(saved_fg.nodes.len(), 6);
+
+        let reloaded = VisualizerGraphsDiskCache::load(root);
+        assert_eq!(
+            reloaded.feature_fingerprint,
+            Some(compute_features_fingerprint(root))
+        );
+        assert_eq!(reloaded.feature_graph.as_ref(), Some(&saved_fg));
+        assert!(
+            reloaded.crate_graph.is_some() && reloaded.nucleus_graph.is_some(),
+            "build_and_save must preserve existing crate and nucleus cache entries"
+        );
     }
 }

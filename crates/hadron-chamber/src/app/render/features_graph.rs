@@ -1698,4 +1698,44 @@ mod tests {
             FeatureStatusTone::Neutral
         );
     }
+
+    #[test]
+    fn features_graph_view_warms_cache_renders_while_revalidating_and_performs_zero_disk_io() {
+        let src = include_str!("features_graph.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let view_fn = prod
+            .split("pub(super) fn features_graph_view(")
+            .nth(1)
+            .expect("features_graph_view must exist in production code");
+
+        assert!(
+            view_fn.contains("if self.cached_feature_graph.borrow().is_none() {\n            self.warm_visualizer_graphs(cx);\n        }"),
+            "features_graph_view must trigger warm_visualizer_graphs when uncached"
+        );
+        assert!(
+            view_fn.contains("let is_loading = self.cached_feature_graph_loading.get();")
+                && view_fn.contains("let Some(cached) = cache_ref.as_ref() else {")
+                && view_fn.contains(".when(is_loading,")
+                && view_fn.contains("\"Checking changes…\""),
+            "features_graph_view must render cached graph immediately while background revalidation is in flight"
+        );
+
+        for forbidden in [
+            "std::fs::",
+            "Command::new(",
+            "VisualizerGraphsDiskCache",
+            "read_workspace_file(",
+            ".exists()",
+            ".is_file()",
+            ".is_dir()",
+            ".metadata()",
+            ".read_dir(",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "features_graph.rs must stay UI Is Display Only (found `{forbidden}`)"
+            );
+        }
+    }
 }
