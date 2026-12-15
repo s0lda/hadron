@@ -212,8 +212,9 @@ pub(super) fn format_eval_command_summary_with_scope(
                     .p50_secs
                     .map(|s| format!("p50 {s:.1}s"))
                     .unwrap_or_else(|| "p50 n/a".to_string());
+                let safe_id = sanitize_eval_inline_text(id).replace('`', "'");
                 format!(
-                    "`{id}` ({}t · {} err · {}/{} gate · {cache} · {p50})",
+                    "`{safe_id}` ({}t · {} err · {}/{} gate · {cache} · {p50})",
                     q.turns, q.turn_errors, q.gate_passed, gate_total
                 )
             })
@@ -231,7 +232,10 @@ pub(super) fn format_eval_command_summary_with_scope(
         let top: Vec<String> = sorted
             .into_iter()
             .take(5)
-            .map(|(id, count)| format!("`{id}` ({count})"))
+            .map(|(id, count)| {
+                let safe_id = sanitize_eval_inline_text(id).replace('`', "'");
+                format!("`{safe_id}` ({count})")
+            })
             .collect();
         lines.push(format!("- **Top skills**: {}", top.join(", ")));
     }

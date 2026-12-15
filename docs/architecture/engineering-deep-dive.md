@@ -144,7 +144,7 @@ usage: hadron audit-diff [[--base <ref>] [--head <ref>] | --staged | --cached | 
   * `2` — CLI usage error, conflicting scope flags, or unsafe `--base`/`--head`/`--commit` ref.
   * `3` — diff could not be computed (fail-closed).
 
-**Manage and dry-run `.hadron/rules.json` and trajectory evaluation from the CLI (`crates/hadron-lattice/src/gate_rules.rs`, `crates/hadron-gluon/src/eval.rs`):**
+**Manage and dry-run `.hadron/rules.json` and trajectory evaluation from the CLI (`crates/hadron-lattice/src/gate_rules.rs`, `crates/hadron-gluon/src/eval/mod.rs`):**
 
 ```bash
 hadron rules init rust                                  # seed starter preset: rust | typescript | python | general (--force to overwrite)

@@ -16,20 +16,20 @@ mod team;
 #[cfg(test)]
 mod tests;
 
-pub(super) use commands::{
-    is_fast_rejected_command, parse_schedule_add_args, resolve_skill_command_trigger,
-    resolve_skill_corpus_for_field,
-};
+pub(super) use commands::{parse_schedule_add_args, resolve_skill_corpus_for_field};
+#[cfg(test)]
+pub(super) use commands::{is_fast_rejected_command, resolve_skill_command_trigger};
 pub(super) use git_hooks::GitHookUiAction;
 #[cfg(test)]
-pub(super) use sessions::perform_clear_field;
 pub(super) use sessions::{
-    build_post_clear_events, clear_session_in_order, perform_clear_field_with_events,
+    build_post_clear_events, clear_session_in_order, perform_clear_field,
+    perform_clear_field_with_events,
 };
+pub(super) use team::{apply_orchestrator_exclusivity, roster_cards_from_team};
+#[cfg(test)]
 pub(super) use team::{
-    apply_orchestrator_exclusivity, build_onboarding_seats, collect_seat_secret_env,
-    delete_seat_secrets, remove_quark_from_teams, roster_cards_from_team,
-    toggle_or_adopt_quark_in_team,
+    build_onboarding_seats, collect_seat_secret_env, delete_seat_secrets,
+    remove_quark_from_teams, toggle_or_adopt_quark_in_team,
 };
 #[cfg(test)]
 use team::{TeamSaveCoordinator, TeamSaveLane};

@@ -1032,7 +1032,7 @@ impl super::Engine {
                     // depleted seats that were NOT named explicitly must not emit
                     // `Status{Blocked}` or wake any quark. For depleted/benched seats,
                     // emit a passive `Severity::Info` skip notice (backtick-wrapped so
-                    // `parse_all_addressees` wakes nobody) so `eval.rs` counts broadcast
+                    // `parse_all_addressees` wakes nobody) so `eval/mod.rs` counts broadcast
                     // skips accurately. Direct mentions keep explicit `Blocked` + warning.
                     let broadcast_assignment = driver.as_ref().and_then(|d| {
                         let is_human_broadcast = events.iter().any(|e| {
