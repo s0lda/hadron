@@ -383,7 +383,10 @@ fn visualizer_cache_io_lock() -> std::sync::MutexGuard<'static, ()> {
 /// precedence over legacy `version`; absence of both yields `Some(0)`; non-integer values
 /// yield `None` so malformed files rebuild cleanly).
 fn extract_visualizer_cache_version(raw: &serde_json::Value) -> Option<u32> {
-    let field = raw.get("schema_version").or_else(|| raw.get("version"));
+    let field = raw
+        .get("schema_version")
+        .filter(|v| !v.is_null())
+        .or_else(|| raw.get("version"));
     match field {
         Some(v) => v.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         None => Some(0),
@@ -467,10 +470,12 @@ impl VisualizerGraphsDiskCache {
         if found_version < VISUALIZER_GRAPHS_SCHEMA_VERSION {
             return Ok(Self::default());
         }
-        // Strip legacy `version` when `schema_version` is also present so `serde(alias)` never
-        // rejects dual-key files as duplicate fields.
+        // Strip legacy `version` when a non-null `schema_version` is present (or strip
+        // `schema_version: null` so `version` deserializes cleanly via `#[serde(alias)]`).
         if let Some(obj) = raw.as_object_mut() {
-            if obj.contains_key("schema_version") {
+            if obj.get("schema_version").is_some_and(|v| v.is_null()) {
+                obj.remove("schema_version");
+            } else if obj.contains_key("schema_version") {
                 obj.remove("version");
             }
         }
@@ -2225,6 +2230,27 @@ mod tests {
             std::fs::read_to_string(&cache_path).unwrap(),
             future_legacy_body,
             "legacy version > CURRENT must also never be overwritten"
+        );
+
+        // 4. Null `schema_version` falls back to legacy `"version"` (so `{"schema_version": null, "version": 99}`
+        //    is still rejected by `try_load` and never overwritten).
+        let null_schema_future_body =
+            "{\n  \"schema_version\": null,\n  \"version\": 99,\n  \"future_field\": true\n}\n";
+        hadron_lattice::json_store::write_text_atomic(&cache_path, null_schema_future_body)
+            .unwrap();
+        let err = VisualizerGraphsDiskCache::try_load(root)
+            .expect_err("null schema_version with version 99 must be rejected");
+        assert!(err.contains("99"), "unexpected error: {err}");
+        let mut loaded_null_future = VisualizerGraphsDiskCache::load(root);
+        assert!(loaded_null_future.forward_incompatible);
+        loaded_null_future.save(root).unwrap();
+        let _ = loaded_null_future.revalidate(root, false, false, false);
+        let _ = CachedNucleusGraph::build_and_save(root);
+        let _ = CachedFeatureGraph::build_and_save(root);
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            null_schema_future_body,
+            "null schema_version + version 99 cache must never be overwritten"
         );
     }
 

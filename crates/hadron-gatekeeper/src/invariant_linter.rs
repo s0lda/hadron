@@ -308,6 +308,7 @@ fn is_chamber_ui_method_path(path: &str) -> bool {
     is_chamber_ui_path(path)
         || path.ends_with("crates/hadron-chamber/src/app/reload.rs")
         || path.ends_with("crates/hadron-chamber/src/app/actions.rs")
+        || (path.ends_with(".rs") && path.contains("crates/hadron-chamber/src/app/actions/"))
 }
 
 fn is_ui_render_signature(text: &str) -> bool {
@@ -1545,7 +1546,8 @@ impl TestFlockTracker {
         if has_test_flock_unlock(trimmed) {
             self.saw_unlock = true;
             self.pending.clear();
-        } else if is_added && has_test_flock_lock_ex(trimmed) && !self.saw_unlock {
+        } else if is_added && has_test_flock_lock_ex(trimmed) {
+            self.saw_unlock = false;
             self.pending
                 .push((file.to_string(), line_number, trimmed.to_string()));
         }
@@ -1905,7 +1907,7 @@ impl InvariantLinter {
                 // or call `available_parallelism()`, and must never perform synchronous `std::fs::` /
                 // aliased `fs::` or path-stat I/O anywhere in `app/render/`, `app/settings/`, or
                 // `app/widgets.rs` outside background-executor closures (and inside UI methods in
-                // `app/mod.rs`, `app/reload.rs`, `app/actions.rs`).
+                // `app/mod.rs`, `app/reload.rs`, `app/actions.rs`, `app/actions/*.rs`).
                 let is_strict_ui_sync_io = is_chamber_strict_ui_path(&current_file)
                     && !in_background_exec
                     && (has_sync_fs_io(trimmed) || has_sync_path_stat(trimmed));
@@ -2658,6 +2660,31 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
         assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
         assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/actions.rs");
         assert_eq!(violations[1].file_path, "crates/hadron-chamber/src/app/reload.rs");
+    }
+
+    #[test]
+    fn test_invariant_linter_catches_ui_methods_in_actions_submodules() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/actions/eval_cmd.rs b/crates/hadron-chamber/src/app/actions/eval_cmd.rs
++++ b/crates/hadron-chamber/src/app/actions/eval_cmd.rs
+@@ -10,1 +10,10 @@ fn run_eval(&mut self, window: &mut Window, cx: &mut Context<Self>)
++    let _ = std::fs::read_to_string(\"bad_submodule_io\");
++    cx.background_executor().spawn(async move {
++        let _ = std::fs::read_to_string(\"ok_bg_submodule_io\");
++    });
++fn pure_eval_helper() {
++    let _ = std::fs::read_to_string(\"ok_pure_helper\");
++}
+";
+        let violations = linter.lint_diff(diff);
+        assert_eq!(violations.len(), 1, "expected 1 UI I/O violation, got: {violations:?}");
+        assert_eq!(violations[0].rule_name, "UI Render-Thread I/O Guard");
+        assert_eq!(
+            violations[0].file_path,
+            "crates/hadron-chamber/src/app/actions/eval_cmd.rs"
+        );
+        assert_eq!(violations[0].line_number, 10);
     }
 
     #[test]
@@ -4286,5 +4313,42 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
             "expected exactly 1 un-unlocked test flock violation, got: {violations:?}"
         );
         assert_eq!(violations[0].line_number, 8);
+    }
+
+    #[test]
+    fn test_flock_unlock_guard_catches_lock_ex_after_prior_unlock() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src/app/reload.rs
++++ b/crates/hadron-chamber/src/app/reload.rs
+@@ -1,1 +1,17 @@
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn lock_unlock_then_unclosed_lock(fd: i32) {
++        unsafe { libc::flock(fd, libc::LOCK_EX); }
++        unsafe { libc::flock(fd, libc::LOCK_UN); }
++        unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB); }
++    }
++    #[test]
++    fn two_balanced_lock_pairs(fd: i32) {
++        unsafe { libc::flock(fd, libc::LOCK_EX); }
++        unsafe { libc::flock(fd, libc::LOCK_UN); }
++        unsafe { libc::flock(fd, libc::LOCK_EX); }
++        unsafe { libc::flock(fd, libc::LOCK_UN); }
++    }
++}
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == TEST_FLOCK_UNLOCK_RULE)
+            .collect();
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected trailing un-unlocked LOCK_EX after prior LOCK_UN to be flagged, got: {violations:?}"
+        );
+        assert_eq!(violations[0].line_number, 7);
     }
 }

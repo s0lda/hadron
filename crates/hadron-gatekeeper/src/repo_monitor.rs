@@ -12,6 +12,8 @@ pub struct RepoHealthReport {
     #[serde(default)]
     pub nucleus_orphaned_notes: Vec<PathBuf>,
     #[serde(default)]
+    pub nucleus_oversized_feature_rows: Vec<String>,
+    #[serde(default)]
     pub nucleus_budget_exceeded: bool,
     #[serde(default)]
     pub nucleus_index_bytes: usize,
@@ -26,6 +28,13 @@ impl RepoHealthReport {
     pub fn is_healthy(&self) -> bool {
         !self.has_cargo_lock_drift && self.stale_worktrees.is_empty() && self.nucleus_issues == 0
     }
+}
+
+fn count_nucleus_issues(report: &crate::nucleus_linter::NucleusHealthReport) -> usize {
+    usize::from(report.budget_exceeded)
+        + report.broken_links.len()
+        + report.orphaned_notes.len()
+        + report.oversized_feature_rows.len()
 }
 
 /// Periodic repository diagnostics runner (drift, stale trees, nucleus health).
@@ -75,13 +84,7 @@ impl RepoMonitor {
         }
         let linter = crate::nucleus_linter::NucleusIntegrityLinter::for_repo(repo_root);
         let report = linter.lint(&nucleus_dir);
-        let mut issues = 0;
-        if report.budget_exceeded {
-            issues += 1;
-        }
-        issues += report.broken_links.len();
-        issues += report.orphaned_notes.len();
-        issues
+        count_nucleus_issues(&report)
     }
 
     /// Runs all diagnostic health checks on the repository root.
@@ -95,22 +98,19 @@ impl RepoMonitor {
             nucleus_issues,
             nucleus_broken_links,
             nucleus_orphaned_notes,
+            nucleus_oversized_feature_rows,
             nucleus_budget_exceeded,
             nucleus_index_bytes,
             nucleus_index_budget,
         ) = if nucleus_dir.exists() {
             let linter = crate::nucleus_linter::NucleusIntegrityLinter::new(budget);
             let report = linter.lint(&nucleus_dir);
-            let mut issues = 0;
-            if report.budget_exceeded {
-                issues += 1;
-            }
-            issues += report.broken_links.len();
-            issues += report.orphaned_notes.len();
+            let issues = count_nucleus_issues(&report);
             (
                 issues,
                 report.broken_links,
                 report.orphaned_notes,
+                report.oversized_feature_rows,
                 report.budget_exceeded,
                 report.index_bytes,
                 report.index_budget,
@@ -118,6 +118,7 @@ impl RepoMonitor {
         } else {
             (
                 0,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 false,
@@ -137,6 +138,7 @@ impl RepoMonitor {
             nucleus_issues,
             nucleus_broken_links,
             nucleus_orphaned_notes,
+            nucleus_oversized_feature_rows,
             nucleus_budget_exceeded,
             nucleus_index_bytes,
             nucleus_index_budget,
@@ -223,5 +225,33 @@ mod tests {
         assert!(!report.nucleus_budget_exceeded);
         assert_eq!(report.nucleus_issues, 0);
         assert!(report.is_healthy());
+    }
+
+    #[test]
+    fn test_repo_monitor_detects_oversized_feature_rows() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let nucleus = root.join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus).unwrap();
+        std::fs::write(nucleus.join("index.md"), "# Memory index\n").unwrap();
+
+        let long_desc = "x".repeat(crate::nucleus_linter::FEATURE_ROW_MAX_CHARS + 20);
+        let features_md = format!(
+            "# Feature Map\n| Feature | Description | Status | Entrypoint |\n|---|---|---|---|\n| **Bloated Row** | {long_desc} | Active | `src/lib.rs` |\n"
+        );
+        std::fs::write(nucleus.join("features.md"), features_md).unwrap();
+
+        let issues = RepoMonitor::check_nucleus(root);
+        assert_eq!(issues, 1);
+
+        let report = RepoMonitor::check_repo(root);
+        assert!(!report.is_healthy());
+        assert_eq!(report.nucleus_issues, 1);
+        assert_eq!(report.nucleus_oversized_feature_rows.len(), 1);
+        assert!(
+            report.nucleus_oversized_feature_rows[0].starts_with("Bloated Row ("),
+            "unexpected oversized row label: {:?}",
+            report.nucleus_oversized_feature_rows
+        );
     }
 }
