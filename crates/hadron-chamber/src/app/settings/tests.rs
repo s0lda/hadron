@@ -206,7 +206,6 @@ fn skill_selection_toggles_deny_list() {
 
 #[test]
 fn settings_target_keys_and_equality() {
-    assert_eq!(SettingsTarget::General.key(), "general");
     assert_eq!(SettingsTarget::Appearance.key(), "appearance");
     assert_eq!(SettingsTarget::Execution.key(), "execution");
     assert_eq!(SettingsTarget::Environment.key(), "environment");
@@ -227,14 +226,12 @@ fn general_subtargets_belong_to_general_group() {
     let is_general_subtarget = |t: &SettingsTarget| {
         matches!(
             t,
-            SettingsTarget::General
-                | SettingsTarget::Appearance
+            SettingsTarget::Appearance
                 | SettingsTarget::Execution
                 | SettingsTarget::Environment
         )
     };
 
-    assert!(is_general_subtarget(&SettingsTarget::General));
     assert!(is_general_subtarget(&SettingsTarget::Appearance));
     assert!(is_general_subtarget(&SettingsTarget::Execution));
     assert!(is_general_subtarget(&SettingsTarget::Environment));

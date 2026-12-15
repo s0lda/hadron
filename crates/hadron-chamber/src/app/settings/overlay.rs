@@ -9,8 +9,7 @@ impl super::Chamber {
         // Left nav: Settings (General: Appearance, Execution, Environment; Providers; Skills), then Roster (Human, Quarks)
         let is_general_active = matches!(
             target,
-            SettingsTarget::General
-                | SettingsTarget::Appearance
+            SettingsTarget::Appearance
                 | SettingsTarget::Execution
                 | SettingsTarget::Environment
         );
@@ -421,7 +420,6 @@ impl super::Chamber {
             );
 
         let fields = match target {
-            SettingsTarget::General => self.general_settings_view(window, cx).into_any_element(),
             SettingsTarget::Appearance => self.appearance_settings_view(window, cx).into_any_element(),
             SettingsTarget::Execution => self.execution_settings_view(window, cx).into_any_element(),
             SettingsTarget::Environment => self.environment_settings_view(window, cx).into_any_element(),
@@ -739,8 +737,7 @@ impl super::Chamber {
         // that closing the panel any other way doesn't already do.
         let footer = if matches!(
             target,
-            SettingsTarget::General
-                | SettingsTarget::Appearance
+            SettingsTarget::Appearance
                 | SettingsTarget::Execution
                 | SettingsTarget::Environment
                 | SettingsTarget::Providers
@@ -944,18 +941,6 @@ impl super::Chamber {
         };
 
         let (icon_or_avatar, status_dot) = match &who {
-            SettingsTarget::General => (
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_none()
-                    .size(px(24.0))
-                    .text_color(icon_color)
-                    .child(Icon::new(IconName::Settings).small())
-                    .into_any_element(),
-                None,
-            ),
             SettingsTarget::Appearance => (
                 div()
                     .flex()
@@ -1140,7 +1125,6 @@ impl super::Chamber {
                                 theme::text_secondary()
                             })
                             .child(match &who {
-                                SettingsTarget::General => "General".to_string(),
                                 SettingsTarget::Appearance => "Appearance".to_string(),
                                 SettingsTarget::Execution => "Execution".to_string(),
                                 SettingsTarget::Environment => "Environment".to_string(),
@@ -3071,11 +3055,6 @@ pub(super) fn settings_header_meta(
     preview_name: &str,
 ) -> (Option<IconName>, String, &'static str) {
     match target {
-        SettingsTarget::General => (
-            Some(IconName::Settings),
-            "General Settings".to_string(),
-            "Appearance, execution limits, and workspace environment",
-        ),
         SettingsTarget::Appearance => (
             Some(IconName::Palette),
             "Appearance & Typography".to_string(),
@@ -3397,7 +3376,6 @@ mod overlay_tests {
     #[test]
     fn settings_header_meta_covers_all_targets_with_icon_and_subtitle() {
         let categories = [
-            SettingsTarget::General,
             SettingsTarget::Appearance,
             SettingsTarget::Execution,
             SettingsTarget::Environment,

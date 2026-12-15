@@ -48,8 +48,7 @@ impl Chamber {
         match &self.settings_target {
             SettingsTarget::Human => Some(&mut self.prefs.human),
             SettingsTarget::Quark(id) => Some(self.prefs.quarks.entry(id.clone()).or_default()),
-            SettingsTarget::General
-            | SettingsTarget::Appearance
+            SettingsTarget::Appearance
             | SettingsTarget::Execution
             | SettingsTarget::Environment
             | SettingsTarget::Providers
@@ -270,7 +269,7 @@ impl Chamber {
         // (every target, including the external-reload path via `reload_if_changed` ->
         // ... -> next `load_settings_inputs` call) — only the *write* is gated.
         let mut prefs_dirty = false;
-        if matches!(self.settings_target, SettingsTarget::General | SettingsTarget::Execution) {
+        if matches!(self.settings_target, SettingsTarget::Execution) {
             let max_exchanges_val = self.settings_max_exchanges.read(cx).value().trim().to_string();
             let new_max_exchanges = parse_max_exchanges(&max_exchanges_val);
             if new_max_exchanges != self.team.max_exchanges {
@@ -297,7 +296,7 @@ impl Chamber {
             }
         }
 
-        if matches!(self.settings_target, SettingsTarget::General | SettingsTarget::Environment) {
+        if matches!(self.settings_target, SettingsTarget::Environment) {
             let terminal_shell_val = self.settings_terminal_shell.read(cx).value().trim().to_string();
             let new_shell = if terminal_shell_val.is_empty() { None } else { Some(terminal_shell_val) };
             if new_shell != self.prefs.terminal_shell {
@@ -307,14 +306,7 @@ impl Chamber {
         }
 
         let key = self.settings_target.key().to_string();
-        let is_quark_target = key != "human"
-            && key != "providers"
-            && key != "general"
-            && key != "appearance"
-            && key != "execution"
-            && key != "environment"
-            && key != "skills"
-            && key != "schedules";
+        let is_quark_target = matches!(self.settings_target, SettingsTarget::Quark(_));
         let name_valid = if is_quark_target {
             match self.validate_current_quark_display_name(&name, &key) {
                 Ok(()) => {
@@ -549,8 +541,7 @@ impl Chamber {
             SettingsTarget::Quark(id) => {
                 self.prefs.quarks.remove(&id);
             }
-            SettingsTarget::General
-            | SettingsTarget::Appearance
+            SettingsTarget::Appearance
             | SettingsTarget::Execution
             | SettingsTarget::Environment
             | SettingsTarget::Providers

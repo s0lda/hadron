@@ -1174,8 +1174,8 @@ impl super::Chamber {
             let reliability_note = if reliability_issues == 0 {
                 "clean".to_string()
             } else {
-                let severe = report.reliability.turn_errors + report.reliability.worktree_errors;
-                let soft = reliability_issues.saturating_sub(severe);
+                let severe = severe_reliability_error_count(&report.reliability);
+                let soft = reliability_warning_count(&report.reliability);
                 format!("{severe} err · {soft} adv")
             };
 
@@ -1262,7 +1262,7 @@ impl super::Chamber {
                             reliability_issues.to_string(),
                             reliability_color,
                             Some(&reliability_note),
-                            Some("Runtime reliability errors, retries, quota skips, and gate advisories."),
+                            Some("Runtime reliability errors, orchestrator halts/recoveries, retries, quota skips, and gate advisories."),
                         )),
                 );
 
@@ -1900,17 +1900,24 @@ struct ReliabilityHealthDisplay {
     items: Vec<(EvalHealthLevel, String)>,
 }
 
-fn reliability_issue_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
-    r.turn_errors
-        + r.stream_error_retries
+fn severe_reliability_error_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    r.turn_errors + r.worktree_errors + r.orchestrator_halts
+}
+
+fn reliability_warning_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    r.stream_error_retries
         + r.quota_depleted_skips
-        + r.worktree_errors
         + r.liveness_advisories
         + r.evidence_claim_advisories
+        + r.orchestrator_recoveries
+}
+
+fn reliability_issue_count(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> usize {
+    severe_reliability_error_count(r) + reliability_warning_count(r)
 }
 
 fn has_severe_reliability_error(r: &hadron_gluon::eval::RuntimeReliabilitySummary) -> bool {
-    r.turn_errors > 0 || r.worktree_errors > 0
+    severe_reliability_error_count(r) > 0
 }
 
 const RELIABILITY_BREAKDOWN_LIMIT: usize = 6;
@@ -1968,13 +1975,15 @@ fn eval_reliability_display(
     r: &hadron_gluon::eval::RuntimeReliabilitySummary,
 ) -> ReliabilityHealthDisplay {
     let summary = format!(
-        "Reliability: {} turn err · {} stream retries · {} quota skips · {} worktree err · {} liveness adv · {} evidence adv",
+        "Reliability: {} turn err · {} stream retries · {} quota skips · {} worktree err · {} liveness adv · {} evidence adv · {} orch recoveries · {} orch halts",
         r.turn_errors,
         r.stream_error_retries,
         r.quota_depleted_skips,
         r.worktree_errors,
         r.liveness_advisories,
         r.evidence_claim_advisories,
+        r.orchestrator_recoveries,
+        r.orchestrator_halts,
     );
     let mut items = Vec::new();
     push_reliability_breakdown_item(
@@ -1990,6 +1999,12 @@ fn eval_reliability_display(
             format!("• Worktree errors: {}", r.worktree_errors),
         ));
     }
+    if r.orchestrator_halts > 0 {
+        items.push((
+            EvalHealthLevel::Alert,
+            format!("• Orchestrator halts: {}", r.orchestrator_halts),
+        ));
+    }
     if r.stream_error_retries > 0 {
         items.push((
             EvalHealthLevel::Warning,
@@ -2000,6 +2015,12 @@ fn eval_reliability_display(
         items.push((
             EvalHealthLevel::Warning,
             format!("• Quota depleted skips: {}", r.quota_depleted_skips),
+        ));
+    }
+    if r.orchestrator_recoveries > 0 {
+        items.push((
+            EvalHealthLevel::Warning,
+            format!("• Orchestrator recoveries: {}", r.orchestrator_recoveries),
         ));
     }
     push_reliability_breakdown_item(
@@ -2829,6 +2850,105 @@ mod tests {
         assert_eq!(light_warn, theme::warning());
         assert_ne!(light_alert, dark_alert);
         assert_ne!(light_warn, dark_warn);
+    }
+
+    #[test]
+    fn eval_reliability_surfaces_orchestrator_recoveries_and_halts_with_theme_tokens() {
+        use super::{
+            eval_health_badge, eval_health_level_color, eval_reliability_display,
+            has_severe_reliability_error, reliability_issue_count, reliability_warning_count,
+            EvalHealthLevel,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::{
+            GateSummary, RuntimeReliabilitySummary, SpendTotals, TrajectoryEvalReport,
+            EVAL_SCHEMA_VERSION,
+        };
+
+        let mut report = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 12,
+            total_turns: 4,
+            human_messages: 2,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            selector_version_drift: vec![],
+            legacy_misfires_prevented: 0,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: Some(0.85),
+            gate: GateSummary::default(),
+            reliability: RuntimeReliabilitySummary {
+                orchestrator_recoveries: 2,
+                ..Default::default()
+            },
+            turn_latency: Default::default(),
+            gate_latency: Default::default(),
+            per_quark: Default::default(),
+        };
+
+        // Recoveries alone are Warning-level advisories (never severe alerts).
+        assert_eq!(reliability_warning_count(&report.reliability), 2);
+        assert_eq!(reliability_issue_count(&report.reliability), 2);
+        assert!(!has_severe_reliability_error(&report.reliability));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("2 advisory".to_string(), EvalHealthLevel::Warning)
+        );
+        let rec_display = eval_reliability_display(&report.reliability);
+        assert!(rec_display.summary.contains("2 orch recoveries"));
+        assert!(rec_display.summary.contains("0 orch halts"));
+        assert_eq!(
+            rec_display.items,
+            vec![(
+                EvalHealthLevel::Warning,
+                "• Orchestrator recoveries: 2".to_string(),
+            )]
+        );
+
+        // Orchestrator halts elevate reliability and badge severity to Alert.
+        report.reliability.orchestrator_halts = 1;
+        assert_eq!(reliability_warning_count(&report.reliability), 2);
+        assert_eq!(reliability_issue_count(&report.reliability), 3);
+        assert!(has_severe_reliability_error(&report.reliability));
+        assert_eq!(
+            eval_health_badge(Some(&report), None),
+            ("3 alert(s)".to_string(), EvalHealthLevel::Alert)
+        );
+        let halt_display = eval_reliability_display(&report.reliability);
+        assert!(halt_display.summary.contains("2 orch recoveries"));
+        assert!(halt_display.summary.contains("1 orch halts"));
+        assert_eq!(
+            halt_display.items,
+            vec![
+                (
+                    EvalHealthLevel::Alert,
+                    "• Orchestrator halts: 1".to_string(),
+                ),
+                (
+                    EvalHealthLevel::Warning,
+                    "• Orchestrator recoveries: 2".to_string(),
+                ),
+            ]
+        );
+
+        // Verify Alert/Warning tokens resolve via theme::error()/theme::warning() across dark & light presets.
+        let _guard = theme::lock_obsidian_theme();
+        let dark_halt = eval_health_level_color(halt_display.items[0].0);
+        let dark_rec = eval_health_level_color(halt_display.items[1].0);
+        assert_eq!(dark_halt, theme::error());
+        assert_eq!(dark_rec, theme::warning());
+        assert_ne!(dark_halt, theme::danger());
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light_halt = eval_health_level_color(halt_display.items[0].0);
+        let light_rec = eval_health_level_color(halt_display.items[1].0);
+        assert_eq!(light_halt, theme::error());
+        assert_eq!(light_rec, theme::warning());
+        assert_ne!(light_halt, dark_halt);
+        assert_ne!(light_rec, dark_rec);
     }
 
     #[test]

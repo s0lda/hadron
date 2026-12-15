@@ -261,8 +261,6 @@ pub(super) const CLOUD_API_KEY_VAR: &str = "API_KEY";
 /// Which identity or setting tab the Settings overlay is currently editing.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SettingsTarget {
-    #[allow(dead_code)]
-    General,
     Appearance,
     Execution,
     Environment,
@@ -278,7 +276,6 @@ impl SettingsTarget {
     /// The actor key used for identity resolution / prefs lookup.
     pub(super) fn key(&self) -> &str {
         match self {
-            SettingsTarget::General => "general",
             SettingsTarget::Appearance => "appearance",
             SettingsTarget::Execution => "execution",
             SettingsTarget::Environment => "environment",

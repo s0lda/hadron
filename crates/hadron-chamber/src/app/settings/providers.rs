@@ -1788,19 +1788,6 @@ impl super::Chamber {
             .child(sandbox_card)
     }
 
-    pub(super) fn general_settings_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let typography = self.appearance_settings_view(window, cx);
-        let execution = self.execution_settings_view(window, cx);
-        let environment = self.environment_settings_view(window, cx);
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(typography)
-            .child(execution)
-            .child(environment)
-    }
-
     /// The default-permission-mode picker using native Select dropdown component
     /// with mode color coding.
     pub(super) fn default_mode_select(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
