@@ -2148,6 +2148,9 @@ mod tests {
             posture: hadron_lattice::PostureMap::default(),
             argv_guard: false,
             stream: None,
+            version_args: None,
+            latest_source: None,
+            update_cmd: None,
         };
         let selector = probe_cli_models(&spec).unwrap();
         assert_eq!(selector.config_id, SessionConfigId::from("model"));
@@ -2178,6 +2181,9 @@ mod tests {
             posture: hadron_lattice::PostureMap::default(),
             argv_guard: false,
             stream: None,
+            version_args: None,
+            latest_source: None,
+            update_cmd: None,
         };
         let started = std::time::Instant::now();
         let err = probe_cli_models_with_timeout(&spec, std::time::Duration::from_millis(120))

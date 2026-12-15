@@ -1117,6 +1117,14 @@ mod cli_spec_tests {
             },
             argv_guard: true,
             stream: None,
+            version_args: Some(vec!["version".into()]),
+            latest_source: Some(CliLatestSource::GitHubRelease {
+                repo: "example/mycli".into(),
+            }),
+            update_cmd: Some(CliUpdateCommand::External {
+                program: "npm".into(),
+                args: vec!["install".into(), "-g".into(), "mycli@latest".into()],
+            }),
         };
         let json = serde_json::to_string(&spec).unwrap();
         let back: CliSpec = serde_json::from_str(&json).unwrap();
@@ -1251,6 +1259,125 @@ mod cli_spec_tests {
         assert_eq!(spec.timeout, None);
         assert_eq!(spec.posture, PostureMap::default());
         assert!(!spec.argv_guard);
+        assert_eq!(spec.version_args, None);
+        assert_eq!(spec.latest_source, None);
+        assert_eq!(spec.update_cmd, None);
+
+        let serialized = serde_json::to_string(&spec).unwrap();
+        assert!(!serialized.contains("version_args"));
+        assert!(!serialized.contains("latest_source"));
+        assert!(!serialized.contains("update_cmd"));
+    }
+
+    #[test]
+    fn cli_spec_presets_and_stem_inference_populate_version_metadata() {
+        let agy = CliSpec::agy();
+        assert_eq!(agy.effective_version_args(), vec!["--version"]);
+        assert_eq!(agy.effective_latest_source(), None);
+        assert_eq!(
+            agy.effective_update_cmd(),
+            Some(CliUpdateCommand::SelfSubcommand {
+                args: vec!["update".into()],
+            })
+        );
+        assert_eq!(agy.effective_update_command_display().as_deref(), Some("agy update"));
+
+        let claude = CliSpec::claude();
+        assert_eq!(claude.effective_version_args(), vec!["--version"]);
+        assert_eq!(
+            claude.effective_latest_source(),
+            Some(CliLatestSource::Npm {
+                package: "@anthropic-ai/claude-code".into(),
+            })
+        );
+        assert_eq!(
+            claude.effective_update_command_display().as_deref(),
+            Some("claude update")
+        );
+
+        let copilot = CliSpec::copilot();
+        assert_eq!(
+            copilot.effective_latest_source(),
+            Some(CliLatestSource::Npm {
+                package: "@github/copilot".into(),
+            })
+        );
+        assert_eq!(
+            copilot.effective_update_command_display().as_deref(),
+            Some("npm install -g @github/copilot@latest")
+        );
+
+        let codex = CliSpec::generic("/home/user/.nvm/versions/node/v22.0.0/bin/codex".into(), vec![]);
+        assert_eq!(codex.effective_version_args(), vec!["--version"]);
+        assert_eq!(
+            codex.effective_latest_source(),
+            Some(CliLatestSource::Npm {
+                package: "@openai/codex".into(),
+            })
+        );
+        assert_eq!(
+            codex.effective_update_command_display().as_deref(),
+            Some("npm install -g @openai/codex@latest")
+        );
+
+        let gemini = CliSpec::generic(r"C:\Users\me\AppData\Roaming\npm\gemini.cmd".into(), vec![]);
+        assert_eq!(
+            gemini.effective_latest_source(),
+            Some(CliLatestSource::Npm {
+                package: "@google/gemini-cli".into(),
+            })
+        );
+        assert_eq!(
+            gemini.effective_update_command_display().as_deref(),
+            Some("npm install -g @google/gemini-cli@latest")
+        );
+
+        let opencode = CliSpec::generic("opencode".into(), vec![]);
+        assert_eq!(
+            opencode.effective_latest_source(),
+            Some(CliLatestSource::Npm {
+                package: "opencode-ai".into(),
+            })
+        );
+        assert_eq!(
+            opencode.effective_update_command_display().as_deref(),
+            Some("npm install -g opencode-ai@latest")
+        );
+
+        let custom = CliSpec::generic("my-custom-tool".into(), vec![]);
+        assert_eq!(custom.effective_version_args(), vec!["--version"]);
+        assert_eq!(custom.effective_latest_source(), None);
+        assert_eq!(custom.effective_update_cmd(), None);
+        assert_eq!(custom.effective_update_command_display(), None);
+    }
+
+    #[test]
+    fn legacy_team_json_without_cli_version_fields_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "schema_version": 2,
+            "quarks": [{
+                "id": "cli-codex",
+                "vendor": "codex",
+                "model": "gpt-5",
+                "flavor": "worker",
+                "transport": "cli",
+                "cli": {
+                    "program": "codex",
+                    "prompt": "stdin"
+                }
+            }]
+        }"#;
+        let team = parse_team(legacy_json).expect("legacy team.json must parse cleanly");
+        let spec = team.quarks[0].cli.as_ref().unwrap();
+        assert_eq!(spec.version_args, None);
+        assert_eq!(spec.latest_source, None);
+        assert_eq!(spec.update_cmd, None);
+        assert_eq!(
+            spec.effective_latest_source(),
+            Some(CliLatestSource::Npm {
+                package: "@openai/codex".into(),
+            })
+        );
     }
 
     // The budget RESOLVER is not here. `Team` carries the raw `nucleus_index_budget_kb`

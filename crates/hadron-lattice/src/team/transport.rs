@@ -163,6 +163,51 @@ pub struct CliProbeSpec {
     pub args: Vec<String>,
 }
 
+/// Upstream package/release source used to check the latest published version of a CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CliLatestSource {
+    /// npm registry package (`https://registry.npmjs.org/<package>/latest`).
+    Npm { package: String },
+    /// GitHub repository latest release (`https://api.github.com/repos/<repo>/releases/latest`).
+    GitHubRelease { repo: String },
+}
+
+/// Command used to update an installed CLI binary when explicitly requested by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CliUpdateCommand {
+    /// Invoke the CLI binary itself with these arguments (e.g. `agy update`, `claude update`).
+    SelfSubcommand { args: Vec<String> },
+    /// Invoke an external package manager or updater (e.g. `npm install -g @github/copilot@latest`).
+    External { program: String, args: Vec<String> },
+}
+
+impl CliUpdateCommand {
+    /// Format this update command for human-facing tooltips and notices.
+    pub fn display_for_program(&self, program: &str) -> String {
+        let (prog, args) = match self {
+            CliUpdateCommand::SelfSubcommand { args } => (program, args.as_slice()),
+            CliUpdateCommand::External { program, args } => (program.as_str(), args.as_slice()),
+        };
+        if args.is_empty() {
+            prog.to_string()
+        } else {
+            let formatted_args: Vec<String> = args
+                .iter()
+                .map(|arg| {
+                    if arg.chars().any(char::is_whitespace) {
+                        format!("{arg:?}")
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect();
+            format!("{prog} {}", formatted_args.join(" "))
+        }
+    }
+}
+
 /// The CLI invocation shape for a [`Transport::Cli`] seat: how to build the
 /// subprocess argv/stdin for one turn. Config-driven so reaching a new CLI vendor
 /// is a `team.json` change, not a new adapter — the generic CLI transport this
@@ -215,6 +260,15 @@ pub struct CliSpec {
     /// Optional streaming output configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamSpec>,
+    /// Optional arguments passed to check the installed CLI version (defaults to `["--version"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_args: Option<Vec<String>>,
+    /// Optional upstream registry/release source used to check for a newer CLI version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_source: Option<CliLatestSource>,
+    /// Optional explicit update command used when the user requests a CLI binary update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_cmd: Option<CliUpdateCommand>,
 }
 
 /// Streaming output configuration for a one-shot CLI.
@@ -248,16 +302,27 @@ impl CliSpec {
         self.temperature_flag.is_some() || self.top_p_flag.is_some() || self.max_tokens_flag.is_some()
     }
 
+    /// Normalized lowercase executable stem (`"/usr/bin/codex.exe"` -> `"codex"`).
+    fn normalized_program_stem(&self) -> String {
+        let trimmed = self.program.trim();
+        let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+        let stem = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".EXE"))
+            .or_else(|| base.strip_suffix(".cmd"))
+            .or_else(|| base.strip_suffix(".CMD"))
+            .or_else(|| base.strip_suffix(".bat"))
+            .or_else(|| base.strip_suffix(".BAT"))
+            .unwrap_or(base);
+        stem.to_ascii_lowercase()
+    }
+
     /// Whether this spec drives the `agy` CLI (`program` stem `"agy"` or
     /// [`StreamFormat::AgyStreamJson`]). `agy` CLI encodes effort directly in
     /// every model identifier (`gemini-4-carbon-medium`, `claude-opus-5-5-high`, …)
     /// and exits 1 when `--effort` is passed alongside `--model`.
     pub fn is_agy_cli(&self) -> bool {
-        let prog_stem = std::path::Path::new(&self.program)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&self.program);
-        prog_stem.eq_ignore_ascii_case("agy")
+        self.normalized_program_stem() == "agy"
             || matches!(
                 self.stream.as_ref().map(|s| &s.format),
                 Some(StreamFormat::AgyStreamJson)
@@ -266,6 +331,59 @@ impl CliSpec {
 
     pub fn supports_effort(&self) -> bool {
         self.effort_flag.is_some() && !self.is_agy_cli()
+    }
+
+    /// Arguments used to query the locally installed CLI binary's version.
+    /// Defaults to `["--version"]` when `version_args` is `None`.
+    pub fn effective_version_args(&self) -> Vec<String> {
+        self.version_args
+            .clone()
+            .unwrap_or_else(|| vec!["--version".to_string()])
+    }
+
+    /// Upstream source for checking the latest published version of this CLI,
+    /// falling back to known program-stem inference (`claude`, `copilot`, `codex`,
+    /// `gemini`, `opencode`) when `latest_source` is unset.
+    pub fn effective_latest_source(&self) -> Option<CliLatestSource> {
+        if let Some(src) = &self.latest_source {
+            return Some(src.clone());
+        }
+        let pkg = match self.normalized_program_stem().as_str() {
+            "claude" => "@anthropic-ai/claude-code",
+            "copilot" => "@github/copilot",
+            "codex" => "@openai/codex",
+            "gemini" => "@google/gemini-cli",
+            "opencode" => "opencode-ai",
+            _ => return None,
+        };
+        Some(CliLatestSource::Npm {
+            package: pkg.to_string(),
+        })
+    }
+
+    /// Command executed when the user triggers an update of this CLI binary,
+    /// falling back to known program-stem inference when `update_cmd` is unset.
+    pub fn effective_update_cmd(&self) -> Option<CliUpdateCommand> {
+        if let Some(cmd) = &self.update_cmd {
+            return Some(cmd.clone());
+        }
+        match self.normalized_program_stem().as_str() {
+            "agy" | "claude" => Some(CliUpdateCommand::SelfSubcommand {
+                args: vec!["update".to_string()],
+            }),
+            "copilot" => Some(npm_global_latest_update("@github/copilot")),
+            "codex" => Some(npm_global_latest_update("@openai/codex")),
+            "gemini" => Some(npm_global_latest_update("@google/gemini-cli")),
+            "opencode" => Some(npm_global_latest_update("opencode-ai")),
+            _ => None,
+        }
+    }
+
+    /// Human-readable command string for [`Self::effective_update_cmd`], used in
+    /// Settings tooltips and `/cli` status notices.
+    pub fn effective_update_command_display(&self) -> Option<String> {
+        self.effective_update_cmd()
+            .map(|cmd| cmd.display_for_program(&self.program))
     }
 
     /// The built-in `agy` preset. Mirrors `crates/hadron-gluon/src/adapter/agy.rs`
@@ -308,6 +426,11 @@ impl CliSpec {
                 format: StreamFormat::AgyStreamJson,
                 flags: vec!["--output-format".to_string(), "stream-json".to_string()],
             }),
+            version_args: Some(vec!["--version".to_string()]),
+            latest_source: None,
+            update_cmd: Some(CliUpdateCommand::SelfSubcommand {
+                args: vec!["update".to_string()],
+            }),
         }
     }
 
@@ -342,6 +465,13 @@ impl CliSpec {
             },
             argv_guard: false,
             stream: None,
+            version_args: Some(vec!["--version".to_string()]),
+            latest_source: Some(CliLatestSource::Npm {
+                package: "@anthropic-ai/claude-code".to_string(),
+            }),
+            update_cmd: Some(CliUpdateCommand::SelfSubcommand {
+                args: vec!["update".to_string()],
+            }),
         }
     }
 
@@ -376,6 +506,11 @@ impl CliSpec {
             },
             argv_guard: false,
             stream: None,
+            version_args: Some(vec!["--version".to_string()]),
+            latest_source: Some(CliLatestSource::Npm {
+                package: "@github/copilot".to_string(),
+            }),
+            update_cmd: Some(npm_global_latest_update("@github/copilot")),
         }
     }
 
@@ -412,6 +547,20 @@ impl CliSpec {
             posture: PostureMap::default(),
             argv_guard: false,
             stream: None,
+            version_args: None,
+            latest_source: None,
+            update_cmd: None,
         }
+    }
+}
+
+fn npm_global_latest_update(package: &str) -> CliUpdateCommand {
+    CliUpdateCommand::External {
+        program: "npm".to_string(),
+        args: vec![
+            "install".to_string(),
+            "-g".to_string(),
+            format!("{package}@latest"),
+        ],
     }
 }
