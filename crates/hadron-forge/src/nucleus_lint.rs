@@ -58,6 +58,8 @@ pub struct NucleusLintReport {
     pub note_count: usize,
     pub broken_pointers: Vec<String>,
     pub orphan_notes: Vec<String>,
+    #[serde(default)]
+    pub oversized_feature_rows: Vec<String>,
     pub frontmatter_errors: Vec<NoteLintError>,
     pub warnings: Vec<String>,
     pub summary: String,
@@ -237,15 +239,33 @@ pub fn lint_nucleus(
         .collect();
     orphan_notes.sort();
 
+    // Check `features.md` rows against SSOT per-row character cap.
+    let oversized_feature_rows = std::fs::read_to_string(root_path.join("features.md"))
+        .map(|md| hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows(&md))
+        .unwrap_or_default();
+    for row in &oversized_feature_rows {
+        warnings.push(format!(
+            "features.md row exceeds {} chars: {row}",
+            hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS
+        ));
+    }
+
     let ok = index_bytes <= index_budget_bytes
         && broken_pointers.is_empty()
         && frontmatter_errors.is_empty();
 
     let summary = if ok {
-        format!(
+        let mut s = format!(
             "Nucleus lint PASSED: index.md {}/{} bytes ({:.1}%), {} pointers, {} notes",
             index_bytes, index_budget_bytes, budget_percent, pointer_count, note_count
-        )
+        );
+        if !oversized_feature_rows.is_empty() {
+            s.push_str(&format!(
+                " ({} oversized features.md row(s))",
+                oversized_feature_rows.len()
+            ));
+        }
+        s
     } else {
         format!(
             "Nucleus lint FAILED: {} broken pointer(s), {} frontmatter error(s), budget usage {:.1}%",
@@ -262,6 +282,7 @@ pub fn lint_nucleus(
         note_count,
         broken_pointers,
         orphan_notes,
+        oversized_feature_rows,
         frontmatter_errors,
         warnings,
         summary,
@@ -366,5 +387,24 @@ mod tests {
         let report = lint_nucleus(&root, None).unwrap();
         assert_eq!(report.index_budget_bytes, 64 * 1024);
         assert!(report.ok, "40 KB index must pass under configured 64 KB budget: {}", report.summary);
+    }
+
+    #[test]
+    fn lint_nucleus_surfaces_oversized_features_md_rows() {
+        let dir = fixture_nucleus();
+        let big = "a".repeat(hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS);
+        std::fs::write(
+            dir.path().join("features.md"),
+            format!("| Feature | Description | Status | Entrypoints |\n|---|---|---|---|\n| **Bloated** | {big} | Live | `x.rs` |\n"),
+        )
+        .unwrap();
+
+        let root = Root::new(dir.path());
+        let report = lint_nucleus(&root, None).unwrap();
+        assert!(report.ok, "oversized features.md row is a warning, not a hard failure");
+        assert_eq!(report.oversized_feature_rows.len(), 1);
+        assert!(report.oversized_feature_rows[0].starts_with("Bloated ("));
+        assert!(report.warnings.iter().any(|w| w.contains("features.md row exceeds")));
+        assert!(report.summary.contains("1 oversized features.md row(s)"));
     }
 }

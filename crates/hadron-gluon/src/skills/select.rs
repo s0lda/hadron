@@ -25,26 +25,87 @@ pub struct Match {
     pub min_mode: Mode,
 }
 
+fn is_slash_left_path_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'~' | b'\\')
+}
+
+fn is_slash_right_path_boundary_violation(h: &[u8], end: usize) -> bool {
+    if end >= h.len() {
+        return false;
+    }
+    let next = h[end];
+    next.is_ascii_alphanumeric()
+        || matches!(next, b'_' | b'-' | b'/')
+        || (next == b'.' && h.get(end + 1).is_some_and(|n| n.is_ascii_alphanumeric()))
+}
+
+/// Find the earliest standalone slash-command trigger occurrence (`"/release"`, `"/evolve"`,
+/// `"/debate"`, `"/using-git-worktrees"`, etc.) inside `haystack` (both lowercase).
+///
+/// Rejects path and compound-word collisions such as `"commits/release"`, `"docs/release"`,
+/// `".github/workflows/release.yml"`, `"./debate"`, `"a-b/debate"`, `"/debate.md"`, and
+/// `"/release-notes"`, while preserving genuine invocations like `"/release v0.34.0"`,
+/// `"Let's /evolve:"`, `"Run /release."`, and `"(/release)"`.
+fn find_slash_trigger(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || !needle.starts_with('/') {
+        return None;
+    }
+    let h = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !is_slash_left_path_char(h[pos - 1]);
+        let right_ok = !is_slash_right_path_boundary_violation(h, end);
+        if left_ok && right_ok {
+            return Some(pos);
+        }
+        start = pos + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    None
+}
+
 /// Find the earliest whole-word occurrence of `needle` inside `haystack` (both lowercase).
 ///
 /// Prevents substring misfires such as `"released"` matching the `"release"` skill trigger,
-/// while preserving non-alphanumeric triggers like `"/joke"`.
+/// routes slash-prefixed triggers (like `"/release"` or `"/joke"`) through
+/// [`find_slash_trigger`], and prevents non-path prose triggers (like `"debate"`) from
+/// matching inside file paths (`"./debate"`, `"a-b/debate"`, `"/debate.md"`).
 fn find_whole_word(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return None;
+    }
+    if needle.starts_with('/') {
+        return find_slash_trigger(haystack, needle);
     }
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let need_left = is_word(n[0]);
     let need_right = is_word(n[n.len() - 1]);
+    let is_path_trigger = needle.contains('/');
     let mut start = 0;
     while let Some(rel) = haystack[start..].find(needle) {
         let pos = start + rel;
         let end = pos + needle.len();
         let left_ok = !need_left || pos == 0 || !is_word(h[pos - 1]);
         let right_ok = !need_right || end == h.len() || !is_word(h[end]);
-        if left_ok && right_ok {
+        let path_segment_collision = if is_path_trigger {
+            false
+        } else {
+            let preceded_by_path_sep = pos > 0
+                && (h[pos - 1] == b'\\'
+                    || (h[pos - 1] == b'/' && pos >= 2 && is_slash_left_path_char(h[pos - 2])));
+            let followed_by_path_or_ext = end < h.len()
+                && (matches!(h[end], b'/' | b'\\')
+                    || (h[end] == b'.'
+                        && h.get(end + 1).is_some_and(|b| b.is_ascii_alphanumeric())));
+            preceded_by_path_sep || followed_by_path_or_ext
+        };
+        if left_ok && right_ok && !path_segment_collision {
             return Some(pos);
         }
         start = pos + 1;
@@ -159,9 +220,8 @@ pub fn has_explicit_worktree_skill(
         return true;
     }
     let contains_cmd = |text: &str| {
-        crate::router::strip_markdown_code(text)
-            .to_ascii_lowercase()
-            .contains("/using-git-worktrees")
+        let lower = crate::router::strip_markdown_code(text).to_ascii_lowercase();
+        find_slash_trigger(&lower, "/using-git-worktrees").is_some()
     };
     contains_cmd(task) || trigger_body.is_some_and(contains_cmd)
 }
@@ -223,26 +283,8 @@ fn has_explicit_debate_skill(task: &str, explicit_skill: Option<&str>) -> bool {
         return true;
     }
     let lower = crate::router::strip_markdown_code(task).to_ascii_lowercase();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let has_slash_cmd = |cmd: &str| {
-        let bytes = lower.as_bytes();
-        let mut start = 0;
-        while let Some(rel) = lower[start..].find(cmd) {
-            let pos = start + rel;
-            let end = pos + cmd.len();
-            let left_ok = pos == 0 || !is_word(bytes[pos - 1]);
-            let right_ok = end == bytes.len() || !is_word(bytes[end]);
-            if left_ok && right_ok {
-                return true;
-            }
-            start = pos + 1;
-            while start < lower.len() && !lower.is_char_boundary(start) {
-                start += 1;
-            }
-        }
-        false
-    };
-    has_slash_cmd("/debate") || has_slash_cmd("/team-debate")
+    find_slash_trigger(&lower, "/debate").is_some()
+        || find_slash_trigger(&lower, "/team-debate").is_some()
 }
 
 /// Returns `true` when `target`'s slice is a settled-debate handoff (e.g. Chamber's

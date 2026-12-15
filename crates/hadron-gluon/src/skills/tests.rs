@@ -1210,3 +1210,71 @@ fn index_header_is_truthful_whether_or_not_a_skill_is_selected() {
     assert!(idx.contains("`# Skill for this turn`"));
     assert!(rendered.contains(&format!("# Skill for this turn: {}", m.id)), "{rendered}");
 }
+
+#[test]
+fn slash_triggers_do_not_misfire_inside_paths_or_compound_words() {
+    let mut skills = builtins();
+    skills.push(ResolvedSkill {
+        id: "evolve".into(),
+        triggers: vec!["/evolve".into()],
+        body: "Evolve body".into(),
+        description: Some("Autonomous evolution".into()),
+        tools: vec![],
+        min_mode: Mode::Write,
+    });
+    let me = QuarkId::new("cli-agy");
+
+    // Path / slash-joined / file-extension / hyphenated tokens must NEVER misfire slash triggers.
+    for non_trigger in [
+        "check recent commits/release tags and open tasks",
+        "inspect docs/release notes and .github/workflows/release.yml",
+        "compare src/release/mod.rs and /release-notes",
+        "open ./debate or a-b/debate or /debate.md",
+        "check ~/evolve and docs/evolve/history.md",
+        "see foo/using-git-worktrees and /using-git-worktrees.md",
+    ] {
+        assert_eq!(
+            select(non_trigger, &skills).map(|m| m.id),
+            None,
+            "path/compound prose must not select a skill: {non_trigger}"
+        );
+    }
+
+    assert!(
+        !has_explicit_worktree_skill("see foo/using-git-worktrees and /using-git-worktrees.md", None, None),
+        "path-embedded /using-git-worktrees must not count as explicit"
+    );
+    assert!(
+        has_explicit_worktree_skill("please run /using-git-worktrees for this spike", None, None),
+        "standalone /using-git-worktrees must still count as explicit"
+    );
+
+    // Settled debate mentioning path-like `./debate` or `/debate.md` must keep suppressing debate.
+    assert_eq!(
+        select_for_turn_with_explicit(
+            "Debate settled: see ./debate and /debate.md for background, now implement parser",
+            &me,
+            &[],
+            &skills,
+            true,
+            TurnPosture::default(),
+        )
+        .map(|m| m.id),
+        None
+    );
+
+    // Standalone slash invocations (with punctuation, parens, sentence-ending period, or args) still match.
+    for (task, expected) in [
+        ("/release v0.34.0", "release"),
+        ("Please run /release.", "release"),
+        ("Ready (/release) now", "release"),
+        ("Let's /evolve: run for 2h", "evolve"),
+        ("/debate revisit architecture", "debate"),
+    ] {
+        assert_eq!(
+            select(task, &skills).map(|m| m.id).as_deref(),
+            Some(expected),
+            "standalone slash command should match: {task}"
+        );
+    }
+}

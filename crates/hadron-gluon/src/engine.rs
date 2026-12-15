@@ -272,16 +272,9 @@ pub fn features_index(features_md: &str) -> String {
     out
 }
 
-/// Per-line cap (in chars) for the force-loaded feature map. A map row is routing
-/// information — name, status, entrypoints — not a changelog; rows had grown to
-/// 18 KB each, putting ~68 KB (half the prompt) into every turn.
-pub const FEATURE_ROW_MAX_CHARS: usize = 600;
-
-/// Whether one `features.md` line exceeds [`FEATURE_ROW_MAX_CHARS`] — the single
-/// definition shared by the prompt cap and the `DreamDaemon` bloat check.
-pub fn is_oversized_feature_row(line: &str) -> bool {
-    line.trim().chars().count() > FEATURE_ROW_MAX_CHARS
-}
+/// Per-line cap (in chars) for the force-loaded feature map and row check — re-exported
+/// from SSOT `hadron_gatekeeper::nucleus_linter`.
+pub use hadron_gatekeeper::nucleus_linter::{is_oversized_feature_row, FEATURE_ROW_MAX_CHARS};
 
 /// Cap one digest line at [`FEATURE_ROW_MAX_CHARS`] on a char boundary, marking the
 /// cut with `…` (and re-closing a table row so the table stays a table).

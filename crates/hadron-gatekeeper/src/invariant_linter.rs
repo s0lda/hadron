@@ -1329,6 +1329,251 @@ fn has_unguarded_git_diff(trimmed: &str) -> bool {
     false
 }
 
+const SHELL_PIPEFAIL_GREP_Q_RULE: &str = "Shell Pipefail Grep-Q SIGPIPE Guard";
+const TEST_FLOCK_UNLOCK_RULE: &str = "Test Flock Unlock Guard";
+
+fn is_safe_relative_sh_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path == "/dev/null"
+        || !rel_path.ends_with(".sh")
+        || rel_path.starts_with(['/', '\\'])
+        || rel_path.contains('\0')
+    {
+        return false;
+    }
+    let bytes = rel_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    rel_path
+        .split(['/', '\\'])
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && std::path::Path::new(rel_path)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Strip an unquoted trailing `# ...` comment from a POSIX/bash line.
+fn strip_shell_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b';' | b'&' | b'|' | b'(') => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn line_enables_sh_pipefail(trimmed: &str) -> bool {
+    let code = strip_shell_comment(trimmed).trim();
+    if code.is_empty() || !code.contains("pipefail") {
+        return false;
+    }
+    // Match `set -euo pipefail`, `set -o pipefail`, `set -eo pipefail`, etc.
+    for segment in code.split([';', '&', '|']) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        if tokens.first().copied() == Some("set") && tokens.iter().any(|t| *t == "pipefail") {
+            return true;
+        }
+    }
+    false
+}
+
+fn load_repo_sh_has_pipefail(repo_root: Option<&std::path::Path>, rel_path: &str) -> bool {
+    let Some(root) = repo_root else {
+        return false;
+    };
+    if !is_safe_relative_sh_path(rel_path) {
+        return false;
+    }
+    let Ok(canon_root) = hadron_lattice::sys::paths::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_file) = hadron_lattice::sys::paths::canonicalize(&root.join(rel_path)) else {
+        return false;
+    };
+    if !canon_file.starts_with(&canon_root) {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&canon_file) else {
+        return false;
+    };
+    content
+        .lines()
+        .any(|line| line_enables_sh_pipefail(line.trim()))
+}
+
+/// Detect piping stdout into `grep` with `-q`/`--quiet`/`--silent` outside quotes/comments.
+///
+/// Under `set -euo pipefail`, `grep -q` exits early on the first match and closes the pipe,
+/// causing upstream producers (notably `dash` `/bin/sh`) to fail intermittently with SIGPIPE.
+fn has_sh_pipe_into_grep_quiet(trimmed: &str) -> bool {
+    let code = strip_shell_comment(trimmed);
+    let bytes = code.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'|' => {
+                // Skip logical OR `||`
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                    continue;
+                }
+                let mut after = i + 1;
+                if after < bytes.len() && bytes[after] == b'&' {
+                    after += 1;
+                }
+                let rest = code[after..].trim_start();
+                let mut tokens = rest.split_whitespace();
+                if matches!(tokens.next(), Some("grep" | "egrep" | "fgrep")) {
+                    for tok in tokens {
+                        if tok == "--"
+                            || tok.starts_with(';')
+                            || tok.starts_with('|')
+                            || tok.starts_with('&')
+                            || tok.starts_with(')')
+                        {
+                            break;
+                        }
+                        if tok == "--quiet" || tok == "--silent" {
+                            return true;
+                        }
+                        if let Some(short_flags) = tok.strip_prefix('-') {
+                            if !short_flags.starts_with('-')
+                                && !short_flags.is_empty()
+                                && short_flags.bytes().all(|c| c.is_ascii_alphabetic())
+                                && short_flags.contains('q')
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_test_flock_lock_ex(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains("flock(") && code.contains("LOCK_EX") && !code.contains("LOCK_UN")
+}
+
+fn has_test_flock_unlock(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains("LOCK_UN")
+}
+
+#[derive(Default)]
+struct TestFlockTracker {
+    pending: Vec<(String, usize, String)>,
+    saw_unlock: bool,
+}
+
+impl TestFlockTracker {
+    fn record_line(&mut self, file: &str, line_number: usize, is_added: bool, trimmed: &str) {
+        if has_test_flock_unlock(trimmed) {
+            self.saw_unlock = true;
+            self.pending.clear();
+        } else if is_added && has_test_flock_lock_ex(trimmed) && !self.saw_unlock {
+            self.pending
+                .push((file.to_string(), line_number, trimmed.to_string()));
+        }
+    }
+
+    fn flush_and_reset(&mut self, violations: &mut Vec<InvariantViolation>) {
+        if !self.saw_unlock {
+            for (file_path, line_number, raw_trimmed) in self.pending.drain(..) {
+                push_unless_waived(
+                    violations,
+                    &raw_trimmed,
+                    None,
+                    InvariantViolation {
+                        rule_name: TEST_FLOCK_UNLOCK_RULE.to_string(),
+                        file_path,
+                        line_number,
+                        snippet: format!(
+                            "{raw_trimmed} // call libc::flock(fd, libc::LOCK_UN) before drop in parallel Unix tests"
+                        ),
+                    },
+                );
+            }
+        }
+        self.pending.clear();
+        self.saw_unlock = false;
+    }
+}
+
 impl Default for InvariantLinter {
     fn default() -> Self {
         Self::new()
@@ -1446,14 +1691,18 @@ impl InvariantLinter {
         let mut in_absolute_chain = false;
         let mut in_resizable_panel_chain = false;
         let mut canvas_sizing = CanvasSizingTracker::default();
+        let mut sh_has_pipefail = false;
+        let mut test_flock = TestFlockTracker::default();
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+                test_flock.flush_and_reset(&mut violations);
                 current_file = raw_path.trim().to_string();
                 current_line = 0;
                 cfg_test.reset();
                 file_cfg_mask = load_repo_rs_cfg_test_mask(repo_root, &current_file);
+                sh_has_pipefail = load_repo_sh_has_pipefail(repo_root, &current_file);
                 in_ui_render_fn = false;
                 bg_exec.reset();
                 event_handler.reset();
@@ -1473,6 +1722,7 @@ impl InvariantLinter {
 
             if line.starts_with("@@ ") {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+                test_flock.flush_and_reset(&mut violations);
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
                     let num_str = num_part.split([',', ' ']).next().unwrap_or("0");
@@ -1524,6 +1774,7 @@ impl InvariantLinter {
                     in_resizable_panel_chain = false;
                 } else if is_fn_boundary(trimmed) {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
+                    test_flock.flush_and_reset(&mut violations);
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
@@ -1572,6 +1823,17 @@ impl InvariantLinter {
                 );
             } else {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+            }
+
+            if current_file.ends_with(".sh") && line_enables_sh_pipefail(trimmed) {
+                sh_has_pipefail = true;
+            }
+
+            let is_test_rs = current_file.ends_with(".rs")
+                && !current_file.ends_with("build.rs")
+                && (is_common_test_path(&current_file) || effective_in_cfg_test);
+            if is_test_rs && !is_comment_or_string_line(trimmed) {
+                test_flock.record_line(&current_file, current_line, is_added, trimmed);
             }
 
             if is_added {
@@ -1946,6 +2208,27 @@ impl InvariantLinter {
                     );
                 }
 
+                // 16. Shell Pipefail Grep-Q SIGPIPE Guard: under `set -euo pipefail`, piping into
+                // `grep -q` causes intermittent SIGPIPE failures when `grep` exits on the first match.
+                if current_file.ends_with(".sh")
+                    && sh_has_pipefail
+                    && has_sh_pipe_into_grep_quiet(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: SHELL_PIPEFAIL_GREP_Q_RULE.to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // capture stdout into a variable then `grep -Fq <<< \"$out\"` to avoid SIGPIPE under pipefail"
+                            ),
+                        },
+                    );
+                }
+
                 // 12. Any additional custom regex rules registered in self.rules
                 for (name, re) in &self.rules {
                     if name == "Ban Allow Dead Code" || name == "One Font Family" {
@@ -2019,6 +2302,7 @@ impl InvariantLinter {
             cfg_test.finish_line(brace_scan_text);
         }
         canvas_sizing.flush_closed(&current_file, &mut violations);
+        test_flock.flush_and_reset(&mut violations);
 
         CustomRuleEvaluation {
             blocks: violations,
@@ -3867,5 +4151,140 @@ diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/sr
             existing_violations.is_empty(),
             "existing render/*.rs files must produce zero {CANVAS_SIZING_GUARD_RULE} false positives, got: {existing_violations:?}"
         );
+    }
+
+    #[test]
+    fn test_shell_pipefail_grep_q_sigpipe_guard() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/tests/sample.sh b/tests/sample.sh
++++ b/tests/sample.sh
+@@ -1,3 +1,12 @@
+ #!/usr/bin/env bash
+ set -euo pipefail
++./install.sh --dry-run | grep -q \"Would install\"
++./install.sh --dry-run | grep -Fq \"Would install\"
++./install.sh --dry-run | grep --quiet \"Would install\"
++out=$(./install.sh --dry-run)
++grep -Fq -- \"Would install\" <<< \"$out\"
++echo \"foo | grep -q bar\"
++# ./install.sh | grep -q \"commented out\"
++./install.sh --dry-run | grep -q \"waived\" # hadron-allow(shell-pipefail-grep-q-sigpipe-guard): intentional
++cmd || grep -q \"logical-or\" file.txt
+diff --git a/tests/no_pipefail.sh b/tests/no_pipefail.sh
++++ b/tests/no_pipefail.sh
+@@ -1,1 +1,3 @@
+ #!/usr/bin/env sh
+ set -eu
++./install.sh --dry-run | grep -q \"no pipefail here\"
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == SHELL_PIPEFAIL_GREP_Q_RULE)
+            .collect();
+        assert_eq!(
+            violations.len(),
+            3,
+            "expected exactly 3 pipefail grep -q violations, got: {violations:?}"
+        );
+        assert!(violations[0].snippet.contains("grep -q"));
+        assert!(violations[1].snippet.contains("grep -Fq"));
+        assert!(violations[2].snippet.contains("grep --quiet"));
+
+        // Verify repo-backed detection when `set -euo pipefail` sits outside the diff hunk.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        std::fs::write(
+            tmp.path().join("tests/remote_pipefail.sh"),
+            "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n",
+        )
+        .unwrap();
+        let hunk_only_diff = "\
+diff --git a/tests/remote_pipefail.sh b/tests/remote_pipefail.sh
++++ b/tests/remote_pipefail.sh
+@@ -30,1 +30,2 @@
++./install.sh --dry-run | grep -Eq \"ok\"
+";
+        let repo_eval = linter.lint_diff_split_in_repo(hunk_only_diff, Some(tmp.path()));
+        assert!(
+            repo_eval
+                .blocks
+                .iter()
+                .any(|v| v.rule_name == SHELL_PIPEFAIL_GREP_Q_RULE),
+            "repo-backed lint should detect pipefail from script header: {:?}",
+            repo_eval.blocks
+        );
+
+        // Verify zero false positives on existing repo `.sh` scripts.
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for rel in [
+            "install.sh",
+            "scripts/check-windows.sh",
+            "tests/test_install_script.sh",
+            "tests/test_install_ps1.sh",
+        ] {
+            let path = workspace_root.join(rel);
+            if !path.is_file() {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read repo sh script");
+            let mut full_diff = format!("diff --git a/{rel} b/{rel}\n+++ b/{rel}\n@@ -1,0 +1,1 @@\n");
+            for line in content.lines() {
+                full_diff.push('+');
+                full_diff.push_str(line);
+                full_diff.push('\n');
+            }
+            let found: Vec<_> = linter
+                .lint_diff_split_in_repo(&full_diff, Some(&workspace_root))
+                .blocks
+                .into_iter()
+                .filter(|v| v.rule_name == SHELL_PIPEFAIL_GREP_Q_RULE)
+                .collect();
+            assert!(
+                found.is_empty(),
+                "existing {rel} must have zero {SHELL_PIPEFAIL_GREP_Q_RULE} violations, got: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_flock_unlock_guard_in_tests() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src/app/reload.rs
++++ b/crates/hadron-chamber/src/app/reload.rs
+@@ -1,1 +1,22 @@
++fn prod_lock_fn(fd: i32) {
++    unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB); }
++}
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn bad_test_without_unlock(fd: i32) {
++        unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB); }
++    }
++    #[test]
++    fn good_test_with_unlock(fd: i32) {
++        unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB); }
++        unsafe { libc::flock(fd, libc::LOCK_UN); }
++    }
++    #[test]
++    fn waived_test(fd: i32) {
++        unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB); } // hadron-allow(test-flock-unlock-guard): process exits
++    }
++}
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == TEST_FLOCK_UNLOCK_RULE)
+            .collect();
+        assert_eq!(
+            violations.len(),
+            1,
+            "expected exactly 1 un-unlocked test flock violation, got: {violations:?}"
+        );
+        assert_eq!(violations[0].line_number, 8);
     }
 }

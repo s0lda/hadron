@@ -278,7 +278,7 @@ impl DreamDaemon {
         };
 
         let oversized_feature_rows = std::fs::read_to_string(nucleus_root.join("features.md"))
-            .map(|md| oversized_feature_rows(&md))
+            .map(|md| hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows(&md))
             .unwrap_or_default();
 
         // 4. Inspect worktrees directory
@@ -312,27 +312,6 @@ impl DreamDaemon {
         }
         summary
     }
-}
-
-/// `features.md` table rows and `Status` lines over the prompt's per-row cap
-/// ([`crate::engine::is_oversized_feature_row`]), labelled `<feature> (<chars> chars)`.
-fn oversized_feature_rows(features_md: &str) -> Vec<String> {
-    features_md
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with('|') || l.starts_with("- **Status**:") || l.starts_with("**Status**:"))
-        .filter(|l| crate::engine::is_oversized_feature_row(l))
-        .map(|l| {
-            let label = l
-                .trim_start_matches('|')
-                .split('|')
-                .next()
-                .unwrap_or("")
-                .replace("**", "");
-            let label: String = label.trim().chars().take(60).collect();
-            format!("{label} ({} chars)", l.chars().count())
-        })
-        .collect()
 }
 
 /// Extract all `notes/<slug>.md` link targets from markdown text in document order.
