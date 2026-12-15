@@ -90,16 +90,14 @@ pub struct TermLine {
 #[derive(Clone, Debug, Default)]
 pub struct TermSnapshot {
     pub lines: Vec<TermLine>,
-    #[allow(dead_code)] // snapshot dimensions, retained for renderer use
     pub cols: usize,
-    #[allow(dead_code)] // snapshot dimensions, retained for renderer use
     pub rows: usize,
 }
 
 impl TermSnapshot {
     /// The visible text with styling stripped — the anchor a headless test
     /// asserts on (proves bytes reached the grid, not just that code compiled).
-    #[allow(dead_code)] // test-only anchor for headless grid assertions
+    #[cfg(test)]
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
         for line in &self.lines {
@@ -154,7 +152,6 @@ pub struct PtyTerminal {
     _slave: Box<dyn SlavePty + Send>,
     _child: Box<dyn Child + Send + Sync>,
     dirty: Arc<AtomicBool>,
-    #[allow(dead_code)]
     pub injector: Arc<Mutex<hadron_gluon::pty_injection::PtyInjector>>,
     cols: usize,
     rows: usize,
@@ -253,7 +250,7 @@ impl PtyTerminal {
         self._child.process_id()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     /// Spawn default shell on a fresh PTY sized `cols × rows`, rooted at `cwd`.
     pub fn new(cwd: &Path, cols: usize, rows: usize) -> Result<Self, String> {
         Self::new_with_options(cwd, cols, rows, None, 5000)
@@ -469,7 +466,7 @@ impl PtyTerminal {
     }
 
     /// Add an automatic PTY injection rule matching chunk patterns.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn add_injection_rule(&self, pattern: &str, response: &str) {
         if let Ok(mut inj) = self.injector.lock() {
             inj.add_rule(pattern, response);
