@@ -654,6 +654,9 @@ struct Chamber {
     /// Whether the Settings overlay is showing, and which identity it edits.
     settings_open: bool,
     settings_target: SettingsTarget,
+    /// Scroll position for the Settings detail pane (`#settings-fields-scroll`),
+    /// reset to top whenever `settings_target` transitions or Settings reopens.
+    pub(super) settings_fields_scroll: ScrollHandle,
     /// Settings editor fields (display name + image path for the current target).
     settings_name: Entity<InputState>,
     settings_path: Entity<InputState>,
@@ -895,7 +898,7 @@ struct Chamber {
     pub(super) update_state: UpdateState,
     pub(super) update_poll_generation: u64,
     pub(super) last_update_check_at: Option<std::time::Instant>,
-    file_tree_open: Option<(String, String)>,
+    file_tree_open: Option<crate::sys::WorkspaceFilePreview>,
     file_tree_expanded: std::collections::HashSet<String>,
     pub(super) file_tree_clipboard: Option<FileTreeClipboard>,
     pub(super) file_tree_pending_op: Option<FileTreePendingOp>,
@@ -2556,6 +2559,7 @@ impl Chamber {
             processes_scroll: ScrollHandle::new(),
             settings_open: false,
             settings_target: SettingsTarget::Human,
+            settings_fields_scroll: ScrollHandle::new(),
             settings_name,
             settings_path,
             settings_model,

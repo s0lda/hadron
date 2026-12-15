@@ -366,7 +366,7 @@ impl Chamber {
         }
         if let SettingsTarget::Quark(t_id) = &self.settings_target {
             if t_id == id {
-                self.settings_target = SettingsTarget::Providers;
+                self.set_settings_target_and_reset_scroll(SettingsTarget::Providers);
             }
         }
         if let Some(ix) = self.selected_quark_ix {

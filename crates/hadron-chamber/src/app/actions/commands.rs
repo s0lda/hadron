@@ -2001,7 +2001,9 @@ impl Chamber {
         match sub {
             "settings" | "manage" | "ui" => {
                 self.settings_open = true;
-                self.settings_target = crate::app::providers::SettingsTarget::Schedules;
+                self.set_settings_target_and_reset_scroll(
+                    crate::app::providers::SettingsTarget::Schedules,
+                );
                 cx.notify();
             }
             "run" => match parts.get(1) {
@@ -2096,7 +2098,9 @@ impl Chamber {
             }
             Ok(crate::text::RulesSubcommand::Settings) => {
                 self.settings_open = true;
-                self.settings_target = crate::app::providers::SettingsTarget::GateRules;
+                self.set_settings_target_and_reset_scroll(
+                    crate::app::providers::SettingsTarget::GateRules,
+                );
                 self.refresh_project_rules_in_background(cx);
                 self.refresh_git_hooks_in_background(cx);
                 cx.notify();

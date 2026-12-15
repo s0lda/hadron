@@ -29,6 +29,47 @@ pub(super) fn right_rail_tab_tooltip(tab: RightRailTab) -> &'static str {
     }
 }
 
+/// Pure metadata badge copy for an open File Tree preview header.
+pub(super) fn file_preview_meta_badge(kind: &crate::sys::WorkspaceFilePreviewKind) -> String {
+    match kind {
+        crate::sys::WorkspaceFilePreviewKind::Text {
+            byte_len,
+            line_count,
+            truncated,
+            ..
+        } => {
+            let size = crate::mermaid::plugin::format_bytes(*byte_len);
+            let lines_word = if *line_count == 1 { "line" } else { "lines" };
+            if *truncated {
+                format!("{line_count}+ {lines_word} · {size} (truncated)")
+            } else {
+                format!("{line_count} {lines_word} · {size}")
+            }
+        }
+        crate::sys::WorkspaceFilePreviewKind::Image {
+            byte_len,
+            dimensions,
+            format_label,
+            ..
+        } => {
+            let size = crate::mermaid::plugin::format_bytes(*byte_len);
+            if let Some((w, h)) = dimensions {
+                format!("{format_label} · {w}x{h} · {size}")
+            } else {
+                format!("{format_label} · {size}")
+            }
+        }
+        crate::sys::WorkspaceFilePreviewKind::Binary {
+            byte_len,
+            ext_label,
+            ..
+        } => {
+            let size = crate::mermaid::plugin::format_bytes(*byte_len);
+            format!("{ext_label} · {size}")
+        }
+    }
+}
+
 impl super::Chamber {
     /// The right rail: the swappable Terminal / File Tree / Changes pane.
     /// (Internally still `Rail::Inspector` for collapse/size.)
@@ -434,22 +475,186 @@ impl super::Chamber {
             }
             RightRailTab::FileTree => {
                 let mut list = v_flex().size_full().min_h_0().min_w_0();
-                if let Some((path, content)) = &self.file_tree_open {
-                    list = list
+                if let Some(preview) = &self.file_tree_open {
+                    let rel_path = preview.rel_path.clone();
+                    let repo_root =
+                        crate::vcs::repo_root_of(std::path::Path::new(&self.path)).to_path_buf();
+                    let abs_path_str = preview.abs_path(&repo_root).display().to_string();
+                    let meta_badge = file_preview_meta_badge(&preview.kind);
+
+                    let rel_for_editor = rel_path.clone();
+                    let abs_for_external = abs_path_str.clone();
+                    let rel_for_copy = rel_path.clone();
+
+                    let preview_header = v_flex()
+                        .id("file-tree-preview-header")
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_2()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(theme::hairline_border())
+                        .bg(theme::bg_surface_raised())
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .justify_between()
                                 .items_center()
-                                .p_2()
-                                .bg(theme::bg_surface_raised())
-                                .child(div().text_color(theme::text()).child(path.clone()))
-                                .child(text_button("close-file", "Close").on_click(cx.listener(
-                                    |this, _, _window, cx| {
-                                        this.close_open_file(cx);
-                                    },
-                                ))),
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            gpui::img(crate::symbols::file_icon_path(&rel_path))
+                                                .size_3p5()
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(theme::text())
+                                                .truncate()
+                                                .child(rel_path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    widgets::chip_button("close-file")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Close file preview").build(window, cx)
+                                        })
+                                        .child(Icon::new(IconName::Close).xsmall())
+                                        .child("Close")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.close_open_file(cx);
+                                        })),
+                                ),
                         )
                         .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(theme::bg_elevated())
+                                        .border_1()
+                                        .border_color(theme::hairline_border())
+                                        .text_size(px(10.0))
+                                        .text_color(theme::text_muted())
+                                        .child(meta_badge.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            widgets::chip_button("file-preview-open-editor")
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Open in external editor")
+                                                        .build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::File).xsmall())
+                                                .child("Editor")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.handle_file_tree_context_action(
+                                                        ContextMenuAction::OpenInEditor(
+                                                            rel_for_editor.clone(),
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            widgets::chip_button("file-preview-open-external")
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Open with system default app")
+                                                        .build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::Globe).xsmall())
+                                                .child("External")
+                                                .on_click(cx.listener(move |_this, _, _window, cx| {
+                                                    let target = abs_for_external.clone();
+                                                    cx.background_executor()
+                                                        .spawn(async move {
+                                                            crate::sys::open_path_or_url(&target);
+                                                        })
+                                                        .detach();
+                                                })),
+                                        )
+                                        .child(
+                                            widgets::chip_button("file-preview-copy-path")
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Copy relative path")
+                                                        .build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::Copy).xsmall())
+                                                .child("Copy Path")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.handle_file_tree_context_action(
+                                                        ContextMenuAction::CopyRelativePath(
+                                                            rel_for_copy.clone(),
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        );
+
+                    let preview_body: gpui::AnyElement = match &preview.kind {
+                        crate::sys::WorkspaceFilePreviewKind::Text {
+                            content,
+                            byte_len,
+                            truncated,
+                            ..
+                        } => {
+                            let trunc_banner = truncated.then(|| {
+                                h_flex()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .mb_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded_md()
+                                    .bg(theme::bg_surface_raised())
+                                    .border_1()
+                                    .border_color(theme::hairline_border())
+                                    .child(Icon::new(IconName::Info).xsmall().text_color(theme::info()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "Preview truncated to {} (total {}). Use Editor to view the full file.",
+                                                crate::mermaid::plugin::format_bytes(
+                                                    crate::sys::MAX_TEXT_PREVIEW_BYTES as u64
+                                                ),
+                                                crate::mermaid::plugin::format_bytes(*byte_len),
+                                            )),
+                                    )
+                            });
+
                             div()
                                 .id("file-tree-open-container")
                                 .flex_1()
@@ -469,11 +674,12 @@ impl super::Chamber {
                                         .pb_16()
                                         .bg(theme::input_bg())
                                         .text_color(theme::text())
+                                        .when_some(trunc_banner, |this, banner| this.child(banner))
                                         // Use a fixed index like usize::MAX for the file tree markdown cache
                                         .child(self.markdown_body(
                                             "file-tree-open",
                                             usize::MAX,
-                                            &crate::sys::format_file_preview(path, content),
+                                            &crate::sys::format_file_preview(&rel_path, content),
                                             &[],
                                         )),
                                 )
@@ -482,8 +688,178 @@ impl super::Chamber {
                                         Scrollbar::vertical(&self.file_tree_open_scroll)
                                             .scrollbar_show(ScrollbarShow::Always),
                                     ),
-                                ),
-                        );
+                                )
+                                .into_any_element()
+                        }
+                        crate::sys::WorkspaceFilePreviewKind::Image {
+                            abs_path,
+                            dimensions,
+                            ..
+                        } => {
+                            let mut img_elem = gpui::img(abs_path.clone())
+                                .id(SharedString::from(format!(
+                                    "file-tree-image-preview-{rel_path}"
+                                )))
+                                .w_full()
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .rounded_md()
+                                .object_fit(gpui::ObjectFit::Contain);
+                            if let Some((w, h)) = dimensions {
+                                if *w > 0 && *h > 0 {
+                                    img_elem = img_elem
+                                        .max_w(px(*w as f32))
+                                        .max_h(px(*h as f32));
+                                }
+                            }
+
+                            v_flex()
+                                .id("file-tree-image-container")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .size_full()
+                                .bg(theme::field_base())
+                                .overflow_hidden()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .size_full()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .p_4()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .child(img_elem),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_1p5()
+                                        .justify_center()
+                                        .border_t_1()
+                                        .border_color(theme::hairline_border())
+                                        .bg(theme::bg_surface_raised())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(meta_badge),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        crate::sys::WorkspaceFilePreviewKind::Binary {
+                            abs_path,
+                            byte_len,
+                            ext_label,
+                        } => {
+                            let abs_open = abs_path.display().to_string();
+                            let rel_folder = rel_path.clone();
+                            let size_label = crate::mermaid::plugin::format_bytes(*byte_len);
+
+                            v_flex()
+                                .id("file-tree-binary-container")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .size_full()
+                                .p_4()
+                                .items_center()
+                                .justify_center()
+                                .bg(theme::field_base())
+                                .child(
+                                    widgets::session_card()
+                                        .max_w(px(360.0))
+                                        .p_4()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .p_2p5()
+                                                .rounded_full()
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::hairline_border())
+                                                .child(
+                                                    gpui::img(crate::symbols::file_icon_path(
+                                                        &rel_path,
+                                                    ))
+                                                    .size_5()
+                                                    .flex_none(),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme::text())
+                                                        .text_center()
+                                                        .child(format!("{ext_label} Binary File")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .text_center()
+                                                        .child(format!(
+                                                            "{size_label} · Binary files cannot be previewed as inline text."
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .justify_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    widgets::chip_button("file-binary-open-external")
+                                                        .child(Icon::new(IconName::Globe).xsmall())
+                                                        .child("Open Externally")
+                                                        .on_click(cx.listener(
+                                                            move |_this, _, _window, cx| {
+                                                                let target = abs_open.clone();
+                                                                cx.background_executor()
+                                                                    .spawn(async move {
+                                                                        crate::sys::open_path_or_url(
+                                                                            &target,
+                                                                        );
+                                                                    })
+                                                                    .detach();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    widgets::chip_button("file-binary-open-folder")
+                                                        .child(Icon::new(IconName::Folder).xsmall())
+                                                        .child("Open in Folder")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.handle_file_tree_context_action(
+                                                                    ContextMenuAction::OpenInFolder(
+                                                                        rel_folder.clone(),
+                                                                    ),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    };
+
+                    list = list.child(preview_header).child(preview_body);
 
                     v_flex()
                         .flex_1()
@@ -496,12 +872,8 @@ impl super::Chamber {
                 } else {
                     use crate::sys::{sorted_children, FileTreeNode};
 
-                    let filter_query = self
-                        .file_tree_filter_input
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .to_lowercase();
+                    let filter_raw = self.file_tree_filter_input.read(cx).value().trim().to_string();
+                    let filter_query = filter_raw.to_lowercase();
                     let hide_ignored = self.file_tree_hide_ignored;
                     let has_clipboard = self.file_tree_clipboard.is_some();
 
@@ -523,71 +895,138 @@ impl super::Chamber {
                     let toolbar = h_flex()
                         .id("file-tree-toolbar")
                         .w_full()
+                        .flex_wrap()
                         .px_2()
                         .py_1p5()
-                        .gap_1p5()
+                        .gap_1()
                         .items_center()
                         .border_b_1()
                         .border_color(theme::hairline_border())
                         .bg(theme::glass_card())
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
-                                .min_w(px(80.0))
-                                .child(Input::new(&self.file_tree_filter_input).xsmall().w_full()),
+                                .min_w(px(120.0))
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.file_tree_filter_input).xsmall().w_full()),
+                                )
+                                .when(!filter_query.is_empty(), |row| {
+                                    row.child(
+                                        widgets::chip_button("file-tree-clear-filter")
+                                            .px_1p5()
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Clear file filter").build(window, cx)
+                                            })
+                                            .child(Icon::new(IconName::Close).xsmall())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.file_tree_filter_input.update(cx, |s, cx| {
+                                                    s.set_value(String::new(), window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
                         .child(
-                            text_button("file-tree-new-file", "+ File").on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.start_file_tree_pending_op(
-                                        FileTreePendingOp::NewFile {
-                                            parent_dir: String::new(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            text_button("file-tree-new-folder", "+ Folder").on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.start_file_tree_pending_op(
-                                        FileTreePendingOp::NewFolder {
-                                            parent_dir: String::new(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            text_button("file-tree-collapse-all", "Collapse").on_click(cx.listener(
-                                |this, _, _window, cx| {
-                                    this.file_tree_expanded.clear();
-                                    this.refresh_file_tree(cx);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            text_button(
-                                "file-tree-toggle-ignored",
-                                if hide_ignored { "Show Ignored" } else { "Hide Ignored" },
-                            )
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.file_tree_hide_ignored = !this.file_tree_hide_ignored;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            text_button("file-tree-refresh", "Refresh").on_click(cx.listener(
-                                |this, _, _window, cx| {
-                                    this.refresh_file_tree(cx);
-                                    cx.notify();
-                                },
-                            )),
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    widgets::chip_button("file-tree-new-file")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("New file at workspace root")
+                                                .build(window, cx)
+                                        })
+                                        .child(Icon::new(IconName::Plus).xsmall())
+                                        .child("File")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_file_tree_pending_op(
+                                                FileTreePendingOp::NewFile {
+                                                    parent_dir: String::new(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    widgets::chip_button("file-tree-new-folder")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("New folder at workspace root")
+                                                .build(window, cx)
+                                        })
+                                        .child(Icon::new(IconName::Folder).xsmall())
+                                        .child("Folder")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_file_tree_pending_op(
+                                                FileTreePendingOp::NewFolder {
+                                                    parent_dir: String::new(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    widgets::chip_button("file-tree-collapse-all")
+                                        .px_1p5()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Collapse all folders").build(window, cx)
+                                        })
+                                        .child(Icon::new(IconName::ChevronUp).xsmall())
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.file_tree_expanded.clear();
+                                            this.refresh_file_tree(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    widgets::chip_button("file-tree-toggle-ignored")
+                                        .px_1p5()
+                                        .when(hide_ignored, |btn| {
+                                            btn.border_color(theme::accent())
+                                                .text_color(theme::accent())
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(if hide_ignored {
+                                                "Show gitignored files"
+                                            } else {
+                                                "Hide gitignored files"
+                                            })
+                                            .build(window, cx)
+                                        })
+                                        .child(
+                                            Icon::new(if hide_ignored {
+                                                IconName::EyeOff
+                                            } else {
+                                                IconName::Eye
+                                            })
+                                            .xsmall(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.file_tree_hide_ignored =
+                                                !this.file_tree_hide_ignored;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    widgets::chip_button("file-tree-refresh")
+                                        .px_1p5()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Refresh file tree").build(window, cx)
+                                        })
+                                        .child(Icon::new(IconName::Redo).xsmall())
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.refresh_file_tree(cx);
+                                            cx.notify();
+                                        })),
+                                ),
                         );
 
                     let pending_bar = self.file_tree_pending_op.as_ref().map(|op| {
@@ -754,8 +1193,21 @@ impl super::Chamber {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .min_w_0()
+                                    .child(if node.is_file {
+                                        div().w(px(12.0)).flex_none().into_any_element()
+                                    } else {
+                                        Icon::new(if is_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(theme::text_muted())
+                                        .flex_none()
+                                        .into_any_element()
+                                    })
                                     .child(if node.is_file {
                                         let icon_path = crate::symbols::file_icon_path(&node.full_path);
                                         let mut el = gpui::img(icon_path)
@@ -980,6 +1432,66 @@ impl super::Chamber {
                         list.into_any_element()
                     }
 
+                    let tree_body: gpui::AnyElement = if root_node.children.is_empty() {
+                        if !filter_query.is_empty() {
+                            widgets::empty_state(
+                                Some(IconName::Search),
+                                "No matching files",
+                                format!("No workspace files match \"{filter_raw}\"."),
+                            )
+                            .child(
+                                widgets::chip_button("file-tree-empty-clear-filter")
+                                    .mt_1()
+                                    .child(Icon::new(IconName::Close).xsmall())
+                                    .child("Clear Filter")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.file_tree_filter_input.update(cx, |s, cx| {
+                                            s.set_value(String::new(), window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                        } else if hide_ignored && !self.file_tree_paths.is_empty() {
+                            widgets::empty_state(
+                                Some(IconName::EyeOff),
+                                "Ignored files hidden",
+                                "Toggle ignored files visibility to inspect hidden workspace entries.",
+                            )
+                            .child(
+                                widgets::chip_button("file-tree-empty-show-ignored")
+                                    .mt_1()
+                                    .child(Icon::new(IconName::Eye).xsmall())
+                                    .child("Show Ignored")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.file_tree_hide_ignored = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                        } else {
+                            widgets::empty_state(
+                                Some(IconName::Folder),
+                                "No files found",
+                                "No workspace files are currently available in this directory.",
+                            )
+                            .into_any_element()
+                        }
+                    } else {
+                        render_node(
+                            "",
+                            &root_node,
+                            0,
+                            cx,
+                            &repo_root,
+                            String::new(),
+                            &self.file_tree_expanded,
+                            &self.git_statuses,
+                            has_clipboard,
+                            force_expand_all,
+                        )
+                    };
+
                     v_flex()
                         .id("file-tree-list")
                         .flex_1()
@@ -1002,18 +1514,7 @@ impl super::Chamber {
                                         .track_scroll(&self.file_tree_scroll)
                                         .p_2()
                                         .pb_8()
-                                        .child(render_node(
-                                            "",
-                                            &root_node,
-                                            0,
-                                            cx,
-                                            &repo_root,
-                                            String::new(),
-                                            &self.file_tree_expanded,
-                                            &self.git_statuses,
-                                            has_clipboard,
-                                            force_expand_all,
-                                        )),
+                                        .child(tree_body),
                                 )
                                 .child(
                                     div().absolute().top_0().bottom_0().right_0().child(
@@ -2096,7 +2597,57 @@ impl super::Chamber {
 
 #[cfg(test)]
 mod tests {
-    use super::{right_rail_tab_badge, right_rail_tab_tooltip, RightRailTab};
+    use super::{file_preview_meta_badge, right_rail_tab_badge, right_rail_tab_tooltip, RightRailTab};
+    use crate::sys::WorkspaceFilePreviewKind;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_preview_meta_badge_formats_text_image_and_binary_variants() {
+        assert_eq!(
+            file_preview_meta_badge(&WorkspaceFilePreviewKind::Text {
+                content: "fn main() {}\n".into(),
+                byte_len: 13,
+                line_count: 1,
+                truncated: false,
+            }),
+            "1 line · 13 B"
+        );
+        assert_eq!(
+            file_preview_meta_badge(&WorkspaceFilePreviewKind::Text {
+                content: "a\nb\n".into(),
+                byte_len: 1024 * 1024 * 2,
+                line_count: 4200,
+                truncated: true,
+            }),
+            "4200+ lines · 2.0 MB (truncated)"
+        );
+        assert_eq!(
+            file_preview_meta_badge(&WorkspaceFilePreviewKind::Image {
+                abs_path: PathBuf::from("/tmp/demo.gif"),
+                byte_len: 748 * 1024,
+                dimensions: Some((1280, 720)),
+                format_label: "GIF",
+            }),
+            "GIF · 1280x720 · 748 KB"
+        );
+        assert_eq!(
+            file_preview_meta_badge(&WorkspaceFilePreviewKind::Image {
+                abs_path: PathBuf::from("/tmp/icon.ico"),
+                byte_len: 512,
+                dimensions: None,
+                format_label: "ICO",
+            }),
+            "ICO · 512 B"
+        );
+        assert_eq!(
+            file_preview_meta_badge(&WorkspaceFilePreviewKind::Binary {
+                abs_path: PathBuf::from("/tmp/app.wasm"),
+                byte_len: 1024 * 42,
+                ext_label: "WASM".into(),
+            }),
+            "WASM · 42 KB"
+        );
+    }
 
     #[test]
     fn right_rail_tab_badge_renders_counts_only_when_meaningful() {

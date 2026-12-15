@@ -296,29 +296,257 @@ pub fn sorted_children(node: &FileTreeNode) -> Vec<(&String, &FileTreeNode)> {
     children
 }
 
-/// Reads the contents of a workspace file.
-pub fn read_workspace_file(repo_root: &Path, file_path: &str) -> Option<String> {
+/// Maximum bytes read inline for a File Tree text preview (`512 KiB`) so huge logs/files
+/// never stall GPUI layout or markdown highlighting.
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 512 * 1024;
+
+/// Maximum header bytes inspected to sniff raster image formats (covers PNG/GIF/WebP headers
+/// and JPEG EXIF/ICC segments ahead of SOF markers).
+const IMAGE_SNIFF_BYTES: usize = 64 * 1024;
+
+/// Typed payload for an open workspace file in the File Tree inspector pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFilePreview {
+    /// Workspace-relative normalized path (forward slashes, no leading slash).
+    pub rel_path: String,
+    /// Resolved preview variant (UTF-8 text, native raster image, or generic binary).
+    pub kind: WorkspaceFilePreviewKind,
+}
+
+/// Discriminated preview variant for [`WorkspaceFilePreview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceFilePreviewKind {
+    /// UTF-8 text or source code (capped at [`MAX_TEXT_PREVIEW_BYTES`] on a char boundary).
+    Text {
+        content: String,
+        byte_len: u64,
+        line_count: usize,
+        truncated: bool,
+    },
+    /// Raster image natively displayable via `gpui::img` (PNG, GIF, JPEG, WebP, BMP, ICO).
+    Image {
+        abs_path: std::path::PathBuf,
+        byte_len: u64,
+        dimensions: Option<(u32, u32)>,
+        format_label: &'static str,
+    },
+    /// Non-text, non-image binary file rendered as a metadata summary card.
+    Binary {
+        abs_path: std::path::PathBuf,
+        byte_len: u64,
+        ext_label: String,
+    },
+}
+
+impl WorkspaceFilePreview {
+    /// Absolute path for external launch / editor actions.
+    pub fn abs_path(&self, repo_root: &Path) -> std::path::PathBuf {
+        match &self.kind {
+            WorkspaceFilePreviewKind::Image { abs_path, .. }
+            | WorkspaceFilePreviewKind::Binary { abs_path, .. } => abs_path.clone(),
+            WorkspaceFilePreviewKind::Text { .. } => repo_root.join(&self.rel_path),
+        }
+    }
+
+    /// Update stored relative and absolute paths when `old_rel` (or an ancestor folder) is renamed
+    /// to `new_rel`. Returns `true` if this preview matched and was updated.
+    pub fn rebind_renamed_path(
+        &mut self,
+        old_rel: &str,
+        new_rel: &str,
+        repo_root: &Path,
+    ) -> bool {
+        let updated_rel = if self.rel_path == old_rel {
+            new_rel.to_string()
+        } else if let Some(rest) = self.rel_path.strip_prefix(&format!("{old_rel}/")) {
+            format!("{new_rel}/{rest}")
+        } else {
+            return false;
+        };
+        self.rel_path = updated_rel.clone();
+        match &mut self.kind {
+            WorkspaceFilePreviewKind::Image { abs_path, .. }
+            | WorkspaceFilePreviewKind::Binary { abs_path, .. } => {
+                *abs_path = repo_root.join(&updated_rel);
+            }
+            WorkspaceFilePreviewKind::Text { .. } => {}
+        }
+        true
+    }
+}
+
+/// Resolve `file_path` strictly inside `repo_root`, rejecting directory targets and any
+/// traversal or symlink escape outside `repo_root`.
+fn resolve_jailed_workspace_file(repo_root: &Path, file_path: &str) -> Option<std::path::PathBuf> {
     let clean_rel = file_path.trim_start_matches(['/', '\\']);
+    if clean_rel.is_empty() {
+        return None;
+    }
     let full_path = repo_root.join(clean_rel);
     if let (Ok(canon_root), Ok(canon_full)) = (repo_root.canonicalize(), full_path.canonicalize()) {
         let norm_root = hadron_lattice::sys::paths::strip_unc_prefix(&canon_root.to_string_lossy());
         let norm_full = hadron_lattice::sys::paths::strip_unc_prefix(&canon_full.to_string_lossy());
-        if std::path::Path::new(&norm_full).starts_with(std::path::Path::new(&norm_root)) {
-            std::fs::read_to_string(canon_full).ok()
-        } else {
-            None
+        if Path::new(&norm_full).starts_with(Path::new(&norm_root)) && canon_full.is_file() {
+            return Some(canon_full);
         }
-    } else if full_path.is_file() {
+        return None;
+    }
+    if clean_rel.split(['/', '\\']).any(|c| c == "..") {
+        return None;
+    }
+    if full_path.is_file() {
         let norm_root = hadron_lattice::sys::paths::strip_unc_prefix(&repo_root.to_string_lossy());
         let norm_full = hadron_lattice::sys::paths::strip_unc_prefix(&full_path.to_string_lossy());
-        if std::path::Path::new(&norm_full).starts_with(std::path::Path::new(&norm_root)) {
-            std::fs::read_to_string(&full_path).ok()
-        } else {
-            None
+        if Path::new(&norm_full).starts_with(Path::new(&norm_root)) {
+            return Some(full_path);
         }
-    } else {
-        None
     }
+    None
+}
+
+/// Detect supported raster image magic headers for inline GPUI image previews.
+pub fn detect_raster_image_format_label(ext: &str, head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 8 && &head[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("PNG");
+    }
+    if head.len() >= 6 && (&head[0..6] == b"GIF87a" || &head[0..6] == b"GIF89a") {
+        return Some("GIF");
+    }
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        return Some("JPEG");
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some("WebP");
+    }
+    let lower_ext = ext.to_ascii_lowercase();
+    if lower_ext == "bmp" && head.len() >= 2 && &head[0..2] == b"BM" {
+        return Some("BMP");
+    }
+    if lower_ext == "ico" && head.len() >= 4 && head[0..4] == [0x00, 0x00, 0x01, 0x00] {
+        return Some("ICO");
+    }
+    None
+}
+
+/// Reads the contents of a workspace file.
+pub fn read_workspace_file(repo_root: &Path, file_path: &str) -> Option<String> {
+    let jailed = resolve_jailed_workspace_file(repo_root, file_path)?;
+    std::fs::read_to_string(jailed).ok()
+}
+
+/// Classify and load a workspace file preview strictly inside `repo_root` with bounded reads.
+///
+/// - Raster images (PNG, GIF, JPEG, WebP, BMP, ICO) return [`WorkspaceFilePreviewKind::Image`]
+///   with probed dimensions via [`crate::mermaid::plugin::probe_image_dimensions_from_bytes`].
+/// - UTF-8 text files return [`WorkspaceFilePreviewKind::Text`] capped at
+///   [`MAX_TEXT_PREVIEW_BYTES`] on a valid UTF-8 char boundary.
+/// - All other binary files return [`WorkspaceFilePreviewKind::Binary`] without failing.
+#[cfg(feature = "gui")]
+pub fn load_workspace_file_preview(
+    repo_root: &Path,
+    file_path: &str,
+) -> Option<WorkspaceFilePreview> {
+    use std::io::Read;
+
+    let clean_rel = file_path
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let abs_path = resolve_jailed_workspace_file(repo_root, &clean_rel)?;
+    let byte_len = std::fs::metadata(&abs_path).ok()?.len();
+    let ext = Path::new(&clean_rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+
+    let mut file = std::fs::File::open(&abs_path).ok()?;
+    let mut head = Vec::new();
+    file.by_ref()
+        .take(IMAGE_SNIFF_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+
+    if let Some(format_label) = detect_raster_image_format_label(ext, &head) {
+        let dimensions = crate::mermaid::plugin::probe_image_dimensions_from_bytes(&head);
+        return Some(WorkspaceFilePreview {
+            rel_path: clean_rel,
+            kind: WorkspaceFilePreviewKind::Image {
+                abs_path,
+                byte_len,
+                dimensions,
+                format_label,
+            },
+        });
+    }
+
+    let ext_label = if ext.is_empty() {
+        "Binary".to_string()
+    } else {
+        ext.to_ascii_uppercase()
+    };
+
+    if head.contains(&0) {
+        return Some(WorkspaceFilePreview {
+            rel_path: clean_rel,
+            kind: WorkspaceFilePreviewKind::Binary {
+                abs_path,
+                byte_len,
+                ext_label,
+            },
+        });
+    }
+
+    let mut buf = head;
+    let remaining = MAX_TEXT_PREVIEW_BYTES.saturating_sub(buf.len());
+    if remaining > 0 {
+        file.take(remaining as u64).read_to_end(&mut buf).ok()?;
+    }
+
+    if buf.contains(&0) {
+        return Some(WorkspaceFilePreview {
+            rel_path: clean_rel,
+            kind: WorkspaceFilePreviewKind::Binary {
+                abs_path,
+                byte_len,
+                ext_label,
+            },
+        });
+    }
+
+    let truncated = byte_len > buf.len() as u64;
+    let text_str = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(err) if truncated && err.error_len().is_none() => {
+            // Bounded read ended mid-character; slice cleanly at the last valid char boundary.
+            std::str::from_utf8(&buf[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => {
+            return Some(WorkspaceFilePreview {
+                rel_path: clean_rel,
+                kind: WorkspaceFilePreviewKind::Binary {
+                    abs_path,
+                    byte_len,
+                    ext_label,
+                },
+            });
+        }
+    };
+
+    let content = text_str.to_string();
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    };
+
+    Some(WorkspaceFilePreview {
+        rel_path: clean_rel,
+        kind: WorkspaceFilePreviewKind::Text {
+            content,
+            byte_len,
+            line_count,
+            truncated,
+        },
+    })
 }
 
 /// Validate a workspace-relative path and return its resolved `PathBuf` inside `repo_root`.
@@ -2663,6 +2891,103 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(2),
             "bounded child wait must terminate hung processes promptly"
         );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn load_workspace_file_preview_classifies_gif_png_binary_text_truncation_and_jail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // 1. GIF89a (like assets/demo.gif) -> Image with probed dimensions
+        let mut gif = Vec::from(&b"GIF89a"[..]);
+        gif.extend_from_slice(&640u16.to_le_bytes());
+        gif.extend_from_slice(&360u16.to_le_bytes());
+        gif.extend_from_slice(&[0u8; 16]);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/demo.gif"), &gif).unwrap();
+
+        let gif_preview =
+            load_workspace_file_preview(root, "assets/demo.gif").expect("gif preview");
+        assert_eq!(gif_preview.rel_path, "assets/demo.gif");
+        match &gif_preview.kind {
+            WorkspaceFilePreviewKind::Image {
+                abs_path,
+                byte_len,
+                dimensions,
+                format_label,
+            } => {
+                assert!(abs_path.ends_with("assets/demo.gif"));
+                assert_eq!(*byte_len, gif.len() as u64);
+                assert_eq!(*dimensions, Some((640, 360)));
+                assert_eq!(*format_label, "GIF");
+            }
+            other => panic!("expected Image preview for GIF, got {other:?}"),
+        }
+
+        // 2. Non-image binary (NUL bytes & invalid UTF-8) -> Binary
+        std::fs::write(root.join("blob.wasm"), b"\x00asm\x01\x00\x00\x00").unwrap();
+        let bin_preview = load_workspace_file_preview(root, "blob.wasm").expect("binary preview");
+        match &bin_preview.kind {
+            WorkspaceFilePreviewKind::Binary {
+                byte_len,
+                ext_label,
+                ..
+            } => {
+                assert_eq!(*byte_len, 8);
+                assert_eq!(ext_label, "WASM");
+            }
+            other => panic!("expected Binary preview, got {other:?}"),
+        }
+
+        // 3. Invalid UTF-8 without NUL bytes -> Binary (not error)
+        std::fs::write(root.join("raw.dat"), [0xFF, 0xFE, 0xFD, 0xFC]).unwrap();
+        let bad_utf8 = load_workspace_file_preview(root, "raw.dat").expect("bad utf8 preview");
+        assert!(matches!(
+            bad_utf8.kind,
+            WorkspaceFilePreviewKind::Binary { .. }
+        ));
+
+        // 4. UTF-8 text larger than MAX_TEXT_PREVIEW_BYTES ending mid-multibyte char -> truncated cleanly
+        let mut huge = "a".repeat(MAX_TEXT_PREVIEW_BYTES - 1);
+        huge.push('\u{1F680}'); // 4-byte UTF-8 char straddling the 512 KiB boundary
+        huge.push_str("\ntail\n");
+        std::fs::write(root.join("huge.log"), huge.as_bytes()).unwrap();
+        let text_preview = load_workspace_file_preview(root, "huge.log").expect("huge preview");
+        match &text_preview.kind {
+            WorkspaceFilePreviewKind::Text {
+                content,
+                byte_len,
+                line_count,
+                truncated,
+            } => {
+                assert!(*truncated, "large text file must mark truncated=true");
+                assert_eq!(*byte_len, huge.len() as u64);
+                assert_eq!(content.len(), MAX_TEXT_PREVIEW_BYTES - 1);
+                assert_eq!(*line_count, 1);
+            }
+            other => panic!("expected truncated Text preview, got {other:?}"),
+        }
+
+        // 5. Path traversal outside repo root and directories are rejected
+        let outside = tempfile::NamedTempFile::new().expect("outside file");
+        std::fs::write(outside.path(), "secret").unwrap();
+        let traversal = format!("../{}", outside.path().file_name().unwrap().to_string_lossy());
+        assert!(
+            load_workspace_file_preview(root, &traversal).is_none(),
+            "path traversal outside repo_root must be rejected"
+        );
+        assert!(
+            load_workspace_file_preview(root, "assets").is_none(),
+            "directory targets must be rejected"
+        );
+
+        // 6. Rebind renamed file and parent directory paths
+        let mut rebound = gif_preview;
+        assert!(rebound.rebind_renamed_path("assets", "media", root));
+        assert_eq!(rebound.rel_path, "media/demo.gif");
+        assert!(rebound.abs_path(root).ends_with("media/demo.gif"));
+        assert!(!rebound.rebind_renamed_path("other", "renamed", root));
     }
 }
 

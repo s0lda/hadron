@@ -1776,8 +1776,9 @@ impl Chamber {
                     let _ = this.update(cx, |chamber, cx| {
                         match res {
                             Ok((paths, statuses)) => {
-                                if chamber.file_tree_open.as_ref().is_some_and(|(open_p, _)| {
-                                    open_p == &clean || open_p.starts_with(&format!("{clean}/"))
+                                if chamber.file_tree_open.as_ref().is_some_and(|open| {
+                                    open.rel_path == clean
+                                        || open.rel_path.starts_with(&format!("{clean}/"))
                                 }) {
                                     let _ = chamber.next_file_tree_open_seq();
                                     chamber.file_tree_open = None;
@@ -1854,7 +1855,7 @@ impl Chamber {
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { crate::sys::read_workspace_file(&repo_bg, &file_bg) })
+                .spawn(async move { crate::sys::load_workspace_file_preview(&repo_bg, &file_bg) })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
                 let current_root = crate::vcs::repo_root_of(&chamber.path);
@@ -1866,8 +1867,11 @@ impl Chamber {
                 ) {
                     return;
                 }
-                if let Some(content) = loaded {
+                if let Some(preview) = loaded {
                     chamber.parsed_markdown.borrow_mut().remove(&usize::MAX);
+                    chamber
+                        .file_tree_open_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
                     if switch_to_file_tree {
                         if chamber.right_rail_tab != RightRailTab::FileTree {
                             chamber.file_tree_previous_tab = Some(chamber.right_rail_tab);
@@ -1876,16 +1880,16 @@ impl Chamber {
                         chamber.prefs.inspector_collapsed = false;
                         chamber.save_prefs_in_background(cx);
                     }
-                    chamber.file_tree_open = Some((clean_path, content));
+                    chamber.file_tree_open = Some(preview);
                     cx.notify();
                 } else {
                     eprintln!(
-                        "chamber: could not read workspace file at {clean_path:?} (repo_root: {})",
+                        "chamber: could not open workspace file at {clean_path:?} (repo_root: {})",
                         repo_root.display()
                     );
                     chamber.toast_manager.push(
                         ToastKind::Error,
-                        format!("Could not read workspace file `{clean_path}`"),
+                        format!("Could not open workspace file `{clean_path}`"),
                         Some(4),
                     );
                     cx.notify();
@@ -2118,20 +2122,15 @@ impl Chamber {
                                         current_root,
                                         &repo_root,
                                     ) {
-                                        if let Some((open_p, content)) = chamber.file_tree_open.take() {
-                                            if open_p == clean_target {
+                                        if let Some(mut preview) = chamber.file_tree_open.take() {
+                                            if preview.rebind_renamed_path(
+                                                &clean_target,
+                                                &dst_rel,
+                                                &repo_root,
+                                            ) {
                                                 let _ = chamber.next_file_tree_open_seq();
-                                                chamber.file_tree_open =
-                                                    Some((dst_rel.clone(), content));
-                                            } else if let Some(rest) =
-                                                open_p.strip_prefix(&format!("{clean_target}/"))
-                                            {
-                                                let _ = chamber.next_file_tree_open_seq();
-                                                chamber.file_tree_open =
-                                                    Some((format!("{dst_rel}/{rest}"), content));
-                                            } else {
-                                                chamber.file_tree_open = Some((open_p, content));
                                             }
+                                            chamber.file_tree_open = Some(preview);
                                         }
                                     }
                                     if same_repo {
@@ -2615,7 +2614,7 @@ impl Chamber {
     /// Open the Settings overlay directly on the Providers tab with the preset picker open.
     pub(super) fn open_provider_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
-        self.settings_target = SettingsTarget::Providers;
+        self.set_settings_target_and_reset_scroll(SettingsTarget::Providers);
         self.wizard_state = WizardState::PickPreset;
         self.load_settings_inputs(window, cx);
         cx.notify();

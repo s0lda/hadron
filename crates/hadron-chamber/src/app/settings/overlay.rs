@@ -789,11 +789,21 @@ impl super::Chamber {
             .child(header)
             .child(
                 div()
-                    .id("settings-fields-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(fields),
+                    .min_w_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("settings-fields-scroll")
+                            .size_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_fields_scroll)
+                            .pr_2()
+                            .child(fields),
+                    )
+                    .vertical_scrollbar(&self.settings_fields_scroll),
             )
             .child(footer);
 

@@ -24,10 +24,22 @@ pub(super) mod providers;
 mod tests;
 
 impl Chamber {
+    /// Reset the Settings detail pane scroll position back to the top.
+    pub(super) fn reset_settings_fields_scroll(&self) {
+        reset_scroll_handle_to_top(&self.settings_fields_scroll);
+    }
+
+    /// Update `settings_target` and reset the Settings detail pane scroll position to top
+    /// so scrolling deep inside one section never carries a stale offset into another.
+    pub(super) fn set_settings_target_and_reset_scroll(&mut self, target: SettingsTarget) {
+        self.settings_target = target;
+        self.reset_settings_fields_scroll();
+    }
+
     /// Open the Settings overlay, editing the human's identity first.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
-        self.settings_target = SettingsTarget::Appearance;
+        self.set_settings_target_and_reset_scroll(SettingsTarget::Appearance);
         self.load_settings_inputs(window, cx);
         self.refresh_custom_skills_in_background(cx);
         self.refresh_custom_themes_in_background(cx);
@@ -489,7 +501,7 @@ impl Chamber {
         cx: &mut Context<Self>,
     ) {
         self.commit_settings_inputs(cx);
-        self.settings_target = target.clone();
+        self.set_settings_target_and_reset_scroll(target.clone());
         self.load_settings_inputs(window, cx);
         // An ACP quark's Model field is a dropdown of what the agent actually offers, so
         // (re-)probe it on open. Anything else clears the probe and keeps the text field.
@@ -758,4 +770,68 @@ pub(super) fn seat_allows_persisted_effort(
             acp_probe,
             Some(p) if p.id == seat.id.as_str() && matches!(p.state, AcpModelState::Ready { .. })
         )
+}
+
+/// Reset any GPUI [`ScrollHandle`] back to the `(0, 0)` top-left scroll origin.
+pub(super) fn reset_scroll_handle_to_top(handle: &ScrollHandle) {
+    handle.set_offset(gpui::point(px(0.0), px(0.0)));
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn reset_scroll_handle_to_top_clears_previous_section_offset() {
+        let handle = ScrollHandle::new();
+        handle.set_offset(gpui::point(px(0.0), px(-320.0)));
+        assert_eq!(handle.offset(), gpui::point(px(0.0), px(-320.0)));
+
+        reset_scroll_handle_to_top(&handle);
+        assert_eq!(handle.offset(), gpui::point(px(0.0), px(0.0)));
+    }
+
+    #[test]
+    fn every_settings_target_transition_resets_scroll_and_overlay_tracks_scrollbar() {
+        let prod_files: [(&str, &str); 4] = [
+            ("settings/mod.rs", include_str!("mod.rs")),
+            ("actions/mod.rs", include_str!("../actions/mod.rs")),
+            ("actions/team.rs", include_str!("../actions/team.rs")),
+            ("actions/commands.rs", include_str!("../actions/commands.rs")),
+        ];
+        let mut direct_assignments = 0usize;
+        for (name, src) in prod_files {
+            // `settings/mod.rs` declares `#[cfg(test)] mod tests;` near the top of the file,
+            // so stop at `mod scroll_tests` there rather than the external-file test mod header.
+            let prod = if name == "settings/mod.rs" {
+                src.split("#[cfg(test)]\nmod scroll_tests")
+                    .next()
+                    .unwrap_or(src)
+            } else {
+                src.split("#[cfg(test)]").next().unwrap_or(src)
+            };
+            for line in prod.lines() {
+                if line.contains("self.settings_target =") {
+                    direct_assignments += 1;
+                    assert_eq!(
+                        name, "settings/mod.rs",
+                        "settings_target must only be assigned via set_settings_target_and_reset_scroll, found in {name}: {line}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            direct_assignments, 1,
+            "only set_settings_target_and_reset_scroll should assign self.settings_target directly"
+        );
+
+        let overlay_src = include_str!("overlay.rs");
+        let overlay_prod = overlay_src.split("#[cfg(test)]").next().unwrap_or(overlay_src);
+        assert!(
+            overlay_prod.contains(".id(\"settings-fields-scroll\")")
+                && overlay_prod.contains(".track_scroll(&self.settings_fields_scroll)")
+                && overlay_prod.contains(".vertical_scrollbar(&self.settings_fields_scroll)"),
+            "settings overlay must attach track_scroll and vertical_scrollbar for settings_fields_scroll"
+        );
+    }
 }
