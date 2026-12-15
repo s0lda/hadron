@@ -3617,6 +3617,9 @@ mod tests {
     fn every_reproject_call_goes_through_sync_view() {
         let files: &[(&str, &str)] = &[
             ("actions/mod.rs", include_str!("actions/mod.rs")),
+            ("actions/commands.rs", include_str!("actions/commands.rs")),
+            ("actions/sessions.rs", include_str!("actions/sessions.rs")),
+            ("actions/team.rs", include_str!("actions/team.rs")),
             ("actions/eval_cmd.rs", include_str!("actions/eval_cmd.rs")),
             ("actions/git_hooks.rs", include_str!("actions/git_hooks.rs")),
             ("reload.rs", include_str!("reload.rs")),
@@ -3627,7 +3630,7 @@ mod tests {
         assert_eq!(
             total, 1,
             "expected exactly one `self.reproject(` call (inside Chamber::sync_view) \
-             across actions/{{mod,eval_cmd,git_hooks}}.rs/reload.rs/input.rs, found {total} — \
+             across actions/{{mod,commands,sessions,team,eval_cmd,git_hooks}}.rs/reload.rs/input.rs, found {total} — \
              a new or migrated call site must go through `sync_view` instead"
         );
     }
