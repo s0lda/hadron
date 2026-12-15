@@ -1742,6 +1742,10 @@ impl Chamber {
                 }
                 true
             }
+            "cli" => {
+                self.handle_cli_command(args, cx);
+                true
+            }
             "prune" => {
                 let mode = match crate::vcs::parse_prune_args(args) {
                     Ok(m) => m,
@@ -2171,5 +2175,279 @@ impl Chamber {
             });
         })
         .detach();
+    }
+
+    fn resolve_cli_command_targets(
+        &mut self,
+        target: Option<&str>,
+        require_adopted_for_all: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<(String, String, hadron_lattice::CliSpec)>> {
+        let resolved = resolve_team(&self.team, &self.global);
+        if let Some(raw_target) = target {
+            let Some(row) = crate::app::mentions::seat_by_mention(&self.view.roster, raw_target)
+            else {
+                let safe = crate::text::sanitize_cli_code_token(raw_target);
+                self.post_chat_message(
+                    Actor::Gluon,
+                    format!("CLI Quark check: quark `{safe}` not found in the roster."),
+                    cx,
+                );
+                return None;
+            };
+            let display_name = self.resolve_identity(&row.id).name;
+            let spec_opt = resolved
+                .get(&QuarkId::new(&row.id))
+                .and_then(crate::app::settings::effective_cli_spec_for_seat);
+            let Some(spec) = spec_opt else {
+                let safe_name = crate::text::sanitize_cli_code_token(&display_name);
+                let safe_id = crate::text::sanitize_cli_code_token(&row.id);
+                self.post_chat_message(
+                    Actor::Gluon,
+                    format!("`{safe_name}` (`{safe_id}`) does not use a CLI transport."),
+                    cx,
+                );
+                return None;
+            };
+            return Some(vec![(row.id.clone(), display_name, spec)]);
+        }
+
+        let collect = |only_adopted: bool| -> Vec<(String, String, hadron_lattice::CliSpec)> {
+            let mut out = Vec::new();
+            for row in &self.view.roster {
+                if only_adopted && !row.adopted {
+                    continue;
+                }
+                if let Some(spec) = resolved
+                    .get(&QuarkId::new(&row.id))
+                    .and_then(crate::app::settings::effective_cli_spec_for_seat)
+                {
+                    let display_name = self.resolve_identity(&row.id).name;
+                    out.push((row.id.clone(), display_name, spec));
+                }
+            }
+            out.sort_by(|a, b| {
+                a.1.to_lowercase()
+                    .cmp(&b.1.to_lowercase())
+                    .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            });
+            out
+        };
+
+        let mut targets = collect(true);
+        if targets.is_empty() && !require_adopted_for_all {
+            targets = collect(false);
+        }
+        if targets.is_empty() {
+            let msg = if require_adopted_for_all {
+                "CLI Quark Binary Updates: no adopted CLI quarks found (pass `@Quark` explicitly to update a catalogue entry).".to_string()
+            } else {
+                "CLI Quark Binary Versions: no CLI quarks configured in the roster.".to_string()
+            };
+            self.post_chat_message(Actor::Gluon, msg, cx);
+            return None;
+        }
+        Some(targets)
+    }
+
+    pub(in crate::app) fn handle_cli_command(&mut self, args: &str, cx: &mut Context<Self>) {
+        let sub = match crate::text::parse_cli_subcommand(args) {
+            Ok(parsed) => parsed,
+            Err(usage) => {
+                self.post_chat_message(Actor::Gluon, usage, cx);
+                return;
+            }
+        };
+
+        let work_dir = hadron_lattice::repo_root_of(&self.path).to_path_buf();
+        match sub {
+            crate::text::CliSubcommand::Status { target } => {
+                let Some(targets) = self.resolve_cli_command_targets(target.as_deref(), false, cx)
+                else {
+                    return;
+                };
+                let mut to_probe = Vec::new();
+                let mut skipped = Vec::new();
+                for (id, name, spec) in targets {
+                    if crate::app::settings::begin_cli_version_probe(&mut self.cli_version_probes, &id) {
+                        to_probe.push((id, name, spec));
+                    } else {
+                        skipped.push((id, name));
+                    }
+                }
+                if to_probe.is_empty() {
+                    let labels: Vec<String> = skipped
+                        .iter()
+                        .map(|(id, name)| {
+                            format!(
+                                "`{}` (`{}`)",
+                                crate::text::sanitize_cli_code_token(name),
+                                crate::text::sanitize_cli_code_token(id)
+                            )
+                        })
+                        .collect();
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        format!(
+                            "CLI version check or update is already in progress for {}.",
+                            labels.join(", ")
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let results = cx
+                        .background_executor()
+                        .spawn(async move {
+                            to_probe
+                                .into_iter()
+                                .map(|(id, name, spec)| {
+                                    let report = hadron_gluon::adapter::cli_version::probe_cli_version(
+                                        &spec,
+                                        &work_dir,
+                                    );
+                                    (id, name, report)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        for (id, _, report) in &results {
+                            crate::app::settings::finish_cli_version_probe(
+                                &mut chamber.cli_version_probes,
+                                id,
+                                report.clone(),
+                            );
+                        }
+                        let rows: Vec<crate::text::CliStatusNoticeRow<'_>> = results
+                            .iter()
+                            .map(|(id, name, report)| crate::text::CliStatusNoticeRow {
+                                display_name: name.as_str(),
+                                seat_id: id.as_str(),
+                                report,
+                            })
+                            .collect();
+                        let mut body = crate::text::format_cli_status_notice(&rows);
+                        if !skipped.is_empty() {
+                            let labels: Vec<String> = skipped
+                                .iter()
+                                .map(|(id, name)| {
+                                    format!(
+                                        "`{}` (`{}`)",
+                                        crate::text::sanitize_cli_code_token(name),
+                                        crate::text::sanitize_cli_code_token(id)
+                                    )
+                                })
+                                .collect();
+                            body.push_str(&format!(
+                                "\nSkipped (probe/update already in progress): {}",
+                                labels.join(", ")
+                            ));
+                        }
+                        chamber.post_chat_message(Actor::Gluon, body, cx);
+                    });
+                })
+                .detach();
+            }
+            crate::text::CliSubcommand::Update { target, .. } => {
+                let Some(targets) = self.resolve_cli_command_targets(target.as_deref(), true, cx)
+                else {
+                    return;
+                };
+                let mut to_update = Vec::new();
+                let mut skipped = Vec::new();
+                for (id, name, spec) in targets {
+                    if crate::app::settings::begin_cli_update(&mut self.cli_version_probes, &id) {
+                        to_update.push((id, name, spec));
+                    } else {
+                        skipped.push((id, name));
+                    }
+                }
+                if to_update.is_empty() {
+                    self.post_chat_message(
+                        Actor::Gluon,
+                        "CLI update or version check is already in progress for the requested quark(s).".to_string(),
+                        cx,
+                    );
+                    return;
+                }
+                let starting_labels: Vec<String> = to_update
+                    .iter()
+                    .map(|(id, name, _)| {
+                        format!(
+                            "`{}` (`{}`)",
+                            crate::text::sanitize_cli_code_token(name),
+                            crate::text::sanitize_cli_code_token(id)
+                        )
+                    })
+                    .collect();
+                self.post_chat_message(
+                    Actor::Gluon,
+                    format!("Starting CLI binary update for {}…", starting_labels.join(", ")),
+                    cx,
+                );
+                cx.spawn(async move |this, cx| {
+                    let results = cx
+                        .background_executor()
+                        .spawn(async move {
+                            to_update
+                                .into_iter()
+                                .map(|(id, name, spec)| {
+                                    let res = hadron_gluon::adapter::cli_version::run_cli_update(
+                                        &spec,
+                                        &work_dir,
+                                    );
+                                    (id, name, res)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let _ = this.update(cx, |chamber, cx| {
+                        for (id, _, res) in &results {
+                            crate::app::settings::finish_cli_update(
+                                &mut chamber.cli_version_probes,
+                                id,
+                                res,
+                            );
+                            if res.ok
+                                && (matches!(&chamber.settings_target, crate::app::providers::SettingsTarget::Quark(s) if s == id)
+                                    || chamber.info_panel.as_deref() == Some(id.as_str()))
+                            {
+                                chamber.start_acp_model_probe(id, cx);
+                            }
+                        }
+                        let rows: Vec<crate::text::CliUpdateNoticeRow<'_>> = results
+                            .iter()
+                            .map(|(id, name, result)| crate::text::CliUpdateNoticeRow {
+                                display_name: name.as_str(),
+                                seat_id: id.as_str(),
+                                result,
+                            })
+                            .collect();
+                        let mut body = crate::text::format_cli_update_notice(&rows);
+                        if !skipped.is_empty() {
+                            let labels: Vec<String> = skipped
+                                .iter()
+                                .map(|(id, name)| {
+                                    format!(
+                                        "`{}` (`{}`)",
+                                        crate::text::sanitize_cli_code_token(name),
+                                        crate::text::sanitize_cli_code_token(id)
+                                    )
+                                })
+                                .collect();
+                            body.push_str(&format!(
+                                "\nSkipped (probe/update already in progress): {}",
+                                labels.join(", ")
+                            ));
+                        }
+                        chamber.post_chat_message(Actor::Gluon, body, cx);
+                    });
+                })
+                .detach();
+            }
+        }
     }
 }

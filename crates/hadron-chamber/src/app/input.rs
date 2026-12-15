@@ -1233,6 +1233,7 @@ mod tests {
             "retry",
             "doctor",
             "bridge",
+            "cli",
             "prune",
             "compact-nucleus",
             "stop",

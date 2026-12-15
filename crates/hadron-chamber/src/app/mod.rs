@@ -779,6 +779,8 @@ struct Chamber {
     acp_model_probe: Option<AcpModelProbe>,
     /// Monotonic generation counter guarding async ACP/CLI model probes against stale overwrites.
     acp_probe_seq: u64,
+    /// Per-seat cached CLI binary version probe and update state for `Transport::Cli` seats.
+    cli_version_probes: std::collections::HashMap<String, settings::CliVersionProbeState>,
     /// Native SelectState dropdown for Settings Model list of an ACP quark.
     acp_model_select_state: Entity<SelectState<ModelSelectDelegate>>,
     acp_model_select_key: Option<(String, Vec<String>)>,
@@ -2619,6 +2621,7 @@ impl Chamber {
             wizard_state: WizardState::None,
             acp_model_probe: None,
             acp_probe_seq: 0,
+            cli_version_probes: std::collections::HashMap::new(),
             acp_model_select_state,
             acp_model_select_key: None,
             http_model_probe: None,

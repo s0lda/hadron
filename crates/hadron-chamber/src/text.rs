@@ -199,6 +199,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "retry", detail: "Re-dispatch the last failed message or turn for a seat or global", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "doctor", detail: "Run automated system diagnostics on daemon, locks, nucleus, fonts, and git worktrees", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "bridge", detail: "Manage Antigravity Python bridge dependencies (status | update)", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "cli", detail: "Manage CLI quark binary versions: /cli [status | update [@Quark | all]]", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "prune", detail: "Preview or clean up merged/patch-equivalent quark branches (/prune [confirm [--patch-equivalent]])", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "compact-nucleus", detail: "Audit and compact nucleus index against target budget limit", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "stop", detail: "Stop a quark's in-flight turn and clear its queued work (e.g. /stop @Quark or /stop all)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -1693,6 +1694,166 @@ pub fn format_live_rule_test_markdown(
         ));
     }
     out.trim_end().to_string()
+}
+
+/// Parsed subcommand for the `/cli` chat command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliSubcommand {
+    Status { target: Option<String> },
+    Update { target: Option<String>, all: bool },
+}
+
+/// Parse arguments passed to `/cli ...` into a typed [`CliSubcommand`].
+pub fn parse_cli_subcommand(args: &str) -> Result<CliSubcommand, String> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => Ok(CliSubcommand::Status { target: None }),
+        [sub] if sub.eq_ignore_ascii_case("status") => Ok(CliSubcommand::Status { target: None }),
+        [sub, target] if sub.eq_ignore_ascii_case("status") => {
+            if target.eq_ignore_ascii_case("all") {
+                Ok(CliSubcommand::Status { target: None })
+            } else {
+                Ok(CliSubcommand::Status {
+                    target: Some((*target).to_string()),
+                })
+            }
+        }
+        [sub] if sub.eq_ignore_ascii_case("update") || sub.eq_ignore_ascii_case("upgrade") => {
+            Err("Usage: `/cli update <@Quark | all>` — specify which CLI quark to update or pass `all`.".to_string())
+        }
+        [sub, target] if sub.eq_ignore_ascii_case("update") || sub.eq_ignore_ascii_case("upgrade") => {
+            if target.eq_ignore_ascii_case("all") {
+                Ok(CliSubcommand::Update {
+                    target: None,
+                    all: true,
+                })
+            } else {
+                Ok(CliSubcommand::Update {
+                    target: Some((*target).to_string()),
+                    all: false,
+                })
+            }
+        }
+        [target] if target.starts_with('@') => Ok(CliSubcommand::Status {
+            target: Some((*target).to_string()),
+        }),
+        _ => Err("Usage: `/cli [status [@Quark] | update <@Quark | all>]`".to_string()),
+    }
+}
+
+/// Sanitize text intended to live inside Markdown inline backticks so newlines
+/// or backticks cannot escape the code span and wake quarks.
+pub fn sanitize_cli_code_token(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").replace('`', "'").trim().to_string()
+}
+
+/// Sanitize untrusted CLI stdout/stderr or status notes for non-waking
+/// `Actor::Gluon` notices (flattens newlines, escapes backticks, and breaks
+/// bare `@mention` prefixes).
+pub fn sanitize_cli_inline_text(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .replace('`', "'")
+        .replace('@', "@\u{200B}")
+        .trim()
+        .to_string()
+}
+
+/// One row rendered by [`format_cli_status_notice`].
+pub struct CliStatusNoticeRow<'a> {
+    pub display_name: &'a str,
+    pub seat_id: &'a str,
+    pub report: &'a hadron_gluon::adapter::cli_version::CliVersionReport,
+}
+
+/// One row rendered by [`format_cli_update_notice`].
+pub struct CliUpdateNoticeRow<'a> {
+    pub display_name: &'a str,
+    pub seat_id: &'a str,
+    pub result: &'a hadron_gluon::adapter::cli_version::CliUpdateResult,
+}
+
+fn describe_cli_report(report: &hadron_gluon::adapter::cli_version::CliVersionReport) -> String {
+    use hadron_gluon::adapter::cli_version::CliVersionStatus;
+
+    let installed = report
+        .installed
+        .as_ref()
+        .map(|v| format!("v{v}"))
+        .or_else(|| {
+            report
+                .installed_raw
+                .as_deref()
+                .map(sanitize_cli_code_token)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("`{s}`"))
+        })
+        .unwrap_or_else(|| "not found".to_string());
+
+    let mut summary = match report.status {
+        CliVersionStatus::UpToDate => format!("{installed} (up to date)"),
+        CliVersionStatus::UpdateAvailable => {
+            let latest = report
+                .latest
+                .as_ref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "newer".to_string());
+            match &report.update_command_display {
+                Some(cmd) => format!(
+                    "{installed} -> {latest} (update available; command: `{}`)",
+                    sanitize_cli_code_token(cmd)
+                ),
+                None => format!("{installed} -> {latest} (update available)"),
+            }
+        }
+        CliVersionStatus::InstalledOnly => {
+            if let Some(cmd) = &report.update_command_display {
+                format!("{installed} (installed; update command: `{}`)", sanitize_cli_code_token(cmd))
+            } else {
+                format!("{installed} (installed)")
+            }
+        }
+        CliVersionStatus::NotFound => "not found".to_string(),
+    };
+
+    if let Some(err) = &report.error {
+        summary.push_str(&format!("; error: {}", sanitize_cli_inline_text(err)));
+    } else if let Some(note) = &report.note {
+        summary.push_str(&format!("; note: {}", sanitize_cli_inline_text(note)));
+    }
+    summary
+}
+
+/// Format a non-waking `Actor::Gluon` status report for `/cli` / `/cli status`.
+pub fn format_cli_status_notice(rows: &[CliStatusNoticeRow<'_>]) -> String {
+    if rows.is_empty() {
+        return "CLI Quark Binary Versions: no CLI quarks configured in the roster.".to_string();
+    }
+    let mut lines = vec!["CLI Quark Binary Versions:".to_string()];
+    for row in rows {
+        let name = sanitize_cli_code_token(row.display_name);
+        let id = sanitize_cli_code_token(row.seat_id);
+        let prog = sanitize_cli_code_token(&row.report.program);
+        let detail = describe_cli_report(row.report);
+        lines.push(format!("- `{name}` (`{id}`, `{prog}`): {detail}"));
+    }
+    lines.join("\n")
+}
+
+/// Format a non-waking `Actor::Gluon` summary for `/cli update`.
+pub fn format_cli_update_notice(rows: &[CliUpdateNoticeRow<'_>]) -> String {
+    if rows.is_empty() {
+        return "CLI Quark Binary Updates: no matching CLI quarks found.".to_string();
+    }
+    let mut lines = vec!["CLI Quark Binary Updates:".to_string()];
+    for row in rows {
+        let name = sanitize_cli_code_token(row.display_name);
+        let id = sanitize_cli_code_token(row.seat_id);
+        let tag = if row.result.ok { "updated" } else { "failed" };
+        let summary = sanitize_cli_inline_text(&row.result.summary);
+        let after = describe_cli_report(&row.result.report_after);
+        lines.push(format!("- `{name}` (`{id}`) [{tag}]: {summary} — now: {after}"));
+    }
+    lines.join("\n")
 }
 
 /// The markdown `/theme` prints.
@@ -4349,6 +4510,150 @@ mod tests {
         assert!(
             !help.lines().any(|l| l.trim_start().starts_with('@')),
             "help output must never contain a leading @mention"
+        );
+    }
+
+    #[test]
+    fn parse_cli_subcommand_and_non_waking_formatting() {
+        use hadron_gluon::adapter::cli_version::{
+            CliUpdateResult, CliVersionReport, CliVersionStatus, SemVer,
+        };
+        use hadron_lattice::{EnergyState, Flavor, QuarkCard, QuarkId, SeatCommands};
+
+        assert_eq!(parse_cli_subcommand("").unwrap(), CliSubcommand::Status { target: None });
+        assert_eq!(
+            parse_cli_subcommand("status").unwrap(),
+            CliSubcommand::Status { target: None }
+        );
+        assert_eq!(
+            parse_cli_subcommand("status @Quark").unwrap(),
+            CliSubcommand::Status {
+                target: Some("@Quark".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand("status all").unwrap(),
+            CliSubcommand::Status { target: None }
+        );
+        assert_eq!(
+            parse_cli_subcommand("@Quark").unwrap(),
+            CliSubcommand::Status {
+                target: Some("@Quark".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand("update all").unwrap(),
+            CliSubcommand::Update {
+                target: None,
+                all: true
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand("upgrade @Quark").unwrap(),
+            CliSubcommand::Update {
+                target: Some("@Quark".to_string()),
+                all: false
+            }
+        );
+        assert!(parse_cli_subcommand("update").is_err());
+        assert!(parse_cli_subcommand("status a b").is_err());
+
+        let cmd = command("cli").expect("/cli registered in COMMANDS");
+        assert!(cmd.listed);
+        assert_eq!(cmd.arity, Arity::Line);
+        assert_eq!(cmd.arg, ArgSource::Quark);
+        assert!(
+            !cmd.detail.to_ascii_lowercase().contains("claude")
+                && !cmd.detail.to_ascii_lowercase().contains("gemini")
+                && !cmd.detail.to_ascii_lowercase().contains("agy"),
+            "/cli gloss must stay vendor-neutral: {}",
+            cmd.detail
+        );
+
+        let report_update = CliVersionReport {
+            program: "copilot".to_string(),
+            installed: Some(SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                prerelease: None,
+            }),
+            installed_raw: Some("1.0.0\n@orchestrator".to_string()),
+            latest: Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 0,
+                prerelease: None,
+            }),
+            latest_raw: Some("1.2.0".to_string()),
+            status: CliVersionStatus::UpdateAvailable,
+            update_command_display: Some("npm install -g @github/copilot@latest".to_string()),
+            note: Some("warning\n@orchestrator and `backtick` @team".to_string()),
+            error: None,
+        };
+        let status_body = format_cli_status_notice(&[CliStatusNoticeRow {
+            display_name: "Copilot\n@team",
+            seat_id: "cli-copilot",
+            report: &report_update,
+        }]);
+        assert!(status_body.contains("v1.0.0 -> v1.2.0"));
+        assert!(status_body.contains("`npm install -g @github/copilot@latest`"));
+        assert!(!status_body.lines().any(|l| l.trim_start().starts_with('@')));
+
+        let update_res = CliUpdateResult {
+            ok: false,
+            summary: "failed\n@orchestrator `@team`".to_string(),
+            report_after: report_update,
+        };
+        let update_body = format_cli_update_notice(&[CliUpdateNoticeRow {
+            display_name: "Copilot",
+            seat_id: "cli-copilot",
+            result: &update_res,
+        }]);
+        assert!(update_body.contains("[failed]"));
+        assert!(!update_body.lines().any(|l| l.trim_start().starts_with('@')));
+
+        let roster = vec![
+            QuarkCard {
+                id: QuarkId::new("cli-copilot"),
+                display_name: Some("Copilot".to_string()),
+                flavor: Flavor::Orchestrator,
+                energy: EnergyState::Available,
+                provider: "copilot".to_string(),
+                model: "gpt".to_string(),
+                commands: SeatCommands::default(),
+                energy_limit: None,
+                deny_skills: Vec::new(),
+                has_forge_tools: false,
+            },
+            QuarkCard {
+                id: QuarkId::new("cli-worker"),
+                display_name: Some("Worker".to_string()),
+                flavor: Flavor::Worker,
+                energy: EnergyState::Available,
+                provider: "claude".to_string(),
+                model: "sonnet".to_string(),
+                commands: SeatCommands::default(),
+                energy_limit: None,
+                deny_skills: Vec::new(),
+                has_forge_tools: false,
+            },
+        ];
+        assert!(
+            hadron_gluon::router::human_mentions(&status_body, &roster, &[]).is_empty(),
+            "status notice must never wake quarks: {status_body}"
+        );
+        assert!(
+            hadron_gluon::router::parse_all_addressees(&status_body, &roster, None, &[]).is_empty(),
+            "status notice must have no line addressees: {status_body}"
+        );
+        assert!(
+            hadron_gluon::router::human_mentions(&update_body, &roster, &[]).is_empty(),
+            "update notice must never wake quarks: {update_body}"
+        );
+        assert!(
+            hadron_gluon::router::parse_all_addressees(&update_body, &roster, None, &[]).is_empty(),
+            "update notice must have no line addressees: {update_body}"
         );
     }
 

@@ -74,6 +74,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/unbench` | `/unbench <quark>` | Clear an active manual, auto-benched hard-quota, or sticky credit-exhaustion cooldown for a Quark immediately. | `/unbench @Quark` |
 | `/reboot` | `/reboot [@Quark \| all]` | Force-restart resident ACP / CLI agent subprocesses. | `/reboot @Quark` |
 | `/bridge` | `/bridge [status \| update]` | Manage Antigravity Python bridge dependencies and evaluate virtual environment health. | `/bridge update` |
+| `/cli` | `/cli [status \| update [@Quark \| all]]` | Inspect installed vs latest CLI quark binary versions and run user-requested CLI updates. | `/cli status` |
 | `/stop` | `/stop [@Quark \| all]` | Stop a Quark's in-flight turn and clear its queued work. | `/stop @Quark` |
 | `/kill` | `/kill @Quark` | Force-kill a Quark's subprocess group (`-pgid`). | `/kill @Quark` |
 | `/retry` | `/retry [@Quark]` | Re-dispatch the last failed message or turn. | `/retry @Quark` |

@@ -8,6 +8,10 @@ use secrets::secret_status;
 // `settings`, so it needs the same reach the type had when it lived directly in
 // settings.rs (`pub(super)` there = visible to `app`).
 pub(super) use secrets::SecretStatus;
+pub(super) use acp_probe::{
+    begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_seat, finish_cli_update,
+    finish_cli_version_probe, should_auto_probe_cli_version, CliVersionProbeState,
+};
 pub(super) use identity::SkillInfo;
 
 pub(super) use model_select::{create_model_delegate, vendor_fallback_models, ModelSelectDelegate};
@@ -510,6 +514,7 @@ impl Chamber {
                 self.start_acp_model_probe(&id.clone(), cx);
                 self.start_agy_bridge_provision(&id.clone(), cx);
                 self.start_http_model_probe(&id.clone(), cx);
+                self.maybe_start_cli_version_probe(&id.clone(), cx);
                 self.refresh_custom_skills_in_background(cx);
             }
             SettingsTarget::Skills => {
