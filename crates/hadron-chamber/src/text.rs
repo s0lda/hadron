@@ -309,7 +309,7 @@ pub(crate) fn learn_line(slug: &str, hook: &str) -> String {
 }
 
 /// Whether appending `new_line` to an index currently `current_len` bytes would push
-/// it past `budget_bytes`. Pure, so `/learn`'s write-time refusal (`app/actions.rs`)
+/// it past `budget_bytes`. Pure, so `/learn`'s write-time refusal (`app/command_helpers.rs` / `app/actions/`)
 /// can be unit-tested without touching disk. The budget is checked when the prompt
 /// is READ (`prompt::build`); nothing checked it when a line was APPENDED — this is
 /// the write-time half, closing the gap a reader alone can only report, never prevent.

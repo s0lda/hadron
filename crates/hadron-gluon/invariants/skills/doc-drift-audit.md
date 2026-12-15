@@ -21,7 +21,7 @@ Documentation is part of the system's contract. A document describing an API tha
   - If status has changed (e.g. from refining to active), update the row.
 
 ### 2. Chat Command Table Audit (`COMMANDS`)
-- Cross-reference `hadron_chamber::text::COMMANDS` against `crates/hadron-chamber/src/app/actions.rs`.
+- Cross-reference `hadron_chamber::text::COMMANDS` against `crates/hadron-chamber/src/app/actions/`.
 - Verify every listed command has an active handler.
 - Verify command descriptions match current argument syntax and behavior.
 - Ensure all public commands appear in user-facing help and README documentation.

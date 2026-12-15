@@ -64,6 +64,7 @@ pub struct NucleusHealthReport {
     pub oversized_feature_rows: Vec<String>,
     pub total_notes: usize,
     pub indexed_notes: usize,
+    pub index_pointers: usize,
 }
 
 impl NucleusHealthReport {
@@ -187,6 +188,7 @@ impl NucleusIntegrityLinter {
         let notes_dir = nucleus_dir.join("notes");
 
         let mut index_bytes = 0;
+        let mut index_pointers = 0;
         let mut referenced_notes = HashSet::new();
         let mut broken_links = Vec::new();
 
@@ -206,11 +208,13 @@ impl NucleusIntegrityLinter {
                     {
                         continue;
                     }
+                    let mut line_has_pointer = false;
                     for cap in re_md.captures_iter(trimmed) {
                         let rel_path = &cap[2];
                         if rel_path.contains('<') || rel_path.contains('>') {
                             continue;
                         }
+                        line_has_pointer = true;
                         let target_file = nucleus_dir.join(rel_path);
                         let note_filename = Path::new(rel_path)
                             .file_name()
@@ -227,6 +231,7 @@ impl NucleusIntegrityLinter {
                         if raw_slug.contains('<') || raw_slug.contains('>') {
                             continue;
                         }
+                        line_has_pointer = true;
                         let slug = raw_slug.strip_suffix(".md").unwrap_or(raw_slug).trim();
                         let note_filename = format!("{slug}.md");
                         let rel_path = format!("notes/{note_filename}");
@@ -238,6 +243,9 @@ impl NucleusIntegrityLinter {
                                 broken_links.push(rel_path);
                             }
                         }
+                    }
+                    if line_has_pointer {
+                        index_pointers += 1;
                     }
                 }
             }
@@ -348,6 +356,7 @@ impl NucleusIntegrityLinter {
             oversized_feature_rows,
             total_notes: existing_notes.len(),
             indexed_notes: referenced_notes.len(),
+            index_pointers,
         }
     }
 }
@@ -421,6 +430,7 @@ mod tests {
         assert!(!report.budget_exceeded);
         assert_eq!(report.total_notes, 1);
         assert_eq!(report.indexed_notes, 1);
+        assert_eq!(report.index_pointers, 1);
     }
 
     #[test]
