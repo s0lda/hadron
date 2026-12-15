@@ -1644,6 +1644,10 @@ fn eval_current_vs_archive_baseline(
         - (archives_report.reliability.turn_errors as f64 / n);
     let worktree_errors_per_session_delta = current.reliability.worktree_errors as f64
         - (archives_report.reliability.worktree_errors as f64 / n);
+    let orchestrator_halts_per_session_delta = current.reliability.orchestrator_halts as f64
+        - (archives_report.reliability.orchestrator_halts as f64 / n);
+    let audit_blocks_per_session_delta = current.gate.audit_blocks as f64
+        - (archives_report.gate.audit_blocks as f64 / n);
     Some(super::EvalBaselineComparison {
         archived_sessions,
         rate_delta,
@@ -1651,6 +1655,8 @@ fn eval_current_vs_archive_baseline(
         reliability_per_session_delta,
         turn_errors_per_session_delta,
         worktree_errors_per_session_delta,
+        orchestrator_halts_per_session_delta,
+        audit_blocks_per_session_delta,
     })
 }
 
@@ -1745,7 +1751,8 @@ fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPi
     let rel_delta = baseline.reliability_per_session_delta;
     let rel_str = format_signed_count_delta(rel_delta);
     let severe_increase = baseline.turn_errors_per_session_delta >= COUNT_DELTA_DEADBAND
-        || baseline.worktree_errors_per_session_delta >= COUNT_DELTA_DEADBAND;
+        || baseline.worktree_errors_per_session_delta >= COUNT_DELTA_DEADBAND
+        || baseline.orchestrator_halts_per_session_delta >= COUNT_DELTA_DEADBAND;
     let rel_pill = if !rel_delta.is_finite() || rel_delta.abs() < COUNT_DELTA_DEADBAND {
         EvalTrendPill {
             label: "Reliability 0".to_string(),
@@ -1775,6 +1782,19 @@ fn eval_trend_pills(baseline: &super::EvalBaselineComparison) -> Vec<EvalTrendPi
         }
     };
     pills.push(rel_pill);
+
+    let audit_delta = baseline.audit_blocks_per_session_delta;
+    if audit_delta.is_finite() && audit_delta.abs() >= COUNT_DELTA_DEADBAND {
+        let audit_str = format_signed_count_delta(audit_delta);
+        pills.push(EvalTrendPill {
+            label: format!("Audit {audit_str}"),
+            tone: if audit_delta < 0.0 {
+                EvalTrendTone::Improved
+            } else {
+                EvalTrendTone::Regressed
+            },
+        });
+    }
 
     if let Some(turn_lat_delta) = baseline.rate_delta.turn_latency_p50_delta {
         if let Some(pill) = format_latency_trend_pill("Turn p50", turn_lat_delta) {
@@ -3513,6 +3533,8 @@ mod tests {
             reliability_per_session_delta: 0.0,
             turn_errors_per_session_delta: 0.0,
             worktree_errors_per_session_delta: 0.0,
+            orchestrator_halts_per_session_delta: 0.0,
+            audit_blocks_per_session_delta: 0.0,
         };
         let pills = eval_trend_pills(&baseline);
         assert!(pills.contains(&EvalTrendPill {
@@ -3536,6 +3558,156 @@ mod tests {
             label: "Gate p50 +1.4s".into(),
             tone: EvalTrendTone::Warning,
         }));
+    }
+
+    #[test]
+    fn eval_trend_pills_escalate_orchestrator_halts_and_surface_audit_blocks_with_theme_tokens() {
+        use super::{
+            eval_current_vs_archive_baseline, eval_trend_pills, eval_trend_tone_color,
+            EvalTrendPill, EvalTrendTone,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::{
+            GateSummary, RuntimeReliabilitySummary, SpendTotals, TrajectoryEvalReport,
+            EVAL_SCHEMA_VERSION,
+        };
+
+        let make_report = |audit_blocks: usize, reliability: RuntimeReliabilitySummary| {
+            TrajectoryEvalReport {
+                schema_version: EVAL_SCHEMA_VERSION,
+                total_events: 20,
+                total_turns: 4,
+                human_messages: 1,
+                broadcast_count: 0,
+                double_wake_incidents: vec![],
+                skill_histogram: std::collections::BTreeMap::new(),
+                turns_without_skill: 0,
+                skill_misfires: vec![],
+                selector_version_drift: vec![],
+                legacy_misfires_prevented: 0,
+                spend: SpendTotals::default(),
+                cache_hit_ratio: Some(0.8),
+                gate: GateSummary {
+                    passed: 2,
+                    blocked: audit_blocks,
+                    audit_blocks,
+                    pass_rate: Some(1.0),
+                    ..Default::default()
+                },
+                reliability,
+                turn_latency: Default::default(),
+                gate_latency: Default::default(),
+                per_quark: Default::default(),
+            }
+        };
+
+        let nz = |n| std::num::NonZeroUsize::new(n).unwrap();
+
+        // 1. Flat total reliability count (1 soft advisory -> 1 orchestrator halt) must escalate to Regressed,
+        //    and an increase in audit blocks per session must surface an Audit Regressed pill.
+        let hist = make_report(
+            1, // 0.5/session across 2 archives
+            RuntimeReliabilitySummary {
+                liveness_advisories: 2, // 1.0/session
+                orchestrator_halts: 0,
+                ..Default::default()
+            },
+        );
+        let cur_halt_and_audit = make_report(
+            2, // +1.5 vs 0.5/session
+            RuntimeReliabilitySummary {
+                liveness_advisories: 0,
+                orchestrator_halts: 1, // +1.0/session, total rel delta = 0
+                ..Default::default()
+            },
+        );
+        let cmp = eval_current_vs_archive_baseline(nz(2), &hist, &cur_halt_and_audit)
+            .expect("baseline must be computed");
+        assert!((cmp.orchestrator_halts_per_session_delta - 1.0).abs() < 1e-6);
+        assert!((cmp.audit_blocks_per_session_delta - 1.5).abs() < 1e-6);
+        let pills = eval_trend_pills(&cmp);
+        assert!(
+            pills.contains(&EvalTrendPill {
+                label: "Reliability 0".into(),
+                tone: EvalTrendTone::Regressed,
+            }),
+            "flat reliability count with increased orchestrator_halts must be Regressed: {pills:?}"
+        );
+        assert!(
+            pills.contains(&EvalTrendPill {
+                label: "Audit +1.5".into(),
+                tone: EvalTrendTone::Regressed,
+            }),
+            "audit block increase must surface Regressed Audit pill: {pills:?}"
+        );
+
+        // 2. Lower total reliability count (5 advisories -> 1 halt) must cap tone at Warning (never Improved),
+        //    while fewer audit blocks surfaces an Improved Audit pill.
+        let hist_many = make_report(
+            4, // 2.0/session across 2 archives
+            RuntimeReliabilitySummary {
+                liveness_advisories: 10, // 5.0/session
+                orchestrator_halts: 0,
+                ..Default::default()
+            },
+        );
+        let cur_fewer_rel_with_halt = make_report(
+            0, // -2.0/session
+            RuntimeReliabilitySummary {
+                liveness_advisories: 0,
+                orchestrator_halts: 1, // +1.0/session, total rel delta = -4
+                ..Default::default()
+            },
+        );
+        let cmp_mixed = eval_current_vs_archive_baseline(nz(2), &hist_many, &cur_fewer_rel_with_halt)
+            .expect("baseline must be computed");
+        let mixed_pills = eval_trend_pills(&cmp_mixed);
+        assert!(
+            mixed_pills.contains(&EvalTrendPill {
+                label: "Reliability -4".into(),
+                tone: EvalTrendTone::Warning,
+            }),
+            "lower total reliability with increased orchestrator_halts must be Warning: {mixed_pills:?}"
+        );
+        assert!(
+            mixed_pills.contains(&EvalTrendPill {
+                label: "Audit -2".into(),
+                tone: EvalTrendTone::Improved,
+            }),
+            "fewer audit blocks must surface Improved Audit pill: {mixed_pills:?}"
+        );
+
+        // 3. Zero/deadband audit delta omits Audit pill cleanly, and dark/light theme tokens resolve properly.
+        let cur_zero_audit = make_report(0, RuntimeReliabilitySummary::default());
+        let hist_zero_audit = make_report(0, RuntimeReliabilitySummary::default());
+        let cmp_zero = eval_current_vs_archive_baseline(nz(1), &hist_zero_audit, &cur_zero_audit)
+            .expect("baseline must be computed");
+        assert!(
+            eval_trend_pills(&cmp_zero)
+                .iter()
+                .all(|p| !p.label.starts_with("Audit ")),
+            "zero audit delta must omit Audit pill"
+        );
+
+        let _guard = theme::lock_obsidian_theme();
+        assert!(theme::is_dark());
+        let dark_regressed = eval_trend_tone_color(EvalTrendTone::Regressed);
+        let dark_warning = eval_trend_tone_color(EvalTrendTone::Warning);
+        let dark_improved = eval_trend_tone_color(EvalTrendTone::Improved);
+        assert_eq!(dark_regressed, theme::error());
+        assert_eq!(dark_warning, theme::warning());
+        assert_eq!(dark_improved, theme::success());
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        assert!(!theme::is_dark());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Regressed), theme::error());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Warning), theme::warning());
+        assert_eq!(eval_trend_tone_color(EvalTrendTone::Improved), theme::success());
+        assert_ne!(
+            dark_improved,
+            eval_trend_tone_color(EvalTrendTone::Improved),
+            "light mode trend colors must follow light-mode theme::* polarity"
+        );
     }
 
     #[test]

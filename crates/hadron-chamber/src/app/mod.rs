@@ -158,6 +158,8 @@ pub struct EvalBaselineComparison {
     pub reliability_per_session_delta: f64,
     pub turn_errors_per_session_delta: f64,
     pub worktree_errors_per_session_delta: f64,
+    pub orchestrator_halts_per_session_delta: f64,
+    pub audit_blocks_per_session_delta: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]

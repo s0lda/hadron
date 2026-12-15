@@ -833,6 +833,40 @@ fn format_eval_command_summary_surfaces_orchestrator_and_reliability_breakdowns(
         format_eval_reliability_breakdown(&populated.reliability.turn_errors_by_class, 0),
         None
     );
+
+    // Multi-line double-wake and skill-misfire reasons with embedded `\n@mention` must be
+    // flattened onto their bullet line so `/eval` output stays strictly non-waking.
+    let mut with_incidents = populated;
+    let dummy_id = Event::new(Actor::Human, None, Kind::Message { body: "hi".into() }).id;
+    with_incidents.double_wake_incidents.push(
+        hadron_gluon::eval::DoubleWakeIncident {
+            actor: QuarkId::new("acp-agy"),
+            root_event_id: dummy_id.clone(),
+            wake_event_ids: vec![dummy_id.clone()],
+            reason: "duplicate wake\n@Antigravity do not wake\r\n@orchestrator either".into(),
+        },
+    );
+    with_incidents
+        .skill_misfires
+        .push(hadron_gluon::eval::SkillMisfire {
+            actor: QuarkId::new("cli-agy"),
+            event_id: dummy_id,
+            skill_id: "release\n@bad".into(),
+            reason: "path segment match\n@Antigravity run release".into(),
+        });
+    let incident_summary = format_eval_command_summary_with_scope(&with_incidents, None, None);
+    assert!(incident_summary.contains(
+        "- **Double-wake**: `acp-agy` — duplicate wake @Antigravity do not wake  @orchestrator either"
+    ));
+    assert!(incident_summary.contains(
+        "- **Skill misfire**: `cli-agy` (`release @bad`) — path segment match @Antigravity run release"
+    ));
+    for line in incident_summary.lines() {
+        assert!(
+            !line.trim_start().starts_with('@'),
+            "incident/misfire summary line must never start with `@`: {line}"
+        );
+    }
 }
 
 #[test]

@@ -68,6 +68,12 @@ fn format_eval_latency_summary(lat: &hadron_gluon::eval::LatencySummary) -> Stri
     }
 }
 
+/// Flatten CR/LF into spaces so embedded multi-line strings cannot split
+/// a non-waking `Actor::Gluon` bullet onto a new line starting with `@`.
+fn sanitize_eval_inline_text(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
 /// Format a descending-by-count (tie-breaking alphabetically) breakdown map for `/eval`.
 /// Backtick-wraps sanitized keys so mention-like tokens never wake quarks.
 pub(super) fn format_eval_reliability_breakdown(
@@ -233,16 +239,16 @@ pub(super) fn format_eval_command_summary_with_scope(
     for inc in report.double_wake_incidents.iter().take(3) {
         lines.push(format!(
             "- **Double-wake**: `{}` — {}",
-            inc.actor.as_str(),
-            inc.reason
+            sanitize_eval_inline_text(inc.actor.as_str()).replace('`', "'"),
+            sanitize_eval_inline_text(&inc.reason)
         ));
     }
     for mis in report.skill_misfires.iter().take(3) {
         lines.push(format!(
             "- **Skill misfire**: `{}` (`{}`) — {}",
-            mis.actor.as_str(),
-            mis.skill_id,
-            mis.reason
+            sanitize_eval_inline_text(mis.actor.as_str()).replace('`', "'"),
+            sanitize_eval_inline_text(&mis.skill_id).replace('`', "'"),
+            sanitize_eval_inline_text(&mis.reason)
         ));
     }
 
