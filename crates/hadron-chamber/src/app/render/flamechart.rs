@@ -1,13 +1,41 @@
 use super::*;
 use crate::model::SessionStats;
 
+/// Semantic color token category for a token flamechart segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlameSegmentTone {
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+}
+
+impl FlameSegmentTone {
+    /// Resolves the segment's color via the active theme's light/dark-aware tokens.
+    pub fn color(self) -> gpui::Rgba {
+        match self {
+            Self::Input => theme::info(),
+            Self::Output => theme::accent_secondary(),
+            Self::CacheRead => theme::success(),
+            Self::CacheWrite => theme::warning(),
+        }
+    }
+}
+
 /// Segment of a horizontal flamechart bar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlameSegment {
     pub label: &'static str,
     pub count: u64,
     pub ratio: f32,
-    pub color_rgb: u32,
+    pub tone: FlameSegmentTone,
+}
+
+impl FlameSegment {
+    /// Active-theme RGBA color for this segment.
+    pub fn color(&self) -> gpui::Rgba {
+        self.tone.color()
+    }
 }
 
 /// Computes proportional segments for token flamechart visualization.
@@ -23,7 +51,7 @@ pub fn compute_token_flame_segments(stats: &SessionStats) -> Vec<FlameSegment> {
             label: "Input",
             count: stats.total_input,
             ratio: (stats.total_input as f64 / total as f64) as f32,
-            color_rgb: 0xc778dd, // Muted Orchid
+            tone: FlameSegmentTone::Input,
         });
     }
     if stats.total_output > 0 {
@@ -31,7 +59,7 @@ pub fn compute_token_flame_segments(stats: &SessionStats) -> Vec<FlameSegment> {
             label: "Output",
             count: stats.total_output,
             ratio: (stats.total_output as f64 / total as f64) as f32,
-            color_rgb: 0xa87ffb, // Warm Violet
+            tone: FlameSegmentTone::Output,
         });
     }
     if stats.total_cache_read > 0 {
@@ -39,7 +67,7 @@ pub fn compute_token_flame_segments(stats: &SessionStats) -> Vec<FlameSegment> {
             label: "Cache Read",
             count: stats.total_cache_read,
             ratio: (stats.total_cache_read as f64 / total as f64) as f32,
-            color_rgb: 0x62c073, // Emerald-Mint
+            tone: FlameSegmentTone::CacheRead,
         });
     }
     if stats.total_cache_write > 0 {
@@ -47,7 +75,7 @@ pub fn compute_token_flame_segments(stats: &SessionStats) -> Vec<FlameSegment> {
             label: "Cache Write",
             count: stats.total_cache_write,
             ratio: (stats.total_cache_write as f64 / total as f64) as f32,
-            color_rgb: 0xe5c07b, // Muted Amber
+            tone: FlameSegmentTone::CacheWrite,
         });
     }
 
@@ -62,10 +90,15 @@ impl Chamber {
             return div().into_any_element();
         }
 
-        let mut bar = h_flex().h(px(18.0)).rounded_md().overflow_hidden().w_full().bg(theme::term_bg());
+        let mut bar = h_flex()
+            .h(px(18.0))
+            .rounded_md()
+            .overflow_hidden()
+            .w_full()
+            .bg(theme::bg_surface_raised());
 
         for seg in &segments {
-            let col = gpui::rgb(seg.color_rgb);
+            let col = seg.color();
             bar = bar.child(
                 div()
                     .flex_grow(seg.ratio)
@@ -85,7 +118,7 @@ impl Chamber {
                         div()
                             .size(px(8.0))
                             .rounded_full()
-                            .bg(gpui::rgb(seg.color_rgb)),
+                            .bg(seg.color()),
                     )
                     .child(
                         div()
@@ -96,18 +129,14 @@ impl Chamber {
             );
         }
 
-        v_flex()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::glass_highlight())
+        widgets::session_card()
             .w_full()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         div()
                             .text_xs()
@@ -148,5 +177,33 @@ mod tests {
         assert!((segments[0].ratio - 0.25).abs() < 0.01);
         assert_eq!(segments[2].label, "Cache Read");
         assert!((segments[2].ratio - 0.50).abs() < 0.01);
+
+        let _guard = theme::lock_obsidian_theme();
+        let dark_colors: Vec<_> = segments.iter().map(FlameSegment::color).collect();
+        assert_eq!(
+            dark_colors,
+            vec![
+                theme::info(),
+                theme::accent_secondary(),
+                theme::success(),
+                theme::warning(),
+            ]
+        );
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light_colors: Vec<_> = segments.iter().map(FlameSegment::color).collect();
+        assert_eq!(
+            light_colors,
+            vec![
+                theme::info(),
+                theme::accent_secondary(),
+                theme::success(),
+                theme::warning(),
+            ]
+        );
+        assert_ne!(
+            dark_colors, light_colors,
+            "flamechart segment colors must adapt to light/dark theme polarity"
+        );
     }
 }

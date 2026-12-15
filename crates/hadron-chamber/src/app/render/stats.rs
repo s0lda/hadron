@@ -709,119 +709,132 @@ impl super::Chamber {
 
         let stats = &cached.stats;
         let timeline = &cached.timeline;
+        let has_activity =
+            stats.total_turns > 0 || stats.total_fresh > 0 || stats.total_cached > 0;
 
-        // Session totals as a row of KPI tiles.
-        col = col.child(
-            h_flex()
-                .w_full()
-                .gap_3()
-                .child(stat_tile(
-                    "Turns",
-                    stats.total_turns.to_string(),
-                    theme::text(),
-                ))
-                .child(stat_tile(
-                    "Fresh",
-                    format_num(stats.total_fresh),
-                    theme::accent(),
-                ))
-                .child(stat_tile(
-                    "Cached",
-                    format_num(stats.total_cached),
-                    theme::accent_secondary(),
-                ))
-                .child(stat_tile_with_note(
-                    "Cost",
-                    stats
-                        .total_cost_usd
-                        .map(|c| format!("${:.2}", c))
-                        .unwrap_or_else(|| "—".to_string()),
-                    theme::success(),
-                    Some("!"),
-                    Some("Partial provider reporting: Cost is only computed for providers with known token rates (e.g. Claude, Gemini Pro)."),
-                )),
-        );
-
-        // Token Spend & Latency Flamechart (Capability #18)
-        col = col.child(self.token_flamechart(stats, cx));
-
-        // Protocol Breakdown & Activity Telemetry Card
-        let mut proto_pills = h_flex().gap_2().items_center().flex_wrap();
-        for (proto, turns) in &stats.protocol_turns {
-            let label = match proto.as_str() {
-                "acp" => "ACP Resident",
-                "cli" => "CLI Subprocess",
-                "http" => "Local/Cloud HTTP",
-                "sdk" => "SDK Bridge",
-                _ => proto.as_str(),
-            };
-            proto_pills = proto_pills.child(
+        if has_activity {
+            // Session totals as a row of KPI tiles with distinct semantic tokens.
+            col = col.child(
                 h_flex()
-                    .gap_1p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme::glass_card())
-                    .border_1()
-                    .border_color(theme::hairline_border())
+                    .w_full()
+                    .flex_wrap()
+                    .gap_3()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::accent())
-                            .child(label.to_string()),
+                        stat_tile("Turns", stats.total_turns.to_string(), theme::text())
+                            .min_w(px(108.0)),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(format!("({turns})")),
+                        stat_tile("Fresh", format_num(stats.total_fresh), theme::info())
+                            .min_w(px(108.0)),
+                    )
+                    .child(
+                        stat_tile("Cached", format_num(stats.total_cached), theme::success())
+                            .min_w(px(108.0)),
+                    )
+                    .child(
+                        stat_tile_with_note(
+                            "Cost",
+                            stats
+                                .total_cost_usd
+                                .map(|c| format!("${:.2}", c))
+                                .unwrap_or_else(|| "—".to_string()),
+                            theme::accent(),
+                            Some("!"),
+                            Some("Partial provider reporting: Cost is only computed for providers with known token rates (e.g. Claude, Gemini Pro)."),
+                        )
+                        .min_w(px(108.0)),
                     ),
             );
-        }
 
-        let cache_ratio_pct = if stats.total_fresh + stats.total_cache_read > 0 {
-            (stats.total_cache_read as f64 / (stats.total_fresh + stats.total_cache_read) as f64) * 100.0
-        } else {
-            0.0
-        };
+            // Token Spend & Latency Flamechart (Capability #18)
+            col = col.child(self.token_flamechart(stats, cx));
 
-        col = col.child(
-            session_card()
-                .gap_3()
-                .child(
+            // Protocol Breakdown & Activity Telemetry Card
+            let mut proto_pills = h_flex().gap_2().items_center().flex_wrap();
+            for (proto, turns) in &stats.protocol_turns {
+                let label = match proto.as_str() {
+                    "acp" => "ACP Resident",
+                    "cli" => "CLI Subprocess",
+                    "http" => "Local/Cloud HTTP",
+                    "sdk" => "SDK Bridge",
+                    _ => proto.as_str(),
+                };
+                proto_pills = proto_pills.child(
                     h_flex()
-                        .justify_between()
-                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme::glass_card())
+                        .border_1()
+                        .border_color(theme::hairline_border())
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::text())
-                                .child("Telemetry & Protocol Distribution"),
+                                .text_color(theme::accent())
+                                .child(label.to_string()),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child(format!("Cache Hit: {:.1}%", cache_ratio_pct)),
+                                .child(format!("({turns})")),
                         ),
-                )
-                .child(proto_pills)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_4()
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(format!("Input: {}", format_num(stats.total_input)))
-                        .child(format!("Output: {}", format_num(stats.total_output)))
-                        .child(format!("Cache Read: {}", format_num(stats.total_cache_read)))
-                        .child(format!("Edits: {}", stats.total_edits))
-                        .child(format!("Commands: {}", stats.total_commands))
-                        .child(format!("Snapshots: {}", stats.total_snapshots)),
-                ),
-        );
+                );
+            }
+
+            let cache_ratio_pct = if stats.total_fresh + stats.total_cache_read > 0 {
+                (stats.total_cache_read as f64 / (stats.total_fresh + stats.total_cache_read) as f64)
+                    * 100.0
+            } else {
+                0.0
+            };
+
+            col = col.child(
+                session_card()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child("Telemetry & Protocol Distribution"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("Cache Hit: {:.1}%", cache_ratio_pct)),
+                            ),
+                    )
+                    .when(!stats.protocol_turns.is_empty(), |c| c.child(proto_pills))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_x_4()
+                            .gap_y_1()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(format!("Edits: {}", stats.total_edits))
+                            .child(format!("Commands: {}", stats.total_commands))
+                            .child(format!("Snapshots: {}", stats.total_snapshots)),
+                    ),
+            );
+        } else {
+            col = col.child(widgets::empty_state(
+                Some(IconName::Cpu),
+                format!("No spend or turn activity in {}", window.label()),
+                "Run a prompt or switch to a wider window to inspect token spend and protocol telemetry.",
+            ));
+        }
 
         col = col.child(self.swarm_eval_health_card(cx));
 
@@ -833,8 +846,11 @@ impl super::Chamber {
             let mut chart = AreaChart::new(display_points)
                 .id("session-spend-area")
                 .x(|d| format!("T{}", d.step));
+            let mut legend = h_flex().flex_wrap().items_center().gap_3();
             for (i, q) in timeline.quarks.iter().enumerate() {
                 let color = self.color_for(q);
+                let identity = self.resolve_identity(q);
+                let display_name = identity.name;
                 chart = chart
                     .y(move |d| d.per_quark[i])
                     .stroke(color)
@@ -843,8 +859,20 @@ impl super::Chamber {
                         linear_color_stop(color.opacity(0.28), 1.0),
                         linear_color_stop(color.opacity(0.02), 0.0),
                     ))
-                    .name(q.clone())
+                    .name(display_name.clone())
                     .natural();
+                legend = legend.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(7.0)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(display_name),
+                        ),
+                );
             }
             // The team total: a bright accent line, transparent fill (a line, not a band).
             chart = chart
@@ -853,22 +881,68 @@ impl super::Chamber {
                 .fill(gpui::rgba(0x00000000))
                 .name("Team")
                 .natural();
+            legend = legend.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().size(px(7.0)).rounded_full().bg(theme::accent()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Team"),
+                    ),
+            );
             col = col.child(
                 session_card()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child("Cumulative spend over turns"),
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child("Cumulative spend over turns"),
+                            )
+                            .child(legend),
                     )
                     .child(div().h(px(180.0)).w_full().child(chart)),
             );
         }
 
+        let now = chrono::Utc::now();
+        let mut active_quarks = Vec::new();
+        let mut idle_quarks = Vec::new();
         for (q, s) in &stats.per_quark {
             let q_color = self.color_for(q);
             let resolved = self.resolve_identity(q);
+            let latest_ctx = (self.stats_window == StatsWindow::Current)
+                .then(|| self.latest_context(q))
+                .flatten();
+            let (quota, quota_shared) = self.quota_for_display(q);
+            if is_stats_quark_active(s, latest_ctx.is_some(), !quota.is_empty()) {
+                active_quarks.push((q, s, q_color, resolved, latest_ctx, quota, quota_shared));
+            } else {
+                idle_quarks.push((q, q_color, resolved));
+            }
+        }
+        active_quarks.sort_by(|a, b| {
+            compare_active_stats_quarks(&a.3.name, a.0, a.1, &b.3.name, b.0, b.1)
+        });
+        idle_quarks.sort_by(|a, b| {
+            a.2.name
+                .to_lowercase()
+                .cmp(&b.2.name.to_lowercase())
+                .then_with(|| a.0.cmp(b.0))
+        });
+
+        for (q, s, q_color, resolved, latest_ctx, quota, quota_shared) in active_quarks {
             let mut block = session_card().child(
                 h_flex()
                     .w_full()
@@ -913,20 +987,18 @@ impl super::Chamber {
                     )),
             );
 
-            if self.stats_window == StatsWindow::Current {
-                if let Some(ctx) = self.latest_context(q) {
-                    let frac = (ctx.used_percentage as f32 / 100.0).clamp(0.0, 1.0);
-                    block = block
-                        .child(
-                            div().text_xs().text_color(theme::text_muted()).child(format!(
-                                "Context {:.0}% · {} / {}",
-                                ctx.used_percentage,
-                                format_num(ctx.used_tokens as u64),
-                                format_num(ctx.context_window_size as u64),
-                            )),
-                        )
-                        .child(progress_meter(frac, q_color));
-                }
+            if let Some(ctx) = latest_ctx {
+                let frac = (ctx.used_percentage as f32 / 100.0).clamp(0.0, 1.0);
+                block = block
+                    .child(
+                        div().text_xs().text_color(theme::text_muted()).child(format!(
+                            "Context {:.0}% · {} / {}",
+                            ctx.used_percentage,
+                            format_num(ctx.used_tokens as u64),
+                            format_num(ctx.context_window_size as u64),
+                        )),
+                    )
+                    .child(progress_meter(frac, q_color));
             }
             // An empty quota list means the provider has no quota concept — not that the
             // quota is spent. Say nothing rather than render a zero. Read live (unwindowed,
@@ -934,8 +1006,6 @@ impl super::Chamber {
             // does not go missing on windows whose cutoff excludes the last quota report
             // (Current's "since the last human message" truncation, in particular). Falls
             // back to a same-vendor peer's reading when `q` has none of its own.
-            let (quota, quota_shared) = self.quota_for_display(q);
-            let now = chrono::Utc::now();
             for bucket in quota {
                 let frac = (bucket.remaining_fraction as f32).clamp(0.0, 1.0);
                 let q_bar_color = if frac < 0.20 {
@@ -981,6 +1051,66 @@ impl super::Chamber {
                     .child(progress_meter(frac, q_bar_color));
             }
             col = col.child(block);
+        }
+
+        if !idle_quarks.is_empty() {
+            let idle_count = idle_quarks.len();
+            let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
+            for (ix, (q, q_color, resolved)) in idle_quarks.into_iter().enumerate() {
+                let qid = q.clone();
+                let tip = format!("{} ({q}) · idle in {}", resolved.name, window.label());
+                chips = chips.child(
+                    h_flex()
+                        .id(("stats-idle-quark-chip", ix))
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme::glass_card())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .hover(|s| s.bg(theme::surface_hover()))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.open_quark_info(qid.clone(), InfoTab::Home, cx);
+                        }))
+                        .child(div().size(px(6.0)).rounded_full().bg(q_color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(resolved.name),
+                        ),
+                );
+            }
+            col = col.child(
+                session_card()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_secondary())
+                                    .child("Idle Quarks"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{idle_count} idle")),
+                            ),
+                    )
+                    .child(chips),
+            );
         }
 
         col
@@ -1130,11 +1260,26 @@ impl super::Chamber {
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::text())
-                        .child("Swarm Eval & Health"),
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::text())
+                                .child("Swarm Eval & Health"),
+                        )
+                        .when_some(eval_report.as_ref(), |el, report| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{} turns · {} human",
+                                        report.total_turns, report.human_messages
+                                    )),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -1197,73 +1342,94 @@ impl super::Chamber {
                         .w_full()
                         .gap_2()
                         .flex_wrap()
-                        .child(stat_tile(
-                            "Double-Wakes",
-                            dw_count.to_string(),
-                            if dw_count == 0 {
-                                theme::success()
-                            } else {
-                                theme::error()
-                            },
-                        ))
-                        .child(stat_tile_with_note(
-                            "Skill Misfires",
-                            misfire_count.to_string(),
-                            if misfire_count == 0 {
-                                theme::success()
-                            } else {
-                                theme::warning()
-                            },
-                            Some(&format!("{} prevented", report.legacy_misfires_prevented)),
-                            Some("Legacy broadcast skill misfires prevented by the current router/selector."),
-                        ))
-                        .child(stat_tile_with_note(
-                            "Gate Pass Rate",
-                            gate_label,
-                            if report.gate.audit_blocks > 0 {
-                                theme::error()
-                            } else if report.gate.blocked == 0 {
-                                theme::accent()
-                            } else {
-                                theme::warning()
-                            },
-                            gate_audit_note.as_deref(),
-                            gate_audit_tooltip,
-                        ))
-                        .child(stat_tile(
-                            "Eval Cache Hit",
-                            cache_label,
-                            theme::accent_secondary(),
-                        ))
-                        .child(stat_tile_with_note(
-                            "Turn p50",
-                            turn_lat_value,
-                            if report.turn_latency.samples == 0 {
-                                theme::text_muted()
-                            } else {
-                                theme::info()
-                            },
-                            turn_lat_note.as_deref(),
-                            turn_lat_tip.as_deref(),
-                        ))
-                        .child(stat_tile_with_note(
-                            "Gate p50",
-                            gate_lat_value,
-                            if report.gate_latency.samples == 0 {
-                                theme::text_muted()
-                            } else {
-                                theme::accent_secondary()
-                            },
-                            gate_lat_note.as_deref(),
-                            gate_lat_tip.as_deref(),
-                        ))
-                        .child(stat_tile_with_note(
-                            "Reliability",
-                            reliability_issues.to_string(),
-                            reliability_color,
-                            Some(&reliability_note),
-                            Some("Runtime reliability errors, orchestrator halts/recoveries, retries, quota skips, and gate advisories."),
-                        )),
+                        .child(
+                            stat_tile(
+                                "Double-Wakes",
+                                dw_count.to_string(),
+                                if dw_count == 0 {
+                                    theme::success()
+                                } else {
+                                    theme::error()
+                                },
+                            )
+                            .min_w(px(108.0)),
+                        )
+                        .child(
+                            stat_tile_with_note(
+                                "Skill Misfires",
+                                misfire_count.to_string(),
+                                if misfire_count == 0 {
+                                    theme::success()
+                                } else {
+                                    theme::warning()
+                                },
+                                Some(&format!("{} prevented", report.legacy_misfires_prevented)),
+                                Some("Legacy broadcast skill misfires prevented by the current router/selector."),
+                            )
+                            .min_w(px(108.0)),
+                        )
+                        .child(
+                            stat_tile_with_note(
+                                "Gate Pass Rate",
+                                gate_label,
+                                if report.gate.audit_blocks > 0 {
+                                    theme::error()
+                                } else if report.gate.blocked == 0 {
+                                    theme::accent()
+                                } else {
+                                    theme::warning()
+                                },
+                                gate_audit_note.as_deref(),
+                                gate_audit_tooltip,
+                            )
+                            .min_w(px(108.0)),
+                        )
+                        .child(
+                            stat_tile(
+                                "Eval Cache Hit",
+                                cache_label,
+                                theme::accent_secondary(),
+                            )
+                            .min_w(px(108.0)),
+                        )
+                        .child(
+                            stat_tile_with_note(
+                                "Turn p50",
+                                turn_lat_value,
+                                if report.turn_latency.samples == 0 {
+                                    theme::text_muted()
+                                } else {
+                                    theme::info()
+                                },
+                                turn_lat_note.as_deref(),
+                                turn_lat_tip.as_deref(),
+                            )
+                            .min_w(px(108.0)),
+                        )
+                        .child(
+                            stat_tile_with_note(
+                                "Gate p50",
+                                gate_lat_value,
+                                if report.gate_latency.samples == 0 {
+                                    theme::text_muted()
+                                } else {
+                                    theme::accent_secondary()
+                                },
+                                gate_lat_note.as_deref(),
+                                gate_lat_tip.as_deref(),
+                            )
+                            .min_w(px(108.0)),
+                        )
+                        .child(
+                            stat_tile_with_note(
+                                "Reliability",
+                                reliability_issues.to_string(),
+                                reliability_color,
+                                Some(&reliability_note),
+                                Some("Runtime reliability errors, orchestrator halts/recoveries, retries, quota skips, and gate advisories."),
+                            )
+                            .min_w(px(108.0)),
+                        ),
                 );
 
             if scope == super::EvalScope::Current {
@@ -1307,68 +1473,67 @@ impl super::Chamber {
                 }
             }
 
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(format!(
-                            "{} turn(s) · {} event(s) · {} human msg(s) · {} broadcast(s) · {} legacy misfire(s) prevented",
-                            report.total_turns,
-                            report.total_events,
-                            report.human_messages,
-                            report.broadcast_count,
-                            report.legacy_misfires_prevented,
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if reliability_issues == 0 {
-                            theme::text_muted().into()
-                        } else {
-                            reliability_color
-                        })
-                        .child(reliability_display.summary),
-                );
-
+            let mut incident_lines: Vec<(EvalHealthLevel, String)> = Vec::new();
             if report.gate.audit_blocks > 0 {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::error())
-                        .child(format!(
-                            "• Gate audit blocks (fail-closed): {}",
-                            report.gate.audit_blocks
-                        )),
-                );
+                incident_lines.push((
+                    EvalHealthLevel::Alert,
+                    format!(
+                        "• Gate audit blocks (fail-closed): {}",
+                        report.gate.audit_blocks
+                    ),
+                ));
             }
-
-            for (level, line) in reliability_display.items {
-                let item_color = eval_health_level_color(level);
-                card = card.child(div().min_w_0().text_xs().text_color(item_color).child(line));
+            if reliability_issues > 0 {
+                if reliability_display.items.is_empty() {
+                    let level = if has_severe_reliability_error(&report.reliability) {
+                        EvalHealthLevel::Alert
+                    } else {
+                        EvalHealthLevel::Warning
+                    };
+                    incident_lines.push((level, reliability_display.summary));
+                } else {
+                    incident_lines.extend(reliability_display.items);
+                }
             }
-
             for inc in report.double_wake_incidents.iter().take(2) {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::error())
-                        .child(format!("• Double-wake ({}): {}", inc.actor.as_str(), inc.reason)),
-                );
+                incident_lines.push((
+                    EvalHealthLevel::Alert,
+                    format!("• Double-wake ({}): {}", inc.actor.as_str(), inc.reason),
+                ));
             }
             for mis in report.skill_misfires.iter().take(2) {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::warning())
-                        .child(format!(
-                            "• Skill misfire ({} / {}): {}",
-                            mis.actor.as_str(),
-                            mis.skill_id,
-                            mis.reason
-                        )),
-                );
+                incident_lines.push((
+                    EvalHealthLevel::Warning,
+                    format!(
+                        "• Skill misfire ({} / {}): {}",
+                        mis.actor.as_str(),
+                        mis.skill_id,
+                        mis.reason
+                    ),
+                ));
+            }
+
+            if !incident_lines.is_empty() {
+                let mut reliability_box = v_flex()
+                    .p_2p5()
+                    .gap_1()
+                    .rounded_md()
+                    .bg(theme::glass_card())
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child("Reliability & Incident Details"),
+                    );
+                for (level, line) in incident_lines {
+                    let item_color = eval_health_level_color(level);
+                    reliability_box = reliability_box
+                        .child(div().min_w_0().text_xs().text_color(item_color).child(line));
+                }
+                card = card.child(reliability_box);
             }
 
             let per_quark_rows = per_quark_eval_rows(&report.per_quark);
@@ -1582,6 +1747,39 @@ impl super::Chamber {
 
         card.child(dream_box)
     }
+}
+
+fn is_stats_quark_active(
+    stats: &crate::model::QuarkStats,
+    has_live_context: bool,
+    has_live_quota: bool,
+) -> bool {
+    stats.turns > 0
+        || stats.fresh > 0
+        || stats.cached > 0
+        || has_live_context
+        || has_live_quota
+}
+
+fn compare_active_stats_quarks(
+    a_name: &str,
+    a_id: &str,
+    a_stats: &crate::model::QuarkStats,
+    b_name: &str,
+    b_id: &str,
+    b_stats: &crate::model::QuarkStats,
+) -> std::cmp::Ordering {
+    b_stats
+        .turns
+        .cmp(&a_stats.turns)
+        .then_with(|| {
+            b_stats
+                .fresh
+                .saturating_add(b_stats.cached)
+                .cmp(&a_stats.fresh.saturating_add(a_stats.cached))
+        })
+        .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+        .then_with(|| a_id.cmp(b_id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3787,5 +3985,86 @@ mod tests {
 
         assert_eq!(rows[2].cache_hit_label, "50.0%");
         assert_eq!(rows[2].turn_p50_label, "9.2s");
+    }
+
+    #[test]
+    fn stats_kpi_tokens_and_active_quark_partitioning_stay_distinct_and_sorted() {
+        use super::{compare_active_stats_quarks, is_stats_quark_active};
+        use crate::config::ThemePreset;
+        use crate::model::QuarkStats;
+        use crate::theme;
+
+        // 1. Fresh (info), Cached (success), and Cost (accent) stay distinct across dark/light presets.
+        let _guard = theme::lock_obsidian_theme();
+        for preset in [ThemePreset::Obsidian, ThemePreset::Oled, ThemePreset::Daylight] {
+            theme::set_active_preset(preset);
+            let fresh = theme::info();
+            let cached = theme::success();
+            let cost = theme::accent();
+            assert_ne!(fresh, cached, "{preset:?}: Fresh and Cached KPI colors must differ");
+            assert_ne!(fresh, cost, "{preset:?}: Fresh and Cost KPI colors must differ");
+            assert_ne!(cached, cost, "{preset:?}: Cached and Cost KPI colors must differ");
+        }
+
+        // 2. Active vs idle partitioning respects turns, spend, live context, and live quota.
+        let idle = QuarkStats::default();
+        assert!(!is_stats_quark_active(&idle, false, false));
+        assert!(is_stats_quark_active(&idle, true, false));
+        assert!(is_stats_quark_active(&idle, false, true));
+
+        let with_turns = QuarkStats {
+            turns: 3,
+            fresh: 500,
+            cached: 100,
+            ..Default::default()
+        };
+        let more_turns = QuarkStats {
+            turns: 5,
+            fresh: 200,
+            cached: 0,
+            ..Default::default()
+        };
+        let same_turns_more_spend = QuarkStats {
+            turns: 3,
+            fresh: 900,
+            cached: 100,
+            ..Default::default()
+        };
+        assert!(is_stats_quark_active(&with_turns, false, false));
+
+        let mut items = vec![
+            ("Beta", "beta", &idle),
+            ("Agy", "agy", &with_turns),
+            ("Opus", "opus", &more_turns),
+            ("Codex", "codex", &same_turns_more_spend),
+        ];
+        items.sort_by(|a, b| compare_active_stats_quarks(a.0, a.1, a.2, b.0, b.1, b.2));
+        let ordered: Vec<_> = items.into_iter().map(|(_, id, _)| id).collect();
+        assert_eq!(ordered, vec!["opus", "codex", "agy", "beta"]);
+    }
+
+    #[test]
+    fn stats_and_flamechart_ssot_tokens_and_polarity_guards() {
+        let stats_src = include_str!("stats.rs");
+        let stats_prod = stats_src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(stats_src);
+        let flame_src = include_str!("flamechart.rs");
+        let flame_prod = flame_src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(flame_src);
+
+        assert!(
+            stats_prod.contains("widgets::empty_state(") && stats_prod.contains(".min_w(px(108.0))"),
+            "stats.rs must use SSOT widgets::empty_state and 108px min-width on KPI tiles"
+        );
+        assert!(
+            stats_prod.contains("\"Reliability & Incident Details\""),
+            "stats.rs must render non-zero reliability details inside a bordered callout box"
+        );
+        assert!(
+            flame_prod.contains("widgets::session_card()")
+                && !flame_prod.contains("0xc778dd")
+                && !flame_prod.contains("0xa87ffb")
+                && !flame_prod.contains("0x62c073")
+                && !flame_prod.contains("0xe5c07b"),
+            "flamechart.rs must wrap in widgets::session_card() with zero hardcoded hex colors"
+        );
     }
 }

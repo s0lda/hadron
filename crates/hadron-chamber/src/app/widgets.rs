@@ -1627,9 +1627,10 @@ pub(super) fn session_card() -> gpui::Div {
 pub(super) fn progress_meter(frac: f32, fill: impl Into<gpui::Fill>) -> impl IntoElement {
     div()
         .w_full()
-        .h(px(3.0))
+        .h(px(4.0))
         .rounded_full()
-        .bg(theme::bg_base())
+        .bg(theme::bg_surface_raised())
+        .overflow_hidden()
         .child(
             div()
                 .h_full()
@@ -1640,7 +1641,7 @@ pub(super) fn progress_meter(frac: f32, fill: impl Into<gpui::Fill>) -> impl Int
 }
 
 /// A KPI tile: a big value over a small label, for the session totals row.
-pub(super) fn stat_tile(label: &str, value: String, accent: gpui::Rgba) -> impl IntoElement {
+pub(super) fn stat_tile(label: &str, value: String, accent: gpui::Rgba) -> gpui::Div {
     stat_tile_with_note(label, value, accent, None, None)
 }
 
@@ -1651,7 +1652,7 @@ pub(super) fn stat_tile_with_note(
     accent: gpui::Rgba,
     badge: Option<&str>,
     tooltip_text: Option<&str>,
-) -> impl IntoElement {
+) -> gpui::Div {
     let has_badge = badge.is_some();
     let badge_str = badge.unwrap_or("").to_string();
     let tt_str = tooltip_text.unwrap_or("").to_string();
@@ -1661,9 +1662,9 @@ pub(super) fn stat_tile_with_note(
         .gap_1()
         .p_3()
         .rounded_lg()
-        .bg(theme::term_bg())
+        .bg(theme::glass_card())
         .border_1()
-        .border_color(theme::glass_highlight())
+        .border_color(theme::hairline_border())
         .child(
             h_flex()
                 .items_center()

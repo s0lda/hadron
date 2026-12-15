@@ -145,19 +145,9 @@ impl super::Chamber {
             titlebar_workspace_pill_parts(workspace_name, current_branch, active_quarks);
         let working_color = theme::presence(QuarkState::Excited);
 
-        h_flex()
-            .id("titlebar-workspace-pill")
-            .items_center()
-            .gap_1p5()
-            .px_2()
-            .py_0p5()
+        titlebar_pill_base("titlebar-workspace-pill")
             .max_w(px(260.0))
-            .rounded_full()
-            .cursor_pointer()
             .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::hairline_border())
-            .text_xs()
             .text_color(theme::text_secondary())
             .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
             .active(|s| s.opacity(0.75))
@@ -167,7 +157,7 @@ impl super::Chamber {
             }))
             .child(
                 Icon::new(IconName::Folder)
-                    .xsmall()
+                    .small()
                     .text_color(theme::text_muted()),
             )
             .child(
@@ -175,7 +165,6 @@ impl super::Chamber {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_weight(gpui::FontWeight::MEDIUM)
                     .child(label),
             )
             .when_some(active_badge, |el, badge| {
@@ -426,21 +415,9 @@ impl super::Chamber {
         let (label, tip, bg_color, text_color, icon) = update_pill_spec(&self.update_state)?;
 
         Some(
-            div()
-                .id("update-pill")
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
+            titlebar_pill_base("update-pill")
                 .bg(bg_color)
-                .border_1()
-                .border_color(theme::hairline_border())
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(text_color)
-                .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
                 .active(|s| s.opacity(0.7))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -487,21 +464,9 @@ impl super::Chamber {
         };
 
         Some(
-            div()
-                .id("repo-monitor-pill")
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
+            titlebar_pill_base("repo-monitor-pill")
                 .bg(bg_color)
-                .border_1()
-                .border_color(theme::hairline_border())
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(text_color)
-                .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
                 .on_click(_cx.listener(|this, _, window, cx| {
                     this.prefs.inspector_collapsed = false;
@@ -538,21 +503,9 @@ impl super::Chamber {
         };
 
         Some(
-            div()
-                .id("github-monitor-pill")
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
+            titlebar_pill_base("github-monitor-pill")
                 .bg(bg_color)
-                .border_1()
-                .border_color(theme::hairline_border())
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(text_color)
-                .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
                 .on_click(_cx.listener(|this, _, window, cx| {
                     this.prefs.inspector_collapsed = false;
@@ -565,6 +518,22 @@ impl super::Chamber {
                 .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx)),
         )
     }
+}
+
+/// Shared titlebar pill chrome: consistent 22px height, padding, 1px hairline border, and typography.
+fn titlebar_pill_base(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id(id)
+        .h(px(22.0))
+        .items_center()
+        .gap_1()
+        .px_2()
+        .rounded_full()
+        .border_1()
+        .border_color(theme::hairline_border())
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,5 +985,45 @@ mod tests {
         .unwrap();
         assert_eq!(label, "GH: 1 alert");
         assert_eq!(tone, GithubPillTone::Error);
+    }
+
+    #[test]
+    fn titlebar_pills_share_base_helper_small_icons_and_preserve_workspace_surface() {
+        let src = include_str!("titlebar.rs");
+        let prod = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+
+        for pill_id in [
+            "titlebar-workspace-pill",
+            "update-pill",
+            "repo-monitor-pill",
+            "github-monitor-pill",
+        ] {
+            assert!(
+                prod.contains(&format!("titlebar_pill_base(\"{pill_id}\")")),
+                "{pill_id} must use shared titlebar_pill_base helper"
+            );
+        }
+
+        assert!(
+            prod.contains(".h(px(22.0))")
+                && prod.contains(".px_2()")
+                && prod.contains(".rounded_full()")
+                && prod.contains(".border_color(theme::hairline_border())")
+                && prod.contains(".font_weight(gpui::FontWeight::SEMIBOLD)")
+                && prod.contains(".gap_1()"),
+            "titlebar_pill_base must standardize 22px pill height, border, spacing, and semibold typography"
+        );
+        assert!(
+            prod.contains("Icon::new(IconName::Folder)\n                    .small()"),
+            "workspace_context_pill must use .small() folder icon for parity with sibling pills"
+        );
+        assert!(
+            !prod.contains("Icon::new(IconName::Folder)\n                    .xsmall()"),
+            "workspace_context_pill must not regress to .xsmall() folder icon"
+        );
+        assert!(
+            prod.contains(".max_w(px(260.0))") && prod.contains(".bg(theme::bg_surface())"),
+            "workspace_context_pill must preserve distinct bg_surface() fill and 260px max width"
+        );
     }
 }
