@@ -692,9 +692,11 @@ impl super::Chamber {
                     ));
 
                     if let SettingsTarget::Quark(qid) = &target {
-                        let cli_spec_opt = resolve_team(&self.team, &self.global)
-                            .get(&QuarkId::new(qid.as_str()))
-                            .and_then(super::effective_cli_spec_for_seat);
+                        let cli_spec_opt = super::effective_cli_spec_for_id(
+                            &self.team,
+                            &self.global,
+                            qid.as_str(),
+                        );
                         if let Some(cli_spec) = cli_spec_opt {
                             view = view.child(self.cli_version_card(qid, &cli_spec, cx));
                         }

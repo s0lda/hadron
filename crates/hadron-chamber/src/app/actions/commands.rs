@@ -2196,8 +2196,10 @@ impl Chamber {
                 return None;
             };
             let display_name = self.resolve_identity(&row.id).name;
+            let qid = QuarkId::new(&row.id);
             let spec_opt = resolved
-                .get(&QuarkId::new(&row.id))
+                .get(&qid)
+                .or_else(|| self.global.get(&qid))
                 .and_then(crate::app::settings::effective_cli_spec_for_seat);
             let Some(spec) = spec_opt else {
                 let safe_name = crate::text::sanitize_cli_code_token(&display_name);
@@ -2218,8 +2220,10 @@ impl Chamber {
                 if only_adopted && !row.adopted {
                     continue;
                 }
+                let qid = QuarkId::new(&row.id);
                 if let Some(spec) = resolved
-                    .get(&QuarkId::new(&row.id))
+                    .get(&qid)
+                    .or_else(|| self.global.get(&qid))
                     .and_then(crate::app::settings::effective_cli_spec_for_seat)
                 {
                     let display_name = self.resolve_identity(&row.id).name;

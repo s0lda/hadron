@@ -2799,9 +2799,9 @@ mod theme_polarity_tests {
 #[test]
 fn cli_version_probes_state_transitions_and_seat_resolution() {
     use crate::app::settings::{
-        begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_seat,
-        finish_cli_update, finish_cli_version_probe, should_auto_probe_cli_version,
-        CliVersionProbeState,
+        begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_id,
+        effective_cli_spec_for_seat, finish_cli_update, finish_cli_version_probe,
+        should_auto_probe_cli_version, CliVersionProbeState,
     };
     use hadron_gluon::adapter::cli_version::{
         CliUpdateResult, CliVersionReport, CliVersionStatus, SemVer,
@@ -2922,4 +2922,19 @@ fn cli_version_probes_state_transitions_and_seat_resolution() {
     let mut acp_seat = cli_agy.clone();
     acp_seat.transport = Transport::Acp;
     assert!(effective_cli_spec_for_seat(&acp_seat).is_none());
+
+    // Catalogue fallback: un-adopted global CLI seats must also resolve for Settings and /cli.
+    let mut repo_team = hadron_lattice::Team::default();
+    repo_team.quarks.push(cli_agy.clone());
+    let mut global_team = hadron_lattice::Team::default();
+    global_team.quarks.push(custom_cli.clone());
+    assert_eq!(
+        effective_cli_spec_for_id(&repo_team, &global_team, "cli-agy").map(|s| s.program),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        effective_cli_spec_for_id(&repo_team, &global_team, "cli-codex").map(|s| s.program),
+        Some("codex".to_string())
+    );
+    assert!(effective_cli_spec_for_id(&repo_team, &global_team, "unknown-seat").is_none());
 }

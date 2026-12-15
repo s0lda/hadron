@@ -1284,6 +1284,33 @@ impl super::Chamber {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 widgets::chip_button("nucleus-mode-orbit")
                     .px_1p5()
@@ -1543,9 +1570,10 @@ impl super::Chamber {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseUpEvent, _window, cx| {
+                    let had_canvas_mouse_down = this.nucleus_graph_last_mouse.is_some();
                     this.nucleus_graph_last_mouse = None;
                     this.nucleus_graph_drag_action = None;
-                    if !this.nucleus_graph_drag_moved {
+                    if had_canvas_mouse_down && !this.nucleus_graph_drag_moved {
                         let click_pos = ev.position;
                         let click_x = f32::from(click_pos.x);
                         let click_y = f32::from(click_pos.y);
@@ -3262,5 +3290,25 @@ mod tests {
         assert_eq!(yaw2, yaw);
         assert_eq!(pitch2, pitch);
         assert_eq!(pan2, (42.0, -19.0));
+    }
+
+    #[test]
+    fn nucleus_canvas_controls_stop_mouse_up_bubbling_to_canvas_selection_clear() {
+        let src = include_str!("nucleus_graph.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let controls_idx = prod
+            .find(".id(\"nucleus-canvas-controls\")")
+            .expect("#nucleus-canvas-controls must exist");
+        let controls_window = &prod[controls_idx..prod.len().min(controls_idx + 1800)];
+        assert!(
+            controls_window.contains(".on_mouse_up(")
+                && controls_window.contains("cx.stop_propagation()"),
+            "#nucleus-canvas-controls must stop MouseUpEvent propagation so toolbar clicks do not bubble to canvas deselect"
+        );
+        assert!(
+            prod.contains("let had_canvas_mouse_down = this.nucleus_graph_last_mouse.is_some();")
+                && prod.contains("if had_canvas_mouse_down && !this.nucleus_graph_drag_moved"),
+            "canvas_container on_mouse_up must ignore MouseUpEvents that did not originate on the canvas"
+        );
     }
 }

@@ -29,6 +29,22 @@ pub(in crate::app) fn effective_cli_spec_for_seat(seat: &Seat) -> Option<hadron_
     (!spec.program.trim().is_empty()).then_some(spec)
 }
 
+/// Resolve the effective [`hadron_lattice::CliSpec`] for `seat_id`, checking the
+/// repo-resolved team first and falling back to the global catalogue so un-adopted
+/// catalogue CLI quarks also surface version status and updates in Settings and `/cli`.
+pub(in crate::app) fn effective_cli_spec_for_id(
+    team: &Team,
+    global: &Team,
+    seat_id: &str,
+) -> Option<hadron_lattice::CliSpec> {
+    let qid = QuarkId::new(seat_id);
+    let resolved = resolve_team(team, global);
+    resolved
+        .get(&qid)
+        .or_else(|| global.get(&qid))
+        .and_then(effective_cli_spec_for_seat)
+}
+
 /// Whether opening Settings for `seat_id` should automatically trigger a CLI version probe.
 /// Skips when a probe/update is already in flight or when a `Ready` report for the same
 /// executable is already cached.
@@ -449,10 +465,7 @@ impl super::Chamber {
     /// Automatically probe CLI binary version when selecting a `Transport::Cli` quark in
     /// Settings, skipping if already cached for the same executable or in flight.
     pub(super) fn maybe_start_cli_version_probe(&mut self, id: &str, cx: &mut Context<Self>) {
-        let seat_opt = resolve_team(&self.team, &self.global)
-            .get(&QuarkId::new(id))
-            .cloned();
-        let Some(spec) = seat_opt.as_ref().and_then(effective_cli_spec_for_seat) else {
+        let Some(spec) = effective_cli_spec_for_id(&self.team, &self.global, id) else {
             return;
         };
         if !should_auto_probe_cli_version(&self.cli_version_probes, id, &spec.program) {

@@ -9,9 +9,12 @@ use secrets::secret_status;
 // settings.rs (`pub(super)` there = visible to `app`).
 pub(super) use secrets::SecretStatus;
 pub(super) use acp_probe::{
-    begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_seat, finish_cli_update,
-    finish_cli_version_probe, should_auto_probe_cli_version, CliVersionProbeState,
+    begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_id,
+    effective_cli_spec_for_seat, finish_cli_update, finish_cli_version_probe,
+    CliVersionProbeState,
 };
+#[cfg(test)]
+pub(super) use acp_probe::should_auto_probe_cli_version;
 pub(super) use identity::SkillInfo;
 
 pub(super) use model_select::{create_model_delegate, vendor_fallback_models, ModelSelectDelegate};
