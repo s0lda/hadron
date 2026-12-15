@@ -2875,7 +2875,7 @@ pub use crate::workspace_io::{
 #[cfg(test)]
 use crate::workspace_io::{
     compute_crate_graph_fingerprint, compute_features_fingerprint, CachedFeatureGraph,
-    VISUALIZER_GRAPHS_CACHE_VERSION,
+    VISUALIZER_GRAPHS_SCHEMA_VERSION,
 };
 
 /// Computes normalized viewport coordinates `(u, v)` in `[0.16, 0.84]` for each crate position
@@ -4252,7 +4252,7 @@ mod tests {
 
         // Second revalidate with unchanged files is a pure cache hit (returns None, None, None)
         let mut disk = VisualizerGraphsDiskCache::load(root);
-        assert_eq!(disk.version, VISUALIZER_GRAPHS_CACHE_VERSION);
+        assert_eq!(disk.schema_version, VISUALIZER_GRAPHS_SCHEMA_VERSION);
         assert_eq!(disk.crate_fingerprint, Some(crate_fp_1));
         assert_eq!(disk.nucleus_fingerprint, Some(nucleus_fp_1));
         assert_eq!(disk.feature_fingerprint, Some(feature_fp_1));

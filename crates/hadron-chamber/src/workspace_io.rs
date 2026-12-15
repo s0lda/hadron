@@ -8,7 +8,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub const VISUALIZER_GRAPHS_CACHE_VERSION: u32 = 2;
+/// Current frozen schema version for `.hadron/cache/visualizer_graphs.json`.
+///
+/// Matches the pre-freeze legacy `"version": 2` layout (`v0.33.37..=v0.33.99`) so
+/// existing on-disk caches hydrate cleanly on upgrade and migrate transparently to
+/// `"schema_version": 2` on next write.
+pub const VISUALIZER_GRAPHS_SCHEMA_VERSION: u32 = 2;
+
+fn default_visualizer_graphs_schema_version() -> u32 {
+    VISUALIZER_GRAPHS_SCHEMA_VERSION
+}
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x00000100000001b3;
@@ -110,7 +119,7 @@ pub fn compute_crate_graph_fingerprint(repo_root: &std::path::Path) -> u64 {
 
     entries_meta.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_CACHE_VERSION.to_le_bytes());
+    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_SCHEMA_VERSION.to_le_bytes());
     for (rel, len, mtime) in entries_meta {
         hash = fnv1a_update(hash, rel.as_bytes());
         hash = fnv1a_update(hash, &[0xff]);
@@ -166,7 +175,7 @@ pub fn compute_nucleus_graph_fingerprint(repo_root: &std::path::Path) -> u64 {
 
     entries_meta.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_CACHE_VERSION.to_le_bytes());
+    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_SCHEMA_VERSION.to_le_bytes());
     for (rel, len, mtime) in entries_meta {
         hash = fnv1a_update(hash, rel.as_bytes());
         hash = fnv1a_update(hash, &[0xff]);
@@ -370,13 +379,24 @@ fn visualizer_cache_io_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Extracts the persisted schema version from raw cache JSON (`schema_version` takes
+/// precedence over legacy `version`; absence of both yields `Some(0)`; non-integer values
+/// yield `None` so malformed files rebuild cleanly).
+fn extract_visualizer_cache_version(raw: &serde_json::Value) -> Option<u32> {
+    let field = raw.get("schema_version").or_else(|| raw.get("version"));
+    match field {
+        Some(v) => v.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        None => Some(0),
+    }
+}
+
 /// On-disk cache for `Dependencies` (`CachedCrateGraph`), `Nucleus Graph` (`CachedNucleusGraph`),
 /// and `Features` (`CachedFeatureGraph`) stored at `.hadron/cache/visualizer_graphs.json` for
 /// instant startup hydration while Hadron checks for workspace changes in the background.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualizerGraphsDiskCache {
-    #[serde(default)]
-    pub version: u32,
+    #[serde(default = "default_visualizer_graphs_schema_version", alias = "version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub crate_fingerprint: Option<u64>,
     #[serde(default)]
@@ -389,6 +409,26 @@ pub struct VisualizerGraphsDiskCache {
     pub feature_fingerprint: Option<u64>,
     #[serde(default)]
     pub feature_graph: Option<CachedFeatureGraph>,
+    /// Set when the on-disk cache carries `schema_version` (or legacy `version`) newer than
+    /// [`VISUALIZER_GRAPHS_SCHEMA_VERSION`]. Prevents `save()`, `revalidate()`, and
+    /// `build_and_save()` from overwriting a newer build's cache file.
+    #[serde(skip)]
+    pub forward_incompatible: bool,
+}
+
+impl Default for VisualizerGraphsDiskCache {
+    fn default() -> Self {
+        Self {
+            schema_version: VISUALIZER_GRAPHS_SCHEMA_VERSION,
+            crate_fingerprint: None,
+            crate_graph: None,
+            nucleus_fingerprint: None,
+            nucleus_graph: None,
+            feature_fingerprint: None,
+            feature_graph: None,
+            forward_incompatible: false,
+        }
+    }
 }
 
 impl VisualizerGraphsDiskCache {
@@ -399,27 +439,78 @@ impl VisualizerGraphsDiskCache {
             .join("visualizer_graphs.json")
     }
 
-    pub fn load(repo_root: &std::path::Path) -> Self {
+    /// Loads `.hadron/cache/visualizer_graphs.json` while enforcing the SSOT forward-version
+    /// guard via [`hadron_lattice::json_store::check_schema_version`] before full struct
+    /// deserialization.
+    ///
+    /// Returns `Err` when the on-disk file carries a schema version newer than
+    /// [`VISUALIZER_GRAPHS_SCHEMA_VERSION`]. Missing, malformed, or older (`< CURRENT`) cache
+    /// files return `Ok(Self::default())` so graphs rebuild cleanly.
+    pub fn try_load(repo_root: &std::path::Path) -> Result<Self, String> {
         let path = Self::cache_path(repo_root);
-        let Ok(body) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(_) => return Ok(Self::default()),
         };
-        match serde_json::from_str::<Self>(&body) {
-            Ok(cache) if cache.version == VISUALIZER_GRAPHS_CACHE_VERSION => cache,
-            _ => Self::default(),
+        let mut raw: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(_) => return Ok(Self::default()),
+        };
+        let Some(found_version) = extract_visualizer_cache_version(&raw) else {
+            return Ok(Self::default());
+        };
+        hadron_lattice::json_store::check_schema_version(
+            &path,
+            found_version,
+            VISUALIZER_GRAPHS_SCHEMA_VERSION,
+        )?;
+        if found_version < VISUALIZER_GRAPHS_SCHEMA_VERSION {
+            return Ok(Self::default());
+        }
+        // Strip legacy `version` when `schema_version` is also present so `serde(alias)` never
+        // rejects dual-key files as duplicate fields.
+        if let Some(obj) = raw.as_object_mut() {
+            if obj.contains_key("schema_version") {
+                obj.remove("version");
+            }
+        }
+        match serde_json::from_value::<Self>(raw) {
+            Ok(mut cache) => {
+                cache.schema_version = VISUALIZER_GRAPHS_SCHEMA_VERSION;
+                cache.forward_incompatible = false;
+                Ok(cache)
+            }
+            Err(_) => Ok(Self::default()),
+        }
+    }
+
+    pub fn load(repo_root: &std::path::Path) -> Self {
+        match Self::try_load(repo_root) {
+            Ok(cache) => cache,
+            Err(err) => {
+                eprintln!("chamber: {err} (skipping visualizer cache write)");
+                Self {
+                    forward_incompatible: true,
+                    ..Self::default()
+                }
+            }
         }
     }
 
     pub fn save(&self, repo_root: &std::path::Path) -> std::io::Result<()> {
+        if self.forward_incompatible {
+            return Ok(());
+        }
         let path = Self::cache_path(repo_root);
         let mut payload = self.clone();
-        payload.version = VISUALIZER_GRAPHS_CACHE_VERSION;
+        payload.schema_version = VISUALIZER_GRAPHS_SCHEMA_VERSION;
         hadron_lattice::json_store::write_json_atomic(&path, &payload)
             .map_err(std::io::Error::other)
     }
 
     /// Compares workspace metadata fingerprints against `self`, rebuilds only missing or stale
-    /// graphs, updates `self`, and persists `.hadron/cache/visualizer_graphs.json` atomically.
+    /// graphs, updates `self`, and persists `.hadron/cache/visualizer_graphs.json` atomically
+    /// (unless `self.forward_incompatible` is set, in which case the on-disk file is preserved).
     pub fn revalidate(
         &mut self,
         repo_root: &std::path::Path,
@@ -473,7 +564,7 @@ impl VisualizerGraphsDiskCache {
                 self.feature_fingerprint = Some(feature_fp);
                 self.feature_graph = Some(fg.clone());
             }
-            if repo_root.join(".hadron").is_dir() {
+            if !self.forward_incompatible && repo_root.join(".hadron").is_dir() {
                 let _guard = visualizer_cache_io_lock();
                 if let Err(e) = self.save(repo_root) {
                     eprintln!("chamber: failed to save visualizer graphs cache: {e}");
@@ -699,10 +790,12 @@ impl CachedNucleusGraph {
             let fp = compute_nucleus_graph_fingerprint(repo_root);
             let _guard = visualizer_cache_io_lock();
             let mut disk_cache = VisualizerGraphsDiskCache::load(repo_root);
-            disk_cache.nucleus_fingerprint = Some(fp);
-            disk_cache.nucleus_graph = Some(built.clone());
-            if let Err(e) = disk_cache.save(repo_root) {
-                eprintln!("chamber: failed to save nucleus graph cache: {e}");
+            if !disk_cache.forward_incompatible {
+                disk_cache.nucleus_fingerprint = Some(fp);
+                disk_cache.nucleus_graph = Some(built.clone());
+                if let Err(e) = disk_cache.save(repo_root) {
+                    eprintln!("chamber: failed to save nucleus graph cache: {e}");
+                }
             }
         }
         built
@@ -1016,7 +1109,7 @@ pub struct CachedFeatureGraph {
 /// Fast metadata fingerprint for `.hadron/nucleus/features.md` (no file body read).
 pub fn compute_features_fingerprint(repo_root: &std::path::Path) -> u64 {
     let features_path = repo_root.join(".hadron").join("nucleus").join("features.md");
-    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_CACHE_VERSION.to_le_bytes());
+    let mut hash = fnv1a_update(FNV_OFFSET_BASIS, &VISUALIZER_GRAPHS_SCHEMA_VERSION.to_le_bytes());
     if let Ok(meta) = std::fs::metadata(&features_path) {
         let mtime = meta
             .modified()
@@ -1711,10 +1804,12 @@ impl CachedFeatureGraph {
             let fp = compute_features_fingerprint(repo_root);
             let _guard = visualizer_cache_io_lock();
             let mut disk_cache = VisualizerGraphsDiskCache::load(repo_root);
-            disk_cache.feature_fingerprint = Some(fp);
-            disk_cache.feature_graph = Some(built.clone());
-            if let Err(e) = disk_cache.save(repo_root) {
-                eprintln!("chamber: failed to save feature graph cache: {e}");
+            if !disk_cache.forward_incompatible {
+                disk_cache.feature_fingerprint = Some(fp);
+                disk_cache.feature_graph = Some(built.clone());
+                if let Err(e) = disk_cache.save(repo_root) {
+                    eprintln!("chamber: failed to save feature graph cache: {e}");
+                }
             }
         }
         built
@@ -1969,27 +2064,44 @@ mod tests {
         let nucleus_fp = compute_nucleus_graph_fingerprint(root);
 
         let full_cache = VisualizerGraphsDiskCache {
-            version: VISUALIZER_GRAPHS_CACHE_VERSION,
+            schema_version: VISUALIZER_GRAPHS_SCHEMA_VERSION,
             crate_fingerprint: Some(crate_fp),
             crate_graph: Some(crate_graph.clone()),
             nucleus_fingerprint: Some(nucleus_fp),
             nucleus_graph: Some(nucleus_graph.clone()),
             feature_fingerprint: Some(fp),
             feature_graph: Some(fg.clone()),
+            forward_incompatible: false,
         };
         full_cache.save(root).unwrap();
 
+        let saved_raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(VisualizerGraphsDiskCache::cache_path(root)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_raw.get("schema_version").and_then(|v| v.as_u64()),
+            Some(VISUALIZER_GRAPHS_SCHEMA_VERSION as u64),
+            "saved cache must persist frozen schema_version field"
+        );
+        assert!(
+            saved_raw.get("version").is_none(),
+            "saved cache must emit schema_version rather than legacy version"
+        );
+
         let loaded = VisualizerGraphsDiskCache::load(root);
-        assert_eq!(loaded.version, VISUALIZER_GRAPHS_CACHE_VERSION);
+        assert_eq!(loaded.schema_version, VISUALIZER_GRAPHS_SCHEMA_VERSION);
+        assert!(!loaded.forward_incompatible);
         assert_eq!(loaded.feature_fingerprint, Some(fp));
         assert_eq!(loaded.feature_graph.as_ref(), Some(&fg));
         assert_eq!(loaded.crate_graph.as_ref(), Some(&crate_graph));
         assert_eq!(loaded.nucleus_graph.as_ref(), Some(&nucleus_graph));
 
-        // Legacy v2 cache JSON lacking `feature_fingerprint` and `feature_graph` must deserialize
-        // cleanly, preserve crate/nucleus entries, and rebuild only the missing feature graph.
+        // Legacy v2 cache JSON using `"version": 2` and lacking `feature_fingerprint`/`feature_graph`
+        // must deserialize cleanly, preserve crate/nucleus entries, rebuild only the missing feature
+        // graph, and migrate on-disk JSON to `"schema_version": 2`.
         let legacy_json = serde_json::json!({
-            "version": VISUALIZER_GRAPHS_CACHE_VERSION,
+            "version": VISUALIZER_GRAPHS_SCHEMA_VERSION,
             "crate_fingerprint": crate_fp,
             "crate_graph": crate_graph,
             "nucleus_fingerprint": nucleus_fp,
@@ -2002,7 +2114,8 @@ mod tests {
         .unwrap();
 
         let mut legacy_loaded = VisualizerGraphsDiskCache::load(root);
-        assert_eq!(legacy_loaded.version, VISUALIZER_GRAPHS_CACHE_VERSION);
+        assert_eq!(legacy_loaded.schema_version, VISUALIZER_GRAPHS_SCHEMA_VERSION);
+        assert!(!legacy_loaded.forward_incompatible);
         assert!(legacy_loaded.crate_graph.is_some());
         assert!(legacy_loaded.nucleus_graph.is_some());
         assert_eq!(legacy_loaded.feature_fingerprint, None);
@@ -2015,9 +2128,104 @@ mod tests {
         let built_fg = rebuilt_fg.expect("missing feature graph must be rebuilt");
         assert_eq!(built_fg, fg);
 
+        let migrated_raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(VisualizerGraphsDiskCache::cache_path(root)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            migrated_raw.get("schema_version").and_then(|v| v.as_u64()),
+            Some(VISUALIZER_GRAPHS_SCHEMA_VERSION as u64)
+        );
+        assert!(migrated_raw.get("version").is_none());
+
         let after_legacy = VisualizerGraphsDiskCache::load(root);
         assert_eq!(after_legacy.feature_fingerprint, Some(fp));
         assert_eq!(after_legacy.feature_graph.as_ref(), Some(&fg));
+    }
+
+    #[test]
+    fn visualizer_graphs_disk_cache_migrates_stale_v1_and_preserves_forward_schema_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus_dir = root.join(".hadron/nucleus");
+        std::fs::create_dir_all(&nucleus_dir).unwrap();
+        std::fs::write(nucleus_dir.join("features.md"), SAMPLE_FEATURES_MD).unwrap();
+        let cache_path = VisualizerGraphsDiskCache::cache_path(root);
+
+        // 1. Legacy v1 cache (`"version": 1`) is outdated -> rebuilds cleanly and upgrades to schema_version 2.
+        hadron_lattice::json_store::write_text_atomic(&cache_path, r#"{"version": 1}"#).unwrap();
+        let mut stale_v1 = VisualizerGraphsDiskCache::load(root);
+        assert!(!stale_v1.forward_incompatible);
+        assert!(stale_v1.feature_graph.is_none());
+        let (_, _, rebuilt_fg) = stale_v1.revalidate(root, false, false, false);
+        assert!(rebuilt_fg.is_some());
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(
+            upgraded.get("schema_version").and_then(|v| v.as_u64()),
+            Some(VISUALIZER_GRAPHS_SCHEMA_VERSION as u64)
+        );
+
+        // 2. Forward-incompatible `schema_version: 99` (even with unknown future fields) must fail
+        //    `try_load`, mark `load` as `forward_incompatible`, and NEVER be overwritten by
+        //    `save()`, `revalidate()`, or `build_and_save()`.
+        let future_schema_body = "{\n  \"schema_version\": 99,\n  \"future_graph\": {\"v\": 99}\n}\n";
+        hadron_lattice::json_store::write_text_atomic(&cache_path, future_schema_body).unwrap();
+
+        let err = VisualizerGraphsDiskCache::try_load(root)
+            .expect_err("schema_version 99 must be rejected by check_schema_version");
+        assert!(
+            err.contains("schema_version 99"),
+            "expected check_schema_version diagnostic, got: {err}"
+        );
+
+        let mut loaded_future = VisualizerGraphsDiskCache::load(root);
+        assert!(loaded_future.forward_incompatible);
+        assert!(loaded_future.crate_graph.is_none());
+        assert!(loaded_future.nucleus_graph.is_none());
+        assert!(loaded_future.feature_graph.is_none());
+
+        loaded_future.save(root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            future_schema_body,
+            "save() must not overwrite forward-incompatible cache"
+        );
+
+        let (cg, ng, fg) = loaded_future.revalidate(root, false, false, false);
+        assert!(cg.is_some() && ng.is_some() && fg.is_some(), "in-memory graphs still build");
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            future_schema_body,
+            "revalidate() must not overwrite forward-incompatible cache"
+        );
+
+        let _ = CachedNucleusGraph::build_and_save(root);
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            future_schema_body,
+            "CachedNucleusGraph::build_and_save() must not overwrite forward-incompatible cache"
+        );
+
+        let _ = CachedFeatureGraph::build_and_save(root);
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            future_schema_body,
+            "CachedFeatureGraph::build_and_save() must not overwrite forward-incompatible cache"
+        );
+
+        // 3. Forward-incompatible legacy `"version": 99` without `schema_version` is also guarded.
+        let future_legacy_body = "{\n  \"version\": 99,\n  \"future_field\": true\n}\n";
+        hadron_lattice::json_store::write_text_atomic(&cache_path, future_legacy_body).unwrap();
+        assert!(VisualizerGraphsDiskCache::try_load(root).is_err());
+        let mut loaded_legacy_future = VisualizerGraphsDiskCache::load(root);
+        assert!(loaded_legacy_future.forward_incompatible);
+        let _ = loaded_legacy_future.revalidate(root, false, false, false);
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            future_legacy_body,
+            "legacy version > CURRENT must also never be overwritten"
+        );
     }
 
     #[test]
