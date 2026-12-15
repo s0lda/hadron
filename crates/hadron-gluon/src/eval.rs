@@ -133,6 +133,24 @@ fn format_latency_summary(summary: &LatencySummary) -> String {
     }
 }
 
+fn format_reliability_breakdown(counts: &BTreeMap<String, usize>, limit: usize) -> String {
+    let mut entries: Vec<(&str, usize)> = counts.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let shown: Vec<String> = entries
+        .iter()
+        .take(limit)
+        .map(|(k, v)| format!("`{k}`: {v}"))
+        .collect();
+    let extra = entries
+        .len()
+        .saturating_sub(limit);
+    if extra > 0 {
+        format!("{} (+{extra} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
 /// Aggregate runtime reliability and advisory counters across the transcript.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeReliabilitySummary {
@@ -146,6 +164,12 @@ pub struct RuntimeReliabilitySummary {
     pub orchestrator_recoveries: usize,
     #[serde(default)]
     pub orchestrator_halts: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turn_errors_by_class: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub liveness_advisory_symbols: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evidence_advisory_reasons: BTreeMap<String, usize>,
 }
 
 /// Per-quark trajectory breakdown metrics extracted from `field.jsonl`.
@@ -315,6 +339,12 @@ impl TrajectoryEvalReport {
             "| Turn errors / stream retries | {} / {} |\n",
             self.reliability.turn_errors, self.reliability.stream_error_retries
         ));
+        if !self.reliability.turn_errors_by_class.is_empty() {
+            out.push_str(&format!(
+                "| Turn errors by class | {} |\n",
+                format_reliability_breakdown(&self.reliability.turn_errors_by_class, 8)
+            ));
+        }
         out.push_str(&format!(
             "| Quota-depleted skips / worktree errors | {} / {} |\n",
             self.reliability.quota_depleted_skips, self.reliability.worktree_errors
@@ -323,6 +353,18 @@ impl TrajectoryEvalReport {
             "| Advisories (Rule 1 liveness / evidence claim) | {} / {} |\n",
             self.reliability.liveness_advisories, self.reliability.evidence_claim_advisories
         ));
+        if !self.reliability.liveness_advisory_symbols.is_empty() {
+            out.push_str(&format!(
+                "| Liveness advisory symbols | {} |\n",
+                format_reliability_breakdown(&self.reliability.liveness_advisory_symbols, 8)
+            ));
+        }
+        if !self.reliability.evidence_advisory_reasons.is_empty() {
+            out.push_str(&format!(
+                "| Evidence advisory reasons | {} |\n",
+                format_reliability_breakdown(&self.reliability.evidence_advisory_reasons, 8)
+            ));
+        }
         out.push_str(&format!(
             "| Orchestrator (recoveries / halts) | {} / {} |\n",
             self.reliability.orchestrator_recoveries, self.reliability.orchestrator_halts
@@ -976,6 +1018,27 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         merged.reliability.evidence_claim_advisories += r.reliability.evidence_claim_advisories;
         merged.reliability.orchestrator_recoveries += r.reliability.orchestrator_recoveries;
         merged.reliability.orchestrator_halts += r.reliability.orchestrator_halts;
+        for (class, count) in &r.reliability.turn_errors_by_class {
+            *merged
+                .reliability
+                .turn_errors_by_class
+                .entry(class.clone())
+                .or_insert(0) += count;
+        }
+        for (sym, count) in &r.reliability.liveness_advisory_symbols {
+            *merged
+                .reliability
+                .liveness_advisory_symbols
+                .entry(sym.clone())
+                .or_insert(0) += count;
+        }
+        for (reason, count) in &r.reliability.evidence_advisory_reasons {
+            *merged
+                .reliability
+                .evidence_advisory_reasons
+                .entry(reason.clone())
+                .or_insert(0) += count;
+        }
 
         for (quark_id, q) in &r.per_quark {
             let dst = merged.per_quark.entry(quark_id.clone()).or_default();
@@ -1999,6 +2062,100 @@ fn extract_gate_latency_samples(events: &[Event]) -> Vec<f64> {
         .collect()
 }
 
+fn extract_turn_error_payload(body: &str) -> Option<&str> {
+    if let Some(idx) = body.find(" turn errored: ") {
+        let rest = &body[idx + " turn errored: ".len()..];
+        let trimmed = rest.split("\n\nAuto-benched ").next().unwrap_or(rest).trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if body.contains("ORCHESTRATOR HALTED — SWARM STOPPED") {
+        if let Some(idx) = body.find(" failure: ") {
+            let rest = &body[idx + " failure: ".len()..];
+            let end = [
+                rest.find("\n\nUnlanded commits:"),
+                rest.find("\n\nAuto-benched "),
+                rest.find("\n\nRecovery:"),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+            let trimmed = rest[..end].trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn extract_liveness_advisory_symbols(body: &str) -> Vec<String> {
+    let mut symbols = Vec::new();
+    for line in body.lines() {
+        let Some(pos) = line.find("Rule 1 Liveness Advisory") else {
+            continue;
+        };
+        let after = &line[pos..];
+        let list_part = if let Some(i) = after.find("no detected production caller:") {
+            &after[i + "no detected production caller:".len()..]
+        } else if let Some(i) = after.find(": ") {
+            &after[i + 2..]
+        } else {
+            continue;
+        };
+        for seg in list_part.split(',') {
+            let trimmed = seg.trim();
+            if let Some(rest) = trimmed.strip_prefix('`') {
+                if let Some(end) = rest.find('`') {
+                    let sym = rest[..end].trim();
+                    if !sym.is_empty() {
+                        symbols.push(sym.to_string());
+                    }
+                }
+            }
+        }
+    }
+    symbols
+}
+
+fn extract_evidence_advisory_reasons(body: &str) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for line in body.lines() {
+        let Some(pos) = line.find("Evidence Claim Advisory") else {
+            continue;
+        };
+        let after = &line[pos..];
+        let reason = if after.contains("(StaleEvidence)") || after.contains("predates HEAD commit") {
+            "stale evidence (predates HEAD commit)".to_string()
+        } else if after.contains("report claims success but cited") {
+            "cited failed evidence".to_string()
+        } else if after.contains("not in the evidence ledger") {
+            "cited missing ledger evidence".to_string()
+        } else if after.contains("report claims a pass but the gate FAILED") {
+            "report claims a pass but the gate FAILED".to_string()
+        } else if after.contains("scope mismatch") {
+            "scope mismatch (--lib only)".to_string()
+        } else if let Some(colon) = after.find(": ") {
+            let raw = after[colon + 2..]
+                .trim()
+                .trim_end_matches('.')
+                .trim_end_matches("(non-blocking)")
+                .trim();
+            let first_clause = raw.split(';').next().unwrap_or(raw).trim();
+            if first_clause.is_empty() {
+                continue;
+            }
+            first_clause.to_string()
+        } else {
+            continue;
+        };
+        reasons.push(reason);
+    }
+    reasons
+}
+
 fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
     let mut summary = RuntimeReliabilitySummary::default();
 
@@ -2012,6 +2169,10 @@ fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
             Kind::Message { body } if e.from == Actor::Gluon => {
                 if body.contains(GATE_HANDBACK_MARKER) {
                     continue;
+                }
+                if let Some(payload) = extract_turn_error_payload(body) {
+                    let class = crate::adapter::cli::classify_turn_failure(payload).to_string();
+                    *summary.turn_errors_by_class.entry(class).or_insert(0) += 1;
                 }
                 if body.contains("auto-retrying assignment")
                     || body.contains("hit a transient turn stall/error")
@@ -2034,9 +2195,15 @@ fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
                 }
                 if body.contains("Rule 1 Liveness Advisory") {
                     summary.liveness_advisories += 1;
+                    for sym in extract_liveness_advisory_symbols(body) {
+                        *summary.liveness_advisory_symbols.entry(sym).or_insert(0) += 1;
+                    }
                 }
                 if body.contains("Evidence Claim Advisory") {
                     summary.evidence_claim_advisories += 1;
+                    for reason in extract_evidence_advisory_reasons(body) {
+                        *summary.evidence_advisory_reasons.entry(reason).or_insert(0) += 1;
+                    }
                 }
                 if body.contains("(orchestrator recovery ")
                     || (body.contains("Orchestrator `") && body.contains("recovering assignment"))
@@ -2678,6 +2845,15 @@ mod tests {
                 evidence_claim_advisories: 1,
                 orchestrator_recoveries: 0,
                 orchestrator_halts: 0,
+                turn_errors_by_class: BTreeMap::new(),
+                liveness_advisory_symbols: BTreeMap::from([
+                    ("bar".to_string(), 1),
+                    ("foo".to_string(), 1),
+                ]),
+                evidence_advisory_reasons: BTreeMap::from([(
+                    "report claims a pass but the gate FAILED".to_string(),
+                    1,
+                )]),
             }
         );
 
@@ -3991,5 +4167,173 @@ mod tests {
         assert_eq!(orch.turns, 1);
         assert_eq!(orch.gate_passed, 1);
         assert!((orch.turn_latency.p50_secs.unwrap() - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn evaluate_reliability_groups_turn_errors_and_advisories_and_merges() {
+        let roster = test_roster();
+        let skills = builtins();
+
+        let s1 = vec![
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Quark `cli-agy` turn errored: quark stream failed with error steps: agy exited with 3: error: NOT_FOUND (code 404): Requested entity was not found.\nAGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404,\"retryable\":false}".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "@orchestrator Quark `cli-agy-2` turn errored: Your AI credits balance is too low to continue.\n\nAuto-benched `cli-agy-2`.".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Merge-gate advisory for `@opus`:\n- **Rule 1 Liveness Advisory**: 2/6 new `pub` symbol(s) have no detected production caller: `alpha_fn` (fn at `crates/a/src/lib.rs:10`), `BetaStruct` (struct at `crates/b/src/lib.rs:20`) (re-exported only) (+1 more).\n- **Evidence Claim Advisory**: report claims a pass but the gate FAILED; report ran `cargo test -p hadron-lattice`, gate ran `cargo test --workspace` (non-blocking).".to_string(),
+                },
+            ),
+        ];
+
+        let s2 = vec![
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "ORCHESTRATOR HALTED — SWARM STOPPED\nOrchestrator `cli-agy` hit an unrecoverable `TurnTimeout` failure: AGY_ERROR: {\"status\":\"DEADLINE_EXCEEDED\",\"reason\":\"print_timeout\",\"retryable\":false}\n\nRecovery: run `/reboot cli-agy`.".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Quark `cli-agy-2` turn errored: UNAVAILABLE (code 503): No capacity available".to_string(),
+                },
+            ),
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Merge-gate advisory for `@orch`:\n- **Rule 1 Liveness Advisory**: 1/2 new `pub` symbol(s) have no detected production caller: `alpha_fn` (fn at `crates/a/src/lib.rs:10`).\n- **Evidence Claim Advisory (StaleEvidence)**: evidence [ev-4] predates HEAD commit (100s < 500s); report claims a pass; gate passed (non-blocking).".to_string(),
+                },
+            ),
+        ];
+
+        let r1 = evaluate_field_events(&s1, &roster, &skills);
+        assert_eq!(
+            r1.reliability.turn_errors_by_class,
+            BTreeMap::from([
+                ("HardQuota(CreditsExhausted)".to_string(), 1),
+                ("NonRetryable".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            r1.reliability.liveness_advisory_symbols,
+            BTreeMap::from([
+                ("BetaStruct".to_string(), 1),
+                ("alpha_fn".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            r1.reliability.evidence_advisory_reasons,
+            BTreeMap::from([(
+                "report claims a pass but the gate FAILED".to_string(),
+                1,
+            )])
+        );
+
+        let r2 = evaluate_field_events(&s2, &roster, &skills);
+        let merged = merge_reports(&[r1, r2]);
+        assert_eq!(
+            merged.reliability.turn_errors_by_class,
+            BTreeMap::from([
+                ("HardQuota(CreditsExhausted)".to_string(), 1),
+                ("ModelCapacity".to_string(), 1),
+                ("NonRetryable".to_string(), 1),
+                ("TurnTimeout".to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            merged.reliability.liveness_advisory_symbols,
+            BTreeMap::from([
+                ("BetaStruct".to_string(), 1),
+                ("alpha_fn".to_string(), 2),
+            ])
+        );
+        assert_eq!(
+            merged.reliability.evidence_advisory_reasons,
+            BTreeMap::from([
+                ("report claims a pass but the gate FAILED".to_string(), 1),
+                ("stale evidence (predates HEAD commit)".to_string(), 1),
+            ])
+        );
+
+        let md = merged.to_markdown();
+        assert!(md.contains("| Turn errors by class |"));
+        assert!(md.contains("`HardQuota(CreditsExhausted)`: 1"));
+        assert!(md.contains("`NonRetryable`: 1"));
+        assert!(md.contains("`TurnTimeout`: 1"));
+        assert!(md.contains("| Liveness advisory symbols | `alpha_fn`: 2, `BetaStruct`: 1 |"));
+        assert!(md.contains("| Evidence advisory reasons |"));
+        assert!(md.contains("`stale evidence (predates HEAD commit)`: 1"));
+
+        let empty = evaluate_field_events(&[], &roster, &skills);
+        let empty_md = empty.to_markdown();
+        assert!(!empty_md.contains("Turn errors by class"));
+        assert!(!empty_md.contains("Liveness advisory symbols"));
+        assert!(!empty_md.contains("Evidence advisory reasons"));
+    }
+
+    #[test]
+    fn deserializes_legacy_v1_report_without_breakdown_maps() {
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "total_events": 12,
+            "total_turns": 3,
+            "human_messages": 1,
+            "broadcast_count": 0,
+            "double_wake_incidents": [],
+            "skill_histogram": {},
+            "turns_without_skill": 0,
+            "skill_misfires": [],
+            "legacy_misfires_prevented": 0,
+            "spend": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "turns_with_usage": 1,
+                "turns_with_cache_telemetry": 0
+            },
+            "cache_hit_ratio": null,
+            "gate": {
+                "passed": 1,
+                "blocked": 0,
+                "pass_rate": 1.0
+            },
+            "reliability": {
+                "turn_errors": 2,
+                "stream_error_retries": 1,
+                "quota_depleted_skips": 0,
+                "worktree_errors": 0,
+                "liveness_advisories": 1,
+                "evidence_claim_advisories": 1
+            }
+        });
+
+        let parsed: TrajectoryEvalReport =
+            serde_json::from_value(v1_json).expect("v1 report with reliability must deserialize");
+        assert_eq!(parsed.reliability.turn_errors, 2);
+        assert!(parsed.reliability.turn_errors_by_class.is_empty());
+        assert!(parsed.reliability.liveness_advisory_symbols.is_empty());
+        assert!(parsed.reliability.evidence_advisory_reasons.is_empty());
+
+        let serialized = parsed.to_json_pretty().unwrap();
+        assert!(!serialized.contains("turn_errors_by_class"));
+        assert!(!serialized.contains("liveness_advisory_symbols"));
+        assert!(!serialized.contains("evidence_advisory_reasons"));
     }
 }

@@ -615,6 +615,39 @@ pub fn is_explicitly_non_retryable_cli_error(msg: &str) -> bool {
     lower.contains("\"retryable\":false") || lower.contains("\"retryable\": false")
 }
 
+/// Returns `true` when an error payload indicates that a resumed CLI session or
+/// trajectory no longer exists on the backend (e.g. `NOT_FOUND (code 404): Requested
+/// entity was not found` or missing `session`/`trajectory`/`conversation`), so a
+/// `--continue` turn can fall back to a fresh unstripped session once.
+pub fn is_stale_session_not_found_error(msg: &str) -> bool {
+    if is_hard_quota_error(msg) || is_model_capacity_error(msg) || is_cli_turn_timeout_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let has_404 = lower.contains("not_found")
+        || lower.contains("code 404")
+        || lower.contains("\"error_code\":404")
+        || lower.contains("\"error_code\": 404")
+        || lower.contains("404 not found")
+        || lower.contains("http 404");
+    if has_404
+        && (lower.contains("not found")
+            || lower.contains("not_found")
+            || lower.contains("requested entity"))
+    {
+        return true;
+    }
+    let mentions_session = lower.contains("session")
+        || lower.contains("trajectory")
+        || lower.contains("conversation");
+    mentions_session
+        && (lower.contains("not found")
+            || lower.contains("does not exist")
+            || lower.contains("expired")
+            || lower.contains("no conversation found")
+            || lower.contains("no session found"))
+}
+
 /// Returns true if an error string from a CLI subprocess execution represents
 /// a transient/retryable network error (e.g. gRPC EOF, connection drops, 429 TPM).
 pub fn is_retryable_cli_error(msg: &str) -> bool {
@@ -1310,6 +1343,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
 
         let max_attempts = 3;
         let mut last_err = None;
+        let mut stale_session_fallback_used = false;
 
         for attempt in 0..max_attempts {
             if cancelled_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1469,17 +1503,28 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                 }
                 Err(err) => {
                     let err_msg = err.to_string();
+                    let stale_session_fallback = resuming
+                        && !stale_session_fallback_used
+                        && is_stale_session_not_found_error(&err_msg);
                     let already_exhausted_stream =
                         err_msg.contains("quark stream failed with error steps");
-                    if !already_exhausted_stream
-                        && is_retryable_cli_error(&err_msg)
-                        && attempt + 1 < max_attempts
-                    {
-                        eprintln!(
-                            "CliQuark {} turn attempt {} failed with retryable error, retrying: {err_msg}",
-                            self.id.as_str(),
-                            attempt + 1
-                        );
+                    let retryable = !already_exhausted_stream && is_retryable_cli_error(&err_msg);
+                    if (stale_session_fallback || retryable) && attempt + 1 < max_attempts {
+                        if stale_session_fallback {
+                            stale_session_fallback_used = true;
+                            self.resident = false;
+                            eprintln!(
+                                "CliQuark {} resumed session returned NOT_FOUND (404), falling back to fresh unstripped session (attempt {}): {err_msg}",
+                                self.id.as_str(),
+                                attempt + 1
+                            );
+                        } else {
+                            eprintln!(
+                                "CliQuark {} turn attempt {} failed with retryable error, retrying: {err_msg}",
+                                self.id.as_str(),
+                                attempt + 1
+                            );
+                        }
                         last_err = Some(err);
                         continue;
                     } else {
@@ -3236,5 +3281,215 @@ AGY_ERROR: {"short_error":"print timeout after 29m0s while the agent was waiting
             "expected opens == 1 (never inflated by multi-pass fitting)"
         );
         assert_eq!(ledger.notes["worktree-guide"].opens, 1);
+    }
+
+    #[test]
+    fn detects_stale_session_not_found_errors_only() {
+        let real_agy_404 = r#"quark stream failed with error steps: agy exited with 3: error: NOT_FOUND (code 404): Requested entity was not found.
+AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404,"code_kind":"http","retryable":false,"error_id":"f0e50269-1f64-4bc2-b184-29e193531558-58"}"#;
+        assert!(is_stale_session_not_found_error(real_agy_404));
+        assert!(is_stale_session_not_found_error(
+            "trajectory 01M9THRB5GT37BAR7DS7W5072C not found"
+        ));
+        assert!(is_stale_session_not_found_error(
+            "No conversation found with session ID abc-123"
+        ));
+        assert!(is_stale_session_not_found_error(
+            "HTTP 404 Not Found: session expired"
+        ));
+
+        assert!(!is_stale_session_not_found_error(
+            "file /tmp/missing.txt not found"
+        ));
+        assert!(!is_stale_session_not_found_error(
+            "Your AI credits balance is too low to continue (404)"
+        ));
+        assert!(!is_stale_session_not_found_error(
+            "503 UNAVAILABLE: No capacity available"
+        ));
+        assert!(!is_stale_session_not_found_error(
+            r#"AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"retryable":false}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn cli_quark_resumed_404_falls_back_once_to_fresh_unstripped_session() {
+        use crate::adapter::runner::CliResult;
+        use std::sync::{Arc, Mutex};
+
+        struct StaleContinueRunner {
+            calls: Arc<Mutex<Vec<CliInvocation>>>,
+            fail_second: bool,
+        }
+
+        #[async_trait]
+        impl CliRunner for StaleContinueRunner {
+            async fn run(&self, inv: CliInvocation) -> anyhow::Result<CliResult> {
+                let mut guard = self.calls.lock().unwrap();
+                let idx = guard.len();
+                guard.push(inv);
+                drop(guard);
+
+                if idx == 0 {
+                    return Ok(CliResult {
+                        stdout: "turn 1 ok".to_string(),
+                        exit: 0,
+                        usage: None,
+                    });
+                }
+                if idx == 1 || (self.fail_second && idx == 2) {
+                    anyhow::bail!(
+                        "quark stream failed with error steps: agy exited with 3: error: NOT_FOUND (code 404): Requested entity was not found.\n\
+                         AGY_ERROR: {{\"short_error\":\"NOT_FOUND (code 404): Requested entity was not found.\",\"status\":\"NOT_FOUND\",\"error_code\":404,\"code_kind\":\"http\",\"retryable\":false}}"
+                    );
+                }
+                Ok(CliResult {
+                    stdout: "recovered fresh session".to_string(),
+                    exit: 0,
+                    usage: None,
+                })
+            }
+
+            async fn run_streaming(
+                &self,
+                inv: CliInvocation,
+                _on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send),
+            ) -> anyhow::Result<CliResult> {
+                self.run(inv).await
+            }
+        }
+
+        // 1. Resumed turn hits NOT_FOUND (404) with `"retryable":false` -> clears resident,
+        //    drops `--continue`, and retries once with the unstripped prompt.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut spec = CliSpec::agy();
+        spec.stream = None;
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-hydrogen",
+            spec,
+            StaleContinueRunner {
+                calls: calls.clone(),
+                fail_second: false,
+            },
+        );
+
+        let mut turn = projection("implement task");
+        turn.invariants = "INVARIANT_MARKER".to_string();
+        turn.field_window = vec![Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "WINDOW_HISTORY_MARKER".to_string(),
+            },
+        )];
+
+        let out1 = quark.excite(turn.clone()).await.unwrap();
+        assert_eq!(out1.message.as_deref(), Some("turn 1 ok"));
+        assert!(quark.resident);
+
+        let out2 = quark.excite(turn.clone()).await.unwrap();
+        assert_eq!(out2.message.as_deref(), Some("recovered fresh session"));
+        assert!(quark.resident, "successful fallback must re-establish resident state");
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "turn1 + resumed 404 + fresh fallback");
+        let resumed_joined = recorded[1].args.join(" ");
+        assert!(
+            recorded[1].args.iter().any(|a| a == "--continue"),
+            "resumed attempt must pass --continue: {:?}",
+            recorded[1].args
+        );
+        assert!(
+            !resumed_joined.contains("INVARIANT_MARKER")
+                && !resumed_joined.contains("WINDOW_HISTORY_MARKER"),
+            "resumed attempt should strip static prefix and field window"
+        );
+        let fallback_joined = recorded[2].args.join(" ");
+        assert!(
+            !recorded[2].args.iter().any(|a| a == "--continue"),
+            "fallback attempt must drop --continue: {:?}",
+            recorded[2].args
+        );
+        assert!(
+            fallback_joined.contains("INVARIANT_MARKER")
+                && fallback_joined.contains("WINDOW_HISTORY_MARKER"),
+            "fallback attempt must restore full unstripped projection"
+        );
+
+        // 2. If the fresh retry ALSO returns 404, do not loop a third time.
+        let calls_fail = Arc::new(Mutex::new(Vec::new()));
+        let mut spec_fail = CliSpec::agy();
+        spec_fail.stream = None;
+        let mut quark_fail = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-hydrogen",
+            spec_fail,
+            StaleContinueRunner {
+                calls: calls_fail.clone(),
+                fail_second: true,
+            },
+        );
+        quark_fail.excite(turn.clone()).await.unwrap();
+        let err = quark_fail.excite(turn).await.unwrap_err();
+        assert!(err.to_string().contains("NOT_FOUND"));
+        assert!(!quark_fail.resident);
+        assert_eq!(
+            calls_fail.lock().unwrap().len(),
+            3,
+            "resumed 404 retries at most once into fresh session"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_quark_non_resumed_404_fails_fast_without_retrying() {
+        use crate::adapter::runner::CliResult;
+
+        struct FreshNotFoundRunner {
+            attempts: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CliRunner for FreshNotFoundRunner {
+            async fn run(&self, _inv: CliInvocation) -> anyhow::Result<CliResult> {
+                self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!(
+                    "agy exited with 3: error: NOT_FOUND (code 404): Requested entity was not found.\n\
+                     AGY_ERROR: {{\"short_error\":\"NOT_FOUND (code 404): Requested entity was not found.\",\"status\":\"NOT_FOUND\",\"error_code\":404,\"code_kind\":\"http\",\"retryable\":false}}"
+                );
+            }
+
+            async fn run_streaming(
+                &self,
+                inv: CliInvocation,
+                _on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send),
+            ) -> anyhow::Result<CliResult> {
+                self.run(inv).await
+            }
+        }
+
+        let runner = FreshNotFoundRunner {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut spec = CliSpec::agy();
+        spec.stream = None;
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-hydrogen",
+            spec,
+            runner,
+        );
+        assert!(!quark.resident);
+
+        let err = quark.excite(projection("do task")).await.unwrap_err();
+        assert!(err.to_string().contains("NOT_FOUND"));
+        assert_eq!(
+            quark.runner.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-resumed 404 must fail fast without retrying"
+        );
     }
 }
