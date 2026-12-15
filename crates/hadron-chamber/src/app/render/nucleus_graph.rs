@@ -726,6 +726,14 @@ impl super::Chamber {
                     .child(format!("{} Links", cached.force_graph.edges.len())),
             );
 
+        let oversized_rows = self
+            .repo_health_report
+            .as_ref()
+            .map(|r| r.nucleus_oversized_feature_rows.as_slice())
+            .unwrap_or(&[]);
+        let oversized_banner =
+            super::features_graph::format_oversized_feature_rows_banner(oversized_rows);
+        let oversized_style = super::features_graph::OversizedFeatureRowsBannerStyle::for_theme();
         let health_state = nucleus_health_badge_state(cached.orphaned_notes.len(), cached.dead_links.len());
         let nucleus_health_summary = h_flex().min_w_0().flex_wrap().gap_1p5().items_center();
         let nucleus_health_summary = match health_state {
@@ -815,20 +823,50 @@ impl super::Chamber {
                         cx.notify();
                     })),
             ),
-            NucleusHealthBadgeState::Healthy => nucleus_health_summary.child(
+            NucleusHealthBadgeState::Healthy => {
+                if oversized_banner.is_none() {
+                    nucleus_health_summary.child(
+                        div()
+                            .id("nucleus-hud-healthy")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(theme::success().opacity(0.18))
+                            .border_1()
+                            .border_color(theme::success().opacity(0.4))
+                            .text_xs()
+                            .text_color(theme::success())
+                            .child("Healthy"),
+                    )
+                } else {
+                    nucleus_health_summary
+                }
+            }
+        }
+        .when_some(oversized_banner, |row, banner| {
+            let tip = banner.tooltip.clone();
+            row.child(
                 div()
-                    .id("nucleus-hud-healthy")
+                    .id("nucleus-hud-oversized-features")
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(theme::success().opacity(0.18))
+                    .cursor_pointer()
+                    .bg(oversized_style.badge_bg)
                     .border_1()
-                    .border_color(theme::success().opacity(0.4))
+                    .border_color(oversized_style.border)
                     .text_xs()
-                    .text_color(theme::success())
-                    .child("Healthy"),
-            ),
-        };
+                    .text_color(oversized_style.accent)
+                    .child(banner.badge_label)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.visualizer_mode = VisualizerMode::Features;
+                        cx.notify();
+                    })),
+            )
+        });
 
         let top_row = h_flex()
             .w_full()

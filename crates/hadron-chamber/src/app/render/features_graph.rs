@@ -26,6 +26,178 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) const FEATURES_ZOOM_MIN: f32 = 0.6;
 pub(crate) const FEATURES_ZOOM_MAX: f32 = 2.2;
 const FEATURE_CARD_HEIGHT: f32 = 58.0;
+pub(crate) const OVERSIZED_FEATURE_ROW_DISPLAY_LIMIT: usize = 3;
+const OVERSIZED_FEATURE_ROW_LABEL_MAX_CHARS: usize = 64;
+const OVERSIZED_FEATURE_ROW_TOOLTIP_LIMIT: usize = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OversizedFeatureRowsBannerSummary {
+    pub count: usize,
+    pub badge_label: String,
+    pub headline: String,
+    pub detail: String,
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OversizedFeatureRowsBannerStyle {
+    pub bg: gpui::Rgba,
+    pub border: gpui::Rgba,
+    pub badge_bg: gpui::Rgba,
+    pub accent: gpui::Rgba,
+    pub body: gpui::Rgba,
+}
+
+impl OversizedFeatureRowsBannerStyle {
+    pub(crate) fn for_theme() -> Self {
+        let is_dark = theme::is_dark();
+        let warn = theme::warning();
+        Self {
+            bg: warn.opacity(if is_dark { 0.14 } else { 0.12 }),
+            border: warn.opacity(if is_dark { 0.42 } else { 0.48 }),
+            badge_bg: warn.opacity(if is_dark { 0.18 } else { 0.16 }),
+            accent: warn,
+            body: theme::text_secondary(),
+        }
+    }
+}
+
+fn truncate_oversized_row_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{prefix}…")
+}
+
+/// Pure display formatter for `RepoHealthReport.nucleus_oversized_feature_rows`.
+///
+/// Returns `None` when zero rows exceed `FEATURE_ROW_MAX_CHARS` so healthy repos stay clutter-free.
+pub(crate) fn format_oversized_feature_rows_banner(
+    rows: &[String],
+) -> Option<OversizedFeatureRowsBannerSummary> {
+    let count = rows.len();
+    if count == 0 {
+        return None;
+    }
+    let noun = if count == 1 { "row" } else { "rows" };
+    let badge_noun = if count == 1 { "Row" } else { "Rows" };
+    let max_chars = hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS;
+    let badge_label = format!("{count} Oversized {badge_noun}");
+    let headline = format!("{count} oversized feature {noun} (> {max_chars} chars)");
+
+    let shown: Vec<String> = rows
+        .iter()
+        .take(OVERSIZED_FEATURE_ROW_DISPLAY_LIMIT)
+        .map(|row| truncate_oversized_row_label(row, OVERSIZED_FEATURE_ROW_LABEL_MAX_CHARS))
+        .collect();
+    let remaining = count.saturating_sub(shown.len());
+    let mut detail = shown.join(", ");
+    if remaining > 0 {
+        detail.push_str(&format!("; +{remaining} more"));
+    }
+
+    let mut tooltip_lines: Vec<String> = Vec::with_capacity(
+        rows.len().min(OVERSIZED_FEATURE_ROW_TOOLTIP_LIMIT) + 2,
+    );
+    tooltip_lines.push(format!(
+        "Keep .hadron/nucleus/features.md rows <= {max_chars} chars (Standard Model Rule 9):"
+    ));
+    for row in rows.iter().take(OVERSIZED_FEATURE_ROW_TOOLTIP_LIMIT) {
+        tooltip_lines.push(format!(
+            "• {}",
+            truncate_oversized_row_label(row, OVERSIZED_FEATURE_ROW_LABEL_MAX_CHARS)
+        ));
+    }
+    if count > OVERSIZED_FEATURE_ROW_TOOLTIP_LIMIT {
+        tooltip_lines.push(format!(
+            "… +{} more",
+            count - OVERSIZED_FEATURE_ROW_TOOLTIP_LIMIT
+        ));
+    }
+    let tooltip = tooltip_lines.join("\n");
+
+    Some(OversizedFeatureRowsBannerSummary {
+        count,
+        badge_label,
+        headline,
+        detail,
+        tooltip,
+    })
+}
+
+fn render_oversized_feature_rows_banner(
+    summary: &OversizedFeatureRowsBannerSummary,
+    style: OversizedFeatureRowsBannerStyle,
+    open_target: Option<PathBuf>,
+    cx: &mut Context<Chamber>,
+) -> gpui::AnyElement {
+    h_flex()
+        .id("features-oversized-rows-banner")
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_4()
+        .py_1p5()
+        .border_b_1()
+        .border_color(style.border)
+        .bg(style.bg)
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .xsmall()
+                        .flex_shrink_0()
+                        .text_color(style.accent),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(style.accent)
+                                .child(summary.headline.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(style.body)
+                                .child(summary.detail.clone()),
+                        ),
+                ),
+        )
+        .when_some(open_target, |row, target_path| {
+            row.child(
+                widgets::chip_button("features-oversized-open-btn")
+                    .px_2()
+                    .py_0p5()
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Open .hadron/nucleus/features.md in editor")
+                            .build(window, cx)
+                    })
+                    .child(Icon::new(IconName::File).xsmall())
+                    .child("Open features.md")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_in_editor(&target_path, None, cx);
+                    })),
+            )
+        })
+        .into_any_element()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FeatureStatusTone {
@@ -354,6 +526,18 @@ impl super::Chamber {
         let cache_ref = self.cached_feature_graph.borrow();
         let mode_switcher = self.visualizer_mode_switcher_header(cx);
         let is_loading = self.cached_feature_graph_loading.get();
+        let oversized_rows = self
+            .repo_health_report
+            .as_ref()
+            .map(|r| r.nucleus_oversized_feature_rows.as_slice())
+            .unwrap_or(&[]);
+        let oversized_summary = format_oversized_feature_rows_banner(oversized_rows);
+        let banner_style = OversizedFeatureRowsBannerStyle::for_theme();
+        let features_open_target = validate_feature_entrypoint_path(
+            crate::vcs::repo_root_of(&self.path),
+            ".hadron/nucleus/features.md",
+        )
+        .map(|(_, full)| full);
 
         let Some(cached) = cache_ref.as_ref() else {
             return v_flex()
@@ -467,6 +651,26 @@ impl super::Chamber {
                         .child(format!("{} Impacted", modified_ids.len())),
                 )
             })
+            .when_some(oversized_summary.as_ref(), |row, summary| {
+                let tip = summary.tooltip.clone();
+                row.child(
+                    div()
+                        .id("features-stat-oversized")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .bg(banner_style.badge_bg)
+                        .border_1()
+                        .border_color(banner_style.border)
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(banner_style.accent)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                        })
+                        .child(summary.badge_label.clone()),
+                )
+            })
             .when(is_view_transformed, |row| {
                 row.child(
                     widgets::chip_button("features-reset-view-btn")
@@ -521,6 +725,14 @@ impl super::Chamber {
                 .size_full()
                 .bg(theme::canvas_base())
                 .child(header)
+                .when_some(oversized_summary.as_ref(), |col, summary| {
+                    col.child(render_oversized_feature_rows_banner(
+                        summary,
+                        banner_style,
+                        features_open_target.clone(),
+                        cx,
+                    ))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1546,6 +1758,14 @@ impl super::Chamber {
             .size_full()
             .bg(theme::canvas_base())
             .child(header)
+            .when_some(oversized_summary.as_ref(), |col, summary| {
+                col.child(render_oversized_feature_rows_banner(
+                    summary,
+                    banner_style,
+                    features_open_target.clone(),
+                    cx,
+                ))
+            })
             .child(filter_bar)
             .child(
                 div()
@@ -1737,5 +1957,61 @@ mod tests {
                 "features_graph.rs must stay UI Is Display Only (found `{forbidden}`)"
             );
         }
+    }
+
+    #[test]
+    fn oversized_feature_rows_banner_formats_counts_truncation_and_theme_polarity() {
+        assert_eq!(format_oversized_feature_rows_banner(&[]), None);
+
+        let single = format_oversized_feature_rows_banner(&[
+            "Git, Mission & Visualizer Rails (654 chars)".to_string(),
+        ])
+        .expect("single oversized row must produce banner summary");
+        assert_eq!(single.count, 1);
+        assert_eq!(single.badge_label, "1 Oversized Row");
+        assert_eq!(single.headline, "1 oversized feature row (> 600 chars)");
+        assert_eq!(
+            single.detail,
+            "Git, Mission & Visualizer Rails (654 chars)"
+        );
+        assert!(single.tooltip.contains("Standard Model Rule 9"));
+
+        let very_long_label = format!("{} (999 chars)", "A".repeat(80));
+        let many_rows = vec![
+            "Row One (610 chars)".to_string(),
+            very_long_label,
+            "Row Three (630 chars)".to_string(),
+            "Row Four (640 chars)".to_string(),
+            "Row Five (650 chars)".to_string(),
+        ];
+        let multi = format_oversized_feature_rows_banner(&many_rows)
+            .expect("multi oversized rows must produce banner summary");
+        assert_eq!(multi.count, 5);
+        assert_eq!(multi.badge_label, "5 Oversized Rows");
+        assert_eq!(multi.headline, "5 oversized feature rows (> 600 chars)");
+        assert!(multi.detail.contains("Row One (610 chars)"));
+        assert!(multi.detail.contains("…"));
+        assert!(multi.detail.contains("; +2 more"));
+        assert!(!multi.detail.contains("Row Four"));
+        assert!(multi.tooltip.contains("Row Four (640 chars)"));
+        assert!(multi.tooltip.contains("Row Five (650 chars)"));
+
+        let _guard = theme::lock_obsidian_theme();
+        assert!(theme::is_dark());
+        let dark = OversizedFeatureRowsBannerStyle::for_theme();
+        assert_eq!(dark.accent, theme::warning());
+        assert_eq!(dark.body, theme::text_secondary());
+        assert!(dark.bg.a > 0.0 && dark.border.a > dark.bg.a);
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        assert!(!theme::is_dark());
+        let light = OversizedFeatureRowsBannerStyle::for_theme();
+        assert_eq!(light.accent, theme::warning());
+        assert_eq!(light.body, theme::text_secondary());
+        assert_ne!(
+            dark.body, light.body,
+            "banner body color must follow dark/light theme::text_secondary() polarity"
+        );
+        assert!(light.border.a > dark.border.a);
     }
 }

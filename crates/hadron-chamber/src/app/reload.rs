@@ -241,6 +241,25 @@ impl WorkspaceScan {
     }
 }
 
+pub(crate) fn reconcile_oversized_feature_rows_in_report(
+    report: &mut hadron_gatekeeper::RepoHealthReport,
+    features_md: Option<&str>,
+) -> bool {
+    let next = features_md
+        .map(hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows)
+        .unwrap_or_default();
+    if report.nucleus_oversized_feature_rows == next {
+        return false;
+    }
+    let other_issues = report
+        .nucleus_issues
+        .saturating_sub(report.nucleus_oversized_feature_rows.len());
+    report.nucleus_oversized_feature_rows = next;
+    report.nucleus_issues = other_issues + report.nucleus_oversized_feature_rows.len();
+    report.healthy = report.is_healthy();
+    true
+}
+
 type FieldWriteJob = Box<dyn FnOnce() -> Result<(), String> + Send + 'static>;
 
 #[derive(Clone, Default)]
@@ -1301,6 +1320,13 @@ impl super::Chamber {
                 if let Some(health) = scan.repo_health {
                     if self.repo_health_report.as_ref() != Some(&health) {
                         self.repo_health_report = Some(health);
+                        changed = true;
+                    }
+                } else if let Some(report) = self.repo_health_report.as_mut() {
+                    if reconcile_oversized_feature_rows_in_report(
+                        report,
+                        self.cached_nucleus_docs.0.as_deref(),
+                    ) {
                         changed = true;
                     }
                 }
@@ -2952,5 +2978,62 @@ mod tests {
             Some(&new_wt_overlap),
             Some(&branch_diff),
         ));
+    }
+
+    #[test]
+    fn workspace_scan_populates_oversized_feature_rows_and_reconcile_updates_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus).unwrap();
+        std::fs::write(nucleus.join("index.md"), "# Memory index\n").unwrap();
+
+        let long_desc = "x".repeat(hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS + 25);
+        let bloated_md = format!(
+            "# Feature Map\n| Feature | Description | Status | Entrypoint |\n|---|---|---|---|\n| **Oversized Feature** | {long_desc} | Active | `crates/hadron-chamber/src/lib.rs` |\n"
+        );
+        std::fs::write(nucleus.join("features.md"), &bloated_md).unwrap();
+
+        let scan = WorkspaceScan::gather(
+            root,
+            &std::collections::HashSet::new(),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("WorkspaceScan::gather should return Some");
+        let mut report = scan.repo_health.expect("scan_health=true should gather RepoHealthReport");
+        assert_eq!(report.nucleus_oversized_feature_rows.len(), 1);
+        assert!(
+            report.nucleus_oversized_feature_rows[0].starts_with("Oversized Feature ("),
+            "unexpected oversized row label: {:?}",
+            report.nucleus_oversized_feature_rows
+        );
+        assert!(!report.is_healthy());
+        assert_eq!(report.nucleus_issues, 1);
+
+        // No-op reconcile returns false.
+        assert!(!reconcile_oversized_feature_rows_in_report(&mut report, Some(&bloated_md)));
+
+        // Trimming features.md clears oversized rows and restores healthy status when no other issues exist.
+        let clean_md = "# Feature Map\n| Feature | Description | Status | Entrypoint |\n|---|---|---|---|\n| **Compact Feature** | Short | Active | `crates/hadron-chamber/src/lib.rs` |\n";
+        assert!(reconcile_oversized_feature_rows_in_report(&mut report, Some(clean_md)));
+        assert!(report.nucleus_oversized_feature_rows.is_empty());
+        assert_eq!(report.nucleus_issues, 0);
+        assert!(report.healthy);
+
+        // Re-adding an oversized row while preserving another existing nucleus issue increments cleanly.
+        report.nucleus_broken_links.push("notes/missing.md".to_string());
+        report.nucleus_issues = 1;
+        report.healthy = false;
+        assert!(reconcile_oversized_feature_rows_in_report(&mut report, Some(&bloated_md)));
+        assert_eq!(report.nucleus_oversized_feature_rows.len(), 1);
+        assert_eq!(report.nucleus_issues, 2);
+        assert!(!report.healthy);
     }
 }
