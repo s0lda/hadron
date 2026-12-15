@@ -863,7 +863,7 @@ pub(crate) fn visualizer_v_split_layout(
             .children(pane.splitter);
     }
     col = col.child(
-        div()
+        v_flex()
             .flex_1()
             .w_full()
             .min_h(px(center_min_h))

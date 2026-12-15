@@ -97,7 +97,65 @@ pub const NUCLEUS_ZOOM_MAX: f32 = 24.0;
 pub const NUCLEUS_DEFAULT_YAW: f32 = 0.4;
 pub const NUCLEUS_DEFAULT_PITCH: f32 = 0.25;
 pub const NUCLEUS_PREVIEW_MIN_HEIGHT: f32 = 72.0;
-pub const NUCLEUS_HUD_IDLE_HINT: &str = "Scroll to zoom · Drag to orbit · Click node to inspect";
+pub const NUCLEUS_HUD_IDLE_HINT: &str =
+    "Drag to orbit · Right/Shift+Drag to pan · Scroll to zoom · Double-click to center";
+
+/// Primary left-button drag interaction mode on the Nucleus Graph canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NucleusDragMode {
+    #[default]
+    Orbit,
+    Pan,
+}
+
+/// Resolve which drag action (orbit or pan) a mouse-down gesture activates.
+pub(crate) fn resolve_nucleus_drag_action(
+    button: MouseButton,
+    shift_held: bool,
+    mode: NucleusDragMode,
+) -> Option<NucleusDragMode> {
+    match button {
+        MouseButton::Right | MouseButton::Middle => Some(NucleusDragMode::Pan),
+        MouseButton::Left if shift_held => Some(NucleusDragMode::Pan),
+        MouseButton::Left => Some(mode),
+        _ => None,
+    }
+}
+
+/// Apply a pointer drag delta `(dx, dy)` according to the active [`NucleusDragMode`].
+pub(crate) fn apply_nucleus_drag_delta(
+    action: NucleusDragMode,
+    dx: f32,
+    dy: f32,
+    yaw: f32,
+    pitch: f32,
+    pan: (f32, f32),
+) -> (f32, f32, (f32, f32)) {
+    match action {
+        NucleusDragMode::Orbit => (yaw + dx * 0.006, (pitch + dy * 0.006).clamp(-1.40, 1.40), pan),
+        NucleusDragMode::Pan => (yaw, pitch, (pan.0 + dx, pan.1 + dy)),
+    }
+}
+
+/// Project a rotated 3D point on the unzoomed Nucleus sphere into 2D screen coordinates,
+/// applying `zoom` and `pan` in 2D screen space around the unpanned viewport center `(vp_cx, vp_cy)`.
+///
+/// Projecting before scaling by `zoom` prevents perspective Z-inversion at high zoom levels
+/// (`self.z >= camera_dist + 220.0`) and keeps screen coordinates strictly affine in `zoom`,
+/// so [`apply_nucleus_zoom_at_cursor`] anchors the cursor position without drift.
+pub(crate) fn project_nucleus_point(
+    p_rot: Point3D,
+    vp_cx: f32,
+    vp_cy: f32,
+    pan: (f32, f32),
+    zoom: f32,
+    camera_dist: f32,
+) -> (f32, f32, f32, f32) {
+    let (ux, uy, z, persp_scale) = p_rot.project(0.0, 0.0, camera_dist);
+    let sx = vp_cx + pan.0 + ux * zoom;
+    let sy = vp_cy + pan.1 + uy * zoom;
+    (sx, sy, z, persp_scale)
+}
 
 /// Polarity-aware canvas palette for the 3D Nucleus Knowledge Sphere.
 ///
@@ -578,74 +636,7 @@ impl super::Chamber {
         let zoom = self.nucleus_graph_zoom.clamp(NUCLEUS_ZOOM_MIN, NUCLEUS_ZOOM_MAX);
         let (pan_x, pan_y) = self.nucleus_graph_pan;
 
-        // Zoom Controls + Header Stats Badges
-        let zoom_controls = h_flex()
-            .gap_1()
-            .items_center()
-            .child(
-                widgets::chip_button("nucleus-zoom-out")
-                    .px_1p5()
-                    .child(Icon::new(IconName::Minus).xsmall())
-                    .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let center = this.nucleus_graph_canvas_center.get();
-                        let (nz, np) = apply_nucleus_zoom_at_cursor(
-                            this.nucleus_graph_zoom,
-                            this.nucleus_graph_pan,
-                            -0.20,
-                            center,
-                            center,
-                        );
-                        this.nucleus_graph_zoom = nz;
-                        this.nucleus_graph_pan = np;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(format!("{:.0}%", zoom * 100.0)),
-            )
-            .child(
-                widgets::chip_button("nucleus-zoom-in")
-                    .px_1p5()
-                    .child(Icon::new(IconName::Plus).xsmall())
-                    .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let center = this.nucleus_graph_canvas_center.get();
-                        let (nz, np) = apply_nucleus_zoom_at_cursor(
-                            this.nucleus_graph_zoom,
-                            this.nucleus_graph_pan,
-                            0.25,
-                            center,
-                            center,
-                        );
-                        this.nucleus_graph_zoom = nz;
-                        this.nucleus_graph_pan = np;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                widgets::chip_button("nucleus-zoom-reset")
-                    .px_2()
-                    .child("Reset")
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Reset orbit, zoom, pan, and selection").build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.nucleus_graph_zoom = 1.0;
-                        this.nucleus_graph_pan = (0.0, 0.0);
-                        this.nucleus_graph_yaw = NUCLEUS_DEFAULT_YAW;
-                        this.nucleus_graph_pitch = NUCLEUS_DEFAULT_PITCH;
-                        this.visualizer_selected_note = None;
-                        this.nucleus_graph_hovered_note = None;
-                        cx.notify();
-                    })),
-            );
-
+        // Header Stats Badges (navigation controls live in the on-canvas floating pill)
         let is_revalidating = self.cached_nucleus_graph_loading.get();
 
         let stats_hud = h_flex()
@@ -654,7 +645,6 @@ impl super::Chamber {
             .flex_wrap()
             .justify_end()
             .items_center()
-            .child(zoom_controls)
             .child(
                 widgets::chip_button("nucleus-hud-refresh")
                     .rounded_full()
@@ -946,9 +936,12 @@ impl super::Chamber {
                 let origin_x = f32::from(bounds.origin.x);
                 let origin_y = f32::from(bounds.origin.y);
 
-                let cx_pt = origin_x + w * 0.5 + pan_x;
-                let cy_pt = origin_y + h * 0.5 + pan_y;
-                canvas_center_for_paint.set((cx_pt, cy_pt));
+                let vp_cx = origin_x + w * 0.5;
+                let vp_cy = origin_y + h * 0.5;
+                // Store the unpanned viewport center so cursor-anchored zoom does not double-count pan.
+                canvas_center_for_paint.set((vp_cx, vp_cy));
+                let cx_pt = vp_cx + pan_x;
+                let cy_pt = vp_cy + pan_y;
 
                 let palette = NucleusCanvasPalette::for_theme();
                 let base_radius = (w.min(h) * 0.36).clamp(110.0, 260.0);
@@ -1000,9 +993,16 @@ impl super::Chamber {
                     let mut started = false;
                     for step in 0..=32 {
                         let phi = (step as f32 / 32.0) * (2.0 * PI);
-                        let p3 = Point3D::from_spherical(base_radius * zoom, lat_theta, phi);
+                        let p3 = Point3D::from_spherical(base_radius, lat_theta, phi);
                         let p_rot = rot.transform(p3);
-                        let (sx, sy, _z, _scale) = p_rot.project(cx_pt, cy_pt, camera_dist);
+                        let (sx, sy, _z, _scale) = project_nucleus_point(
+                            p_rot,
+                            vp_cx,
+                            vp_cy,
+                            (pan_x, pan_y),
+                            zoom,
+                            camera_dist,
+                        );
                         if !started {
                             builder.move_to(point(px(sx), px(sy)));
                             started = true;
@@ -1021,9 +1021,16 @@ impl super::Chamber {
                     let mut started = false;
                     for step in 0..=32 {
                         let theta = (step as f32 / 32.0) * PI - (PI / 2.0);
-                        let p3 = Point3D::from_spherical(base_radius * zoom, theta, phi);
+                        let p3 = Point3D::from_spherical(base_radius, theta, phi);
                         let p_rot = rot.transform(p3);
-                        let (sx, sy, _z, _scale) = p_rot.project(cx_pt, cy_pt, camera_dist);
+                        let (sx, sy, _z, _scale) = project_nucleus_point(
+                            p_rot,
+                            vp_cx,
+                            vp_cy,
+                            (pan_x, pan_y),
+                            zoom,
+                            camera_dist,
+                        );
                         if !started {
                             builder.move_to(point(px(sx), px(sy)));
                             started = true;
@@ -1056,12 +1063,19 @@ impl super::Chamber {
                         continue;
                     }
                     let p3 = Point3D::from_spherical(
-                        base_radius * sp_node.shell_mult * zoom,
+                        base_radius * sp_node.shell_mult,
                         sp_node.theta,
                         sp_node.phi,
                     );
                     let p_rot = rot.transform(p3);
-                    let (sx, sy, z, scale) = p_rot.project(cx_pt, cy_pt, camera_dist);
+                    let (sx, sy, z, scale) = project_nucleus_point(
+                        p_rot,
+                        vp_cx,
+                        vp_cy,
+                        (pan_x, pan_y),
+                        zoom,
+                        camera_dist,
+                    );
                     proj_map.insert(
                         slug.clone(),
                         ProjNode {
@@ -1144,7 +1158,8 @@ impl super::Chamber {
                     } else {
                         7.5
                     };
-                    let radius = px(base_r * node.scale);
+                    let orb_zoom = zoom.sqrt().clamp(0.75, 2.2);
+                    let radius = px(base_r * node.scale * orb_zoom);
                     let center = point(px(node.sx), px(node.sy));
                     let alpha = if node.z < 0.0 {
                         palette.back_node_alpha
@@ -1244,9 +1259,144 @@ impl super::Chamber {
         )
         .size_full();
 
+        let hit_positions_for_down = hit_positions_cell.clone();
         let hit_positions_for_up = hit_positions_cell.clone();
         let hit_positions_for_move = hit_positions_cell.clone();
         let canvas_center_for_scroll = canvas_center_cell.clone();
+
+        let drag_mode = self.nucleus_graph_drag_mode;
+        let zoom_pct = (zoom * 100.0).round() as i32;
+        let canvas_controls_pill = h_flex()
+            .id("nucleus-canvas-controls")
+            .absolute()
+            .left_3()
+            .bottom_3()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme::glass_card().opacity(0.92))
+            .border_1()
+            .border_color(theme::hairline_border())
+            .text_xs()
+            .text_color(theme::text_muted())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .child(
+                widgets::chip_button("nucleus-mode-orbit")
+                    .px_1p5()
+                    .py_0p5()
+                    .when(drag_mode == NucleusDragMode::Orbit, |s| {
+                        s.bg(theme::accent_soft())
+                            .border_color(theme::accent().opacity(0.55))
+                            .text_color(theme::accent())
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Left-drag orbits the 3D sphere (hold Shift or Right-drag to pan)")
+                            .build(window, cx)
+                    })
+                    .child("Orbit")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nucleus_graph_drag_mode = NucleusDragMode::Orbit;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("nucleus-mode-pan")
+                    .px_1p5()
+                    .py_0p5()
+                    .when(drag_mode == NucleusDragMode::Pan, |s| {
+                        s.bg(theme::accent_soft())
+                            .border_color(theme::accent().opacity(0.55))
+                            .text_color(theme::accent())
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Left-drag pans the canvas").build(window, cx)
+                    })
+                    .child("Pan")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nucleus_graph_drag_mode = NucleusDragMode::Pan;
+                        cx.notify();
+                    })),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(theme::hairline_border()))
+            .child(
+                widgets::chip_button("nucleus-zoom-out")
+                    .px_1p5()
+                    .py_0p5()
+                    .child(Icon::new(IconName::Minus).xsmall())
+                    .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let center = this.nucleus_graph_canvas_center.get();
+                        let (nz, np) = apply_nucleus_zoom_at_cursor(
+                            this.nucleus_graph_zoom,
+                            this.nucleus_graph_pan,
+                            -0.20,
+                            center,
+                            center,
+                        );
+                        this.nucleus_graph_zoom = nz;
+                        this.nucleus_graph_pan = np;
+                        cx.notify();
+                    })),
+            )
+            .child(div().px_1().child(format!("{zoom_pct}%")))
+            .child(
+                widgets::chip_button("nucleus-zoom-in")
+                    .px_1p5()
+                    .py_0p5()
+                    .child(Icon::new(IconName::Plus).xsmall())
+                    .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let center = this.nucleus_graph_canvas_center.get();
+                        let (nz, np) = apply_nucleus_zoom_at_cursor(
+                            this.nucleus_graph_zoom,
+                            this.nucleus_graph_pan,
+                            0.25,
+                            center,
+                            center,
+                        );
+                        this.nucleus_graph_zoom = nz;
+                        this.nucleus_graph_pan = np;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("nucleus-zoom-center")
+                    .px_1p5()
+                    .py_0p5()
+                    .child("Center")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Re-center pan and fit zoom (keeps orbit & selection)")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nucleus_graph_zoom = 1.0;
+                        this.nucleus_graph_pan = (0.0, 0.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("nucleus-zoom-reset")
+                    .px_1p5()
+                    .py_0p5()
+                    .child("Reset")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Reset orbit, zoom, pan, and selection").build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nucleus_graph_zoom = 1.0;
+                        this.nucleus_graph_pan = (0.0, 0.0);
+                        this.nucleus_graph_yaw = NUCLEUS_DEFAULT_YAW;
+                        this.nucleus_graph_pitch = NUCLEUS_DEFAULT_PITCH;
+                        this.nucleus_graph_drag_mode = NucleusDragMode::Orbit;
+                        this.visualizer_selected_note = None;
+                        this.nucleus_graph_hovered_note = None;
+                        cx.notify();
+                    })),
+            );
 
         let hud_focus_text = hovered_note
             .as_ref()
@@ -1289,40 +1439,88 @@ impl super::Chamber {
         let canvas_container = div()
             .id("nucleus-graph-canvas-viewport")
             .relative()
-            .flex_1()
+            .size_full()
             .min_h_0()
             .overflow_hidden()
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    if ev.click_count >= 2 {
+                        let click_x = f32::from(ev.position.x);
+                        let click_y = f32::from(ev.position.y);
+                        let over_node = hit_positions_for_down.borrow().iter().any(|(_, _, sx, sy, _, _)| {
+                            let dx = *sx - click_x;
+                            let dy = *sy - click_y;
+                            (dx * dx + dy * dy) < 28.0 * 28.0
+                        });
+                        if !over_node {
+                            this.nucleus_graph_zoom = 1.0;
+                            this.nucleus_graph_pan = (0.0, 0.0);
+                            this.nucleus_graph_last_mouse = None;
+                            this.nucleus_graph_drag_action = None;
+                            this.nucleus_graph_drag_moved = false;
+                            cx.notify();
+                            return;
+                        }
+                    }
                     this.nucleus_graph_last_mouse = Some(ev.position);
+                    this.nucleus_graph_drag_action = resolve_nucleus_drag_action(
+                        MouseButton::Left,
+                        ev.modifiers.shift,
+                        this.nucleus_graph_drag_mode,
+                    );
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
-                    this.nucleus_graph_last_mouse = None;
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = Some(ev.position);
+                    this.nucleus_graph_drag_action = Some(NucleusDragMode::Pan);
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = Some(ev.position);
+                    this.nucleus_graph_drag_action = Some(NucleusDragMode::Pan);
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _window, cx| {
                 this.nucleus_graph_canvas_center.set(canvas_center_cell.get());
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    if let Some(last_pos) = this.nucleus_graph_last_mouse {
+                let active_drag_button = matches!(
+                    ev.pressed_button,
+                    Some(MouseButton::Left | MouseButton::Right | MouseButton::Middle)
+                );
+                if active_drag_button {
+                    if let (Some(last_pos), Some(action)) =
+                        (this.nucleus_graph_last_mouse, this.nucleus_graph_drag_action)
+                    {
                         let dx = f32::from(ev.position.x - last_pos.x);
                         let dy = f32::from(ev.position.y - last_pos.y);
                         if this.nucleus_graph_drag_moved || (dx * dx + dy * dy) > 4.0 {
                             this.nucleus_graph_drag_moved = true;
-                            this.nucleus_graph_yaw += dx * 0.006;
-                            this.nucleus_graph_pitch = (this.nucleus_graph_pitch + dy * 0.006).clamp(-1.40, 1.40);
+                            let (yaw, pitch, pan) = apply_nucleus_drag_delta(
+                                action,
+                                dx,
+                                dy,
+                                this.nucleus_graph_yaw,
+                                this.nucleus_graph_pitch,
+                                this.nucleus_graph_pan,
+                            );
+                            this.nucleus_graph_yaw = yaw;
+                            this.nucleus_graph_pitch = pitch;
+                            this.nucleus_graph_pan = pan;
                             this.nucleus_graph_last_mouse = Some(ev.position);
                             cx.notify();
                         }
                     }
                 } else {
                     this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
                     let mx = f32::from(ev.position.x);
                     let my = f32::from(ev.position.y);
                     let mut closest_hover: Option<String> = None;
@@ -1346,6 +1544,7 @@ impl super::Chamber {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseUpEvent, _window, cx| {
                     this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
                     if !this.nucleus_graph_drag_moved {
                         let click_pos = ev.position;
                         let click_x = f32::from(click_pos.x);
@@ -1369,6 +1568,7 @@ impl super::Chamber {
                             let (yaw, pitch) = focus_angles_for_spherical(theta, phi);
                             this.nucleus_graph_yaw = yaw;
                             this.nucleus_graph_pitch = pitch;
+                            this.nucleus_graph_pan = (0.0, 0.0);
                             cx.notify();
                         } else if this.visualizer_selected_note.is_some() {
                             this.visualizer_selected_note = None;
@@ -1378,10 +1578,43 @@ impl super::Chamber {
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
                     this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
+                    this.nucleus_graph_drag_moved = false;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.nucleus_graph_last_mouse = None;
+                    this.nucleus_graph_drag_action = None;
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
@@ -1411,7 +1644,8 @@ impl super::Chamber {
                 cx.notify();
             }))
             .child(canvas_elem)
-            .child(canvas_hud_overlay);
+            .child(canvas_hud_overlay)
+            .child(canvas_controls_pill);
 
         let orphans_for_bulk = cached.orphaned_notes.clone();
         let dead_links_for_bulk = cached.dead_links.clone();
@@ -1744,6 +1978,7 @@ impl super::Chamber {
                                 this.nucleus_graph_yaw = yaw;
                                 this.nucleus_graph_pitch = pitch;
                             }
+                            this.nucleus_graph_pan = (0.0, 0.0);
                             cx.notify();
                         }))
                 }))
@@ -2876,5 +3111,156 @@ mod tests {
             prev_bounds.size.height >= px(NUCLEUS_PREVIEW_MIN_HEIGHT - 2.0),
             "nucleus preview must stay above min height inside persistent vertical split: {prev_bounds:?}"
         );
+    }
+
+    #[test]
+    fn nucleus_canvas_viewport_renders_non_zero_bounds_inside_v_split() {
+        use super::visualizer::{
+            clamp_visualizer_split_height, visualizer_v_split_layout, VisualizerSplitSlot,
+            VisualizerVSplitPane, NUCLEUS_DOCK_DEFAULT_HEIGHT,
+        };
+        use gpui::{Render, TestAppContext};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct NucleusCanvasBoundsHarness {
+            painted_size: Rc<Cell<(f32, f32)>>,
+        }
+
+        impl Render for NucleusCanvasBoundsHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let painted = self.painted_size.clone();
+                let canvas_elem = canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, _, _| {
+                        painted.set((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+                    },
+                )
+                .size_full();
+
+                let canvas_container = div()
+                    .id("nucleus-graph-canvas-viewport")
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(canvas_elem)
+                    .child(div().absolute().top_2().right_3().child("HUD"));
+
+                let layout = visualizer_v_split_layout(
+                    "nucleus-graph-v-split-bounds-test",
+                    None,
+                    160.0,
+                    canvas_container.into_any_element(),
+                    vec![VisualizerVSplitPane {
+                        height: clamp_visualizer_split_height(
+                            VisualizerSplitSlot::NucleusDock,
+                            NUCLEUS_DOCK_DEFAULT_HEIGHT,
+                        ),
+                        element: div().size_full().into_any_element(),
+                        splitter: Some(div().flex_none().w_full().h(px(5.0)).into_any_element()),
+                    }],
+                );
+
+                div().w(px(420.0)).h(px(640.0)).overflow_hidden().child(layout)
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        let painted_size = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
+        let probe = painted_size.clone();
+        let (_view, vcx) = cx.add_window_view(|_, _| NucleusCanvasBoundsHarness { painted_size });
+        vcx.refresh().expect("refresh nucleus canvas bounds harness");
+
+        let (w, h) = probe.get();
+        assert!(w >= 400.0, "nucleus canvas width collapsed: {w}x{h}");
+        assert!(h >= 160.0, "nucleus canvas height collapsed to 0px: {w}x{h}");
+    }
+
+    #[test]
+    fn project_nucleus_point_keeps_cursor_anchored_and_avoids_high_zoom_inversion() {
+        let vp_center = (300.0_f32, 220.0_f32);
+        let camera_dist = 600.0_f32;
+        let base_radius = 200.0_f32;
+        let rot = Rotation3D::new(NUCLEUS_DEFAULT_YAW, NUCLEUS_DEFAULT_PITCH);
+
+        // Pick a front-hemisphere point off-center.
+        let p_rot = rot.transform(Point3D::from_spherical(base_radius, 0.35, 0.55));
+        let mut zoom = 1.0_f32;
+        let mut pan = (24.0_f32, -18.0_f32);
+        let (anchor_x, anchor_y, _, _) =
+            project_nucleus_point(p_rot, vp_center.0, vp_center.1, pan, zoom, camera_dist);
+
+        // Apply three consecutive cursor-anchored zoom steps right over the projected point.
+        for delta in [0.35_f32, 0.5, -0.25] {
+            let (nz, np) =
+                apply_nucleus_zoom_at_cursor(zoom, pan, delta, (anchor_x, anchor_y), vp_center);
+            zoom = nz;
+            pan = np;
+            let (sx, sy, _, _) =
+                project_nucleus_point(p_rot, vp_center.0, vp_center.1, pan, zoom, camera_dist);
+            assert!(
+                (sx - anchor_x).abs() < 1e-3 && (sy - anchor_y).abs() < 1e-3,
+                "cursor-anchored zoom drifted at zoom={zoom}: got ({sx}, {sy}) vs anchor ({anchor_x}, {anchor_y})"
+            );
+        }
+
+        // High zoom (12x and 24x) must scale monotonically away from center without Z-inversion.
+        let front = Point3D { x: 80.0, y: 40.0, z: 180.0 };
+        let (x1, y1, z1, s1) =
+            project_nucleus_point(front, vp_center.0, vp_center.1, (0.0, 0.0), 1.0, camera_dist);
+        let (x12, y12, z12, s12) =
+            project_nucleus_point(front, vp_center.0, vp_center.1, (0.0, 0.0), 12.0, camera_dist);
+        let (x24, y24, z24, s24) =
+            project_nucleus_point(front, vp_center.0, vp_center.1, (0.0, 0.0), 24.0, camera_dist);
+
+        assert_eq!(z1, z12);
+        assert_eq!(z12, z24);
+        assert_eq!(s1, s12);
+        assert_eq!(s12, s24);
+        assert!(x24 > x12 && x12 > x1 && x1 > vp_center.0);
+        assert!(y24 < y12 && y12 < y1 && y1 < vp_center.1);
+    }
+
+    #[test]
+    fn nucleus_drag_mode_resolution_and_deltas() {
+        assert_eq!(
+            resolve_nucleus_drag_action(MouseButton::Left, false, NucleusDragMode::Orbit),
+            Some(NucleusDragMode::Orbit)
+        );
+        assert_eq!(
+            resolve_nucleus_drag_action(MouseButton::Left, true, NucleusDragMode::Orbit),
+            Some(NucleusDragMode::Pan)
+        );
+        assert_eq!(
+            resolve_nucleus_drag_action(MouseButton::Left, false, NucleusDragMode::Pan),
+            Some(NucleusDragMode::Pan)
+        );
+        assert_eq!(
+            resolve_nucleus_drag_action(MouseButton::Right, false, NucleusDragMode::Orbit),
+            Some(NucleusDragMode::Pan)
+        );
+        assert_eq!(
+            resolve_nucleus_drag_action(MouseButton::Middle, false, NucleusDragMode::Orbit),
+            Some(NucleusDragMode::Pan)
+        );
+
+        let (yaw, pitch, pan) =
+            apply_nucleus_drag_delta(NucleusDragMode::Orbit, 100.0, 500.0, 0.0, 0.0, (10.0, -5.0));
+        assert!((yaw - 0.6).abs() < 1e-5);
+        assert!((pitch - 1.40).abs() < 1e-5);
+        assert_eq!(pan, (10.0, -5.0));
+
+        let (yaw2, pitch2, pan2) =
+            apply_nucleus_drag_delta(NucleusDragMode::Pan, 32.0, -14.0, yaw, pitch, pan);
+        assert_eq!(yaw2, yaw);
+        assert_eq!(pitch2, pitch);
+        assert_eq!(pan2, (42.0, -19.0));
     }
 }
