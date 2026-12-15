@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.0",
+        date: Some("2026-12-15"),
+        added: &[
+            "Full /eval Reliability, Orchestrator Health & Baseline Trend Parity (hadron-gluon, hadron-chamber): Added turn_errors_by_class, liveness_advisory_symbols, evidence_advisory_reasons, and orchestrator recovery/halt breakdowns across hadron-gluon eval, Chamber Stats Eval HUD, and /eval chat summaries, plus per-session orchestrator halt and audit-block baseline trend pills",
+            "Frozen VisualizerGraphsDiskCache Schema v2 & Oversized features.md Row Visibility (hadron-gatekeeper, hadron-chamber): Froze VISUALIZER_GRAPHS_SCHEMA_VERSION = 2 with forward-version preservation and null-version fallback, added SSOT 600-char features.md row linting in NucleusIntegrityLinter/RepoMonitor, and surfaced warning banners and HUD badges in Visualizer > Features and Nucleus Graph with change-gated reconciliation",
+            "Promoted Pipefail Grep-Q SIGPIPE & Test Flock Unlock Merge-Gate Guards (hadron-gatekeeper): Added Shell Pipefail Grep-Q SIGPIPE Guard and multi-lock TestFlockTracker to InvariantLinter, and extended the UI method path guard across app/actions/*.rs submodules",
+        ],
+        changed: &[
+            "SSOT Nucleus Linter Unification & Hotspot Modularization (hadron-forge, hadron-gatekeeper, hadron-gluon, hadron-chamber): Delegated hadron-forge nucleus_lint core checks to SSOT NucleusIntegrityLinter, modularized app/actions.rs into actions/{mod,commands,sessions,team,eval_cmd,git_hooks,tests}.rs, split gluon eval.rs into eval/{mod,tests}.rs, and pruned dead DagBarrierScheduler, MenuRow, SettingsTarget::General, and pty.rs dead_code suppressions for zero warnings",
+        ],
+        fixed: &[
+            "Resilient --continue 404 Session Fallback & Path-Safe Slash Triggers (hadron-gluon): Added automatic one-shot fresh session retry on stale/404 --continue CLI errors and hardened find_slash_trigger with path-boundary checks so URLs and file paths do not falsely match slash skills",
+            "Non-Waking /eval Inline Text Sanitization (hadron-chamber): Flattened CR/LF and escaped backticks across incident/misfire reasons, per-quark IDs, and skill names in /eval chat summaries so Actor::Gluon notices remain single-line and non-waking",
+        ],
+    },
+    Release {
         version: "0.33.99",
         date: Some("2026-12-14"),
         added: &[

@@ -5,6 +5,31 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.0] - 2026-12-15
+
+### Added
+- **Full `/eval` Reliability, Orchestrator Health & Baseline Trend Parity (`hadron-gluon`, `hadron-chamber`)**:
+  - Extended `RuntimeReliabilitySummary` in `crates/hadron-gluon/src/eval/mod.rs` with `turn_errors_by_class`, `liveness_advisory_symbols`, and `evidence_advisory_reasons` breakdowns alongside `orchestrator_recoveries` and `orchestrator_halts`, and surfaced them across `hadron-gluon eval` Markdown output, Chamber's `Stats` Eval HUD (`crates/hadron-chamber/src/app/render/stats.rs`), and `/eval` chat summaries (`crates/hadron-chamber/src/app/actions/eval_cmd.rs`).
+  - Added per-session `orchestrator_halts_per_session_delta` and `audit_blocks_per_session_delta` to `EvalBaselineComparison` and `eval_trend_pills` (`crates/hadron-chamber/src/app/mod.rs`, `crates/hadron-chamber/src/app/render/stats.rs`) so `Current` vs `Archived` baseline trends escalate severity on orchestrator halts and surface audit-block regressions/improvements with dark/light `theme::*` tokens.
+- **Frozen `VisualizerGraphsDiskCache` Schema v2 & Oversized `features.md` Row Visibility (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Froze `VISUALIZER_GRAPHS_SCHEMA_VERSION = 2` in `crates/hadron-chamber/src/workspace_io.rs` with explicit forward-version protection (`schema_version > 2` and `{"schema_version": null, "version": >2}` never overwritten) and transparent v1 migration.
+  - Added `FEATURE_ROW_MAX_CHARS = 600` (`find_oversized_feature_rows`) in `crates/hadron-gatekeeper/src/nucleus_linter.rs`, surfaced `RepoHealthReport.nucleus_oversized_feature_rows` in `RepoMonitor` (`crates/hadron-gatekeeper/src/repo_monitor.rs`), and rendered theme-aware oversized-row warning banners and HUD badges in `Visualizer > Features` and `Visualizer > Nucleus Graph` (`crates/hadron-chamber/src/app/render/{features_graph,nucleus_graph}.rs`) with change-gated off-thread reconciliation (`apply_repo_health_poll` in `crates/hadron-chamber/src/app/reload.rs`).
+- **Promoted `Shell Pipefail Grep-Q SIGPIPE` & `Test Flock Unlock` Merge-Gate Guards (`hadron-gatekeeper`)**:
+  - Added `Shell Pipefail Grep-Q SIGPIPE Guard` and multi-lock `TestFlockTracker` (`Test Flock Unlock Guard`) to `InvariantLinter`, and extended `is_chamber_ui_method_path` to cover `crates/hadron-chamber/src/app/actions/*.rs` submodules (`crates/hadron-gatekeeper/src/invariant_linter.rs`).
+
+### Changed
+- **SSOT Nucleus Linter Unification & Hotspot Modularization (`hadron-forge`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-chamber`)**:
+  - Exposed `index_pointers` on `NucleusHealthReport` and delegated `hadron-forge::nucleus_lint::lint_nucleus` core index budget, pointer/link integrity, orphan detection, and oversized `features.md` row checks to SSOT `hadron_gatekeeper::nucleus_linter::NucleusIntegrityLinter` while preserving frontmatter and hook-length validation (`crates/hadron-gatekeeper/src/nucleus_linter.rs`, `crates/hadron-forge/src/nucleus_lint.rs`).
+  - Modularized the 9,396-line `app/actions.rs` hotspot into cohesive submodules under `crates/hadron-chamber/src/app/actions/{mod,commands,sessions,team,eval_cmd,git_hooks,tests}.rs` (trimming `mod.rs` to 2,977 lines), extended `every_reproject_call_goes_through_sync_view` across all 6 production files (`crates/hadron-chamber/src/app/mod.rs`), and split `crates/hadron-gluon/src/eval.rs` (4,339 lines) into `crates/hadron-gluon/src/eval/{mod,tests}.rs`.
+  - Pruned unwired `DagBarrierScheduler` (`engine/dag*.rs`), dead `MenuRow`, dead `SettingsTarget::General`, and all 6 `#[allow(dead_code)]` suppressions in `crates/hadron-chamber/src/pty.rs` (`#[cfg(test)]` gating for test-only helpers), achieving zero compiler warnings across Linux and Windows targets.
+
+### Fixed
+- **Resilient `--continue` 404 Session Fallback & Path-Safe Slash Trigger Matching (`hadron-gluon`)**:
+  - Detected stale/deleted CLI session errors (`is_missing_session_error` / HTTP 404) in `crates/hadron-gluon/src/adapter/cli.rs` and automatically retried once with a fresh session (`self.resident = false`) instead of failing the turn.
+  - Hardened `find_slash_trigger` in `crates/hadron-gluon/src/router/mod.rs` with path-boundary checks so URLs and filesystem paths (e.g. `/usr/bin/release`, `https://.../evolve`) no longer falsely trigger slash skills.
+- **Non-Waking `/eval` Inline Text Sanitization (`hadron-chamber`)**:
+  - Added `sanitize_eval_inline_text` in `crates/hadron-chamber/src/app/actions/eval_cmd.rs` to flatten CR/LF and escape backticks across incident/misfire reasons, per-quark IDs, and skill names so `Actor::Gluon` `/eval` summaries remain single-line and cannot accidentally wake quarks.
+
 ## [0.33.99] - 2026-12-14
 
 ### Added
