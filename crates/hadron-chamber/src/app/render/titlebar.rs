@@ -78,6 +78,13 @@ impl super::Chamber {
             .w_full()
             .flex_none()
             .items_center()
+            // Clicking the titlebar (drag region, controls, or pills) must never start a
+            // window-level TextView selection — especially on Windows where `WM_NCLBUTTONDOWN`
+            // on `HTCAPTION` hands mouse-up to `DefWindowProcW`. Do NOT stop propagation here
+            // so Windows native `WindowControlArea` hit-testing keeps working.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_component::GlobalState::suppress_text_selection(cx);
+            })
             // Transparent: the content behind (theme::sidebar) shows through, and
             // its rounded top corners own the frame's arc — an opaque strip here
             // would paint square nubs past it.

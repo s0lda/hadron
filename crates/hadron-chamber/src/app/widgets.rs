@@ -341,7 +341,10 @@ pub(super) fn drag_region(id: &'static str) -> impl IntoElement {
         .flex_1()
         .h_full()
         .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            gpui_component::GlobalState::suppress_text_selection(cx);
+            window.start_window_move();
+        })
 }
 
 pub(super) fn effective_presence_state(
