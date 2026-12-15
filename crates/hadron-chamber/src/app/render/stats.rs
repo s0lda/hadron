@@ -1346,7 +1346,7 @@ impl super::Chamber {
 
             for (level, line) in reliability_display.items {
                 let item_color = eval_health_level_color(level);
-                card = card.child(div().text_xs().text_color(item_color).child(line));
+                card = card.child(div().min_w_0().text_xs().text_color(item_color).child(line));
             }
 
             for inc in report.double_wake_incidents.iter().take(2) {
@@ -1913,6 +1913,57 @@ fn has_severe_reliability_error(r: &hadron_gluon::eval::RuntimeReliabilitySummar
     r.turn_errors > 0 || r.worktree_errors > 0
 }
 
+const RELIABILITY_BREAKDOWN_LIMIT: usize = 6;
+
+/// Format a descending-by-count (tie-breaking alphabetically) breakdown map for UI display.
+fn format_reliability_breakdown(
+    counts: &std::collections::BTreeMap<String, usize>,
+    limit: usize,
+) -> Option<String> {
+    if limit == 0 {
+        return None;
+    }
+    let mut entries: Vec<(&str, usize)> = counts
+        .iter()
+        .filter(|(_, &v)| v > 0)
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let shown: Vec<String> = entries
+        .iter()
+        .take(limit)
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    let extra = entries.len().saturating_sub(limit);
+    Some(if extra > 0 {
+        format!("{} (+{extra} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    })
+}
+
+fn push_reliability_breakdown_item(
+    items: &mut Vec<(EvalHealthLevel, String)>,
+    level: EvalHealthLevel,
+    label: &str,
+    count: usize,
+    breakdown: &std::collections::BTreeMap<String, usize>,
+) {
+    let breakdown_sum: usize = breakdown.values().sum();
+    let total = if count > 0 { count } else { breakdown_sum };
+    if total == 0 {
+        return;
+    }
+    let line = match format_reliability_breakdown(breakdown, RELIABILITY_BREAKDOWN_LIMIT) {
+        Some(detail) => format!("• {label}: {total} ({detail})"),
+        None => format!("• {label}: {total}"),
+    };
+    items.push((level, line));
+}
+
 fn eval_reliability_display(
     r: &hadron_gluon::eval::RuntimeReliabilitySummary,
 ) -> ReliabilityHealthDisplay {
@@ -1926,12 +1977,13 @@ fn eval_reliability_display(
         r.evidence_claim_advisories,
     );
     let mut items = Vec::new();
-    if r.turn_errors > 0 {
-        items.push((
-            EvalHealthLevel::Alert,
-            format!("• Turn errors: {}", r.turn_errors),
-        ));
-    }
+    push_reliability_breakdown_item(
+        &mut items,
+        EvalHealthLevel::Alert,
+        "Turn errors",
+        r.turn_errors,
+        &r.turn_errors_by_class,
+    );
     if r.worktree_errors > 0 {
         items.push((
             EvalHealthLevel::Alert,
@@ -1950,18 +2002,20 @@ fn eval_reliability_display(
             format!("• Quota depleted skips: {}", r.quota_depleted_skips),
         ));
     }
-    if r.liveness_advisories > 0 {
-        items.push((
-            EvalHealthLevel::Warning,
-            format!("• Rule 1 liveness advisories: {}", r.liveness_advisories),
-        ));
-    }
-    if r.evidence_claim_advisories > 0 {
-        items.push((
-            EvalHealthLevel::Warning,
-            format!("• Evidence claim advisories: {}", r.evidence_claim_advisories),
-        ));
-    }
+    push_reliability_breakdown_item(
+        &mut items,
+        EvalHealthLevel::Warning,
+        "Rule 1 liveness advisories",
+        r.liveness_advisories,
+        &r.liveness_advisory_symbols,
+    );
+    push_reliability_breakdown_item(
+        &mut items,
+        EvalHealthLevel::Warning,
+        "Evidence claim advisories",
+        r.evidence_claim_advisories,
+        &r.evidence_advisory_reasons,
+    );
     ReliabilityHealthDisplay { summary, items }
 }
 
@@ -2681,14 +2735,100 @@ mod tests {
         );
         let alert_display = eval_reliability_display(&report.reliability);
         assert_eq!(alert_display.items.len(), 6);
-        assert_eq!(alert_display.items[0], (EvalHealthLevel::Alert, "• Turn errors: 2".to_string()));
-        assert_eq!(alert_display.items[1], (EvalHealthLevel::Alert, "• Worktree errors: 1".to_string()));
+        assert_eq!(
+            alert_display.items[0],
+            (EvalHealthLevel::Alert, "• Turn errors: 2".to_string())
+        );
+        assert_eq!(
+            alert_display.items[1],
+            (EvalHealthLevel::Alert, "• Worktree errors: 1".to_string())
+        );
         assert!(alert_display.summary.contains("2 turn err"));
         assert!(alert_display.summary.contains("2 stream retries"));
         assert!(alert_display.summary.contains("1 quota skips"));
         assert!(alert_display.summary.contains("1 worktree err"));
         assert!(alert_display.summary.contains("3 liveness adv"));
         assert!(alert_display.summary.contains("1 evidence adv"));
+    }
+
+    #[test]
+    fn eval_reliability_display_surfaces_breakdowns_and_uses_theme_tokens() {
+        use super::{
+            eval_health_level_color, eval_reliability_display, format_reliability_breakdown,
+            EvalHealthLevel,
+        };
+        use crate::theme;
+        use hadron_gluon::eval::RuntimeReliabilitySummary;
+        use std::collections::BTreeMap;
+
+        let reliability = RuntimeReliabilitySummary {
+            turn_errors: 4,
+            liveness_advisories: 3,
+            evidence_claim_advisories: 2,
+            turn_errors_by_class: BTreeMap::from([
+                ("TurnTimeout".to_string(), 1),
+                ("HardQuota(CreditsExhausted)".to_string(), 2),
+                ("NonRetryable".to_string(), 1),
+            ]),
+            liveness_advisory_symbols: BTreeMap::from([
+                ("zeta_fn".to_string(), 1),
+                ("alpha_fn".to_string(), 2),
+            ]),
+            evidence_advisory_reasons: BTreeMap::from([
+                ("missing_command_output".to_string(), 2),
+                ("zero_count_ignored".to_string(), 0),
+            ]),
+            ..Default::default()
+        };
+
+        let display = eval_reliability_display(&reliability);
+        assert_eq!(
+            display.items,
+            vec![
+                (
+                    EvalHealthLevel::Alert,
+                    "• Turn errors: 4 (HardQuota(CreditsExhausted): 2, NonRetryable: 1, TurnTimeout: 1)".to_string(),
+                ),
+                (
+                    EvalHealthLevel::Warning,
+                    "• Rule 1 liveness advisories: 3 (alpha_fn: 2, zeta_fn: 1)".to_string(),
+                ),
+                (
+                    EvalHealthLevel::Warning,
+                    "• Evidence claim advisories: 2 (missing_command_output: 2)".to_string(),
+                ),
+            ]
+        );
+
+        let many = BTreeMap::from([
+            ("a".to_string(), 1),
+            ("b".to_string(), 2),
+            ("c".to_string(), 3),
+            ("d".to_string(), 4),
+            ("e".to_string(), 5),
+            ("f".to_string(), 6),
+            ("g".to_string(), 7),
+        ]);
+        assert_eq!(
+            format_reliability_breakdown(&many, 6).as_deref(),
+            Some("g: 7, f: 6, e: 5, d: 4, c: 3, b: 2 (+1 more)")
+        );
+        assert_eq!(format_reliability_breakdown(&many, 0), None);
+
+        // Verify breakdown colors resolve via theme tokens under both dark and light presets.
+        let _guard = theme::lock_obsidian_theme();
+        let dark_alert = eval_health_level_color(display.items[0].0);
+        let dark_warn = eval_health_level_color(display.items[1].0);
+        assert_eq!(dark_alert, theme::error());
+        assert_eq!(dark_warn, theme::warning());
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light_alert = eval_health_level_color(display.items[0].0);
+        let light_warn = eval_health_level_color(display.items[1].0);
+        assert_eq!(light_alert, theme::error());
+        assert_eq!(light_warn, theme::warning());
+        assert_ne!(light_alert, dark_alert);
+        assert_ne!(light_warn, dark_warn);
     }
 
     #[test]
