@@ -482,6 +482,110 @@ fn stream_error_cause(
         .unwrap_or_else(|| "quark stream entered error state".to_string())
 }
 
+/// Extract a hard-quota / billing error from a raw streaming stdout line without ever
+/// inspecting assistant prose fields (`text_delta`, `result.response`), so normal turns
+/// discussing quota handling are never false-flagged while silent empty-output exits
+/// carrying structured error fields or plain-text quota lines still surface as `HardQuota`.
+fn extract_stream_hard_quota_error(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let error_pointers = [
+            "/error/message",
+            "/error",
+            "/error_message/message",
+            "/error_message",
+            "/step_update/error/message",
+            "/step_update/error",
+            "/step_update/message",
+            "/result/error/message",
+            "/result/error",
+            "/result/message",
+            "/message",
+            "/reason",
+            "/detail",
+        ];
+        for ptr in error_pointers {
+            if let Some(msg) = v
+                .pointer(ptr)
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_hard_quota_error(s))
+            {
+                return Some(msg.chars().take(STREAM_ERROR_DETAIL_CHARS).collect());
+            }
+        }
+        let is_error_event = matches!(
+            v.get("event").and_then(|e| e.as_str()),
+            Some("error" | "error_message")
+        ) || matches!(
+            v.pointer("/step_update/step_type").and_then(|s| s.as_str()),
+            Some("error" | "error_message")
+        );
+        if is_error_event && is_hard_quota_error(trimmed) {
+            return Some(trimmed.chars().take(STREAM_ERROR_DETAIL_CHARS).collect());
+        }
+        return None;
+    }
+    if trimmed.len() <= 1024 && is_hard_quota_error(trimmed) {
+        return Some(trimmed.chars().take(STREAM_ERROR_DETAIL_CHARS).collect());
+    }
+    None
+}
+
+/// True when a streaming JSON line records a real tool execution step (signaling the
+/// agent genuinely recovered after an earlier transient error step).
+fn line_marks_tool_recovery(line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return false;
+    };
+    if v.get("event").and_then(|e| e.as_str()) != Some("step_update") {
+        return false;
+    }
+    let Some(step) = v.get("step_update") else {
+        return false;
+    };
+    step.get("tool_name").is_some()
+        || step.get("step_type").and_then(|s| s.as_str()) == Some("tool")
+}
+
+/// Decide whether an empty-message streaming turn (`res.message.is_none()`) actually
+/// failed silently (for example, credit exhaustion whose `error_message` step was cleared
+/// by a trailing empty `DONE` `agent_response`, a structured `/result/error` or plain-text
+/// quota diagnostic on exit 0, or a transcript hard-quota error). Legitimate silent turns
+/// with no error signals return `None`.
+fn empty_turn_failure_cause(
+    res_message_is_none: bool,
+    saw_unrecovered_error_step: bool,
+    latest_err_msg: Option<&str>,
+    last_error_step: Option<&ErrorStepDetail>,
+    last_hard_quota_hint: Option<&str>,
+    run_error: Option<&anyhow::Error>,
+) -> Option<String> {
+    if !res_message_is_none {
+        return None;
+    }
+    if let Some(msg) = latest_err_msg
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_hard_quota_error(s))
+    {
+        return Some(msg.chars().take(STREAM_ERROR_DETAIL_CHARS).collect());
+    }
+    if let Some(msg) = last_hard_quota_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(msg.chars().take(STREAM_ERROR_DETAIL_CHARS).collect());
+    }
+    if saw_unrecovered_error_step {
+        return Some(stream_error_cause(
+            latest_err_msg.map(str::to_string),
+            last_error_step.cloned(),
+            run_error,
+        ));
+    }
+    None
+}
+
 /// Classification of a hard quota or billing/credit exhaustion failure.
 ///
 /// Rolling windows reset automatically after a cooldown duration, whereas
@@ -1083,10 +1187,13 @@ impl<R: CliRunner> CliQuark<R> {
         }
         let _heartbeat_guard = AbortOnDrop(heartbeat_task);
         let mut last_error_step: Option<ErrorStepDetail> = None;
+        let mut saw_unrecovered_error_step = false;
+        let mut last_hard_quota_hint: Option<String> = None;
         let mut on_line = |line: &str| -> bool {
             let errors_before = acc.error_step_count();
             let changed = acc.on_line(line);
             if acc.error_step_count() > errors_before {
+                saw_unrecovered_error_step = true;
                 if let Some(detail) = classify_error_step(line) {
                     // Never downgrade an already-captured Message to a metadata-only RawEnvelope.
                     let should_update = matches!(detail, ErrorStepDetail::Message(_))
@@ -1095,6 +1202,11 @@ impl<R: CliRunner> CliQuark<R> {
                         last_error_step = Some(detail);
                     }
                 }
+            } else if saw_unrecovered_error_step && line_marks_tool_recovery(line) {
+                saw_unrecovered_error_step = false;
+            }
+            if let Some(quota_msg) = extract_stream_hard_quota_error(line) {
+                last_hard_quota_hint = Some(quota_msg);
             }
             let is_error = acc.in_error_state();
             in_error_for_line.store(is_error, std::sync::atomic::Ordering::Relaxed);
@@ -1168,6 +1280,19 @@ impl<R: CliRunner> CliQuark<R> {
         if error_step_exhausted || (in_error && res.message.is_none()) {
             let err_msg = stream_error_cause(latest_err_msg, last_error_step, run_result.as_ref().err());
             anyhow::bail!("quark stream failed with error steps: {err_msg}");
+        }
+        if let Some(cause) = empty_turn_failure_cause(
+            res.message.is_none(),
+            saw_unrecovered_error_step,
+            latest_err_msg.as_deref(),
+            last_error_step.as_ref(),
+            last_hard_quota_hint.as_deref(),
+            run_result.as_ref().err(),
+        ) {
+            if saw_unrecovered_error_step {
+                anyhow::bail!("quark stream failed with error steps: {cause}");
+            }
+            anyhow::bail!("quark stream failed with empty output: {cause}");
         }
         run_result?;
         let model = res
@@ -3497,5 +3622,140 @@ AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.
             1,
             "non-resumed 404 must fail fast without retrying"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_turn_with_cleared_error_step_surfaces_hard_quota_without_retrying() {
+        let lines = vec![
+            r#"{"event":"step_update","step_update":{"step_type":"error_message","error":{"message":"Your credit balance is too low to access the Claude API."}}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}"#.to_string(),
+            r#"{"event":"result","result":{"response":"","usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0}}}"#.to_string(),
+        ];
+        let runner = FakeRunner::with_stream_lines(vec![lines]);
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-agy-2"),
+            Flavor::Worker,
+            "claude-opus-5-5-high",
+            CliSpec::agy(),
+            runner,
+        );
+
+        let err = quark.excite(projection("do work")).await.unwrap_err();
+        let err_str = format!("{err:#}");
+        assert_eq!(
+            classify_turn_failure(&err_str),
+            TurnFailureClass::HardQuota(HardQuotaKind::CreditsExhausted),
+            "empty turn after cleared credit-exhaustion error step must classify as HardQuota(CreditsExhausted): {err_str}"
+        );
+        assert_eq!(
+            quark.runner.recorded.lock().unwrap().len(),
+            1,
+            "hard-quota empty turn must not retry internally"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_turn_with_result_error_or_plain_quota_line_surfaces_hard_quota() {
+        // Case 1: JSON result frame carries `/result/error` with empty response and exit 0.
+        let json_lines = vec![
+            r#"{"event":"result","result":{"error":"Insufficient credits remaining for this account","response":""}}"#.to_string(),
+        ];
+        let mut q1 = CliQuark::new(
+            QuarkId::new("cli-agy-2"),
+            Flavor::Worker,
+            "claude-opus-5-5-high",
+            CliSpec::agy(),
+            FakeRunner::with_stream_lines(vec![json_lines]),
+        );
+        let err1 = q1.excite(projection("do work")).await.unwrap_err().to_string();
+        assert_eq!(
+            classify_turn_failure(&err1),
+            TurnFailureClass::HardQuota(HardQuotaKind::CreditsExhausted),
+            "expected CreditsExhausted from /result/error, got: {err1}"
+        );
+
+        // Case 2: Plain-text quota line on stdout with exit 0 and no result text.
+        let plain_lines = vec![
+            "Error: Your credit balance is too low to continue.".to_string(),
+        ];
+        let mut q2 = CliQuark::new(
+            QuarkId::new("cli-agy-2"),
+            Flavor::Worker,
+            "claude-opus-5-5-high",
+            CliSpec::agy(),
+            FakeRunner::with_stream_lines(vec![plain_lines]),
+        );
+        let err2 = q2.excite(projection("do work")).await.unwrap_err().to_string();
+        assert_eq!(
+            classify_turn_failure(&err2),
+            TurnFailureClass::HardQuota(HardQuotaKind::CreditsExhausted),
+            "expected CreditsExhausted from plain stdout quota line, got: {err2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legitimate_empty_turn_and_quota_prose_do_not_false_fail() {
+        // Legitimate silent tool-only turn with exit 0 and no errors must still succeed.
+        let silent_lines = vec![
+            r#"{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command","state":"DONE"}}"#.to_string(),
+            r#"{"event":"result","result":{"response":"","usage":{"input_tokens":120,"output_tokens":15}}}"#.to_string(),
+        ];
+        let mut q_silent = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-hydrogen",
+            CliSpec::agy(),
+            FakeRunner::with_stream_lines(vec![silent_lines]),
+        );
+        let ok_silent = q_silent.excite(projection("run check")).await.expect("legitimate empty turn must succeed");
+        assert!(ok_silent.message.is_none());
+
+        // Normal turn whose assistant prose mentions "credit balance is too low" must succeed.
+        let prose_lines = vec![
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Fixed handling for credit balance is too low errors."}}"#.to_string(),
+            r#"{"event":"result","result":{"response":"Fixed handling for credit balance is too low errors.","usage":{"input_tokens":200,"output_tokens":40}}}"#.to_string(),
+        ];
+        let mut q_prose = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-hydrogen",
+            CliSpec::agy(),
+            FakeRunner::with_stream_lines(vec![prose_lines]),
+        );
+        let ok_prose = q_prose.excite(projection("explain fix")).await.expect("prose mentioning quota must succeed");
+        assert!(ok_prose.message.as_deref().unwrap_or("").contains("credit balance"));
+    }
+
+    #[test]
+    fn empty_turn_failure_cause_respects_transcript_hard_quota_and_recovers_after_tool() {
+        // Transcript-only hard quota error on an empty turn must surface even without stream error steps.
+        let cause = empty_turn_failure_cause(
+            true,
+            false,
+            Some("Your credit balance is too low"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(cause.as_deref(), Some("Your credit balance is too low"));
+
+        // Non-empty message suppresses empty-turn failure helper.
+        assert!(empty_turn_failure_cause(
+            false,
+            true,
+            Some("Your credit balance is too low"),
+            None,
+            Some("out of credits"),
+            None,
+        )
+        .is_none());
+
+        // Tool step resets unrecovered error state.
+        assert!(line_marks_tool_recovery(
+            r#"{"event":"step_update","step_update":{"step_type":"tool","tool_name":"edit_file"}}"#
+        ));
+        assert!(!line_marks_tool_recovery(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}"#
+        ));
     }
 }

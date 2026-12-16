@@ -76,6 +76,34 @@ impl NucleusHealthReport {
             && self.broken_links.is_empty()
             && self.oversized_feature_rows.is_empty()
     }
+
+    /// Return human-readable health warnings for all detected nucleus violations,
+    /// including `.hadron/nucleus/features.md` rows exceeding [`FEATURE_ROW_MAX_CHARS`].
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.budget_exceeded {
+            out.push(format!(
+                "index.md exceeds byte budget ({} / {} B)",
+                self.index_bytes, self.index_budget
+            ));
+        }
+        for link in &self.broken_links {
+            out.push(format!("broken nucleus link: {link}"));
+        }
+        for orphan in &self.orphaned_notes {
+            let name = orphan
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| orphan.display().to_string());
+            out.push(format!("orphaned nucleus note: notes/{name}"));
+        }
+        for row in &self.oversized_feature_rows {
+            out.push(format!(
+                "features.md row exceeds {FEATURE_ROW_MAX_CHARS}-char cap: {row}"
+            ));
+        }
+        out
+    }
 }
 
 /// Automated health linter auditing `.hadron/nucleus/` for integrity.
@@ -503,6 +531,35 @@ mod tests {
         assert!(!report.is_healthy());
         assert_eq!(report.oversized_feature_rows.len(), 1);
         assert!(report.oversized_feature_rows[0].starts_with("Bloated Rail ("));
+        let warnings = report.warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("features.md row exceeds 600-char cap: Bloated Rail (")),
+            "warnings must surface oversized features.md rows: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_oversized_feature_rows_boundary_at_600_vs_601_chars_and_status_lines() {
+        let exact_prefix = "| **Exact** | ";
+        let exact_suffix = " | Live | `a.rs` |";
+        let pad_exact = FEATURE_ROW_MAX_CHARS - exact_prefix.chars().count() - exact_suffix.chars().count();
+        let exact_row = format!("{exact_prefix}{}{exact_suffix}", "a".repeat(pad_exact));
+        assert_eq!(exact_row.chars().count(), FEATURE_ROW_MAX_CHARS);
+        assert!(find_oversized_feature_rows(&exact_row).is_empty());
+
+        let over_row = format!("{exact_prefix}x{}{exact_suffix}", "a".repeat(pad_exact));
+        assert_eq!(over_row.chars().count(), FEATURE_ROW_MAX_CHARS + 1);
+        assert_eq!(
+            find_oversized_feature_rows(&over_row),
+            vec![format!("Exact ({} chars)", FEATURE_ROW_MAX_CHARS + 1)]
+        );
+
+        let over_status = format!("- **Status**: {}", "s".repeat(FEATURE_ROW_MAX_CHARS));
+        let status_hits = find_oversized_feature_rows(&over_status);
+        assert_eq!(status_hits.len(), 1);
+        assert!(status_hits[0].contains("Status:"));
     }
 }
 

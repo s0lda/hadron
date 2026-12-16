@@ -9,9 +9,10 @@ use secrets::secret_status;
 // settings.rs (`pub(super)` there = visible to `app`).
 pub(super) use secrets::SecretStatus;
 pub(super) use acp_probe::{
-    begin_cli_update, begin_cli_version_probe, effective_cli_spec_for_id,
-    effective_cli_spec_for_seat, finish_cli_update, finish_cli_version_probe,
-    CliVersionProbeState,
+    any_cli_probe_in_flight, begin_cli_update, begin_cli_version_probe,
+    cli_seat_has_update_available, collect_cli_version_targets, count_cli_updates_available,
+    effective_cli_spec_for_id, effective_cli_spec_for_seat, finish_cli_update,
+    finish_cli_version_probe, CliVersionProbeState,
 };
 #[cfg(test)]
 pub(super) use acp_probe::should_auto_probe_cli_version;

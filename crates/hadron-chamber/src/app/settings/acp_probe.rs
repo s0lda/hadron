@@ -45,6 +45,66 @@ pub(in crate::app) fn effective_cli_spec_for_id(
         .and_then(effective_cli_spec_for_seat)
 }
 
+/// Collect every `Transport::Cli` seat across the repo-resolved team and global
+/// catalogue with a non-empty executable, sorted deterministically by seat ID
+/// (repo overrides take precedence over global catalogue definitions).
+pub(in crate::app) fn collect_cli_version_targets(
+    team: &Team,
+    global: &Team,
+) -> Vec<(String, hadron_lattice::CliSpec)> {
+    let mut by_id = std::collections::BTreeMap::new();
+    let resolved = resolve_team(team, global);
+    for seat in &resolved.quarks {
+        if let Some(spec) = effective_cli_spec_for_seat(seat) {
+            by_id.insert(seat.id.as_str().to_string(), spec);
+        }
+    }
+    for seat in &global.quarks {
+        if !by_id.contains_key(seat.id.as_str()) {
+            if let Some(spec) = effective_cli_spec_for_seat(seat) {
+                by_id.insert(seat.id.as_str().to_string(), spec);
+            }
+        }
+    }
+    by_id.into_iter().collect()
+}
+
+/// True when `seat_id`'s cached CLI version probe reports `CliVersionStatus::UpdateAvailable`.
+pub(in crate::app) fn cli_seat_has_update_available(
+    probes: &std::collections::HashMap<String, CliVersionProbeState>,
+    seat_id: &str,
+) -> bool {
+    matches!(
+        probes.get(seat_id),
+        Some(CliVersionProbeState::Ready(report))
+            if report.status == hadron_gluon::adapter::cli_version::CliVersionStatus::UpdateAvailable
+    )
+}
+
+/// Count how many CLI seats in `targets` currently have `UpdateAvailable` cached.
+pub(in crate::app) fn count_cli_updates_available(
+    probes: &std::collections::HashMap<String, CliVersionProbeState>,
+    targets: &[(String, hadron_lattice::CliSpec)],
+) -> usize {
+    targets
+        .iter()
+        .filter(|(id, _)| cli_seat_has_update_available(probes, id))
+        .count()
+}
+
+/// True when any CLI seat in `targets` currently has a version probe or update in flight.
+pub(in crate::app) fn any_cli_probe_in_flight(
+    probes: &std::collections::HashMap<String, CliVersionProbeState>,
+    targets: &[(String, hadron_lattice::CliSpec)],
+) -> bool {
+    targets.iter().any(|(id, _)| {
+        matches!(
+            probes.get(id),
+            Some(CliVersionProbeState::Probing | CliVersionProbeState::Updating)
+        )
+    })
+}
+
 /// Whether opening Settings for `seat_id` should automatically trigger a CLI version probe.
 /// Skips when a probe/update is already in flight or when a `Ready` report for the same
 /// executable is already cached.
@@ -503,6 +563,23 @@ impl super::Chamber {
             }
         })
         .detach();
+    }
+
+    /// Probe all configured CLI quarks (repo-adopted and catalogue) off the UI thread.
+    /// Skips seats already probing/updating and returns the number of probes started.
+    pub(in crate::app) fn start_all_cli_version_probes(&mut self, cx: &mut Context<Self>) -> usize {
+        let targets = collect_cli_version_targets(&self.team, &self.global);
+        let mut started = 0usize;
+        for (seat_id, spec) in targets {
+            if !matches!(
+                self.cli_version_probes.get(&seat_id),
+                Some(CliVersionProbeState::Probing | CliVersionProbeState::Updating)
+            ) {
+                self.start_cli_version_probe(&seat_id, spec, cx);
+                started += 1;
+            }
+        }
+        started
     }
 
     /// Run a user-triggered CLI binary update strictly off the UI thread, update the cached

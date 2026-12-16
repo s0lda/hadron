@@ -229,6 +229,83 @@ impl super::Chamber {
             }
         }
 
+        // Batch "Check All CLI Versions" action when CLI quarks exist
+        let cli_targets = super::collect_cli_version_targets(&self.team, &self.global);
+        if !cli_targets.is_empty() {
+            let cli_probing_any =
+                super::any_cli_probe_in_flight(&self.cli_version_probes, &cli_targets);
+            let cli_updates_avail =
+                super::count_cli_updates_available(&self.cli_version_probes, &cli_targets);
+            let mut check_all_btn = h_flex()
+                .id("settings-check-all-cli-versions")
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .w_full()
+                .px_2()
+                .py_1()
+                .mt_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if cli_updates_avail > 0 {
+                    gpui::Hsla::from(theme::warning())
+                } else {
+                    theme::hairline_border()
+                })
+                .bg(theme::bg_surface())
+                .tooltip(|window, cx| {
+                    Tooltip::new("Check installed and latest versions for all CLI quarks")
+                        .build(window, cx)
+                })
+                .child(
+                    Icon::new(if cli_probing_any {
+                        IconName::LoaderCircle
+                    } else {
+                        IconName::Redo
+                    })
+                    .xsmall()
+                    .text_color(theme::text_secondary()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .truncate()
+                        .child(if cli_probing_any {
+                            "Checking CLIs…"
+                        } else {
+                            "Check All CLI Versions"
+                        }),
+                )
+                .when(cli_updates_avail > 0, |row| {
+                    row.child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(theme::bg_surface_raised())
+                            .border_1()
+                            .border_color(theme::warning())
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::warning())
+                            .flex_shrink_0()
+                            .child(format!("{cli_updates_avail}")),
+                    )
+                });
+            if cli_probing_any {
+                check_all_btn = check_all_btn.cursor_default().opacity(0.6);
+            } else {
+                check_all_btn = check_all_btn
+                    .hover(|s| s.bg(theme::bg_elevated()).border_color(theme::accent()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_all_cli_version_probes(cx);
+                    }));
+            }
+            nav = nav.child(check_all_btn);
+        }
+
         // "+ Add Quark" quick action at the bottom of sidebar roster list
         nav = nav.child(
             h_flex()
@@ -1059,11 +1136,28 @@ impl super::Chamber {
                         .is_some();
                     let effective_state =
                         effective_presence_state(r.state, r.adopted, r.enabled, has_activity);
+                    let cli_update_avail =
+                        super::cli_seat_has_update_available(&self.cli_version_probes, qid);
+                    let update_dot_id =
+                        SharedString::from(format!("settings-cli-update-dot-{qid}"));
                     Some(
                         h_flex()
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
+                            .when(cli_update_avail, |row| {
+                                row.child(
+                                    div()
+                                        .id(update_dot_id)
+                                        .size(px(7.0))
+                                        .rounded_full()
+                                        .bg(theme::warning())
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("CLI binary update available")
+                                                .build(window, cx)
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .px_1()
@@ -3836,5 +3930,82 @@ mod overlay_tests {
         assert_eq!(not_found.badge_text, "Not found");
         assert_eq!(not_found.badge_tone, CliVersionBadgeTone::Error);
         assert!(not_found.detail_is_error);
+    }
+
+    #[test]
+    fn settings_batch_cli_probe_helpers_and_sidebar_update_indicator() {
+        use hadron_gluon::adapter::cli_version::{CliVersionReport, CliVersionStatus, SemVer};
+        use hadron_lattice::{CliSpec, Flavor, QuarkId, Seat, Team, Transport};
+        use std::collections::HashMap;
+
+        let mut repo_seat =
+            Seat::cli(QuarkId::new("cli-agy"), "antigravity", "gemini-4-hydrogen", Flavor::Worker);
+        repo_seat.cli = Some(CliSpec::generic("agy-repo".to_string(), vec![]));
+
+        let mut global_override =
+            Seat::cli(QuarkId::new("cli-agy"), "antigravity", "gemini-4-hydrogen", Flavor::Worker);
+        global_override.cli = Some(CliSpec::generic("agy-global".to_string(), vec![]));
+
+        let global_catalogue_cli =
+            Seat::cli(QuarkId::new("cli-claude"), "claude", "claude-sonnet-4-5", Flavor::Worker);
+
+        let mut global_acp =
+            Seat::cli(QuarkId::new("acp-agy"), "antigravity", "gemini", Flavor::Worker);
+        global_acp.transport = Transport::Acp;
+
+        let team = Team {
+            quarks: vec![repo_seat],
+            ..Default::default()
+        };
+        let global = Team {
+            quarks: vec![global_override, global_catalogue_cli, global_acp],
+            ..Default::default()
+        };
+
+        let targets = super::super::collect_cli_version_targets(&team, &global);
+        let ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["cli-agy", "cli-claude"]);
+        assert_eq!(targets[0].1.program, "agy-repo", "repo override must win over global");
+        assert_eq!(targets[1].1.program, "claude", "catalogue CLI seat must be included");
+
+        let mut probes = HashMap::new();
+        assert!(!super::super::cli_seat_has_update_available(&probes, "cli-agy"));
+        assert_eq!(super::super::count_cli_updates_available(&probes, &targets), 0);
+        assert!(!super::super::any_cli_probe_in_flight(&probes, &targets));
+
+        probes.insert(
+            "cli-agy".to_string(),
+            super::super::CliVersionProbeState::Probing,
+        );
+        assert!(super::super::any_cli_probe_in_flight(&probes, &targets));
+
+        probes.insert(
+            "cli-claude".to_string(),
+            super::super::CliVersionProbeState::Ready(CliVersionReport {
+                program: "claude".to_string(),
+                installed: Some(SemVer { major: 1, minor: 0, patch: 0, prerelease: None }),
+                installed_raw: Some("1.0.0".to_string()),
+                latest: Some(SemVer { major: 1, minor: 1, patch: 0, prerelease: None }),
+                latest_raw: Some("1.1.0".to_string()),
+                status: CliVersionStatus::UpdateAvailable,
+                update_command_display: Some("claude update".to_string()),
+                note: None,
+                error: None,
+            }),
+        );
+        assert!(super::super::cli_seat_has_update_available(&probes, "cli-claude"));
+        assert!(!super::super::cli_seat_has_update_available(&probes, "cli-agy"));
+        assert_eq!(super::super::count_cli_updates_available(&probes, &targets), 1);
+
+        // Source-wiring guard: sidebar exposes batch Check All button and per-quark update dot.
+        let src = include_str!("overlay.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            prod.contains("settings-check-all-cli-versions")
+                && prod.contains("start_all_cli_version_probes")
+                && prod.contains("settings-cli-update-dot-")
+                && prod.contains("cli_seat_has_update_available"),
+            "Settings sidebar must wire batch Check All CLI Versions trigger and per-quark update dot"
+        );
     }
 }
