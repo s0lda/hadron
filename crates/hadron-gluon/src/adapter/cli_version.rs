@@ -608,10 +608,123 @@ fn first_clean_line(raw: &str) -> Option<String> {
         })
 }
 
+pub const MAX_CONCURRENT_VERSION_PROBES: usize = 6;
+
+/// Resolve the effective [`CliSpec`] for a `Transport::Cli` seat, matching
+/// `QuarkKind::from_seat` resolution (`seat.cli` -> `CliSpec::preset` ->
+/// `seat.command` generic spec). Returns `None` for non-CLI seats or seats with
+/// no executable configured.
+pub fn effective_cli_spec_for_seat(seat: &hadron_lattice::Seat) -> Option<CliSpec> {
+    if seat.transport != hadron_lattice::Transport::Cli {
+        return None;
+    }
+    let spec = seat.cli.clone().or_else(|| {
+        CliSpec::preset(&seat.vendor).or_else(|| {
+            seat.command
+                .as_ref()
+                .map(|cmd| CliSpec::generic(cmd.program.clone(), cmd.args.clone()))
+        })
+    })?;
+    (!spec.program.trim().is_empty()).then_some(spec)
+}
+
 /// Probe a CLI quark's installed version (host or WSL, bounded to 8s) and check
 /// its upstream [`CliLatestSource`] (bounded to 6s / 1 MiB) if configured.
 pub fn probe_cli_version(spec: &CliSpec, work_dir: &Path) -> CliVersionReport {
     probe_cli_version_with_timeout(spec, work_dir, VERSION_PROBE_TIMEOUT)
+}
+
+/// Probe multiple CLI specs concurrently using a bounded worker pool
+/// (at most [`MAX_CONCURRENT_VERSION_PROBES`] worker threads), preserving each
+/// seat's bounded timeout and deterministic input order.
+pub fn probe_cli_versions_concurrent(
+    specs: &[CliSpec],
+    work_dir: &Path,
+) -> Vec<CliVersionReport> {
+    probe_cli_versions_concurrent_with_timeout(
+        specs,
+        work_dir,
+        VERSION_PROBE_TIMEOUT,
+        MAX_CONCURRENT_VERSION_PROBES,
+    )
+}
+
+fn probe_cli_versions_concurrent_with_timeout(
+    specs: &[CliSpec],
+    work_dir: &Path,
+    timeout: Duration,
+    max_workers: usize,
+) -> Vec<CliVersionReport> {
+    probe_cli_versions_concurrent_with(specs, max_workers, |spec| {
+        probe_cli_version_with_timeout(spec, work_dir, timeout)
+    })
+}
+
+fn probe_cli_versions_concurrent_with<F>(
+    specs: &[CliSpec],
+    max_workers: usize,
+    probe_one: F,
+) -> Vec<CliVersionReport>
+where
+    F: Fn(&CliSpec) -> CliVersionReport + Sync,
+{
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = max_workers.clamp(1, MAX_CONCURRENT_VERSION_PROBES).min(specs.len());
+    if worker_count <= 1 {
+        return specs.iter().map(&probe_one).collect();
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut indexed: Vec<(usize, CliVersionReport)> = Vec::with_capacity(specs.len());
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= specs.len() {
+                        break;
+                    }
+                    let report = probe_one(&specs[idx]);
+                    local.push((idx, report));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(chunk) = handle.join() {
+                indexed.extend(chunk);
+            }
+        }
+    });
+
+    let mut slots: Vec<Option<CliVersionReport>> = vec![None; specs.len()];
+    for (idx, report) in indexed {
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(report);
+        }
+    }
+    specs
+        .iter()
+        .zip(slots)
+        .map(|(spec, slot)| {
+            slot.unwrap_or_else(|| CliVersionReport {
+                program: spec.program.clone(),
+                installed: None,
+                installed_raw: None,
+                latest: None,
+                latest_raw: None,
+                status: CliVersionStatus::NotFound,
+                update_command_display: spec.effective_update_command_display(),
+                note: None,
+                error: Some(format!("version probe worker panicked for '{}'", spec.program)),
+            })
+        })
+        .collect()
 }
 
 fn probe_cli_version_with_timeout(
@@ -1013,5 +1126,116 @@ mod tests {
             assert!(ok_res.summary.contains("echo updated"));
             assert_eq!(ok_res.report_after.installed, Some(sv(1, 2, 3, None)));
         }
+    }
+
+    #[test]
+    fn effective_cli_spec_for_seat_resolves_cli_and_skips_non_cli() {
+        use hadron_lattice::{AcpCommand, Flavor, QuarkId, Seat, Transport};
+
+        let preset_seat = Seat::cli(QuarkId::new("cli-agy"), "agy", "gemini", Flavor::Worker);
+        assert_eq!(
+            effective_cli_spec_for_seat(&preset_seat).map(|s| s.program),
+            Some("agy".to_string())
+        );
+
+        let mut custom_seat =
+            Seat::cli(QuarkId::new("cli-custom"), "custom", "model", Flavor::Worker);
+        custom_seat.command = Some(AcpCommand {
+            program: "my-cli".to_string(),
+            args: vec!["--print".to_string()],
+        });
+        assert_eq!(
+            effective_cli_spec_for_seat(&custom_seat).map(|s| s.program),
+            Some("my-cli".to_string())
+        );
+
+        let mut acp_seat = preset_seat;
+        acp_seat.transport = Transport::Acp;
+        assert!(effective_cli_spec_for_seat(&acp_seat).is_none());
+    }
+
+    #[test]
+    fn probe_cli_versions_concurrent_bounds_workers_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let empty: Vec<CliVersionReport> = probe_cli_versions_concurrent(&[], Path::new("."));
+        assert!(empty.is_empty());
+
+        let specs: Vec<CliSpec> = (0..12)
+            .map(|i| CliSpec::generic(format!("cli-{i:02}"), vec![]))
+            .collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+
+        let reports = probe_cli_versions_concurrent_with(&specs, 99, |spec| {
+            let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now_active, Ordering::SeqCst);
+
+            let idx: usize = spec
+                .program
+                .strip_prefix("cli-")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            // Reverse sleep skew so earlier indices finish slower than later ones,
+            // proving output order follows input order rather than completion order.
+            let sleep_ms = if idx < 4 { 25 } else { 5 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+
+            active.fetch_sub(1, Ordering::SeqCst);
+            CliVersionReport {
+                program: spec.program.clone(),
+                installed: Some(sv(1, 0, idx as u64, None)),
+                installed_raw: Some(format!("1.0.{idx}")),
+                latest: None,
+                latest_raw: None,
+                status: CliVersionStatus::InstalledOnly,
+                update_command_display: None,
+                note: None,
+                error: None,
+            }
+        });
+
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak <= MAX_CONCURRENT_VERSION_PROBES,
+            "worker count {observed_peak} exceeded cap {MAX_CONCURRENT_VERSION_PROBES}"
+        );
+        assert!(
+            observed_peak > 1,
+            "expected concurrent execution across multiple workers, got peak={observed_peak}"
+        );
+        assert_eq!(reports.len(), specs.len());
+        for (idx, (spec, report)) in specs.iter().zip(reports.iter()).enumerate() {
+            assert_eq!(report.program, spec.program, "order mismatch at {idx}");
+            assert_eq!(report.installed, Some(sv(1, 0, idx as u64, None)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_versions_concurrent_executes_real_probes_and_bounded_timeouts() {
+        let mut echo_a = CliSpec::generic("echo".into(), vec![]);
+        echo_a.version_args = Some(vec!["1.2.3".into()]);
+        let missing = CliSpec::generic("hadron-nonexistent-cli-binary-xyz".into(), vec![]);
+        let mut slow = CliSpec::generic("sleep".into(), vec![]);
+        slow.version_args = Some(vec!["30".into()]);
+        let mut echo_b = CliSpec::generic("echo".into(), vec![]);
+        echo_b.version_args = Some(vec!["4.5.6".into()]);
+
+        let specs = vec![echo_a, missing, slow, echo_b];
+        let reports = probe_cli_versions_concurrent_with_timeout(
+            &specs,
+            Path::new("."),
+            Duration::from_millis(120),
+            MAX_CONCURRENT_VERSION_PROBES,
+        );
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0].installed, Some(sv(1, 2, 3, None)));
+        assert_eq!(reports[1].status, CliVersionStatus::NotFound);
+        assert!(reports[2]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")));
+        assert_eq!(reports[3].installed, Some(sv(4, 5, 6, None)));
     }
 }

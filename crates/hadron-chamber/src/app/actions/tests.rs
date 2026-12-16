@@ -2938,3 +2938,65 @@ fn cli_version_probes_state_transitions_and_seat_resolution() {
     );
     assert!(effective_cli_spec_for_id(&repo_team, &global_team, "unknown-seat").is_none());
 }
+
+#[test]
+fn probe_cli_targets_concurrent_preserves_target_order_and_updates_probe_map() {
+    use crate::app::actions::commands::probe_cli_targets_concurrent;
+    use crate::app::settings::{
+        begin_cli_version_probe, finish_cli_version_probe, CliVersionProbeState,
+    };
+    use hadron_gluon::adapter::cli_version::CliVersionStatus;
+    use hadron_lattice::CliSpec;
+    use std::collections::HashMap;
+
+    let mut targets = Vec::new();
+    #[cfg(unix)]
+    {
+        let mut echo_a = CliSpec::generic("echo".into(), vec![]);
+        echo_a.version_args = Some(vec!["1.2.3".into()]);
+        targets.push(("cli-a".to_string(), "Alpha".to_string(), echo_a));
+    }
+    targets.push((
+        "cli-missing".to_string(),
+        "Missing".to_string(),
+        CliSpec::generic("hadron-nonexistent-cli-binary-xyz".into(), vec![]),
+    ));
+    #[cfg(unix)]
+    {
+        let mut echo_b = CliSpec::generic("echo".into(), vec![]);
+        echo_b.version_args = Some(vec!["4.5.6".into()]);
+        targets.push(("cli-b".to_string(), "Beta".to_string(), echo_b));
+    }
+
+    let mut probes: HashMap<String, CliVersionProbeState> = HashMap::new();
+    for (id, _, _) in &targets {
+        assert!(begin_cli_version_probe(&mut probes, id));
+    }
+
+    let results = probe_cli_targets_concurrent(targets, std::path::Path::new("."));
+    for (id, _, report) in &results {
+        finish_cli_version_probe(&mut probes, id, report.clone());
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0, "cli-a");
+        assert_eq!(results[0].2.status, CliVersionStatus::InstalledOnly);
+        assert_eq!(results[1].0, "cli-missing");
+        assert_eq!(results[1].2.status, CliVersionStatus::NotFound);
+        assert_eq!(results[2].0, "cli-b");
+        assert_eq!(results[2].2.status, CliVersionStatus::InstalledOnly);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "cli-missing");
+        assert_eq!(results[0].2.status, CliVersionStatus::NotFound);
+    }
+
+    assert!(matches!(
+        probes.get("cli-missing"),
+        Some(CliVersionProbeState::Ready(r)) if r.status == CliVersionStatus::NotFound
+    ));
+}

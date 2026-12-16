@@ -179,3 +179,22 @@ The Chamber Event Log (`ChatTab::Log`) provides dense, console-like audit record
 
 Press `Ctrl+/` (`Cmd+/` on macOS) or click the titlebar Shortcuts quick-button to open the live in-app **Keyboard Shortcuts** legend (`SHORTCUT_GROUPS`). Key highlights include `Ctrl+F` / `Cmd+F` (context-aware Find across Chat, Event Log, and active Inspector rail search inputs), `Alt+Shift+Left/Right` (Roster tab switching), `Alt+[/]` (Git subtab switching), `Ctrl+Shift+L` / `Cmd+Shift+L` (Light/Dark theme polarity toggle), `Ctrl+O` / `Cmd+O` (Project Switcher), and `Esc` (dismiss active modal or clear focused search filter).
 
+---
+
+## 💻 Headless CLI Subcommands
+
+Alongside the Chamber UI, `hadron` exposes headless CLI subcommands (compiling cleanly with `--no-default-features`):
+
+| Subcommand | Syntax | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `hadron init` | `hadron init` | Initialize Git repository and auto-discover Quark roster. | `hadron init` |
+| `hadron run` | `hadron run [--wait] [--timeout <secs>] [--repo <path>] [--json] <prompt>` | Submit a headless swarm turn. | `hadron run --wait --json "Summarize diff"` |
+| `hadron ci` | `hadron ci [--plan <path>] [--wait] [--timeout <secs>] [--repo <path>] [--json]` | Run an autonomous headless CI plan. | `hadron ci --plan .hadron/docs/plans/task.md --wait` |
+| `hadron audit-diff` | `hadron audit-diff [--base <ref> \| --staged \| --working-tree \| --commit <rev>] [--format <markdown\|json\|github\|sarif>] [--strict] [--liveness] [--repo <path>]` | Run fail-closed static diff audit. | `hadron audit-diff --working-tree --liveness` |
+| `hadron rules` | `hadron rules [list \| init <preset> \| validate \| test] [--strict] [--repo <path>] [--json]` | Manage and dry-run `.hadron/rules.json` gate rules. | `hadron rules list --json` |
+| `hadron hook` | `hadron hook [install \| uninstall \| status] [--pre-commit \| --pre-push \| --all] [--strict] [--force] [--repo <path>] [--json]` | Manage Hadron Git audit hooks. | `hadron hook status --json` |
+| `hadron eval` | `hadron eval [FIELD] [--recent <N>] [--baseline <path>] [--team <path>] [--json]` | Evaluate trajectory metrics from `field.jsonl`. | `hadron eval --recent 5 --json` |
+| `hadron cli` | `hadron cli [status [<id>\|all] \| update (<id>\|all)] [--repo <path>] [--team <path>] [--json]` | Concurrently probe installed vs. latest CLI quark binary versions (`status`) or run user-requested CLI updates (`update`). | `hadron cli status --json` |
+| `hadron mcp` | `hadron mcp [<field.jsonl> \| --field <path>]` | Run stdio MCP bridge to the running gluon daemon. | `hadron mcp --field .hadron/field.jsonl` |
+| `hadron update` | `hadron update [--version <v>]` | Self-update Hadron to latest or specific release version. | `hadron update` |
+

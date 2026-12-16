@@ -18,6 +18,7 @@ pub enum CliAction {
     Rules(Vec<String>),
     Hook(Vec<String>),
     Eval(Vec<String>),
+    Cli(Vec<String>),
     Mcp(Vec<String>),
     LaunchChamber,
 }
@@ -58,6 +59,7 @@ pub fn parse_cli_action(args: &[String]) -> CliAction {
         "rules" => CliAction::Rules(args[2..].to_vec()),
         "hook" => CliAction::Hook(args[2..].to_vec()),
         "eval" => CliAction::Eval(args[2..].to_vec()),
+        "cli" => CliAction::Cli(args[2..].to_vec()),
         "mcp" => CliAction::Mcp(args[2..].to_vec()),
         _ => CliAction::LaunchChamber,
     }
@@ -84,6 +86,7 @@ pub fn format_help() -> String {
          \x20   rules [ACTION] [FLAGS]      Manage and test `.hadron/rules.json` gate rules (`list`, `init <preset>`, `validate`, `test`, `--strict`, `--repo <path>`, `--json`)\n\
          \x20   hook <ACTION> [FLAGS]       Manage Git audit hooks (`install`, `uninstall`, `status`, `--pre-commit`, `--pre-push`, `--all`, `--strict`, `--force`, `--repo <path>`, `--json`)\n\
          \x20   eval [FIELD] [FLAGS]        Evaluate trajectory metrics from `field.jsonl` (`--recent <N>`, `--baseline <path>`, `--team <path>`, `--json`)\n\
+         \x20   cli [ACTION] [FLAGS]        Check or update CLI quark binaries (`status`, `update [<id>|all]`, `--repo <path>`, `--team <path>`, `--json`)\n\
          \x20   mcp [FIELD] [FLAGS]         Run stdio MCP bridge to the running gluon daemon (`--field <path>`)\n\
          \x20   update [--version <v>]      Self-update to latest or specific release version\n"
     )
@@ -638,6 +641,575 @@ pub fn run_cli_update(target_version: Option<&str>) -> Result<(), String> {
 
 /// Default wall-clock wait timeout (seconds) for `hadron run --wait` / `hadron ci --wait`.
 pub const DEFAULT_HEADLESS_TIMEOUT_SECS: u64 = 600;
+
+/// Usage string for `hadron cli`.
+pub const CLI_USAGE: &str =
+    "usage: hadron cli [status [<id>|all] | update (<id>|all)] [--repo <path>] [--team <path>] [--json]";
+
+const CLI_HELP: &str = "Inspect installed vs latest CLI quark binary versions and run user-requested CLI updates.\n\
+  status [<id>|all]    Probe CLI quark binary versions concurrently (default)\n\
+  update (<id>|all)    Run the configured update command for one CLI quark or all adopted CLI quarks\n\
+  --repo <path>        Repository root to inspect (default: current directory)\n\
+  --team <path>        Explicit team.json path (overrides repo team discovery)\n\
+  --json               Emit structured JSON output\n\
+  -h, --help           Print help information";
+
+/// Parsed action for `hadron cli`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliSubcommandAction {
+    Status { target: Option<String> },
+    Update { target: Option<String>, all: bool },
+}
+
+/// Parsed CLI arguments for `hadron cli`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliSubcommandArgs {
+    pub action: CliSubcommandAction,
+    pub repo: Option<PathBuf>,
+    pub team: Option<PathBuf>,
+    pub json: bool,
+    pub help: bool,
+}
+
+/// Per-quark row in `hadron cli status --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CliStatusRowReport {
+    pub id: String,
+    pub display_name: String,
+    pub adopted: bool,
+    #[serde(flatten)]
+    pub report: hadron_gluon::adapter::cli_version::CliVersionReport,
+}
+
+/// Top-level JSON output for `hadron cli status --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CliStatusCliOutput {
+    pub ok: bool,
+    pub action: &'static str,
+    pub repo_root: String,
+    pub results: Vec<CliStatusRowReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Per-quark row in `hadron cli update --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CliUpdateRowReport {
+    pub id: String,
+    pub display_name: String,
+    pub adopted: bool,
+    #[serde(flatten)]
+    pub result: hadron_gluon::adapter::cli_version::CliUpdateResult,
+}
+
+/// Top-level JSON output for `hadron cli update --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CliUpdateCliOutput {
+    pub ok: bool,
+    pub action: &'static str,
+    pub repo_root: String,
+    pub results: Vec<CliUpdateRowReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parse arguments passed after `hadron cli`.
+pub fn parse_cli_subcommand_args(args: &[String]) -> Result<CliSubcommandArgs, String> {
+    let mut repo: Option<PathBuf> = None;
+    let mut team: Option<PathBuf> = None;
+    let mut json = false;
+    let mut help = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut it = args.iter();
+
+    while let Some(arg) = it.next() {
+        if arg == "-h" || arg == "--help" {
+            help = true;
+            continue;
+        }
+        if arg == "--json" {
+            json = true;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--repo=") {
+            if val.trim().is_empty() {
+                return Err("--repo requires a non-empty path".to_string());
+            }
+            if repo.is_some() {
+                return Err("unexpected duplicate `--repo` flag".to_string());
+            }
+            repo = Some(PathBuf::from(val));
+            continue;
+        }
+        if arg == "--repo" {
+            let Some(val) = it.next() else {
+                return Err("--repo requires a path".to_string());
+            };
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err("--repo requires a valid path".to_string());
+            }
+            if repo.is_some() {
+                return Err("unexpected duplicate `--repo` flag".to_string());
+            }
+            repo = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--team=") {
+            if val.trim().is_empty() {
+                return Err("--team requires a non-empty path".to_string());
+            }
+            if team.is_some() {
+                return Err("unexpected duplicate `--team` flag".to_string());
+            }
+            team = Some(PathBuf::from(val));
+            continue;
+        }
+        if arg == "--team" {
+            let Some(val) = it.next() else {
+                return Err("--team requires a path".to_string());
+            };
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err("--team requires a valid path".to_string());
+            }
+            if team.is_some() {
+                return Err("unexpected duplicate `--team` flag".to_string());
+            }
+            team = Some(PathBuf::from(val));
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}`"));
+        }
+        positionals.push(arg.clone());
+    }
+
+    if help {
+        return Ok(CliSubcommandArgs {
+            action: CliSubcommandAction::Status { target: None },
+            repo,
+            team,
+            json,
+            help: true,
+        });
+    }
+
+    let action = match positionals.as_slice() {
+        [] => CliSubcommandAction::Status { target: None },
+        [sub] if sub.eq_ignore_ascii_case("status") => CliSubcommandAction::Status { target: None },
+        [sub, target] if sub.eq_ignore_ascii_case("status") => {
+            if target.eq_ignore_ascii_case("all") {
+                CliSubcommandAction::Status { target: None }
+            } else {
+                CliSubcommandAction::Status {
+                    target: Some(target.clone()),
+                }
+            }
+        }
+        [sub] if sub.eq_ignore_ascii_case("update") || sub.eq_ignore_ascii_case("upgrade") => {
+            return Err("`update` requires a quark `<id>` or `all`".to_string());
+        }
+        [sub, target]
+            if sub.eq_ignore_ascii_case("update") || sub.eq_ignore_ascii_case("upgrade") =>
+        {
+            if target.eq_ignore_ascii_case("all") {
+                CliSubcommandAction::Update {
+                    target: None,
+                    all: true,
+                }
+            } else {
+                CliSubcommandAction::Update {
+                    target: Some(target.clone()),
+                    all: false,
+                }
+            }
+        }
+        [target] if target.starts_with('@') => CliSubcommandAction::Status {
+            target: Some(target.clone()),
+        },
+        [other, ..] => {
+            return Err(format!("unknown action or unexpected argument `{other}`"));
+        }
+    };
+
+    Ok(CliSubcommandArgs {
+        action,
+        repo,
+        team,
+        json,
+        help: false,
+    })
+}
+
+fn load_cli_teams(
+    repo_root: &Path,
+    explicit_team: Option<&Path>,
+) -> Result<(hadron_lattice::Team, hadron_lattice::Team), String> {
+    let anchor_field = repo_root.join(".hadron").join("field.jsonl");
+    if let Some(team_path) = explicit_team {
+        let text = std::fs::read_to_string(team_path).map_err(|e| {
+            format!("Failed to read team file {}: {e}", team_path.display())
+        })?;
+        let repo_team = hadron_lattice::parse_team(&text).map_err(|e| {
+            format!("Failed to parse team file {}: {e}", team_path.display())
+        })?;
+        let global_team = if repo_team.roster.is_empty() {
+            hadron_lattice::Team::default()
+        } else {
+            let global_path = hadron_lattice::team_config_path()
+                .filter(|g| g.as_path() != team_path);
+            let mut g = global_path
+                .as_deref()
+                .map(hadron_lattice::load_team)
+                .unwrap_or_default();
+            hadron_lattice::merge_wsl_catalogue(&mut g, &anchor_field);
+            g
+        };
+        return Ok((repo_team, global_team));
+    }
+
+    let team_path = hadron_lattice::repo_team_for_field(&anchor_field);
+    let global_path = hadron_lattice::team_config_path()
+        .filter(|g| Some(g.as_path()) != team_path.as_deref());
+    let repo_team = team_path
+        .as_deref()
+        .map(hadron_lattice::load_team)
+        .unwrap_or_default();
+    let mut global_team = global_path
+        .as_deref()
+        .map(hadron_lattice::load_team)
+        .unwrap_or_default();
+    hadron_lattice::merge_wsl_catalogue(&mut global_team, &anchor_field);
+    Ok((repo_team, global_team))
+}
+
+fn seat_display_name(seat: &hadron_lattice::Seat) -> String {
+    seat.display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| seat.id.as_str().to_string())
+}
+
+fn resolve_cli_targets_from_teams(
+    repo_team: &hadron_lattice::Team,
+    global_team: &hadron_lattice::Team,
+    target: Option<&str>,
+    require_adopted_for_all: bool,
+) -> Result<Vec<(String, String, bool, hadron_lattice::CliSpec)>, String> {
+    let resolved = hadron_lattice::resolve_team(repo_team, global_team);
+
+    if let Some(raw_target) = target {
+        let needle = raw_target.trim().strip_prefix('@').unwrap_or(raw_target.trim());
+        let mut candidates: Vec<(&hadron_lattice::Seat, bool)> = resolved
+            .quarks
+            .iter()
+            .map(|s| (s, true))
+            .collect();
+        for g in &global_team.quarks {
+            if resolved.get(&g.id).is_none() {
+                candidates.push((g, false));
+            }
+        }
+
+        let matched = candidates
+            .iter()
+            .copied()
+            .find(|(s, _)| s.id.as_str() == needle)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|(s, _)| s.id.as_str().eq_ignore_ascii_case(needle))
+            });
+
+        let (seat, adopted) = if let Some(hit) = matched {
+            hit
+        } else {
+            let name_hits: Vec<(&hadron_lattice::Seat, bool)> = candidates
+                .into_iter()
+                .filter(|(s, _)| seat_display_name(s).eq_ignore_ascii_case(needle))
+                .collect();
+            match name_hits.as_slice() {
+                [] => {
+                    let safe = crate::text::sanitize_cli_code_token(raw_target);
+                    return Err(format!("Quark `{safe}` not found in the roster."));
+                }
+                [only] => *only,
+                many => {
+                    let ids: Vec<&str> = many.iter().map(|(s, _)| s.id.as_str()).collect();
+                    let safe = crate::text::sanitize_cli_code_token(raw_target);
+                    return Err(format!(
+                        "Multiple quarks match `{safe}` ({}); pass a specific quark ID.",
+                        ids.join(", ")
+                    ));
+                }
+            }
+        };
+
+        let display_name = seat_display_name(seat);
+        let Some(spec) = hadron_gluon::adapter::cli_version::effective_cli_spec_for_seat(seat) else {
+            let safe_name = crate::text::sanitize_cli_code_token(&display_name);
+            let safe_id = crate::text::sanitize_cli_code_token(seat.id.as_str());
+            return Err(format!("`{safe_name}` (`{safe_id}`) does not use a CLI transport."));
+        };
+        return Ok(vec![(
+            seat.id.as_str().to_string(),
+            display_name,
+            adopted,
+            spec,
+        )]);
+    }
+
+    let collect = |only_adopted: bool| -> Vec<(String, String, bool, hadron_lattice::CliSpec)> {
+        let mut out = Vec::new();
+        for seat in &resolved.quarks {
+            if let Some(spec) = hadron_gluon::adapter::cli_version::effective_cli_spec_for_seat(seat)
+            {
+                out.push((
+                    seat.id.as_str().to_string(),
+                    seat_display_name(seat),
+                    true,
+                    spec,
+                ));
+            }
+        }
+        if !only_adopted {
+            for seat in &global_team.quarks {
+                if resolved.get(&seat.id).is_some() {
+                    continue;
+                }
+                if let Some(spec) =
+                    hadron_gluon::adapter::cli_version::effective_cli_spec_for_seat(seat)
+                {
+                    out.push((
+                        seat.id.as_str().to_string(),
+                        seat_display_name(seat),
+                        false,
+                        spec,
+                    ));
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        out
+    };
+
+    let mut targets = collect(true);
+    if targets.is_empty() && !require_adopted_for_all {
+        targets = collect(false);
+    }
+    Ok(targets)
+}
+
+fn format_cli_error_output(
+    action: &'static str,
+    repo_root: &Path,
+    json: bool,
+    err: String,
+) -> (i32, String) {
+    if !json {
+        return (1, format!("cli: {err}"));
+    }
+    let serialized = if action == "update" {
+        serde_json::to_string_pretty(&CliUpdateCliOutput {
+            ok: false,
+            action,
+            repo_root: repo_root.display().to_string(),
+            results: Vec::new(),
+            error: Some(err),
+        })
+    } else {
+        serde_json::to_string_pretty(&CliStatusCliOutput {
+            ok: false,
+            action,
+            repo_root: repo_root.display().to_string(),
+            results: Vec::new(),
+            error: Some(err),
+        })
+    };
+    let body = serialized.unwrap_or_else(|e| {
+        format!("{{\"ok\":false,\"error\":\"json serialization failed: {e}\"}}")
+    });
+    (1, body)
+}
+
+/// Pure testable executor for `hadron cli` given pre-loaded teams.
+pub fn execute_cli_subcommand_with_teams(
+    parsed: &CliSubcommandArgs,
+    repo_root: &Path,
+    repo_team: &hadron_lattice::Team,
+    global_team: &hadron_lattice::Team,
+) -> (i32, String) {
+    match &parsed.action {
+        CliSubcommandAction::Status { target } => {
+            let targets = match resolve_cli_targets_from_teams(
+                repo_team,
+                global_team,
+                target.as_deref(),
+                false,
+            ) {
+                Ok(t) => t,
+                Err(err) => return format_cli_error_output("status", repo_root, parsed.json, err),
+            };
+            let specs: Vec<hadron_lattice::CliSpec> =
+                targets.iter().map(|(_, _, _, spec)| spec.clone()).collect();
+            let reports =
+                hadron_gluon::adapter::cli_version::probe_cli_versions_concurrent(&specs, repo_root);
+            let results: Vec<CliStatusRowReport> = targets
+                .into_iter()
+                .zip(reports)
+                .map(|((id, display_name, adopted, _), report)| CliStatusRowReport {
+                    id,
+                    display_name,
+                    adopted,
+                    report,
+                })
+                .collect();
+            if parsed.json {
+                let payload = CliStatusCliOutput {
+                    ok: true,
+                    action: "status",
+                    repo_root: repo_root.display().to_string(),
+                    results,
+                    error: None,
+                };
+                match serde_json::to_string_pretty(&payload) {
+                    Ok(body) => (0, body),
+                    Err(e) => format_cli_error_output(
+                        "status",
+                        repo_root,
+                        true,
+                        format!("json serialization failed: {e}"),
+                    ),
+                }
+            } else {
+                let rows: Vec<crate::text::CliStatusNoticeRow<'_>> = results
+                    .iter()
+                    .map(|r| crate::text::CliStatusNoticeRow {
+                        display_name: r.display_name.as_str(),
+                        seat_id: r.id.as_str(),
+                        report: &r.report,
+                    })
+                    .collect();
+                (0, crate::text::format_cli_status_notice(&rows))
+            }
+        }
+        CliSubcommandAction::Update { target, .. } => {
+            let targets = match resolve_cli_targets_from_teams(
+                repo_team,
+                global_team,
+                target.as_deref(),
+                true,
+            ) {
+                Ok(t) => t,
+                Err(err) => return format_cli_error_output("update", repo_root, parsed.json, err),
+            };
+            if targets.is_empty() {
+                return format_cli_error_output(
+                    "update",
+                    repo_root,
+                    parsed.json,
+                    "CLI Quark Binary Updates: no adopted CLI quarks found (pass `<id>` explicitly to update a catalogue entry).".to_string(),
+                );
+            }
+            let results: Vec<CliUpdateRowReport> = targets
+                .into_iter()
+                .map(|(id, display_name, adopted, spec)| {
+                    let result =
+                        hadron_gluon::adapter::cli_version::run_cli_update(&spec, repo_root);
+                    CliUpdateRowReport {
+                        id,
+                        display_name,
+                        adopted,
+                        result,
+                    }
+                })
+                .collect();
+            let ok = results.iter().all(|r| r.result.ok);
+            let exit_code = if ok { 0 } else { 1 };
+            if parsed.json {
+                let payload = CliUpdateCliOutput {
+                    ok,
+                    action: "update",
+                    repo_root: repo_root.display().to_string(),
+                    results,
+                    error: None,
+                };
+                match serde_json::to_string_pretty(&payload) {
+                    Ok(body) => (exit_code, body),
+                    Err(e) => format_cli_error_output(
+                        "update",
+                        repo_root,
+                        true,
+                        format!("json serialization failed: {e}"),
+                    ),
+                }
+            } else {
+                let rows: Vec<crate::text::CliUpdateNoticeRow<'_>> = results
+                    .iter()
+                    .map(|r| crate::text::CliUpdateNoticeRow {
+                        display_name: r.display_name.as_str(),
+                        seat_id: r.id.as_str(),
+                        result: &r.result,
+                    })
+                    .collect();
+                (exit_code, crate::text::format_cli_update_notice(&rows))
+            }
+        }
+    }
+}
+
+/// Pure testable executor for `hadron cli` resolving repo/team files from disk.
+pub fn execute_cli_subcommand(parsed: &CliSubcommandArgs, cwd: &Path) -> (i32, String) {
+    let action_name = match parsed.action {
+        CliSubcommandAction::Status { .. } => "status",
+        CliSubcommandAction::Update { .. } => "update",
+    };
+    let repo_root = parsed.repo.as_deref().unwrap_or(cwd);
+    if parsed.repo.is_some() && !repo_root.is_dir() {
+        return format_cli_error_output(
+            action_name,
+            repo_root,
+            parsed.json,
+            format!("Repository path is not a directory: {}", repo_root.display()),
+        );
+    }
+    let (repo_team, global_team) = match load_cli_teams(repo_root, parsed.team.as_deref()) {
+        Ok(teams) => teams,
+        Err(err) => return format_cli_error_output(action_name, repo_root, parsed.json, err),
+    };
+    execute_cli_subcommand_with_teams(parsed, repo_root, &repo_team, &global_team)
+}
+
+/// Entrypoint for `hadron cli ...`, returning process exit code `0`/`1`/`2`.
+pub fn run_cli_subcommand_cli(args: &[String], cwd: &Path) -> i32 {
+    let parsed = match parse_cli_subcommand_args(args) {
+        Ok(p) => p,
+        Err(err) => {
+            term::error(Source::Chamber, &format!("cli: {err}"));
+            term::error(Source::Chamber, CLI_USAGE);
+            return 2;
+        }
+    };
+    if parsed.help {
+        println!("{CLI_USAGE}\n{CLI_HELP}");
+        return 0;
+    }
+    let (code, output) = execute_cli_subcommand(&parsed, cwd);
+    if !output.is_empty() {
+        if code == 0 || parsed.json {
+            println!("{output}");
+        } else {
+            eprintln!("{output}");
+        }
+    }
+    code
+}
 
 /// Options controlling headless `hadron run` and `hadron ci` execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1770,6 +2342,19 @@ mod tests {
             CliAction::Eval(vec!["--recent".into(), "5".into(), "--json".into()])
         );
         assert_eq!(
+            parse_cli_action(&["hadron".into(), "cli".into()]),
+            CliAction::Cli(Vec::new())
+        );
+        assert_eq!(
+            parse_cli_action(&[
+                "hadron".into(),
+                "cli".into(),
+                "status".into(),
+                "--json".into(),
+            ]),
+            CliAction::Cli(vec!["status".into(), "--json".into()])
+        );
+        assert_eq!(
             parse_cli_action(&["hadron".into(), "mcp".into()]),
             CliAction::Mcp(Vec::new())
         );
@@ -1795,7 +2380,7 @@ mod tests {
     #[test]
     fn test_print_help_parity_with_subcommands() {
         let help = format_help();
-        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "hook ", "eval", "mcp ", "update"] {
+        for sub in ["init", "run ", "ci ", "audit-diff", "rules", "hook ", "eval", "cli ", "mcp ", "update"] {
             assert!(help.contains(sub), "help output missing `{sub}`:\n{help}");
         }
         assert!(help.contains("--pre-commit"));
@@ -2000,6 +2585,167 @@ mod tests {
         let err = format_bounded_update_outcome("Installer", &timed_out).unwrap_err();
         assert!(err.contains("Installer timed out"), "{err}");
         assert!(err.contains("300s"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_cli_subcommand_args_handles_status_update_flags_and_errors() {
+        let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+
+        assert_eq!(
+            parse_cli_subcommand_args(&to_vec(&[])).unwrap(),
+            CliSubcommandArgs {
+                action: CliSubcommandAction::Status { target: None },
+                repo: None,
+                team: None,
+                json: false,
+                help: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand_args(&to_vec(&[
+                "status",
+                "cli-agy",
+                "--repo",
+                "/tmp/repo",
+                "--team=/tmp/team.json",
+                "--json",
+            ]))
+            .unwrap(),
+            CliSubcommandArgs {
+                action: CliSubcommandAction::Status {
+                    target: Some("cli-agy".to_string()),
+                },
+                repo: Some(PathBuf::from("/tmp/repo")),
+                team: Some(PathBuf::from("/tmp/team.json")),
+                json: true,
+                help: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand_args(&to_vec(&["status", "all"])).unwrap().action,
+            CliSubcommandAction::Status { target: None }
+        );
+        assert_eq!(
+            parse_cli_subcommand_args(&to_vec(&["@Agy"])).unwrap().action,
+            CliSubcommandAction::Status {
+                target: Some("@Agy".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand_args(&to_vec(&["update", "all"])).unwrap().action,
+            CliSubcommandAction::Update {
+                target: None,
+                all: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_subcommand_args(&to_vec(&["update", "cli-codex"])).unwrap().action,
+            CliSubcommandAction::Update {
+                target: Some("cli-codex".to_string()),
+                all: false,
+            }
+        );
+        assert!(parse_cli_subcommand_args(&to_vec(&["--help"])).unwrap().help);
+        assert!(parse_cli_subcommand_args(&to_vec(&["update"])).is_err());
+        assert!(parse_cli_subcommand_args(&to_vec(&["bogus"])).is_err());
+        assert!(parse_cli_subcommand_args(&to_vec(&["--bogus"])).is_err());
+        assert!(parse_cli_subcommand_args(&to_vec(&["--repo"])).is_err());
+        assert!(parse_cli_subcommand_args(&to_vec(&["--team="])).is_err());
+    }
+
+    #[test]
+    fn test_execute_cli_subcommand_status_and_update_json_and_errors() {
+        use hadron_lattice::{CliSpec, CliUpdateCommand, Flavor, QuarkId, Seat, Team, Transport};
+
+        let dir = tempdir().unwrap();
+        let mut echo_spec = CliSpec::generic("echo".into(), vec![]);
+        echo_spec.version_args = Some(vec!["v2.3.4".into()]);
+        echo_spec.update_cmd = Some(CliUpdateCommand::SelfSubcommand {
+            args: vec!["updated".into()],
+        });
+
+        let mut seat_a = Seat::cli(QuarkId::new("cli-echo"), "custom", "m1", Flavor::Orchestrator);
+        seat_a.display_name = Some("Echo".into());
+        seat_a.cli = Some(echo_spec);
+
+        let mut seat_b = Seat::cli(
+            QuarkId::new("cli-missing"),
+            "custom",
+            "m2",
+            Flavor::Worker,
+        );
+        seat_b.display_name = Some("Missing".into());
+        seat_b.cli = Some(CliSpec::generic("hadron-nonexistent-cli-xyz".into(), vec![]));
+
+        let mut acp_seat = Seat::cli(QuarkId::new("acp-only"), "claude", "opus", Flavor::Worker);
+        acp_seat.transport = Transport::Acp;
+        acp_seat.display_name = Some("AcpOnly".into());
+
+        let team = Team {
+            quarks: vec![seat_a, seat_b, acp_seat],
+            ..Team::default()
+        };
+        let team_path = dir.path().join("team.json");
+        hadron_lattice::save_team(&team_path, &team).unwrap();
+
+        let status_args = parse_cli_subcommand_args(&[
+            "status".into(),
+            "--repo".into(),
+            dir.path().to_string_lossy().to_string(),
+            "--team".into(),
+            team_path.to_string_lossy().to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let (code, body) = execute_cli_subcommand(&status_args, dir.path());
+        assert_eq!(code, 0, "status output: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["action"], "status");
+        let results = json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["id"], "cli-echo");
+        assert_eq!(results[1]["id"], "cli-missing");
+        assert_eq!(results[1]["status"], "not_found");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(results[0]["status"], "installed_only");
+
+            // Targeted update for cli-echo succeeds (`echo updated` -> exit 0).
+            let update_args = parse_cli_subcommand_args(&[
+                "update".into(),
+                "cli-echo".into(),
+                "--repo".into(),
+                dir.path().to_string_lossy().to_string(),
+                "--team".into(),
+                team_path.to_string_lossy().to_string(),
+                "--json".into(),
+            ])
+            .unwrap();
+            let (ucode, ubody) = execute_cli_subcommand(&update_args, dir.path());
+            assert_eq!(ucode, 0, "update output: {ubody}");
+            let ujson: serde_json::Value = serde_json::from_str(&ubody).unwrap();
+            assert_eq!(ujson["ok"], true);
+            assert_eq!(ujson["results"][0]["id"], "cli-echo");
+            assert_eq!(ujson["results"][0]["ok"], true);
+        }
+
+        // Non-CLI target returns exit 1.
+        let non_cli_args = parse_cli_subcommand_args(&[
+            "status".into(),
+            "acp-only".into(),
+            "--team".into(),
+            team_path.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+        let (ncode, nbody) = execute_cli_subcommand(&non_cli_args, dir.path());
+        assert_eq!(ncode, 1);
+        assert!(nbody.contains("does not use a CLI transport"), "{nbody}");
+
+        // Invalid usage returns exit 2.
+        assert_eq!(run_cli_subcommand_cli(&["update".into()], dir.path()), 2);
+        assert_eq!(run_cli_subcommand_cli(&["--help".into()], dir.path()), 0);
     }
 }
 

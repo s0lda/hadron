@@ -208,6 +208,14 @@ pub fn run_cli() {
         crate::headless_runner::CliAction::Eval(sub_args) => {
             std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Eval, sub_args));
         }
+        crate::headless_runner::CliAction::Cli(sub_args) => {
+            let repo_root =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            std::process::exit(crate::headless_runner::run_cli_subcommand_cli(
+                &sub_args,
+                &repo_root,
+            ));
+        }
         crate::headless_runner::CliAction::Mcp(sub_args) => {
             std::process::exit(dispatch_gluon_subcommand(GluonSubcommand::Mcp, sub_args));
         }
@@ -1222,6 +1230,16 @@ mod tests {
         );
         assert_eq!(
             dispatch_gluon_subcommand(GluonSubcommand::Mcp, vec!["--field".into()]),
+            2
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::headless_runner::run_cli_subcommand_cli(&["--help".into()], tmp.path()),
+            0
+        );
+        assert_eq!(
+            crate::headless_runner::run_cli_subcommand_cli(&["--bogus".into()], tmp.path()),
             2
         );
     }

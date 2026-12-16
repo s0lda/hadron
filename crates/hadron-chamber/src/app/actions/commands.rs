@@ -150,6 +150,24 @@ pub(in crate::app) fn parse_schedule_add_args(rest: &str) -> Result<(String, Str
     Ok((id, cron, prompt.join(" ")))
 }
 
+/// Probe a batch of `(seat_id, display_name, CliSpec)` targets concurrently via
+/// [`hadron_gluon::adapter::cli_version::probe_cli_versions_concurrent`], preserving
+/// input order.
+pub(in crate::app) fn probe_cli_targets_concurrent(
+    targets: Vec<(String, String, hadron_lattice::CliSpec)>,
+    work_dir: &std::path::Path,
+) -> Vec<(String, String, hadron_gluon::adapter::cli_version::CliVersionReport)> {
+    let specs: Vec<hadron_lattice::CliSpec> =
+        targets.iter().map(|(_, _, spec)| spec.clone()).collect();
+    let reports =
+        hadron_gluon::adapter::cli_version::probe_cli_versions_concurrent(&specs, work_dir);
+    targets
+        .into_iter()
+        .zip(reports)
+        .map(|((id, name, _), report)| (id, name, report))
+        .collect()
+}
+
 impl Chamber {
     /// Return the cached skill corpus for this workspace without hitting disk on the UI thread.
     fn skill_corpus(&self) -> &[hadron_gluon::skills::ResolvedSkill] {
@@ -2304,18 +2322,7 @@ impl Chamber {
                 cx.spawn(async move |this, cx| {
                     let results = cx
                         .background_executor()
-                        .spawn(async move {
-                            to_probe
-                                .into_iter()
-                                .map(|(id, name, spec)| {
-                                    let report = hadron_gluon::adapter::cli_version::probe_cli_version(
-                                        &spec,
-                                        &work_dir,
-                                    );
-                                    (id, name, report)
-                                })
-                                .collect::<Vec<_>>()
-                        })
+                        .spawn(async move { probe_cli_targets_concurrent(to_probe, &work_dir) })
                         .await;
                     let _ = this.update(cx, |chamber, cx| {
                         for (id, _, report) in &results {
