@@ -78,7 +78,7 @@ Installing the `hadron` package puts all three sibling binaries (`hadron`, `hadr
 # Prebuilt binaries (Linux / macOS)
 curl -fsSL https://raw.githubusercontent.com/s0lda/hadron/main/install.sh | sh
 
-# Or build from source (requires Rust 1.93+)
+# Or build from source (requires Rust 1.100+)
 cargo install --locked --git https://github.com/s0lda/hadron.git hadron
 ```
 

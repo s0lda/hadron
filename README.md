@@ -5,7 +5,7 @@
 **Isolated git worktrees, OS sandboxing, and an automated Merge Gate for parallel AI coding agents.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.93%2B-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.100%2B-orange.svg)](Cargo.toml)
 [![GUI](https://img.shields.io/badge/GUI-GPUI-purple.svg)](https://zed.dev)
 [![Protocol](https://img.shields.io/badge/Protocol-ACP-green.svg)](https://agentclientprotocol.com)
 
@@ -51,9 +51,9 @@ irm https://raw.githubusercontent.com/s0lda/hadron/main/install.ps1 | iex
 Installs into `$env:LOCALAPPDATA\Programs\Hadron` with SHA-256 verification and PATH setup.
 
 <details>
-<summary>Build from source (requires Rust 1.93+)</summary>
+<summary>Build from source (requires Rust 1.100+)</summary>
 
-Source builds require Rust `1.93+` (pinned `gpui_util` uses `[T]::as_array`, stabilized in 1.93).
+Source builds require Rust `1.100+` (`gpui-macros 0.3.0` uses `str::trim_prefix`, stabilized in 1.100).
 
 ```bash
 cargo install --locked --git https://github.com/s0lda/hadron.git hadron

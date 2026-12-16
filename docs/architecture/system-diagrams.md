@@ -34,7 +34,7 @@ hadron/
 
 ## External Dependencies & GUI Components
 
-- **`gpui-component`**: The desktop widget library by Longbridge ([longbridge/gpui-component](https://github.com/longbridge/gpui-component)). Hadron consumes it, together with `gpui` from [zed-industries/zed](https://github.com/zed-industries/zed), directly from upstream git (revisions pinned in `Cargo.lock`) with no `[patch]` fork overrides; chat and log link clicks are wired through upstream `TextView::on_link_click` (`app::handle_chat_link_click`).
+- **`gpui-component`**: The desktop widget library by Longbridge ([longbridge/gpui-component](https://github.com/longbridge/gpui-component)). Hadron consumes official crates.io releases (`gpui 0.3.0`, `gpui-component 1.0.0`, `gpui-kit-assets 1.0.0`) with zero `[patch]` or git fork overrides; inline foreground-only chat token colors (`@mentions`, `/commands`, `file://` links) are rendered via upstream `MarkdownPlugin::render_inline` (`app::chat_tokens::ChatTokenPlugin`), and link clicks route through `app::handle_chat_link_click`.
 
 ---
 

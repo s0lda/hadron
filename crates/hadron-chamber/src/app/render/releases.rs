@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.2",
+        date: Some("2026-12-16"),
+        added: &[
+            "Native Inline ChatTokenPlugin for 5 Foreground-Only Chat Token Colors (hadron-chamber): Added ChatTokenPlugin (MarkdownPlugin::render_inline) in chat_tokens.rs and OnceLock-cached chamber_markdown_extensions() so @mentions (bold pink), /commands (bold teal), and clickable file:// links with tooltips (amber) render foreground-only with no background pills and plain-text copy fidelity, while restoring blue https:// web links and preserving purple inline code",
+            "Built-In /upgrade Command & Skill + /release Dep Freshness Check (hadron-gluon, hadron-chamber, docs): Added /upgrade skill with 3-tier semver risk classification (safe auto-apply behind full gates, breaking major plan/opt-in, exact/git pin lag reporting, and --check read-only mode) plus a read-only pre-flight dependency and CVE advisory step in /release",
+        ],
+        changed: &[
+            "Crates.io gpui 0.3.0 & gpui-component 1.0.0 Upgrade + Rust 1.100 MSRV (hadron-chamber, hadron-forge, deps, docs): Migrated off git-pinned gpui 0.2.2 / gpui-component 0.5.2 to crates.io gpui 0.3.0, gpui-component 1.0.0, gpui-base 1.0.0, and gpui-kit-assets 1.0.0 (zero git deps in Cargo.lock), unified tree-sitter 0.27, bumped MSRV to Rust 1.100, adapted Chamber 1.0 APIs with StuckSelectionGuard defence-in-depth, and updated MSRV/GPUI docs",
+        ],
+        fixed: &[
+            "Concurrent CLI Version Probe Test Headroom (hadron-gluon): Raised probe_cli_versions_concurrent timeout from 120ms to 2s with elapsed bounds and diagnostics in cli_version.rs to avoid flakes under loaded parallel test runs",
+        ],
+    },
+    Release {
         version: "0.34.1",
         date: Some("2026-12-16"),
         added: &[

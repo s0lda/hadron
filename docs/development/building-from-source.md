@@ -7,7 +7,7 @@ This guide covers prerequisites, installation options, local workspace execution
 ## Prerequisites
 
 - **Rust Toolchain**: 
-  - A recent stable `rustup` toolchain (edition 2021, Rust 1.93+ required; verified on Rust 1.96.0).
+  - A recent stable `rustup` toolchain (edition 2021, Rust 1.100+ required; verified on Rust 1.100.1).
 - **Supported Platforms**:
   - **Linux** (X11 or Wayland)
   - **macOS**
@@ -25,7 +25,7 @@ This guide covers prerequisites, installation options, local workspace execution
 cargo install --locked --git https://github.com/s0lda/hadron.git hadron
 ```
 
-> **Note**: `--locked` is **mandatory**. `cargo install` ignores `Cargo.lock` by default, but Hadron depends on `zed-industries/zed` by branch rev. Using `--locked` ensures you build against tested dependency revisions.
+> **Note**: `--locked` is **recommended**. `cargo install` ignores `Cargo.lock` by default; using `--locked` ensures you build against the exact tested `gpui 0.3.0` and `gpui-component 1.0.0` dependency revisions.
 
 This installs three sibling binaries in `~/.cargo/bin`:
 - `hadron` (The Chamber desktop visualizer)
