@@ -1202,8 +1202,9 @@ impl<R: CliRunner> CliQuark<R> {
                         last_error_step = Some(detail);
                     }
                 }
-            } else if saw_unrecovered_error_step && line_marks_tool_recovery(line) {
+            } else if line_marks_tool_recovery(line) {
                 saw_unrecovered_error_step = false;
+                last_hard_quota_hint = None;
             }
             if let Some(quota_msg) = extract_stream_hard_quota_error(line) {
                 last_hard_quota_hint = Some(quota_msg);
@@ -3757,5 +3758,28 @@ AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.
         assert!(!line_marks_tool_recovery(
             r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn tool_recovery_clears_hard_quota_hint_on_silent_turn() {
+        // Error step carrying a quota phrase followed by a real tool recovery step and an
+        // empty DONE result must succeed cleanly rather than failing with stale hard-quota hint.
+        let lines = vec![
+            r#"{"event":"step_update","step_update":{"step_type":"error_message","error":"Your credit balance is too low (transient)"}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command","state":"DONE"}}"#.to_string(),
+            r#"{"event":"result","result":{"response":"","usage":{"input_tokens":50,"output_tokens":5}}}"#.to_string(),
+        ];
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-agy"),
+            Flavor::Worker,
+            "gemini-4-hydrogen",
+            CliSpec::agy(),
+            FakeRunner::with_stream_lines(vec![lines]),
+        );
+        let result = quark
+            .excite(projection("run tool"))
+            .await
+            .expect("tool recovery must clear stale hard-quota hint");
+        assert!(result.message.is_none());
     }
 }

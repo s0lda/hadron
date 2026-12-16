@@ -12,21 +12,9 @@ pub(in crate::app) enum CliVersionProbeState {
 }
 
 /// Resolve the effective [`hadron_lattice::CliSpec`] for a `Transport::Cli` seat,
-/// matching `QuarkKind::from_seat` resolution (`seat.cli` -> `CliSpec::preset` ->
-/// `seat.command` generic spec). Returns `None` for non-CLI seats or seats with no
-/// executable configured.
+/// delegating to [`hadron_gluon::adapter::cli_version::effective_cli_spec_for_seat`].
 pub(in crate::app) fn effective_cli_spec_for_seat(seat: &Seat) -> Option<hadron_lattice::CliSpec> {
-    if seat.transport != hadron_lattice::Transport::Cli {
-        return None;
-    }
-    let spec = seat.cli.clone().or_else(|| {
-        hadron_lattice::CliSpec::preset(&seat.vendor).or_else(|| {
-            seat.command.as_ref().map(|cmd| {
-                hadron_lattice::CliSpec::generic(cmd.program.clone(), cmd.args.clone())
-            })
-        })
-    })?;
-    (!spec.program.trim().is_empty()).then_some(spec)
+    hadron_gluon::adapter::cli_version::effective_cli_spec_for_seat(seat)
 }
 
 /// Resolve the effective [`hadron_lattice::CliSpec`] for `seat_id`, checking the
@@ -142,6 +130,21 @@ pub(in crate::app) fn finish_cli_version_probe(
     report: hadron_gluon::adapter::cli_version::CliVersionReport,
 ) {
     probes.insert(seat_id.to_string(), CliVersionProbeState::Ready(report));
+}
+
+/// Transition every idle/ready/errored CLI seat in `targets` into `Probing` and
+/// return the `(seat_id, spec)` pairs to probe in deterministic batch order.
+pub(in crate::app) fn begin_batch_cli_version_probes(
+    probes: &mut std::collections::HashMap<String, CliVersionProbeState>,
+    targets: Vec<(String, hadron_lattice::CliSpec)>,
+) -> Vec<(String, hadron_lattice::CliSpec)> {
+    let mut pending = Vec::new();
+    for (seat_id, spec) in targets {
+        if begin_cli_version_probe(probes, &seat_id) {
+            pending.push((seat_id, spec));
+        }
+    }
+    pending
 }
 
 /// Transition `seat_id` into `Updating` if no probe or update is already in flight.
@@ -565,20 +568,41 @@ impl super::Chamber {
         .detach();
     }
 
-    /// Probe all configured CLI quarks (repo-adopted and catalogue) off the UI thread.
-    /// Skips seats already probing/updating and returns the number of probes started.
+    /// Probe all configured CLI quarks (repo-adopted and catalogue) in a single bounded
+    /// off-thread batch (`probe_cli_versions_concurrent`), notifying once on start and
+    /// once on completion. Skips seats already probing/updating and returns the count started.
     pub(in crate::app) fn start_all_cli_version_probes(&mut self, cx: &mut Context<Self>) -> usize {
         let targets = collect_cli_version_targets(&self.team, &self.global);
-        let mut started = 0usize;
-        for (seat_id, spec) in targets {
-            if !matches!(
-                self.cli_version_probes.get(&seat_id),
-                Some(CliVersionProbeState::Probing | CliVersionProbeState::Updating)
-            ) {
-                self.start_cli_version_probe(&seat_id, spec, cx);
-                started += 1;
-            }
+        let pending = begin_batch_cli_version_probes(&mut self.cli_version_probes, targets);
+        let started = pending.len();
+        if started == 0 {
+            return 0;
         }
+        let (seat_ids, specs): (Vec<String>, Vec<hadron_lattice::CliSpec>) =
+            pending.into_iter().unzip();
+        let work_dir = hadron_lattice::repo_root_of(&self.path).to_path_buf();
+        cx.notify();
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let reports = cx
+                    .background_spawn(async move {
+                        hadron_gluon::adapter::cli_version::probe_cli_versions_concurrent(
+                            &specs,
+                            &work_dir,
+                        )
+                    })
+                    .await;
+                this.update(&mut cx, |this, cx| {
+                    for (seat_id, report) in seat_ids.into_iter().zip(reports) {
+                        finish_cli_version_probe(&mut this.cli_version_probes, &seat_id, report);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
         started
     }
 
@@ -632,5 +656,44 @@ impl super::Chamber {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn batch_cli_version_probes_skips_inflight_and_uses_concurrent_ssot() {
+        let mut probes = HashMap::new();
+        probes.insert("cli-busy".to_string(), CliVersionProbeState::Updating);
+        let targets = vec![
+            (
+                "cli-agy".to_string(),
+                hadron_lattice::CliSpec::generic("agy".into(), vec![]),
+            ),
+            (
+                "cli-busy".to_string(),
+                hadron_lattice::CliSpec::generic("claude".into(), vec![]),
+            ),
+            (
+                "cli-codex".to_string(),
+                hadron_lattice::CliSpec::generic("codex".into(), vec![]),
+            ),
+        ];
+
+        let pending = begin_batch_cli_version_probes(&mut probes, targets);
+        let pending_ids: Vec<&str> = pending.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(pending_ids, vec!["cli-agy", "cli-codex"]);
+        assert_eq!(probes.get("cli-agy"), Some(&CliVersionProbeState::Probing));
+        assert_eq!(probes.get("cli-busy"), Some(&CliVersionProbeState::Updating));
+        assert_eq!(probes.get("cli-codex"), Some(&CliVersionProbeState::Probing));
+
+        // Source-wiring guard: acp_probe delegates effective_cli_spec_for_seat and batch probes to cli_version SSOT.
+        let src = include_str!("acp_probe.rs");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        assert!(prod.contains("hadron_gluon::adapter::cli_version::effective_cli_spec_for_seat("));
+        assert!(prod.contains("hadron_gluon::adapter::cli_version::probe_cli_versions_concurrent("));
     }
 }

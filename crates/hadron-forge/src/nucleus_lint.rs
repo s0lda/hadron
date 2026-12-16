@@ -188,13 +188,7 @@ pub fn lint_nucleus(
         0.0
     };
 
-    let mut warnings = Vec::new();
-    if health.budget_exceeded {
-        warnings.push(format!(
-            "index.md is {} bytes (budget is {} bytes, {:.1}% of budget)",
-            index_bytes, index_budget_bytes, budget_percent
-        ));
-    }
+    let mut warnings = health.warnings();
     if let Some(content) = index_content.as_deref() {
         collect_hook_length_warnings(content, &mut warnings);
     }
@@ -240,13 +234,6 @@ pub fn lint_nucleus(
         })
         .collect();
     let oversized_feature_rows = health.oversized_feature_rows;
-
-    for row in &oversized_feature_rows {
-        warnings.push(format!(
-            "features.md row exceeds {} chars: {row}",
-            hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS
-        ));
-    }
 
     let ok = !health.budget_exceeded
         && broken_pointers.is_empty()
@@ -489,6 +476,13 @@ mod tests {
             forge_report.broken_pointers,
             vec!["notes/missing.md".to_string()]
         );
+        for expected in gk_report.warnings() {
+            assert!(
+                forge_report.warnings.contains(&expected),
+                "forge_report.warnings missing gatekeeper warning {expected:?}: {:?}",
+                forge_report.warnings
+            );
+        }
         assert!(!forge_report.ok);
     }
 }

@@ -677,37 +677,34 @@ where
     }
 
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let mut indexed: Vec<(usize, CliVersionReport)> = Vec::with_capacity(specs.len());
+    let slots: std::sync::Mutex<Vec<Option<CliVersionReport>>> =
+        std::sync::Mutex::new(vec![None; specs.len()]);
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= specs.len() {
-                        break;
-                    }
-                    let report = probe_one(&specs[idx]);
-                    local.push((idx, report));
+            handles.push(scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= specs.len() {
+                    break;
                 }
-                local
+                let report = probe_one(&specs[idx]);
+                let mut guard = slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(slot) = guard.get_mut(idx) {
+                    *slot = Some(report);
+                }
             }));
         }
         for handle in handles {
-            if let Ok(chunk) = handle.join() {
-                indexed.extend(chunk);
-            }
+            let _ = handle.join();
         }
     });
 
-    let mut slots: Vec<Option<CliVersionReport>> = vec![None; specs.len()];
-    for (idx, report) in indexed {
-        if let Some(slot) = slots.get_mut(idx) {
-            *slot = Some(report);
-        }
-    }
+    let slots = slots
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     specs
         .iter()
         .zip(slots)
@@ -1237,5 +1234,44 @@ mod tests {
             .as_deref()
             .is_some_and(|e| e.contains("timed out")));
         assert_eq!(reports[3].installed, Some(sv(4, 5, 6, None)));
+    }
+
+    #[test]
+    fn probe_cli_versions_concurrent_preserves_completed_siblings_if_worker_panics() {
+        let specs: Vec<CliSpec> = vec![
+            CliSpec::generic("cli-ok-0".into(), vec![]),
+            CliSpec::generic("cli-ok-1".into(), vec![]),
+            CliSpec::generic("cli-panic-2".into(), vec![]),
+            CliSpec::generic("cli-ok-3".into(), vec![]),
+        ];
+        // Use 2 workers so the worker that completes cli-ok-0/cli-ok-1 before hitting cli-panic-2
+        // does not discard those already-completed sibling reports.
+        let reports = probe_cli_versions_concurrent_with(&specs, 2, |spec| {
+            if spec.program == "cli-panic-2" {
+                panic!("simulated worker panic");
+            }
+            if spec.program == "cli-ok-3" {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            CliVersionReport {
+                program: spec.program.clone(),
+                installed: Some(sv(1, 0, 0, None)),
+                installed_raw: Some("1.0.0".to_string()),
+                latest: None,
+                latest_raw: None,
+                status: CliVersionStatus::InstalledOnly,
+                update_command_display: None,
+                note: None,
+                error: None,
+            }
+        });
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0].installed, Some(sv(1, 0, 0, None)));
+        assert_eq!(reports[1].installed, Some(sv(1, 0, 0, None)));
+        assert!(reports[2]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("worker panicked")));
+        assert_eq!(reports[3].installed, Some(sv(1, 0, 0, None)));
     }
 }

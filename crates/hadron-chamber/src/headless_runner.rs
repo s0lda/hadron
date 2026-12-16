@@ -654,11 +654,18 @@ const CLI_HELP: &str = "Inspect installed vs latest CLI quark binary versions an
   --json               Emit structured JSON output\n\
   -h, --help           Print help information";
 
+/// Target for `hadron cli update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliUpdateTarget {
+    All,
+    Single(String),
+}
+
 /// Parsed action for `hadron cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliSubcommandAction {
     Status { target: Option<String> },
-    Update { target: Option<String>, all: bool },
+    Update(CliUpdateTarget),
 }
 
 /// Parsed CLI arguments for `hadron cli`.
@@ -812,15 +819,9 @@ pub fn parse_cli_subcommand_args(args: &[String]) -> Result<CliSubcommandArgs, S
             if sub.eq_ignore_ascii_case("update") || sub.eq_ignore_ascii_case("upgrade") =>
         {
             if target.eq_ignore_ascii_case("all") {
-                CliSubcommandAction::Update {
-                    target: None,
-                    all: true,
-                }
+                CliSubcommandAction::Update(CliUpdateTarget::All)
             } else {
-                CliSubcommandAction::Update {
-                    target: Some(target.clone()),
-                    all: false,
-                }
+                CliSubcommandAction::Update(CliUpdateTarget::Single(target.clone()))
             }
         }
         [target] if target.starts_with('@') => CliSubcommandAction::Status {
@@ -1099,11 +1100,15 @@ pub fn execute_cli_subcommand_with_teams(
                 (0, crate::text::format_cli_status_notice(&rows))
             }
         }
-        CliSubcommandAction::Update { target, .. } => {
+        CliSubcommandAction::Update(update_target) => {
+            let target_ref = match update_target {
+                CliUpdateTarget::All => None,
+                CliUpdateTarget::Single(id) => Some(id.as_str()),
+            };
             let targets = match resolve_cli_targets_from_teams(
                 repo_team,
                 global_team,
-                target.as_deref(),
+                target_ref,
                 true,
             ) {
                 Ok(t) => t,
@@ -2633,17 +2638,11 @@ mod tests {
         );
         assert_eq!(
             parse_cli_subcommand_args(&to_vec(&["update", "all"])).unwrap().action,
-            CliSubcommandAction::Update {
-                target: None,
-                all: true,
-            }
+            CliSubcommandAction::Update(CliUpdateTarget::All)
         );
         assert_eq!(
             parse_cli_subcommand_args(&to_vec(&["update", "cli-codex"])).unwrap().action,
-            CliSubcommandAction::Update {
-                target: Some("cli-codex".to_string()),
-                all: false,
-            }
+            CliSubcommandAction::Update(CliUpdateTarget::Single("cli-codex".to_string()))
         );
         assert!(parse_cli_subcommand_args(&to_vec(&["--help"])).unwrap().help);
         assert!(parse_cli_subcommand_args(&to_vec(&["update"])).is_err());

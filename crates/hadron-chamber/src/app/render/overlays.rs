@@ -905,17 +905,15 @@ impl super::Chamber {
                                     })),
                             ),
                     )
-                    .child(
+                    .child(modal_scroll_viewport(
+                        "shortcuts-list",
+                        px(460.0),
+                        None,
                         v_flex()
-                            .id("shortcuts-list")
-                            .flex_1()
-                            .min_h_0()
-                            .max_h(px(460.0))
-                            .overflow_y_scroll()
+                            .w_full()
                             .gap_4()
-                            .pr_2()
                             .children(crate::app::SHORTCUT_GROUPS.iter().map(render_group)),
-                    )
+                    ))
                     .child(
                         h_flex()
                             .items_center()
@@ -2527,6 +2525,7 @@ mod tests {
 
         for (id, card_max_h, viewport_max_h) in [
             ("changelog-list", 620.0_f32, 460.0_f32),
+            ("shortcuts-list", 620.0_f32, 460.0_f32),
             ("switcher-projects-list", 520.0_f32, 320.0_f32),
         ] {
             // Overflowing case: 10 rows x 64px (> 460px / 320px) clamps to viewport_max_h and scrolls.
@@ -2592,6 +2591,10 @@ mod tests {
         assert!(
             compact.contains("modal_scroll_viewport(\"changelog-list\","),
             "changelog_overlay must use modal_scroll_viewport"
+        );
+        assert!(
+            compact.contains("modal_scroll_viewport(\"shortcuts-list\","),
+            "shortcuts_overlay must use modal_scroll_viewport"
         );
         assert!(
             compact.contains("modal_scroll_viewport(\"switcher-projects-list\","),

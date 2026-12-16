@@ -175,7 +175,9 @@ fn has_positional_test_filter(cmd: &str) -> bool {
             {
                 return true;
             }
-        } else if matches!(tok, "--test-threads" | "--skip" | "--format" | "--logfile") {
+        } else if tok == "--skip" || tok.starts_with("--skip=") {
+            return true;
+        } else if matches!(tok, "--test-threads" | "--format" | "--logfile") {
             idx += 2;
             continue;
         }
@@ -330,7 +332,9 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
             } else {
                 detail.push_str(&format!("; report ran `{cmd}`, gate ran `{gate_command}`"));
             }
-        } else if !gate_passed {
+        } else if !gate_passed
+            && (gate_command.trim().is_empty() || normalize(cmd) != normalize(gate_command))
+        {
             if let Some(kind) = narrowed_scope_label(cmd) {
                 detail.push_str(&format!(
                     "; report ran narrowed {kind} `{cmd}` while full gate failed"
@@ -816,5 +820,26 @@ mod tests {
         let r_ledger_nff = audit_evidence_claims_with_ledger(&full_claim, false, GATE, &[nff_ev]);
         assert!(r_ledger_nff.detail.contains("scope mismatch"), "{}", r_ledger_nff.detail);
         assert!(r_ledger_nff.detail.contains("`--no-fail-fast`"), "{}", r_ledger_nff.detail);
+    }
+
+    #[test]
+    fn flags_skip_after_double_dash_and_guards_identical_gate_command_branch() {
+        assert!(has_positional_test_filter("cargo test --workspace -- --skip slow_test"));
+        assert!(has_positional_test_filter("cargo test --workspace -- --skip=slow_test"));
+
+        let skipped = report("`cargo test --workspace -- --skip slow_test` → test result: ok. 10 passed; 0 failed");
+        let r_skip = audit_evidence_claims(&skipped, false, GATE);
+        assert_eq!(r_skip.verdict, ClaimVerdict::Contradicted);
+        assert!(r_skip.detail.contains("filtered test command"), "{}", r_skip.detail);
+
+        // When report command matches `gate_command`, do not falsely emit "while full gate failed".
+        let same_as_gate = report("`cargo test --workspace --no-fail-fast` → test result: ok. 10 passed; 0 failed");
+        let r_same = audit_evidence_claims(&same_as_gate, false, "cargo test --workspace --no-fail-fast");
+        assert_eq!(r_same.verdict, ClaimVerdict::Contradicted);
+        assert!(!r_same.detail.contains("while full gate failed"), "{}", r_same.detail);
+
+        // When `gate_command` is empty and gate failed, a narrowed command still gets flagged.
+        let r_empty_gate = audit_evidence_claims(&same_as_gate, false, "");
+        assert!(r_empty_gate.detail.contains("while full gate failed"), "{}", r_empty_gate.detail);
     }
 }

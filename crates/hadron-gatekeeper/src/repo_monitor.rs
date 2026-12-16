@@ -14,6 +14,8 @@ pub struct RepoHealthReport {
     #[serde(default)]
     pub nucleus_oversized_feature_rows: Vec<String>,
     #[serde(default)]
+    pub nucleus_warnings: Vec<String>,
+    #[serde(default)]
     pub nucleus_budget_exceeded: bool,
     #[serde(default)]
     pub nucleus_index_bytes: usize,
@@ -99,6 +101,7 @@ impl RepoMonitor {
             nucleus_broken_links,
             nucleus_orphaned_notes,
             nucleus_oversized_feature_rows,
+            nucleus_warnings,
             nucleus_budget_exceeded,
             nucleus_index_bytes,
             nucleus_index_budget,
@@ -106,11 +109,13 @@ impl RepoMonitor {
             let linter = crate::nucleus_linter::NucleusIntegrityLinter::new(budget);
             let report = linter.lint(&nucleus_dir);
             let issues = count_nucleus_issues(&report);
+            let warnings = report.warnings();
             (
                 issues,
                 report.broken_links,
                 report.orphaned_notes,
                 report.oversized_feature_rows,
+                warnings,
                 report.budget_exceeded,
                 report.index_bytes,
                 report.index_budget,
@@ -118,6 +123,7 @@ impl RepoMonitor {
         } else {
             (
                 0,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -139,6 +145,7 @@ impl RepoMonitor {
             nucleus_broken_links,
             nucleus_orphaned_notes,
             nucleus_oversized_feature_rows,
+            nucleus_warnings,
             nucleus_budget_exceeded,
             nucleus_index_bytes,
             nucleus_index_budget,
@@ -201,6 +208,14 @@ mod tests {
         assert!(!report.is_healthy());
         assert!(report.nucleus_issues > 0);
         assert_eq!(report.nucleus_broken_links, vec!["notes/broken.md".to_string()]);
+        assert!(
+            report
+                .nucleus_warnings
+                .iter()
+                .any(|w| w == "broken nucleus link: notes/broken.md"),
+            "expected NucleusHealthReport::warnings() broken link in report: {:?}",
+            report.nucleus_warnings
+        );
         assert!(report.nucleus_index_bytes > 0);
     }
 
@@ -252,6 +267,14 @@ mod tests {
             report.nucleus_oversized_feature_rows[0].starts_with("Bloated Row ("),
             "unexpected oversized row label: {:?}",
             report.nucleus_oversized_feature_rows
+        );
+        assert!(
+            report
+                .nucleus_warnings
+                .iter()
+                .any(|w| w.contains("features.md row exceeds") && w.contains("Bloated Row (")),
+            "expected NucleusHealthReport::warnings() oversized row in report: {:?}",
+            report.nucleus_warnings
         );
     }
 }
