@@ -1130,10 +1130,9 @@ impl super::Chamber {
                                 }
                             })
                             .child(
-                                Input::new(&self.input)
+                                Textarea::new(&self.input)
                                     .appearance(false)
-                                    .bordered(false)
-                                    .focus_bordered(false),
+                                    .bordered(false),
                             )
                             .when_some(
                                 self.ghost_completion
@@ -2315,9 +2314,8 @@ impl super::Chamber {
                                         .on_click({
                                             let ent = entity.clone();
                                             move |_, window, cx| {
-                                                use gpui_component::WindowExt as _;
                                                 // If the user has highlighted text (e.g. mouse drag selection), don't toggle row expansion
-                                                if !window.selected_text(cx).trim().is_empty() {
+                                                if !gpui_base::TextSelection::selected_text(window, cx).trim().is_empty() {
                                                     return;
                                                 }
                                                 ent.update(cx, |this, cx| {
@@ -2334,15 +2332,14 @@ impl super::Chamber {
                                             let event_line = m.format_event_line(&local_offset);
                                             let event_json = m.to_json();
                                             move |mut menu, window, cx| {
-                                                use gpui_component::WindowExt as _;
-                                                let sel = window.selected_text(cx);
+                                                let sel = gpui_base::TextSelection::selected_text(window, cx);
                                                 if !sel.trim().is_empty() {
                                                     let ent_c = ent.clone();
                                                     let sel_text = sel.clone();
                                                     menu = menu.item(PopupMenuItem::new("Copy Selected Text").on_click(
                                                         move |_, window, cx| {
                                                             let to_copy = {
-                                                                let cur = window.selected_text(cx);
+                                                                let cur = gpui_base::TextSelection::selected_text(window, cx);
                                                                 if !cur.is_empty() {
                                                                     cur
                                                                 } else {
@@ -2856,15 +2853,14 @@ impl super::Chamber {
             .context_menu(move |mut menu, window, cx| {
                 let text = msg_text.clone();
                 let ent = entity.clone();
-                use gpui_component::WindowExt as _;
-                let sel = window.selected_text(cx);
+                let sel = gpui_base::TextSelection::selected_text(window, cx);
                 if !sel.trim().is_empty() {
                     let ent_c = ent.clone();
                     let sel_text = sel.clone();
                     menu = menu.item(PopupMenuItem::new("Copy Selected Text").on_click(
                         move |_, window, cx| {
                             let to_copy = {
-                                let cur = window.selected_text(cx);
+                                let cur = gpui_base::TextSelection::selected_text(window, cx);
                                 if !cur.is_empty() {
                                     cur
                                 } else {

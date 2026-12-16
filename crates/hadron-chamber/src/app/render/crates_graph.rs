@@ -925,7 +925,7 @@ impl super::Chamber {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _window, cx| {
                 let dy = match ev.delta {
                     ScrollDelta::Lines(l) => l.y * 24.0,
                     ScrollDelta::Pixels(p) => f32::from(p.y),
@@ -1665,7 +1665,7 @@ mod tests {
                 && canvas_window.contains("if had_canvas_mouse_down")
                 && canvas_window.contains("&& !was_drag")
                 && canvas_window.contains(".on_mouse_up_out(")
-                && canvas_window.contains(".on_scroll_wheel("),
+                && canvas_window.contains(".on_scroll("),
             "#crates-canvas-container must support pan/zoom/double-click reset and gate on_mouse_up on had_canvas_mouse_down"
         );
     }

@@ -159,7 +159,7 @@ impl Chamber {
                 this.select_terminal(tab_ix, cx);
                 window.focus(&this.terminal_focus, cx);
             }))
-            .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _window, cx| {
                 if let Some(tab) = this.terminals.get(tab_ix) {
                     if let Some(term) = &tab.term {
                         let lines = match ev.delta {
@@ -438,7 +438,7 @@ impl Chamber {
                         .child(
                             div().absolute().top_0().bottom_0().right_0().child(
                                 Scrollbar::vertical(&self.terminal_grid_scroll)
-                                    .scrollbar_show(ScrollbarShow::Always),
+                                    .mode(ScrollbarMode::Always),
                             ),
                         )
                         .into_any_element()

@@ -303,7 +303,7 @@ impl Chamber {
                 .child(
                     div().absolute().top_0().bottom_0().right_0().child(
                         Scrollbar::vertical(&self.artifact_list_scroll)
-                            .scrollbar_show(ScrollbarShow::Hover),
+                            .mode(ScrollbarMode::Hover),
                     ),
                 )
                 .into_any_element()
@@ -716,7 +716,7 @@ impl Chamber {
                     .child(
                         div().absolute().top_0().bottom_0().right_0().child(
                             Scrollbar::vertical(&self.artifact_preview_scroll)
-                                .scrollbar_show(ScrollbarShow::Always),
+                                .mode(ScrollbarMode::Always),
                         ),
                     ),
             )

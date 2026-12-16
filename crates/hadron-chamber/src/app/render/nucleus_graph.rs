@@ -1646,7 +1646,7 @@ impl super::Chamber {
                     this.nucleus_graph_drag_moved = false;
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _window, cx| {
                 cx.stop_propagation();
                 let center = canvas_center_for_scroll.get();
                 this.nucleus_graph_canvas_center.set(center);

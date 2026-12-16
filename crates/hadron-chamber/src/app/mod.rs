@@ -23,10 +23,11 @@ use gpui_component::chart::AreaChart;
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{
     Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight, MoveUp, Paste,
+    Textarea, TextareaState,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
-pub use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarShow};
+pub use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_component::switch::Switch;
 // tab imports removed
 // tag imports removed
@@ -377,7 +378,7 @@ struct Chamber {
     /// can inject a `MemoryStore` instead — the chamber itself never sees which.
     secret_store: Box<dyn hadron_lattice::secrets::SecretStore>,
     /// The human's message box at the foot of the chat column.
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     /// The prompt history list for Up/Down arrow recall in the chat prompt.
     pub(super) prompt_history: Vec<String>,
     /// Active position in `prompt_history` when navigating with Up/Down arrows.
@@ -1190,7 +1191,7 @@ impl Chamber {
         // see `completion-menu-draws-out-of-bounds`). The chat completions are our
         // own card instead (`completion_card_overlay`), driven from `InputEvent`.
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
                 .placeholder("Type @quark a message…  (Enter to send · Shift+Enter for newline)")
@@ -3348,13 +3349,14 @@ impl Chamber {
         t.link = theme::file_link().into();
         t.link_hover = theme::file_link().into();
         t.link_active = theme::file_link().into();
-        t.scrollbar_show = ScrollbarShow::Hover;
+        t.scrollbar_mode = ScrollbarMode::Hover;
         t.scrollbar = gpui::rgba(0x00000000).into();
         t.scrollbar_thumb = theme::scrollbar_thumb().into();
         t.scrollbar_thumb_hover = theme::scrollbar_thumb_hover().into();
         t.tokens.scrollbar_thumb = gpui::Hsla::from(theme::scrollbar_thumb()).into();
         t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(theme::scrollbar_thumb_hover()).into();
         t.window_border = theme::window_border().into();
+        t.window_radius = crate::window_frame::FRAME_RADIUS;
         t.tokens.background = gpui::Hsla::from(bg_surf).into();
         t.mode = mode;
         t.highlight_theme = widgets::github_syntax_theme();
@@ -3536,14 +3538,14 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         // can't position itself, and `displays()` may enumerate nothing — so the
         // origin check must not be able to veto the size.
         let default_size = gpui::size(px(1440.0), px(900.0));
-        let mut bounds = WindowBounds::centered(default_size, cx);
+        let mut bounds = WindowBounds::centered(None, default_size, cx);
         if let Some(wb) = &prefs.window_bounds {
             let size = gpui::size(px(wb.width), px(wb.height));
             let origin = gpui::point(px(wb.x), px(wb.y));
 
             // Keep the saved size regardless — centered is the honest fallback for
             // a position we can't place.
-            bounds = WindowBounds::centered(size, cx);
+            bounds = WindowBounds::centered(None, size, cx);
 
             // Only place the window at its saved origin if a display actually
             // covers it, so an unplugged monitor can't strand it offscreen.
@@ -3595,10 +3597,10 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
                 // stay opaque for the fork's `Select` popups (see the palette block).
                 cx.new(|cx| {
                     Root::new(chamber, window, cx)
-                        .bordered(false)
                         .bg(gpui::transparent_black())
                 })
             })
+            .await
             .expect("failed to open window");
         })
         .detach();
@@ -3786,7 +3788,7 @@ mod tests {
     /// registered family resolves a bold face distinct from its regular.
     #[test]
     fn the_bundled_ui_and_mono_families_each_resolve_a_real_bold() {
-        let text_system = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("fallback"));
+        let text_system = std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("fallback"));
         let mut cx = gpui::HeadlessAppContext::new(text_system);
         cx.update(|cx| {
             cx.text_system().add_fonts(crate::fonts::embedded()).expect("register bundled fonts");

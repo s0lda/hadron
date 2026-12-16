@@ -26,7 +26,7 @@ impl super::Chamber {
     /// use — then re-reads and re-projects so the new row appears immediately.
     pub(super) fn on_input_submit(
         &mut self,
-        input: &Entity<InputState>,
+        input: &Entity<TextareaState>,
         event: &InputEvent,
         window: &mut Window,
         cx: &mut Context<Self>,

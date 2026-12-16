@@ -8,8 +8,6 @@ use gpui::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 #[cfg(feature = "gui")]
-use gpui_component::WindowExt as _;
-#[cfg(feature = "gui")]
 use gpui_component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast,
 };
@@ -354,7 +352,7 @@ impl MarkdownPlugin for BadgePlugin {
                 })
                 .when_some(link_url, |this, url| {
                     this.on_click(move |_, window, cx| {
-                        window.end_text_selection(cx);
+                        gpui_base::TextSelection::end(window, cx);
                         cx.stop_propagation();
                         if url.starts_with("http://") || url.starts_with("https://") {
                             crate::sys::open_path_or_url(&url);

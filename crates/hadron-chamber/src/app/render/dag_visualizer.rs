@@ -250,7 +250,7 @@ impl Chamber {
             .pb_1()
             .w_full()
             .min_w_0()
-            .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _window, cx| {
                 cx.stop_propagation();
                 let delta_px = scroll_delta_to_pixels(&ev.delta);
                 let current_offset = this.dag_waves_scroll.offset();

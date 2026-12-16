@@ -1757,7 +1757,7 @@ mod tests {
         let mut highlighter = SyntaxHighlighter::new("rust");
         let rope = Rope::from_str(code);
         highlighter.update(None, &rope, None);
-        let styles = highlighter.styles(&(0..code.len()), &theme);
+        let styles = highlighter.styles(&(0..code.len()), theme.as_ref());
         assert!(!styles.is_empty(), "Highlighter should return parsed token styles for Rust");
 
         let kw_style = theme.style("keyword").unwrap();

@@ -46,7 +46,7 @@ pub fn default_fallbacks() -> gpui::FontFallbacks {
 /// in its Format 12 `cmap` subtable (`offset 12429..12501`, replacing the unused
 /// `U+0000 -> glyph 1` NUL mapping while keeping groups strictly sorted).
 ///
-/// Upstream `gpui_wgpu` checks `font.as_swash().charmap().map('m') == 0` in
+/// Upstream `gpui_renderer_wgpu` checks `font.as_swash().charmap().map('m') == 0` in
 /// `load_family` and purges faces lacking `'m'` from `fontdb` when probed (e.g.,
 /// via `FontFallbacks`). Mapping `'m'` to glyph 1 satisfies the probe without
 /// affecting text shaping because `pick_covering_slot` always uses the primary
@@ -181,7 +181,7 @@ mod tests {
     fn emoji_layout_resolves_glyphs_from_noto_color_emoji() {
         use gpui::PlatformTextSystem;
 
-        let cosmic = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("fallback"));
+        let cosmic = std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("fallback"));
         let mut cx = gpui::HeadlessAppContext::new(cosmic.clone());
         cx.update(|cx| {
             cx.text_system().add_fonts(embedded()).expect("register bundled fonts");

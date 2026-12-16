@@ -28,7 +28,7 @@ impl AssetSource for ChamberAssets {
         if let Some(f) = SymbolsAssets::get(clean_path) {
             return Ok(Some(f.data));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
@@ -42,7 +42,7 @@ impl AssetSource for ChamberAssets {
                 }
             })
             .collect();
-        if let Ok(comp_items) = gpui_component_assets::Assets.list(path) {
+        if let Ok(comp_items) = gpui_kit_assets::Assets.list(path) {
             items.extend(comp_items);
         }
         Ok(items)

@@ -709,7 +709,7 @@ impl Chamber {
             .child(
                 div().absolute().top_0().bottom_0().right_0().child(
                     Scrollbar::vertical(&self.gate_output_scroll)
-                        .scrollbar_show(ScrollbarShow::Always),
+                        .mode(ScrollbarMode::Always),
                 ),
             );
 

@@ -125,8 +125,7 @@ impl Render for Chamber {
                     if this.copy_terminal_selection(cx) {
                         return;
                     }
-                    use gpui_component::WindowExt as _;
-                    let selected = window.selected_text(cx);
+                    let selected = gpui_base::TextSelection::selected_text(window, cx);
                     if !selected.is_empty() {
                         crate::sys::copy_to_system_clipboard(&selected);
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));

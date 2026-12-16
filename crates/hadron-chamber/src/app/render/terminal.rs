@@ -415,7 +415,7 @@ impl super::Chamber {
                                 }
                             }
                         }))
-                        .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _window, cx| {
                             if let Some(term) = this.active_terminal() {
                                 let lines = match ev.delta {
                                     gpui::ScrollDelta::Lines(delta) => (delta.y * 3.0) as i32,
@@ -686,7 +686,7 @@ impl super::Chamber {
                                 .child(
                                     div().absolute().top_0().bottom_0().right_0().child(
                                         Scrollbar::vertical(&self.file_tree_open_scroll)
-                                            .scrollbar_show(ScrollbarShow::Always),
+                                            .mode(ScrollbarMode::Always),
                                     ),
                                 )
                                 .into_any_element()
@@ -1519,7 +1519,7 @@ impl super::Chamber {
                                 .child(
                                     div().absolute().top_0().bottom_0().right_0().child(
                                         Scrollbar::vertical(&self.file_tree_scroll)
-                                            .scrollbar_show(ScrollbarShow::Always),
+                                            .mode(ScrollbarMode::Always),
                                     ),
                                 ),
                         )
@@ -2262,7 +2262,7 @@ impl super::Chamber {
                             .child(
                                 div().absolute().top_0().bottom_0().right_0().child(
                                     Scrollbar::vertical(&self.plan_scroll)
-                                        .scrollbar_show(ScrollbarShow::Always),
+                                        .mode(ScrollbarMode::Always),
                                 ),
                             )
                             .into_any_element()
@@ -2543,7 +2543,7 @@ impl super::Chamber {
                             .child(
                                 div().absolute().top_0().bottom_0().right_0().child(
                                     Scrollbar::vertical(&self.tasks_scroll)
-                                        .scrollbar_show(ScrollbarShow::Always),
+                                        .mode(ScrollbarMode::Always),
                                 ),
                             )
                             .into_any_element()

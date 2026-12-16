@@ -1369,7 +1369,7 @@ impl super::Chamber {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _window, cx| {
                 let dy = match ev.delta {
                     ScrollDelta::Lines(l) => l.y * 24.0,
                     ScrollDelta::Pixels(p) => f32::from(p.y),
