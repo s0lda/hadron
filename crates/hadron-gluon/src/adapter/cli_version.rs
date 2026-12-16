@@ -1220,20 +1220,43 @@ mod tests {
         echo_b.version_args = Some(vec!["4.5.6".into()]);
 
         let specs = vec![echo_a, missing, slow, echo_b];
+        let started = std::time::Instant::now();
+        // Use a generous 2s budget: `echo` runs at lowered process-group priority
+        // (`nice +10`) and can exceed 120ms under parallel `cargo test` + sibling
+        // worktree builds, while `sleep 30` still proves bounded timeout enforcement.
         let reports = probe_cli_versions_concurrent_with_timeout(
             &specs,
             Path::new("."),
-            Duration::from_millis(120),
+            Duration::from_secs(2),
             MAX_CONCURRENT_VERSION_PROBES,
         );
         assert_eq!(reports.len(), 4);
-        assert_eq!(reports[0].installed, Some(sv(1, 2, 3, None)));
+        assert_eq!(
+            reports[0].installed,
+            Some(sv(1, 2, 3, None)),
+            "echo_a failed: {:?}",
+            reports[0]
+        );
         assert_eq!(reports[1].status, CliVersionStatus::NotFound);
-        assert!(reports[2]
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("timed out")));
-        assert_eq!(reports[3].installed, Some(sv(4, 5, 6, None)));
+        assert!(
+            reports[2]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out")),
+            "expected timeout for sleep probe, got: {:?}",
+            reports[2]
+        );
+        assert_eq!(
+            reports[3].installed,
+            Some(sv(4, 5, 6, None)),
+            "echo_b failed: {:?}",
+            reports[3]
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "bounded timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
