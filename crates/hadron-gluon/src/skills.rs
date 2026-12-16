@@ -454,6 +454,22 @@ pub const SKILLS: &[Skill] = &[
         body: include_str!("../invariants/skills/doc-drift-audit.md"),
         min_mode: Mode::Ask,
     },
+    Skill {
+        id: "upgrade",
+        // No bare "upgrade": avoid misfiring on casual prose like "upgrade the UI".
+        triggers: &[
+            "upgrade dependencies",
+            "upgrade deps",
+            "dependency upgrade",
+            "update dependencies",
+            "check outdated dependencies",
+            "check outdated deps",
+            "audit dependencies",
+            "/upgrade",
+        ],
+        body: include_str!("../invariants/skills/upgrade.md"),
+        min_mode: Mode::Write,
+    },
 ];
 
 /// The canonical trigger phrase for a built-in skill id, or `None` if no such id.

@@ -298,6 +298,25 @@ fn the_phrasings_a_human_actually_types_all_land() {
             "missed: {task:?}"
         );
     }
+
+    for task in [
+        "/upgrade --check",
+        "please upgrade dependencies safely",
+        "check outdated deps in workspace",
+        "audit dependencies for CVEs",
+    ] {
+        assert_eq!(
+            select(task, &skills).map(|m| m.id),
+            Some("upgrade".to_string()),
+            "missed: {task:?}"
+        );
+    }
+
+    // Bare "upgrade" in casual prose must NOT hijack an unrelated turn into Write-mode upgrade.
+    assert_ne!(
+        select("let's upgrade the button hover feel", &skills).map(|m| m.id),
+        Some("upgrade".to_string())
+    );
 }
 
 #[test]

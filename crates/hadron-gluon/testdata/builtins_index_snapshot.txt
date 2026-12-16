@@ -34,3 +34,4 @@ These are your built-in procedures. If this prompt has a `# Skill for this turn`
 - **migration-deprecation** — Design and execute safe multi-crate API deprecations, backwards-compatible shims, and caller migrations
 - **benchmarking** — Measure and prove empirical performance, latency, and throughput deltas against a verified baseline
 - **doc-drift-audit** — Audit features.md, CLI tables, and docs against live symbol call sites and invariants to prevent drift
+- **upgrade** — Audit and safely upgrade project dependencies by semver risk tier (auto-apply non-breaking updates behind tests; plan breaking major updates before opt-in)

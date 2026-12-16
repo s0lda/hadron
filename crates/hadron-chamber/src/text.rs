@@ -164,6 +164,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "benchmarking", detail: "Measure empirical performance, latency, and throughput deltas", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "benchmark", detail: "Measure empirical performance, latency, and throughput deltas", arity: Arity::Body, arg: ArgSource::Quark, listed: false },
     Command { name: "doc-drift-audit", detail: "Audit features.md, CLI tables, and docs against live symbol call sites", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
+    Command { name: "upgrade", detail: "Audit and safely upgrade project dependencies by semver risk tier (/upgrade [--check | --major <pkg>])", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "review", detail: "Request peer review on active branch before merge gate", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "replay", detail: "Step backwards through historical field events", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "fork-field", detail: "Fork a new session from a historical event ID", arity: Arity::Line, arg: ArgSource::None, listed: true },
@@ -3485,6 +3486,7 @@ mod tests {
             "/api-design",
             "/incident-investigation",
             "/memory-curation",
+            "/upgrade",
         ] {
             assert!(labels.contains(&expected), "missing command completion {expected}");
         }

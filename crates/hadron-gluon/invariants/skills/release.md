@@ -8,7 +8,7 @@ description: Execute project release procedure (updating CHANGELOG, bumping vers
 Execute the repository release workflow strictly following instructions in `.hadron/nucleus/release.md`.
 
 ## Procedure Steps:
-1. **Pre-flight Check:** Verify working tree is clean, up-to-date with `origin/main`, and zero `.hadron/` files are tracked (`test -z "$(git ls-files .hadron)"`).
+1. **Pre-flight Check:** Verify working tree is clean, up-to-date with `origin/main`, and zero `.hadron/` files are tracked (`test -z "$(git ls-files .hadron)"`). Run a read-only dependency & security advisory check (e.g. `cargo audit` / `cargo update --dry-run` or ecosystem equivalent) to flag critical CVEs or major upstream lag in the release report — **never** auto-bump dependencies inside `/release` (route actual bumps through `/upgrade` or `/evolve` first so releases stay deterministic).
 2. **Documentation & Changelog:** Audit and update project documentation (`docs/`, `README.md`, command references) to reflect all commits in `origin/main..HEAD`. Update `docs/CHANGELOG.md` (`## [X.Y.Z] - YYYY-MM-DD`), update in-app `RELEASES` in `crates/hadron-chamber/src/app/render/releases.rs`, and bump project version in workspace manifests (`Cargo.toml`, `Cargo.lock`).
 3. **Mandatory Post-Edit Full Verification Gate:** Run AFTER editing `releases.rs`, `Cargo.toml`, and `docs/` (never rely on a single filtered test):
    - `cargo test -p hadron --features gui --lib`

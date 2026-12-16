@@ -1278,6 +1278,7 @@ mod tests {
             "benchmarking",
             "benchmark",
             "doc-drift-audit",
+            "upgrade",
             "review",
             "replay",
             "fork-field",
