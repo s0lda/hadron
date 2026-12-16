@@ -1600,11 +1600,10 @@ pub(super) fn markdown_style(ui_font_size: Option<f32>, word_wrap: bool) -> gpui
         cb.overflow.x = Some(gpui::Overflow::Scroll);
     }
     style.code_block = cb;
-    // Inline code and `/command` tokens (rewritten to `` **`/cmd`** `` by
-    // `mentions::resolve_mention_names_with_human`): upstream `TextView` paints inline
-    // code with `theme::accent()` (purple `#a87ffb` on `#1f1f1f`), clickable `@file`
-    // links with `cx.theme().link` (`theme::file_link()`, yellow `#e5c07b`), and
-    // resolved `@mention`s with a pink `<mark color="#f472b640">` pill highlight.
+    // Chat token styling is split across five foreground-only categories:
+    // `@mention` (`hadron-mention:`), `/command` (`hadron-cmd:`), and `file://` links are
+    // painted without background by `ChatTokenPlugin`, `https://` links use `theme::link()`,
+    // and inline code uses `style.inline_code` (`theme::accent()` on `theme::bg_elevated()`).
     style.inline_code = gpui::HighlightStyle {
         color: Some(theme::accent().into()),
         background_color: Some(theme::bg_elevated().into()),

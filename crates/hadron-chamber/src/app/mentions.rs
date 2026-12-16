@@ -440,10 +440,11 @@ pub(super) fn format_markdown_callouts(text: &str) -> String {
 /// so that users can open referenced files with one click from chat while hovering shows
 /// the full path in a tooltip.
 ///
-/// Resolved `@mention`s become pink `<mark>` pill badges, bare `/command`s become bold
-/// inline code (`**\`/cmd\`**`, painted with `style.inline_code` / `theme::accent()`), and
-/// file links use `cx.theme().link` (`theme::file_link()`, yellow/amber), giving inline
-/// code, quark mentions, and file mentions three distinct colours on upstream `TextView`.
+/// Resolved `@mention`s become `[@Name](hadron-mention:Name)` and bare `/command`s become
+/// `[/cmd](hadron-cmd:cmd)` links styled foreground-only (no background) by
+/// [`super::chat_tokens::ChatTokenPlugin`], `file://` links render amber via
+/// `ChatTokenPlugin`, `https://` links use `cx.theme().link` (`theme::link()`, blue),
+/// and inline code uses `style.inline_code` (`theme::accent()` on `theme::bg_elevated()`).
 ///
 /// Code blocks (fenced ``` and inline `...`) are passed through unmodified.
 #[cfg(test)]
@@ -509,13 +510,7 @@ pub(super) fn resolve_mention_names_with_files(
                     let target = &after_bracket[1..end_paren];
                     if !label.contains("\n\n") && !target.contains('\n') {
                         let clean_label = label.replace('`', "");
-                        let is_file = target.trim_start().starts_with("file://");
-                        if is_file && !clean_label.contains("<span") {
-                            let hex = crate::theme::file_link_hex();
-                            out.push_str(&format!("[<span style=\"color: {hex}\">{clean_label}</span>]({target})"));
-                        } else {
-                            out.push_str(&format!("[{clean_label}]({target})"));
-                        }
+                        out.push_str(&format!("[{clean_label}]({target})"));
                         let target_idx = idx + bracket_paren_idx + 1 + end_paren + 1;
                         while let Some(&(curr_idx, _)) = chars.peek() {
                             if curr_idx < target_idx {
@@ -537,7 +532,10 @@ pub(super) fn resolve_mention_names_with_files(
             && prev_char.map_or(true, |ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\''));
         if let Some(len) = is_command_start.then(|| command_token_len(&body[idx + 1..])).flatten() {
             let cmd = &body[idx + 1..idx + 1 + len];
-            out.push_str(&format!("**`/{cmd}`**"));
+            out.push_str(&format!(
+                "[/{cmd}]({}{cmd})",
+                super::chat_tokens::COMMAND_SCHEME
+            ));
             let target_idx = idx + 1 + len;
             while let Some(&(curr_idx, _)) = chars.peek() {
                 if curr_idx < target_idx {
@@ -794,8 +792,7 @@ pub(super) fn resolve_mention_names_with_files(
                 let encoded_path = encode_file_url_path(&abs_path.display().to_string());
                 let url = format!("file://{encoded_path}{line_frag}");
                 let title = token.replace('"', "&quot;");
-                let hex = crate::theme::file_link_hex();
-                out.push_str(&format!("[<span style=\"color: {hex}\">{display_name}</span>]({url} \"{title}\")"));
+                out.push_str(&format!("[{display_name}]({url} \"{title}\")"));
                 out.push_str(&trailing);
                 prev_char = trailing.chars().next_back().or_else(|| ")".chars().next());
             } else {
@@ -813,20 +810,16 @@ pub(super) fn resolve_mention_names_with_files(
     out
 }
 
-/// A resolved `@mention` as an inline pink pill badge (`<b/><![CDATA[><mark color="#f472b640"><b>@{shown}</b></mark><!--]]>`).
-/// Upstream `TextView::markdown` has three distinct span colour slots:
-/// - `style.inline_code` (`theme::accent()`, purple `#a87ffb` on `#1f1f1f`) for `` `code` `` and `/command`s,
-/// - `cx.theme().link` (`theme::file_link()`, yellow `#e5c07b`) for clickable `@file` links, and
-/// - `TextMark::highlight` (`<mark color="#f472b640">`) for `@mention` pill badges.
-///
-/// Wrapping `<mark>` inside `<b/><![CDATA[>...<!--]]>` keeps `markdown-rs` from splitting
-/// `<mark>...</mark>` into three separate `Node::Html` siblings or treating a line-leading
-/// mention as block `HtmlFlow`, while `html5ever` discards `<![CDATA[>` and `<!--]]>` as
-/// comments and produces an inline bold highlighted `@Name` run whose plain `selected_text()`
-/// is `@{shown}`.
+/// A resolved `@mention` written as `[@Name](hadron-mention:Name)` for inline rendering
+/// by [`super::chat_tokens::ChatTokenPlugin`]. URL-encodes spaces/parentheses in the
+/// link destination so CommonMark still parses display names cleanly while preserving
+/// plain-text `@Name` for selection copy.
 fn push_mention_link(out: &mut String, shown: &str) {
+    let label = shown.replace('[', "\\[").replace(']', "\\]");
+    let target = encode_file_url_path(shown);
     out.push_str(&format!(
-        "<b/><![CDATA[><mark color=\"#f472b640\"><b>@{shown}</b></mark><!--]]>"
+        "[@{label}]({}{target})",
+        super::chat_tokens::MENTION_SCHEME
     ));
 }
 
@@ -960,7 +953,6 @@ mod tests {
     #[test]
     fn file_mentions_with_spaces_resolve_to_encoded_markdown_links() {
         let root = std::path::Path::new("/workspace");
-        let hex = crate::theme::file_link_hex();
 
         // Mention with spaces in filename
         let resolved = resolve_mention_names(
@@ -970,9 +962,7 @@ mod tests {
         );
         assert_eq!(
             resolved,
-            format!(
-                "See [<span style=\"color: {hex}\">Screenshot 2026-11-04 203117.png</span>](file:///workspace/assets/screenshots/Screenshot%202026-11-04%20203117.png \"assets/screenshots/Screenshot 2026-11-04 203117.png\") for details."
-            )
+            "See [Screenshot 2026-11-04 203117.png](file:///workspace/assets/screenshots/Screenshot%202026-11-04%20203117.png \"assets/screenshots/Screenshot 2026-11-04 203117.png\") for details."
         );
 
         // Parentheses and spaces in URL path
@@ -983,9 +973,7 @@ mod tests {
         );
         assert_eq!(
             resolved_parens,
-            format!(
-                "Check [<span style=\"color: {hex}\">Screenshot (1) 2026.png</span>](file:///workspace/assets/screenshots/Screenshot%20%281%29%202026.png \"assets/screenshots/Screenshot (1) 2026.png\")!"
-            )
+            "Check [Screenshot (1) 2026.png](file:///workspace/assets/screenshots/Screenshot%20%281%29%202026.png \"assets/screenshots/Screenshot (1) 2026.png\")!"
         );
 
         // Quoted mention with spaces
@@ -996,9 +984,7 @@ mod tests {
         );
         assert_eq!(
             resolved_quoted,
-            format!(
-                "Look at [<span style=\"color: {hex}\">Screenshot 2026-11-04 203117.png</span>](file:///workspace/assets/screenshots/Screenshot%202026-11-04%20203117.png \"assets/screenshots/Screenshot 2026-11-04 203117.png\")"
-            )
+            "Look at [Screenshot 2026-11-04 203117.png](file:///workspace/assets/screenshots/Screenshot%202026-11-04%20203117.png \"assets/screenshots/Screenshot 2026-11-04 203117.png\")"
         );
 
         // Test click target decoding via sys::file_url_target
@@ -1188,20 +1174,25 @@ Some table notes.
         }
     }
 
-    /// The inline pink `<mark>` pill badge a resolved `@name` is rewritten to.
+    /// The inline `hadron-mention:` markdown link a resolved `@name` is rewritten to.
     fn mention(name: &str) -> String {
-        format!("<b/><![CDATA[><mark color=\"#f472b640\"><b>@{name}</b></mark><!--]]>")
+        format!("[@{name}](hadron-mention:{})", encode_file_url_path(name))
     }
 
-    /// Upstream `TextView` colours only links and inline code, so resolved `@mention`s
-    /// (quarks, routing aliases) and bare `/command`s become bold inline code painted with
-    /// `theme::accent()`; an unresolved non-file `@word` and plain text pass through untouched.
+    /// The inline `hadron-cmd:` markdown link a bare `/cmd` is rewritten to.
+    fn cmd(name: &str) -> String {
+        format!("[/{name}](hadron-cmd:{name})")
+    }
+
+    /// Resolved `@mention`s and bare `/command`s become inline markdown tokens rendered by
+    /// `ChatTokenPlugin` with foreground-only colors (no `<mark>` or `<span style=...>`);
+    /// an unresolved non-file `@word` and plain text pass through untouched.
     #[test]
     fn mentions_and_commands_render_as_coloured_markdown() {
         assert_eq!(resolve_mention_names("Nothing to colour here.", &[], None), "Nothing to colour here.");
         assert_eq!(
             resolve_mention_names("Please run /plan and /grill-me today.", &[], None),
-            "Please run **`/plan`** and **`/grill-me`** today."
+            format!("Please run {} and {} today.", cmd("plan"), cmd("grill-me"))
         );
         assert_eq!(resolve_mention_names("Hello @opus!", &opus_roster(), None), format!("Hello {}!", mention("opus")));
         assert_eq!(
@@ -1224,17 +1215,17 @@ Some table notes.
         ] {
             assert_eq!(resolve_mention_names(untouched, &[], None), untouched, "{untouched:?}");
         }
-        assert_eq!(resolve_mention_names("/release now", &[], None), "**`/release`** now");
+        assert_eq!(resolve_mention_names("/release now", &[], None), format!("{} now", cmd("release")));
         assert_eq!(
             resolve_mention_names("(/plan) [/goal] \"/learn\" '/boost'", &[], None),
-            "(**`/plan`**) [**`/goal`**] \"**`/learn`**\" '**`/boost`**'"
+            format!("({}) [{}] \"{}\" '{}'", cmd("plan"), cmd("goal"), cmd("learn"), cmd("boost"))
         );
-        assert_eq!(resolve_mention_names("Run /plan.", &[], None), "Run **`/plan`**.");
+        assert_eq!(resolve_mention_names("Run /plan.", &[], None), format!("Run {}.", cmd("plan")));
     }
 
     /// A mention typed or stored by its raw seat id (e.g. `@acp-claude-2`) must be rewritten
-    /// to the quark's display name (`@Sonnet`) when one is set — matching still keys on the
-    /// id, only the shown text changes. The renderer then colours the resulting `@Sonnet`.
+    /// to `[@Sonnet](hadron-mention:Sonnet)` when a display name is set — matching still keys on
+    /// the id, only the shown text changes.
     #[test]
     fn a_mention_by_raw_id_resolves_to_the_display_name() {
         let roster = vec![RosterRow {
@@ -1268,69 +1259,70 @@ Some table notes.
             resolve_mention_names("Hello @Sonnet!", &roster, None),
             format!("Hello {}!", mention("Sonnet"))
         );
-        // Mentioning @human resolves to the human's display name when provided.
+        // Mentioning @human resolves to the human's display name when provided (including spaces).
         assert_eq!(
             resolve_mention_names_with_human("Hi @human, @acp-claude-2 is ready.", &roster, None, Some("Alice")),
             format!("Hi {}, {} is ready.", mention("Alice"), mention("Sonnet"))
         );
+        assert_eq!(
+            resolve_mention_names_with_human("Hi @human!", &[], None, Some("Alice Doe")),
+            "Hi [@Alice Doe](hadron-mention:Alice%20Doe)!"
+        );
     }
 
     /// File mentions like `@path/to/some/file.md` or `@src/main.rs:123` must be rewritten
-    /// into clickable markdown links (`[file.md](file:///... "path/to/some/file.md")`)
-    /// showing the basename in chat and full path in a tooltip.
+    /// into clean markdown links (`[file.md](file:///... "path/to/some/file.md")`) with no
+    /// HTML `<span style=...>` wrappers; `ChatTokenPlugin` colors them amber and shows the tooltip.
     #[test]
     fn file_mentions_resolve_to_interactive_markdown_links_with_tooltips() {
         let root = std::path::Path::new("/workspace");
-        let hex = crate::theme::file_link_hex();
 
         // Relative file path with directory
         assert_eq!(
             resolve_mention_names("@path/to/some/file.md", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">file.md</span>](file:///workspace/path/to/some/file.md \"path/to/some/file.md\")")
+            "[file.md](file:///workspace/path/to/some/file.md \"path/to/some/file.md\")"
         );
 
         // Root file
         assert_eq!(
             resolve_mention_names("@Cargo.toml", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">Cargo.toml</span>](file:///workspace/Cargo.toml \"Cargo.toml\")")
+            "[Cargo.toml](file:///workspace/Cargo.toml \"Cargo.toml\")"
         );
 
         // Dotfile
         assert_eq!(
             resolve_mention_names("@.gitignore", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">.gitignore</span>](file:///workspace/.gitignore \".gitignore\")")
+            "[.gitignore](file:///workspace/.gitignore \".gitignore\")"
         );
 
         // File with line number
         assert_eq!(
             resolve_mention_names("@src/main.rs:123", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">main.rs:123</span>](file:///workspace/src/main.rs#L123 \"src/main.rs:123\")")
+            "[main.rs:123](file:///workspace/src/main.rs#L123 \"src/main.rs:123\")"
         );
 
         // File with hash fragment
         assert_eq!(
             resolve_mention_names("@src/lib.rs#L42", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">lib.rs#L42</span>](file:///workspace/src/lib.rs#L42 \"src/lib.rs#L42\")")
+            "[lib.rs#L42](file:///workspace/src/lib.rs#L42 \"src/lib.rs#L42\")"
         );
 
         // Absolute path
         assert_eq!(
             resolve_mention_names("@/home/user/project/Cargo.lock", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">Cargo.lock</span>](file:///home/user/project/Cargo.lock \"/home/user/project/Cargo.lock\")")
+            "[Cargo.lock](file:///home/user/project/Cargo.lock \"/home/user/project/Cargo.lock\")"
         );
 
         // Directory mention
         assert_eq!(
             resolve_mention_names("@crates/hadron-chamber/", &[], Some(root)),
-            format!("[<span style=\"color: {hex}\">hadron-chamber/</span>](file:///workspace/crates/hadron-chamber/ \"crates/hadron-chamber/\")")
+            "[hadron-chamber/](file:///workspace/crates/hadron-chamber/ \"crates/hadron-chamber/\")"
         );
 
         // Trailing sentence punctuation is preserved outside the link
         assert_eq!(
             resolve_mention_names("Check @src/main.rs. And (@crates/Cargo.toml), see @file.md!", &[], Some(root)),
-            format!(
-                "Check [<span style=\"color: {hex}\">main.rs</span>](file:///workspace/src/main.rs \"src/main.rs\"). And ([<span style=\"color: {hex}\">Cargo.toml</span>](file:///workspace/crates/Cargo.toml \"crates/Cargo.toml\")), see [<span style=\"color: {hex}\">file.md</span>](file:///workspace/file.md \"file.md\")!"
-            )
+            "Check [main.rs](file:///workspace/src/main.rs \"src/main.rs\"). And ([Cargo.toml](file:///workspace/crates/Cargo.toml \"crates/Cargo.toml\")), see [file.md](file:///workspace/file.md \"file.md\")!"
         );
 
         // Mixed with quark mentions
@@ -1339,18 +1331,23 @@ Some table notes.
             display_name: Some("Sonnet".to_string()),
             ..opus_roster().pop().unwrap()
         }];
+        let mixed = resolve_mention_names(
+            "Hey @acp-claude-2, please look at @crates/hadron-chamber/src/app/mod.rs:50",
+            &roster,
+            Some(root),
+        );
         assert_eq!(
-            resolve_mention_names("Hey @acp-claude-2, please look at @crates/hadron-chamber/src/app/mod.rs:50", &roster, Some(root)),
+            mixed,
             format!(
-                "Hey {}, please look at [<span style=\"color: {hex}\">mod.rs:50</span>](file:///workspace/crates/hadron-chamber/src/app/mod.rs#L50 \"crates/hadron-chamber/src/app/mod.rs:50\")",
+                "Hey {}, please look at [mod.rs:50](file:///workspace/crates/hadron-chamber/src/app/mod.rs#L50 \"crates/hadron-chamber/src/app/mod.rs:50\")",
                 mention("Sonnet")
             )
         );
+        assert!(!mixed.contains("<mark") && !mixed.contains("<span"));
     }
 
     #[test]
     fn test_strip_inner_backticks_and_style_links() {
-        let hex = crate::theme::file_link_hex();
         // Web link with backticks inside label
         assert_eq!(
             resolve_mention_names("See [`symbol_name`](https://example.com/doc) for details", &[], None),
@@ -1359,12 +1356,12 @@ Some table notes.
         // File link with backticks inside label
         assert_eq!(
             resolve_mention_names("Open [`terminal_pane`](file:///path/to/terminal.rs#L20)", &[], None),
-            format!("Open [<span style=\"color: {hex}\">terminal_pane</span>](file:///path/to/terminal.rs#L20)")
+            "Open [terminal_pane](file:///path/to/terminal.rs#L20)"
         );
         // Plain file link without backticks
         assert_eq!(
             resolve_mention_names("Check [config.rs](file:///path/to/config.rs)", &[], None),
-            format!("Check [<span style=\"color: {hex}\">config.rs</span>](file:///path/to/config.rs)")
+            "Check [config.rs](file:///path/to/config.rs)"
         );
     }
 
@@ -1395,11 +1392,10 @@ Some table notes.
             "```\n@acp-claude-2\n@src/main.rs\n```"
         );
         // Inside code stays literal; outside resolves in the same string.
-        let hex = crate::theme::file_link_hex();
         assert_eq!(
             resolve_mention_names("`@acp-claude-2` then @acp-claude-2 with @src/main.rs.", &roster, None),
             format!(
-                "`@acp-claude-2` then {} with [<span style=\"color: {hex}\">main.rs</span>](file:///src/main.rs \"src/main.rs\").",
+                "`@acp-claude-2` then {} with [main.rs](file:///src/main.rs \"src/main.rs\").",
                 mention("Sonnet")
             )
         );
@@ -1464,7 +1460,6 @@ Some table notes.
     #[test]
     fn in_memory_file_tree_resolves_extensionless_and_spaced_mentions_without_disk_stat() {
         let root = std::path::Path::new("/nonexistent-workspace-for-test");
-        let hex = crate::theme::file_link_hex();
         let tree = vec![
             ("Makefile".to_string(), false),
             ("docs/My Notes".to_string(), false),
@@ -1473,16 +1468,12 @@ Some table notes.
 
         assert_eq!(
             resolve_mention_names_with_files("Check @Makefile and @crates and @unknownword", &[], Some(root), None, &tree),
-            format!(
-                "Check [<span style=\"color: {hex}\">Makefile</span>](file:///nonexistent-workspace-for-test/Makefile \"Makefile\") and [<span style=\"color: {hex}\">crates</span>](file:///nonexistent-workspace-for-test/crates \"crates\") and @unknownword"
-            )
+            "Check [Makefile](file:///nonexistent-workspace-for-test/Makefile \"Makefile\") and [crates](file:///nonexistent-workspace-for-test/crates \"crates\") and @unknownword"
         );
 
         assert_eq!(
             resolve_mention_names_with_files("Read @docs/My Notes please", &[], Some(root), None, &tree),
-            format!(
-                "Read [<span style=\"color: {hex}\">My Notes</span>](file:///nonexistent-workspace-for-test/docs/My%20Notes \"docs/My Notes\") please"
-            )
+            "Read [My Notes](file:///nonexistent-workspace-for-test/docs/My%20Notes \"docs/My Notes\") please"
         );
     }
 }

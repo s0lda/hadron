@@ -189,6 +189,7 @@ pub enum WorkspaceMode {
 pub(crate) mod toasts;
 use toasts::{ToastKind, ToastManager};
 
+pub(crate) mod chat_tokens;
 mod mentions;
 pub(crate) use mentions::StepStatus;
 use mentions::{parse_plan_overview, parse_plan_tasks, resolve_mention_names_with_files};
@@ -3346,9 +3347,9 @@ impl Chamber {
         t.tokens.tab_bar_segmented = gpui::Hsla::from(bg_surf_raised).into();
         t.danger = theme::error().into();
         t.danger_foreground = theme::text().into();
-        t.link = theme::file_link().into();
-        t.link_hover = theme::file_link().into();
-        t.link_active = theme::file_link().into();
+        t.link = theme::link().into();
+        t.link_hover = theme::link_hover().into();
+        t.link_active = theme::link_active().into();
         t.scrollbar_mode = ScrollbarMode::Hover;
         t.scrollbar = gpui::rgba(0x00000000).into();
         t.scrollbar_thumb = theme::scrollbar_thumb().into();
@@ -3419,8 +3420,12 @@ pub(crate) fn handle_chat_link_click(
     _window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    // `hadron://mention/…` links exist only to colour `@mention`s; never open them.
-    if event.is_right_click() || url.starts_with("hadron://") {
+    // `hadron://` / `hadron-mention:` / `hadron-cmd:` links are synthetic token markers; never open them.
+    if event.is_right_click()
+        || url.starts_with("hadron://")
+        || url.starts_with(chat_tokens::MENTION_SCHEME)
+        || url.starts_with(chat_tokens::COMMAND_SCHEME)
+    {
         return;
     }
     if let Some((path, line)) = resolve_link_for_active_workspace(url.as_ref()) {

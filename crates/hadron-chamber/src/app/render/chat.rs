@@ -357,9 +357,9 @@ pub(super) fn prompt_anatomy_colors() -> [gpui::Hsla; 5] {
 /// Identity-aware cache for pre-resolved chat Markdown bodies.
 ///
 /// Keyed by `(ix, raw_body)` while tracking an `identity_fingerprint` derived from
-/// `(roster (id, display_name), human_name, file_link_hex)`. Whenever a quark or the
-/// human is renamed (or theme file-link color changes), the fingerprint changes and
-/// cached entries clear immediately so mentions never render stale names.
+/// `(roster (id, display_name), human_name)`. Whenever a quark or the human is renamed,
+/// the fingerprint changes and cached entries clear immediately so mentions never render
+/// stale names. Token colors are resolved dynamically at render time by `ChatTokenPlugin`.
 #[derive(Debug, Default)]
 pub(in crate::app) struct ParsedMarkdownCache {
     identity_fingerprint: u64,
@@ -400,17 +400,15 @@ impl ParsedMarkdownCache {
     }
 }
 
-/// Lightweight deterministic fingerprint of every identity/theme input read by
+/// Lightweight deterministic fingerprint of every identity input read by
 /// [`resolve_mention_names_with_human`].
 pub(super) fn compute_markdown_identity_fingerprint(
     roster: &[crate::model::RosterRow],
     human_name: &str,
-    file_link_hex: &str,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     human_name.hash(&mut hasher);
-    file_link_hex.hash(&mut hasher);
     roster.len().hash(&mut hasher);
     for row in roster {
         row.id.hash(&mut hasher);
@@ -2283,11 +2281,9 @@ impl super::Chamber {
                             let from_id = this.resolve_identity(&m.from);
                             let to_id = m.to.as_deref().map(|t| this.resolve_identity(t));
                             let human_name = this.resolve_identity("human").name;
-                            let file_link_hex = crate::theme::file_link_hex();
                             let identity_fp = compute_markdown_identity_fingerprint(
                                 &this.view.roster,
                                 &human_name,
-                                &file_link_hex,
                             );
                             let resolved_body = this.log_resolved_mentions.borrow_mut().get_or_resolve(
                                 ix,
@@ -2582,8 +2578,7 @@ impl super::Chamber {
         roster: &[crate::model::RosterRow],
     ) -> impl IntoElement {
         let human_name = self.resolve_identity("human").name;
-        let file_link_hex = crate::theme::file_link_hex();
-        let identity_fp = compute_markdown_identity_fingerprint(roster, &human_name, &file_link_hex);
+        let identity_fp = compute_markdown_identity_fingerprint(roster, &human_name);
         let mut cache = self.parsed_markdown.borrow_mut();
         let content = cache.get_or_resolve(ix, body, identity_fp, || {
             let repo_root = crate::vcs::repo_root_of(&self.path);
@@ -4208,7 +4203,7 @@ mod milestone_3_tests {
         let body = "Ping @cli-agy and @human";
         let mut resolve_calls = 0usize;
 
-        let fp1 = super::compute_markdown_identity_fingerprint(&roster, "Jake", "#60a5fa");
+        let fp1 = super::compute_markdown_identity_fingerprint(&roster, "Jake");
         let first = cache.get_or_resolve(0, body, fp1, || {
             resolve_calls += 1;
             super::resolve_mention_names_with_human(body, &roster, None, Some("Jake"))
@@ -4227,7 +4222,7 @@ mod milestone_3_tests {
 
         // Quark display name changes -> fingerprint changes -> cache clears and re-resolves.
         roster[0].display_name = Some("Nova".to_string());
-        let fp2 = super::compute_markdown_identity_fingerprint(&roster, "Jake", "#60a5fa");
+        let fp2 = super::compute_markdown_identity_fingerprint(&roster, "Jake");
         assert_ne!(fp1, fp2);
         let renamed_quark = cache.get_or_resolve(0, body, fp2, || {
             resolve_calls += 1;
@@ -4238,7 +4233,7 @@ mod milestone_3_tests {
         assert_eq!(resolve_calls, 2);
 
         // Human display name changes -> fingerprint changes -> cache clears and re-resolves.
-        let fp3 = super::compute_markdown_identity_fingerprint(&roster, "Alice", "#60a5fa");
+        let fp3 = super::compute_markdown_identity_fingerprint(&roster, "Alice");
         assert_ne!(fp2, fp3);
         let renamed_human = cache.get_or_resolve(0, body, fp3, || {
             resolve_calls += 1;

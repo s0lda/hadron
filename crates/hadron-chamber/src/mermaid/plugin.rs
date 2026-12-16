@@ -685,12 +685,22 @@ impl MarkdownPlugin for ImagePlugin {
     }
 }
 
-/// Returns the standard MarkdownExtensions registry configured with Mermaid, Badge pills, and Image rendering.
+/// Returns the standard MarkdownExtensions registry configured with inline chat token colors,
+/// Mermaid diagrams, Badge pills, and Image rendering.
+///
+/// Cached in a `OnceLock` so callers keep the same internal `revision()` across frames,
+/// allowing `gpui_base::TextViewState::set_markdown_extensions` to short-circuit cleanly.
 #[cfg(feature = "gui")]
 pub fn chamber_markdown_extensions() -> MarkdownExtensions {
-    MarkdownExtensions::default()
-        .plugin(MermaidPlugin)
-        .plugin(BadgePlugin)
-        .plugin(ImagePlugin)
+    static EXTENSIONS: std::sync::OnceLock<MarkdownExtensions> = std::sync::OnceLock::new();
+    EXTENSIONS
+        .get_or_init(|| {
+            MarkdownExtensions::default()
+                .plugin(crate::app::chat_tokens::ChatTokenPlugin::default())
+                .plugin(MermaidPlugin)
+                .plugin(BadgePlugin)
+                .plugin(ImagePlugin)
+        })
+        .clone()
 }
 

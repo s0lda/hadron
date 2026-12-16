@@ -1107,24 +1107,27 @@ pub fn quark_constellation_colors() -> [Rgba; 4] {
 }
 /// Eight-hue diagram/chart palette led by the active theme's semantic tokens.
 pub fn diagram_palette() -> [Rgba; 8] {
-    let (slot5, slot7) = if is_dark() {
-        (rgb(0x2dd4bf), rgb(0xf472b6))
-    } else {
-        (rgb(0x0f766e), rgb(0xbe185d))
-    };
     [
         info(),
         success(),
         warning(),
         accent_secondary(),
         error(),
-        slot5,
+        command(),
         text_secondary(),
-        slot7,
+        mention(),
     ]
 }
 pub fn danger() -> Rgba {
     rgb(0xef4444) // standard red — window close-button hover
+}
+/// Chat `@mention` foreground color — rose-pink `#f472b6` on dark, `#be185d` on light.
+pub fn mention() -> Rgba {
+    if is_dark() { rgb(0xf472b6) } else { rgb(0xbe185d) }
+}
+/// Chat `/command` foreground color — teal `#2dd4bf` on dark, `#0f766e` on light.
+pub fn command() -> Rgba {
+    if is_dark() { rgb(0x2dd4bf) } else { rgb(0x0f766e) }
 }
 /// Markdown link colour in chat — default palette blue #38bdf8 on dark, #0969da on light.
 pub fn link() -> Rgba {
@@ -2284,6 +2287,60 @@ mod tests {
         assert_eq!(light_diagram[7], rgb(0xbe185d));
         assert!(contrast_ratio(light_diagram[5], paper) >= 4.5);
         assert!(contrast_ratio(light_diagram[7], paper) >= 4.5);
+    }
+
+    #[test]
+    fn chat_token_colors_are_distinct_and_readable_across_dark_and_light_themes() {
+        let _guard = lock_obsidian_theme();
+
+        // Obsidian (dark) preset: 5 distinct chat token foreground colors.
+        assert_eq!(mention(), rgb(0xf472b6));
+        assert_eq!(command(), rgb(0x2dd4bf));
+        assert_eq!(file_link(), rgb(0xe5c07b));
+        assert_eq!(link(), rgb(0x38bdf8));
+        let dark_tokens = [mention(), command(), file_link(), link(), accent()];
+        let dark_bg = bg_surface();
+        for (i, a) in dark_tokens.iter().enumerate() {
+            assert!(
+                contrast_ratio(*a, dark_bg) >= 4.5,
+                "dark chat token index {i} failed >=4.5:1 contrast on bg_surface"
+            );
+            for (j, b) in dark_tokens.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "dark chat tokens {i} and {j} must be distinct");
+                }
+            }
+        }
+
+        // Daylight Paper (light) preset: 5 distinct high-contrast chat token colors.
+        set_active_preset(crate::config::ThemePreset::Daylight);
+        assert_eq!(mention(), rgb(0xbe185d));
+        assert_eq!(command(), rgb(0x0f766e));
+        assert_eq!(file_link(), rgb(0x9a6700));
+        assert_eq!(link(), rgb(0x0969da));
+        let light_bg = bg_surface();
+        for (i, c) in [mention(), command(), file_link(), link()].iter().enumerate() {
+            assert!(
+                contrast_ratio(*c, light_bg) >= 4.5,
+                "light chat token index {i} failed >=4.5:1 contrast on bg_surface (got {:.2})",
+                contrast_ratio(*c, light_bg)
+            );
+        }
+        // With Daylight Paper custom theme active, accent() also switches to deep violet (#7c3aed).
+        set_active_custom_theme(Some(crate::config::ThemeDefinition::preset_daylight()));
+        let light_tokens = [mention(), command(), file_link(), link(), accent()];
+        for (i, a) in light_tokens.iter().enumerate() {
+            assert!(
+                contrast_ratio(*a, light_bg) >= 4.5,
+                "light chat token index {i} failed >=4.5:1 contrast on bg_surface (got {:.2})",
+                contrast_ratio(*a, light_bg)
+            );
+            for (j, b) in light_tokens.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "light chat tokens {i} and {j} must be distinct");
+                }
+            }
+        }
     }
 }
 
