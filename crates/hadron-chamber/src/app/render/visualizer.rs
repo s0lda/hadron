@@ -7,7 +7,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use super::*;
 use gpui::{
@@ -18,8 +17,6 @@ use crate::model::tasks::TaskState;
 
 const SWARM_3D_HIT_RADIUS_PX: f32 = 24.0;
 const MAX_SWARM_3D_LABELS: usize = 14;
-
-static SWARM_3D_DRAG_MOVED: AtomicBool = AtomicBool::new(false);
 
 /// 3D point in virtual sphere coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1111,6 +1108,8 @@ fn swarm_3d_legend_pill() -> gpui::Stateful<gpui::Div> {
         .border_color(theme::hairline_border())
         .text_xs()
         .text_color(theme::text_muted())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
                 .items_center()
@@ -1700,7 +1699,7 @@ impl super::Chamber {
                         this.visualizer_pitch = iso_pitch;
                         this.visualizer_auto_spin = false;
                         this.visualizer_last_mouse = None;
-                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                        this.visualizer_drag_moved = false;
                         cx.notify();
                     })),
             )
@@ -1713,7 +1712,7 @@ impl super::Chamber {
                         this.visualizer_pitch = top_pitch;
                         this.visualizer_auto_spin = false;
                         this.visualizer_last_mouse = None;
-                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                        this.visualizer_drag_moved = false;
                         cx.notify();
                     })),
             )
@@ -1728,7 +1727,7 @@ impl super::Chamber {
                         this.visualizer_pitch = orch_pitch;
                         this.visualizer_auto_spin = false;
                         this.visualizer_last_mouse = None;
-                        SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                        this.visualizer_drag_moved = false;
                         cx.notify();
                     })),
             )
@@ -1802,6 +1801,8 @@ impl super::Chamber {
                         this.visualizer_auto_spin = true;
                         this.visualizer_selected_quark = None;
                         this.visualizer_hovered_quark = None;
+                        this.visualizer_last_mouse = None;
+                        this.visualizer_drag_moved = false;
                         cx.notify();
                     })),
             );
@@ -2777,16 +2778,16 @@ impl super::Chamber {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
-                    SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                    this.visualizer_drag_moved = false;
                     this.visualizer_last_mouse = Some(ev.position);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseUpEvent, _window, cx| {
-                    this.visualizer_last_mouse = None;
-                    let moved = SWARM_3D_DRAG_MOVED.swap(false, Ordering::Relaxed);
-                    if !moved {
+                    let had_canvas_mouse_down = this.visualizer_last_mouse.take().is_some();
+                    let moved = std::mem::replace(&mut this.visualizer_drag_moved, false);
+                    if had_canvas_mouse_down && !moved {
                         let clicked_quark = find_closest_hit_node(
                             &this.visualizer_hit_nodes.borrow(),
                             f32::from(ev.position.x),
@@ -2813,7 +2814,7 @@ impl super::Chamber {
                 MouseButton::Left,
                 cx.listener(move |this, _ev: &gpui::MouseUpEvent, _window, _cx| {
                     this.visualizer_last_mouse = None;
-                    SWARM_3D_DRAG_MOVED.store(false, Ordering::Relaxed);
+                    this.visualizer_drag_moved = false;
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
@@ -2821,8 +2822,8 @@ impl super::Chamber {
                     if let Some(last_pos) = this.visualizer_last_mouse {
                         let dx = f32::from(ev.position.x - last_pos.x);
                         let dy = f32::from(ev.position.y - last_pos.y);
-                        if SWARM_3D_DRAG_MOVED.load(Ordering::Relaxed) || (dx * dx + dy * dy) > 4.0 {
-                            SWARM_3D_DRAG_MOVED.store(true, Ordering::Relaxed);
+                        if this.visualizer_drag_moved || (dx * dx + dy * dy) > 4.0 {
+                            this.visualizer_drag_moved = true;
                             this.visualizer_auto_spin = false;
                             this.visualizer_yaw += dx * 0.008;
                             this.visualizer_pitch =
@@ -2833,6 +2834,7 @@ impl super::Chamber {
                     }
                 } else {
                     this.visualizer_last_mouse = None;
+                    this.visualizer_drag_moved = false;
                     let hovered = find_closest_hit_node(
                         &this.visualizer_hit_nodes.borrow(),
                         f32::from(ev.position.x),
@@ -5109,5 +5111,48 @@ mod tests {
         assert_eq!(path, "crates/hadron-chamber");
         assert!(toast.contains("hadron-chamber") && toast.contains("crates/hadron-chamber"));
         assert!(crate_copy_path_payload("hadron-chamber", "   ").is_none());
+    }
+
+    #[test]
+    fn visualizer_canvases_gate_mouse_up_and_eliminate_global_swarm_drag_atomic() {
+        let vis_src = include_str!("visualizer.rs");
+        let vis_prod = vis_src.split("#[cfg(test)]\nmod tests").next().unwrap_or(vis_src);
+        assert!(
+            !vis_prod.contains("SWARM_3D_DRAG_MOVED"),
+            "Swarm 3D drag state must live on Chamber (visualizer_drag_moved), not a process-global AtomicBool"
+        );
+        let legend_idx = vis_prod
+            .find("fn swarm_3d_legend_pill()")
+            .expect("swarm_3d_legend_pill must exist");
+        let legend_window = &vis_prod[legend_idx..vis_prod.len().min(legend_idx + 900)];
+        assert!(
+            legend_window.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
+                && legend_window.contains(".on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())"),
+            "swarm_3d_legend_pill must stop MouseDown+MouseUp bubbling"
+        );
+
+        let swarm_idx = vis_prod
+            .find(".id(\"swarm-3d-canvas-viewport\")")
+            .expect("#swarm-3d-canvas-viewport must exist");
+        let swarm_window = &vis_prod[swarm_idx..vis_prod.len().min(swarm_idx + 1400)];
+        assert!(
+            swarm_window.contains("let had_canvas_mouse_down = this.visualizer_last_mouse.take().is_some();")
+                && swarm_window.contains("if had_canvas_mouse_down && !moved"),
+            "#swarm-3d-canvas-viewport must gate on_mouse_up selection/deselection on had_canvas_mouse_down"
+        );
+
+        // Cross-canvas invariant check: every interactive Visualizer canvas that handles
+        // selection/deselection on MouseUpEvent must gate on `had_canvas_mouse_down`.
+        for (name, src) in [
+            ("visualizer.rs", include_str!("visualizer.rs")),
+            ("features_graph.rs", include_str!("features_graph.rs")),
+            ("nucleus_graph.rs", include_str!("nucleus_graph.rs")),
+        ] {
+            let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            assert!(
+                prod.contains("had_canvas_mouse_down"),
+                "{name} must gate canvas on_mouse_up selection/deselection on had_canvas_mouse_down"
+            );
+        }
     }
 }

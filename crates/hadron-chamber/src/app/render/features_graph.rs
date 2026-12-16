@@ -1207,6 +1207,7 @@ impl super::Chamber {
                             }),
                     )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
                             if this.visualizer_features_hovered.as_deref() != Some(hover_id.as_str())
@@ -1246,6 +1247,14 @@ impl super::Chamber {
             .text_xs()
             .text_color(theme::text_muted())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.visualizer_features_last_mouse = None;
+                    this.visualizer_features_drag_moved = false;
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 widgets::chip_button("features-zoom-out")
                     .px_1p5()
@@ -1271,7 +1280,23 @@ impl super::Chamber {
                         cx.notify();
                     })),
             )
-            .child(div().pl_1().child("Drag pan · Scroll zoom"));
+            .when(is_view_transformed, |pill| {
+                pill.child(
+                    widgets::chip_button("features-canvas-reset")
+                        .px_1p5()
+                        .py_0p5()
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Reset feature graph zoom and pan").build(window, cx)
+                        })
+                        .child("Reset")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.visualizer_features_zoom = 1.0;
+                            this.visualizer_features_pan = (0.0, 0.0);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().pl_1().child("Drag pan · Scroll zoom · Dbl-click reset"));
 
         let canvas_container = div()
             .id("features-canvas-container")
@@ -1283,6 +1308,14 @@ impl super::Chamber {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    if ev.click_count >= 2 {
+                        this.visualizer_features_zoom = 1.0;
+                        this.visualizer_features_pan = (0.0, 0.0);
+                        this.visualizer_features_last_mouse = None;
+                        this.visualizer_features_drag_moved = false;
+                        cx.notify();
+                        return;
+                    }
                     this.visualizer_features_last_mouse = Some(ev.position);
                     this.visualizer_features_drag_moved = false;
                     cx.notify();
@@ -1315,10 +1348,12 @@ impl super::Chamber {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
-                    let was_drag = this.visualizer_features_drag_moved;
-                    this.visualizer_features_last_mouse = None;
-                    this.visualizer_features_drag_moved = false;
-                    if !was_drag && this.visualizer_features_selected.take().is_some() {
+                    let had_canvas_mouse_down = this.visualizer_features_last_mouse.take().is_some();
+                    let was_drag = std::mem::replace(&mut this.visualizer_features_drag_moved, false);
+                    if had_canvas_mouse_down
+                        && !was_drag
+                        && this.visualizer_features_selected.take().is_some()
+                    {
                         cx.notify();
                     }
                 }),
@@ -2013,5 +2048,43 @@ mod tests {
             "banner body color must follow dark/light theme::text_secondary() polarity"
         );
         assert!(light.border.a > dark.border.a);
+    }
+
+    #[test]
+    fn features_canvas_controls_and_cards_stop_mouse_up_and_gate_deselect() {
+        let src = include_str!("features_graph.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let legend_idx = prod
+            .find(".id(\"features-canvas-legend\")")
+            .expect("#features-canvas-legend must exist");
+        let container_idx = prod
+            .find(".id(\"features-canvas-container\")")
+            .expect("#features-canvas-container must exist");
+        let legend_window = &prod[legend_idx..container_idx];
+        assert!(
+            legend_window.contains(".on_mouse_down(")
+                && legend_window.contains(".on_mouse_up(")
+                && legend_window.contains("cx.stop_propagation()")
+                && legend_window.contains("features-canvas-reset"),
+            "#features-canvas-legend must stop MouseDown+MouseUp bubbling and expose inline Reset control"
+        );
+
+        let card_window = &prod[legend_idx.saturating_sub(1400)..legend_idx];
+        assert!(
+            card_window.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
+                && card_window
+                    .contains(".on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())"),
+            "feature node cards must stop both MouseDown and MouseUp bubbling to canvas_container"
+        );
+
+        let container_window = &prod[container_idx..prod.len().min(container_idx + 2600)];
+        assert!(
+            container_window.contains("if ev.click_count >= 2")
+                && container_window
+                    .contains("let had_canvas_mouse_down = this.visualizer_features_last_mouse.take().is_some();")
+                && container_window.contains("if had_canvas_mouse_down"),
+            "#features-canvas-container must support double-click reset and gate on_mouse_up deselect on had_canvas_mouse_down"
+        );
     }
 }
