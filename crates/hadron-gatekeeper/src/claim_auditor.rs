@@ -91,15 +91,133 @@ fn is_lib_only_command(cmd: &str) -> bool {
     has_lib && !has_broader_targets
 }
 
+fn is_test_target_only_command(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let has_test_target = tokens
+        .iter()
+        .any(|&t| t == "--test" || t.starts_with("--test="));
+    let has_broader_targets = tokens
+        .iter()
+        .any(|&t| matches!(t, "--all-targets" | "--tests"));
+    has_test_target && !has_broader_targets
+}
+
+fn has_no_fail_fast(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|t| t == "--no-fail-fast")
+}
+
+fn has_positional_test_filter(cmd: &str) -> bool {
+    let raw: Vec<&str> = cmd.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < raw.len() && raw[i].contains('=') && !raw[i].starts_with('-') {
+        i += 1;
+    }
+    let tokens = &raw[i..];
+    if tokens.len() < 2 || tokens[0] != "cargo" {
+        return false;
+    }
+    let mut idx = if tokens[1] == "test" {
+        2
+    } else if tokens[1] == "nextest" {
+        if tokens.get(2) == Some(&"run") {
+            3
+        } else {
+            2
+        }
+    } else {
+        return false;
+    };
+
+    let mut after_double_dash = false;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            idx += 1;
+            continue;
+        }
+        if !after_double_dash {
+            if matches!(
+                tok,
+                "-p" | "--package"
+                    | "--bin"
+                    | "--example"
+                    | "--test"
+                    | "--bench"
+                    | "--features"
+                    | "-F"
+                    | "--target"
+                    | "--target-dir"
+                    | "--manifest-path"
+                    | "-j"
+                    | "--jobs"
+                    | "--message-format"
+                    | "--color"
+                    | "--config"
+                    | "-Z"
+                    | "--profile"
+                    | "--lockfile-path"
+                    | "--explain"
+                    | "--test-threads"
+                    | "--retries"
+                    | "--status-level"
+                    | "--final-status-level"
+                    | "--failure-output"
+                    | "--success-output"
+                    | "--run-ignored"
+            ) {
+                idx += 2;
+                continue;
+            }
+            if matches!(tok, "-E" | "--filter-expr")
+                || tok.starts_with("-E=")
+                || tok.starts_with("--filter-expr=")
+            {
+                return true;
+            }
+        } else if matches!(tok, "--test-threads" | "--skip" | "--format" | "--logfile") {
+            idx += 2;
+            continue;
+        }
+
+        if !tok.starts_with('-') {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn narrowed_scope_label(cmd: &str) -> Option<&'static str> {
+    if is_bin_only_command(cmd) {
+        Some("`--bin`-only")
+    } else if is_lib_only_command(cmd) {
+        Some("`--lib`-only")
+    } else if is_test_target_only_command(cmd) {
+        Some("`--test`-scoped")
+    } else if has_positional_test_filter(cmd) {
+        Some("filtered")
+    } else if has_no_fail_fast(cmd) {
+        Some("`--no-fail-fast`")
+    } else {
+        None
+    }
+}
+
 fn command_rank(cmd: &str) -> u8 {
     if is_compile_only_command(cmd) {
         0
     } else if is_bin_only_command(cmd) {
         1
-    } else if is_lib_only_command(cmd) {
+    } else if is_lib_only_command(cmd)
+        || is_test_target_only_command(cmd)
+        || has_positional_test_filter(cmd)
+    {
         2
-    } else {
+    } else if has_no_fail_fast(cmd) {
         3
+    } else {
+        4
     }
 }
 
@@ -178,15 +296,45 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
     if let Some(cmd) = &claimed_command {
         if !gate_command.trim().is_empty() && normalize(cmd) != normalize(gate_command) {
             if is_bin_only_command(cmd) && !is_bin_only_command(gate_command) {
+                let filter_note = if has_positional_test_filter(cmd) {
+                    " and positional test filter"
+                } else {
+                    ""
+                };
                 detail.push_str(&format!(
-                    "; report ran `--bin`-only `{cmd}` (omits lib/doc/integration tests), gate ran `{gate_command}`"
+                    "; report ran `--bin`-only `{cmd}`{filter_note} (omits lib/doc/integration tests), gate ran `{gate_command}`"
                 ));
             } else if is_lib_only_command(cmd) && !is_lib_only_command(gate_command) {
+                let filter_note = if has_positional_test_filter(cmd) {
+                    " and positional test filter"
+                } else {
+                    ""
+                };
                 detail.push_str(&format!(
-                    "; report ran `--lib`-only `{cmd}` (omits doc/integration tests), gate ran `{gate_command}`"
+                    "; report ran `--lib`-only `{cmd}`{filter_note} (omits doc/integration tests), gate ran `{gate_command}`"
+                ));
+            } else if is_test_target_only_command(cmd) && !is_test_target_only_command(gate_command)
+            {
+                detail.push_str(&format!(
+                    "; report ran narrowed `--test`-scoped `{cmd}` (omits lib/bin/doc/other integration tests), gate ran `{gate_command}`"
+                ));
+            } else if has_positional_test_filter(cmd) && !has_positional_test_filter(gate_command)
+            {
+                detail.push_str(&format!(
+                    "; report ran filtered test command `{cmd}` (positional test filter omits full suite), gate ran `{gate_command}`"
+                ));
+            } else if has_no_fail_fast(cmd) && !has_no_fail_fast(gate_command) {
+                detail.push_str(&format!(
+                    "; report ran partial/non-gate `--no-fail-fast` `{cmd}`, gate ran `{gate_command}`"
                 ));
             } else {
                 detail.push_str(&format!("; report ran `{cmd}`, gate ran `{gate_command}`"));
+            }
+        } else if !gate_passed {
+            if let Some(kind) = narrowed_scope_label(cmd) {
+                detail.push_str(&format!(
+                    "; report ran narrowed {kind} `{cmd}` while full gate failed"
+                ));
             }
         }
     }
@@ -247,13 +395,13 @@ pub fn audit_evidence_claims_with_ledger_and_head(
         && base
             .claimed_command
             .as_deref()
-            .is_some_and(|cmd| command_rank(cmd) >= 3);
+            .is_some_and(|cmd| command_rank(cmd) >= 4);
 
     let cited = hadron_lattice::evidence::extract_evidence_ids(evidence);
     let lookup = |id: &str| entries.iter().find(|e| e.id == id);
 
     // Surface a scope-mismatch diagnostic when the report claims a full crate/workspace
-    // pass while the highest succeeded ledger test command is `--lib`-only.
+    // pass while the highest succeeded ledger test command is narrowed or filtered.
     let scope_note = if claims_full_pass {
         let scope_pool: Vec<&hadron_lattice::evidence::EvidenceEntry> = if !cited.is_empty() {
             cited.iter().filter_map(|id| lookup(id)).collect()
@@ -261,11 +409,29 @@ pub fn audit_evidence_claims_with_ledger_and_head(
             entries.iter().collect()
         };
         highest_succeeded_test_command(&scope_pool).and_then(|(ledger_cmd, _)| {
-            is_lib_only_command(&ledger_cmd).then(|| {
-                format!(
+            if is_lib_only_command(&ledger_cmd) {
+                Some(format!(
                     "; scope mismatch: highest recorded ledger command is `--lib`-only `{ledger_cmd}` (omits doc/integration tests)"
-                )
-            })
+                ))
+            } else if is_bin_only_command(&ledger_cmd) {
+                Some(format!(
+                    "; scope mismatch: highest recorded ledger command is `--bin`-only `{ledger_cmd}` (omits lib/doc/integration tests)"
+                ))
+            } else if is_test_target_only_command(&ledger_cmd) {
+                Some(format!(
+                    "; scope mismatch: highest recorded ledger command is `--test`-scoped `{ledger_cmd}` (omits lib/bin/doc/other integration tests)"
+                ))
+            } else if has_positional_test_filter(&ledger_cmd) {
+                Some(format!(
+                    "; scope mismatch: highest recorded ledger command is filtered `{ledger_cmd}` (positional test filter omits full suite)"
+                ))
+            } else if has_no_fail_fast(&ledger_cmd) && !has_no_fail_fast(gate_command) {
+                Some(format!(
+                    "; scope mismatch: highest recorded ledger command used `--no-fail-fast` `{ledger_cmd}`"
+                ))
+            } else {
+                None
+            }
         })
     } else {
         None
@@ -587,5 +753,68 @@ mod tests {
             "{}",
             r_grace_fail.detail
         );
+    }
+
+    #[test]
+    fn flags_narrowed_test_target_positional_filter_and_no_fail_fast_on_failed_gate() {
+        let test_target = report("`cargo test -p hadron --test integration_smoke` → test result: ok. 4 passed; 0 failed");
+        let r_test = audit_evidence_claims(&test_target, false, GATE);
+        assert_eq!(r_test.verdict, ClaimVerdict::Contradicted);
+        assert!(r_test.detail.contains("`--test`-scoped"), "{}", r_test.detail);
+        assert!(r_test.detail.contains("gate ran `cargo test --workspace`"), "{}", r_test.detail);
+
+        let eq_test_target = report("`cargo test --test=integration_smoke` → test result: ok. 4 passed; 0 failed");
+        let r_eq_test = audit_evidence_claims(&eq_test_target, false, GATE);
+        assert!(r_eq_test.detail.contains("`--test`-scoped"), "{}", r_eq_test.detail);
+
+        let positional_bare = report("`cargo test -p hadron claim_auditor` → test result: ok. 11 passed; 0 failed");
+        let r_pos_bare = audit_evidence_claims(&positional_bare, false, GATE);
+        assert_eq!(r_pos_bare.verdict, ClaimVerdict::Contradicted);
+        assert!(r_pos_bare.detail.contains("filtered test command"), "{}", r_pos_bare.detail);
+
+        let positional_dash = report("`DISPLAY=\"\" cargo test -p hadron -- overlays theme` → test result: ok. 2 passed; 0 failed");
+        let r_pos_dash = audit_evidence_claims(&positional_dash, false, GATE);
+        assert!(r_pos_dash.detail.contains("filtered test command"), "{}", r_pos_dash.detail);
+
+        let no_fail_fast = report("`cargo test --workspace --no-fail-fast` → test result: ok. 943 passed; 0 failed");
+        let r_nff = audit_evidence_claims(&no_fail_fast, false, GATE);
+        assert_eq!(r_nff.verdict, ClaimVerdict::Contradicted);
+        assert!(r_nff.detail.contains("`--no-fail-fast`"), "{}", r_nff.detail);
+
+        // Full commands with package flags or `-- --nocapture` / `-- --test-threads 1` are NOT flagged as positional filters.
+        assert!(!has_positional_test_filter("cargo test --workspace"));
+        assert!(!has_positional_test_filter("cargo test -p hadron -p hadron-gluon"));
+        assert!(!has_positional_test_filter("cargo test -p hadron -- --nocapture"));
+        assert!(!has_positional_test_filter("cargo test -p hadron -- --test-threads 1"));
+        assert!(!has_positional_test_filter("cargo test -p hadron --test integration_smoke"));
+
+        // When both a narrowed/filtered command and the full gate command appear, prefer the full gate command.
+        let both = report(
+            "`cargo test -p hadron claim_auditor` (11 passed) and `cargo test --workspace` (test result: ok; 0 failed)",
+        );
+        let r_both = audit_evidence_claims(&both, true, GATE);
+        assert_eq!(r_both.claimed_command.as_deref(), Some("cargo test --workspace"));
+        assert!(!r_both.detail.contains("filtered test command"), "{}", r_both.detail);
+
+        // Ledger scope mismatch catches `--test`, positional filters, and `--no-fail-fast` when prose claims full pass.
+        let mut filtered_ev = ev("ev-1", Some(0), false);
+        filtered_ev.args = vec!["test".into(), "-p".into(), "hadron".into(), "overlays".into()];
+        let full_claim = report("`cargo test --workspace` → test result: ok. 943 passed; 0 failed");
+        let r_ledger_filter = audit_evidence_claims_with_ledger(&full_claim, false, GATE, &[filtered_ev]);
+        assert_eq!(r_ledger_filter.verdict, ClaimVerdict::Contradicted);
+        assert!(r_ledger_filter.detail.contains("scope mismatch"), "{}", r_ledger_filter.detail);
+        assert!(r_ledger_filter.detail.contains("filtered"), "{}", r_ledger_filter.detail);
+
+        let mut test_ev = ev("ev-2", Some(0), false);
+        test_ev.args = vec!["test".into(), "-p".into(), "hadron".into(), "--test".into(), "smoke".into()];
+        let r_ledger_test = audit_evidence_claims_with_ledger(&full_claim, false, GATE, &[test_ev]);
+        assert!(r_ledger_test.detail.contains("scope mismatch"), "{}", r_ledger_test.detail);
+        assert!(r_ledger_test.detail.contains("`--test`-scoped"), "{}", r_ledger_test.detail);
+
+        let mut nff_ev = ev("ev-3", Some(0), false);
+        nff_ev.args = vec!["test".into(), "--workspace".into(), "--no-fail-fast".into()];
+        let r_ledger_nff = audit_evidence_claims_with_ledger(&full_claim, false, GATE, &[nff_ev]);
+        assert!(r_ledger_nff.detail.contains("scope mismatch"), "{}", r_ledger_nff.detail);
+        assert!(r_ledger_nff.detail.contains("`--no-fail-fast`"), "{}", r_ledger_nff.detail);
     }
 }

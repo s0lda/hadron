@@ -750,16 +750,15 @@ impl super::Chamber {
                                     })),
                             ),
                     )
-                    .child(
+                    .child(modal_scroll_viewport(
+                        "changelog-list",
+                        px(460.0),
+                        None,
                         v_flex()
-                            .id("changelog-list")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
+                            .w_full()
                             .gap_4()
-                            .pr_2()
                             .children(RELEASES.iter().map(render_section)),
-                    )
+                    ))
                     .child(
                         h_flex()
                             .justify_end()
@@ -2073,12 +2072,13 @@ impl super::Chamber {
                             .w_full()
                             .child(self.selector_search.clone()),
                     )
-                    .child(
+                    .child(modal_scroll_viewport(
+                        "switcher-projects-list",
+                        px(320.0),
+                        None,
                         v_flex()
-                            .id("switcher-projects-list")
-                            .flex_1()
+                            .w_full()
                             .gap_1p5()
-                            .overflow_y_scroll()
                             .children(if filtered_projects.is_empty() {
                                 vec![
                                     div()
@@ -2189,7 +2189,7 @@ impl super::Chamber {
                                     })
                                     .collect()
                             }),
-                    )
+                    ))
                     .children((!wsl_distros.is_empty()).then(|| {
                         v_flex()
                             .pt_2()
@@ -2226,34 +2226,71 @@ impl super::Chamber {
     }
 }
 
-/// Scrollable viewport container for the Process Manager rows.
+/// Bounded scrollable viewport container for auto-height `max_h` modals.
 ///
 /// The outer `h_flex()` avoids `flex_1()` (`flex-basis: 0%`) on the vertical axis
-/// inside the auto-height `max_h(640)` modal card, and the inner scroll area omits
-/// `size_full()` (`height: 100%`) so Taffy sizes the viewport to its content up to
-/// `400px` instead of collapsing to `0px` height.
+/// inside auto-height modal cards, and the inner scroll area omits `size_full()`
+/// (`height: 100%`) so Taffy sizes the viewport to its content up to `max_height`
+/// instead of collapsing to `0px` height. When no persistent [`ScrollHandle`] is
+/// supplied, a keyed handle is persisted across renders via `window.use_keyed_state`.
+#[derive(gpui::IntoElement)]
+struct ModalScrollViewport {
+    id: gpui::ElementId,
+    max_height: gpui::Pixels,
+    scroll_handle: Option<gpui::ScrollHandle>,
+    content: gpui::AnyElement,
+}
+
+impl gpui::RenderOnce for ModalScrollViewport {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let scroll_handle = self.scroll_handle.unwrap_or_else(|| {
+            let state_key = (self.id.clone(), "modal-scroll-handle");
+            window
+                .use_keyed_state(state_key, cx, |_, _| gpui::ScrollHandle::new())
+                .read(cx)
+                .clone()
+        });
+        h_flex()
+            .w_full()
+            .min_h_0()
+            .max_h(self.max_height)
+            .relative()
+            .child(
+                v_flex()
+                    .id(self.id)
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .max_h(self.max_height)
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .pr_2()
+                    .child(self.content),
+            )
+            .vertical_scrollbar(&scroll_handle)
+    }
+}
+
+fn modal_scroll_viewport(
+    id: impl Into<gpui::ElementId>,
+    max_height: gpui::Pixels,
+    scroll_handle: Option<&gpui::ScrollHandle>,
+    content: impl IntoElement,
+) -> ModalScrollViewport {
+    ModalScrollViewport {
+        id: id.into(),
+        max_height,
+        scroll_handle: scroll_handle.cloned(),
+        content: content.into_any_element(),
+    }
+}
+
+/// Scrollable viewport container for the Process Manager rows.
 fn process_scroll_viewport(
     scroll_handle: &gpui::ScrollHandle,
     list: impl IntoElement,
 ) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .min_h_0()
-        .max_h(px(400.0))
-        .relative()
-        .child(
-            v_flex()
-                .id("processes-scroll")
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .max_h(px(400.0))
-                .overflow_y_scroll()
-                .track_scroll(scroll_handle)
-                .pr_2()
-                .child(list),
-        )
-        .vertical_scrollbar(scroll_handle)
+    modal_scroll_viewport("processes-scroll", px(400.0), Some(scroll_handle), list)
 }
 
 #[cfg(test)]
@@ -2430,6 +2467,139 @@ mod tests {
             compact_max_offset.y,
             px(0.0),
             "2 rows should fit without vertical scroll; bounds={compact_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn changelog_and_switcher_modal_scroll_viewports_bound_height_without_collapse() {
+        use gpui::{Render, ScrollHandle, TestAppContext};
+
+        struct ModalViewportHarness {
+            id: &'static str,
+            card_max_h: f32,
+            viewport_max_h: f32,
+            scroll: Option<ScrollHandle>,
+            row_count: usize,
+        }
+
+        impl Render for ModalViewportHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let mut list = v_flex().gap_2().w_full();
+                for i in 0..self.row_count {
+                    list = list.child(div().w_full().h(px(64.0)).child(format!("row-{i}")));
+                }
+
+                let card = v_flex()
+                    .occlude()
+                    .w(px(580.0))
+                    .max_w(gpui::relative(0.9))
+                    .max_h(px(self.card_max_h))
+                    .p_5()
+                    .gap_3()
+                    .child(div().h(px(36.0)).child("Header"))
+                    .child(modal_scroll_viewport(
+                        self.id,
+                        px(self.viewport_max_h),
+                        self.scroll.as_ref(),
+                        list,
+                    ))
+                    .child(div().h(px(36.0)).child("Footer"));
+
+                div().size_full().relative().child(
+                    div()
+                        .id("modal-test-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                )
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        for (id, card_max_h, viewport_max_h) in [
+            ("changelog-list", 620.0_f32, 460.0_f32),
+            ("switcher-projects-list", 520.0_f32, 320.0_f32),
+        ] {
+            // Overflowing case: 10 rows x 64px (> 460px / 320px) clamps to viewport_max_h and scrolls.
+            let scroll_many = ScrollHandle::new();
+            let scroll_many_check = scroll_many.clone();
+            let (_view, vcx) = cx.add_window_view(|_window, _cx| ModalViewportHarness {
+                id,
+                card_max_h,
+                viewport_max_h,
+                scroll: Some(scroll_many),
+                row_count: 10,
+            });
+            vcx.refresh().expect("refresh overflowing modal viewport");
+            let bounds = scroll_many_check.bounds();
+            let max_offset = scroll_many_check.max_offset();
+            assert!(
+                bounds.size.height >= px(viewport_max_h - 40.0)
+                    && bounds.size.height <= px(viewport_max_h),
+                "{id} overflowing viewport height collapsed or exceeded max_h: bounds={bounds:?}"
+            );
+            assert!(
+                max_offset.y > px(0.0),
+                "{id} expected vertical overflow; bounds={bounds:?}, max_offset={max_offset:?}"
+            );
+
+            // Compact case: 1 row (64px) fits without scrolling.
+            let scroll_few = ScrollHandle::new();
+            let scroll_few_check = scroll_few.clone();
+            let (_view2, vcx2) = cx.add_window_view(|_window, _cx| ModalViewportHarness {
+                id,
+                card_max_h,
+                viewport_max_h,
+                scroll: Some(scroll_few),
+                row_count: 1,
+            });
+            vcx2.refresh().expect("refresh compact modal viewport");
+            let compact_bounds = scroll_few_check.bounds();
+            let compact_max_offset = scroll_few_check.max_offset();
+            assert!(
+                compact_bounds.size.height >= px(60.0) && compact_bounds.size.height <= px(80.0),
+                "{id} compact viewport unexpected height: bounds={compact_bounds:?}"
+            );
+            assert_eq!(compact_max_offset.y, px(0.0));
+        }
+
+        // Keyed-state path (`scroll_handle: None`, used by changelog_overlay & project_switcher_overlay)
+        // must lay out and refresh cleanly without panicking.
+        let (_view3, vcx3) = cx.add_window_view(|_window, _cx| ModalViewportHarness {
+            id: "changelog-list",
+            card_max_h: 620.0,
+            viewport_max_h: 460.0,
+            scroll: None,
+            row_count: 8,
+        });
+        vcx3.refresh().expect("refresh keyed-state modal viewport");
+    }
+
+    #[test]
+    fn changelog_and_switcher_overlays_use_modal_scroll_viewport_helper() {
+        let src = include_str!("overlays.rs");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        let compact: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("modal_scroll_viewport(\"changelog-list\","),
+            "changelog_overlay must use modal_scroll_viewport"
+        );
+        assert!(
+            compact.contains("modal_scroll_viewport(\"switcher-projects-list\","),
+            "project_switcher_overlay must use modal_scroll_viewport"
+        );
+        assert!(
+            compact.contains("modal_scroll_viewport(\"processes-scroll\","),
+            "process_scroll_viewport must use modal_scroll_viewport"
         );
     }
 }
