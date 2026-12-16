@@ -119,10 +119,11 @@ hadron-forge-mcp /path/to/repo
 
 Copy-paste MCP client configurations and CI examples are in [Engineering Deep-Dive](docs/architecture/engineering-deep-dive.md).
 
-### Headless Swarm MCP & Trajectory Evaluation
+### Headless Swarm MCP, CLI Versions & Trajectory Evaluation
 
 ```bash
 hadron eval --recent 5           # compute gate pass rates and reliability stats from field.jsonl (or `hadron-gluon eval`)
+hadron cli status --json         # concurrently probe installed vs. latest CLI quark binary versions (`hadron cli update <id|all>`)
 hadron mcp                       # expose swarm status and dispatch over stdio MCP (or `hadron-gluon --mcp`)
 ```
 

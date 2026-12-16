@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.1",
+        date: Some("2026-12-16"),
+        added: &[
+            "CLI Quark Version Probing, /cli Command & Headless hadron cli (hadron-gluon, hadron-chamber): Added cli_version.rs with concurrent panic-resilient probing, SSOT effective_cli_spec_for_seat, bounded user-triggered updates, Settings CLI Binary Version batch Check All card, /cli chat command, and headless hadron cli status|update with type-safe CliUpdateTarget",
+            "File Tree Image/GIF Previews & Settings Scroll Reset (hadron-chamber): Added typed WorkspaceFilePreview with inline image/GIF rendering, binary summary cards, bounded 512 KiB text previews, and Settings category scroll-offset reset",
+            "Modular crates_graph.rs & Full Visualizer Pan/Zoom Parity (hadron-chamber): Extracted Visualizer Dependencies into crates_graph.rs with scroll-wheel zoom, left-drag pan, inline Reset controls, and double-click reset parity; restored Nucleus Graph canvas sizing and pan/zoom controls; polished titlebar project badge and Stats clarity",
+        ],
+        changed: &[
+            "SSOT NucleusHealthReport::warnings() Wiring & Visualizer Guards (hadron-gatekeeper, hadron-forge, hadron-chamber): Wired NucleusHealthReport::warnings() into RepoMonitor and hadron-forge::nucleus_lint, and extended widgets.rs and visualizer.rs SSOT and v_resizable source guards across crates_graph.rs",
+        ],
+        fixed: &[
+            "Stuck TextView Hover Selection & Cross-Canvas MouseUp Deselection (hadron-chamber): Added StuckSelectionGuard to stop stuck TextView hover selection after window clicks; gated canvas MouseUp deselection on had_canvas_mouse_down && !was_drag with card/pill MouseDown+MouseUp stop_propagation and per-Chamber drag state across all visualizer canvases",
+            "Bounded Modal Scroll Viewports, Empty-Turn Quota & Claim Auditor Hardening (hadron-chamber, hadron-gluon, hadron-gatekeeper): Migrated Changelog, Shortcuts, and Project Switcher overlays onto modal_scroll_viewport; hardened empty-turn hard-quota detection with tool-recovery hint clearing; flagged --skip filters and guarded identical gate commands in claim_auditor",
+        ],
+    },
+    Release {
         version: "0.34.0",
         date: Some("2026-12-15"),
         added: &[
