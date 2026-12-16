@@ -2455,6 +2455,7 @@ mod draft_tests {
         let prod_only = |src: &'static str| src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
 
         let visualizer = prod_only(include_str!("render/visualizer.rs"));
+        let crates_graph = prod_only(include_str!("render/crates_graph.rs"));
         let nucleus_graph = prod_only(include_str!("render/nucleus_graph.rs"));
         let canvas = prod_only(include_str!("render/canvas.rs"));
 
@@ -2464,12 +2465,23 @@ mod draft_tests {
                 && visualizer.contains("widgets::capsule_tab_pill("),
             "visualizer.rs must route mode tabs through SSOT capsule_tab_bar/pill"
         );
-        assert!(
-            nucleus_graph.contains("widgets::filter_pill("),
-            "nucleus_graph.rs must route filter tabs through SSOT widgets::filter_pill"
-        );
+        for (name, src) in [("crates_graph", crates_graph), ("nucleus_graph", nucleus_graph)] {
+            assert!(
+                src.contains("widgets::filter_pill("),
+                "{name} must route filter toggles/tabs through SSOT widgets::filter_pill"
+            );
+            assert!(
+                src.contains("widgets::empty_state("),
+                "{name} must route loading/empty states through SSOT widgets::empty_state"
+            );
+            assert!(
+                src.contains(".vertical_scrollbar("),
+                "{name} must attach persistent vertical scrollbars to scrollable drawers/docks"
+            );
+        }
         for (name, src) in [
             ("visualizer", visualizer),
+            ("crates_graph", crates_graph),
             ("nucleus_graph", nucleus_graph),
             ("canvas", canvas),
         ] {
@@ -2496,15 +2508,11 @@ mod draft_tests {
                 "{name} must not use raw lightning/close glyphs"
             );
         }
-        for (name, src) in [("visualizer", visualizer), ("nucleus_graph", nucleus_graph)] {
-            assert!(
-                src.contains("widgets::empty_state("),
-                "{name} must route loading/empty states through SSOT widgets::empty_state"
-            );
-            assert!(
-                src.contains(".vertical_scrollbar("),
-                "{name} must attach persistent vertical scrollbars to scrollable drawers/docks"
-            );
+        for (name, src) in [
+            ("visualizer", visualizer),
+            ("crates_graph", crates_graph),
+            ("nucleus_graph", nucleus_graph),
+        ] {
             assert!(
                 src.contains(".size_full()"),
                 "{name} must keep explicit .size_full() on viewport canvases"
@@ -2514,10 +2522,12 @@ mod draft_tests {
                 "{name} must use bg_elevated/glass_card/accent_soft instead of tab_bar_bg"
             );
         }
-        assert!(
-            visualizer.contains("SwarmCanvasPalette::for_theme()"),
-            "visualizer.rs must paint Swarm 3D / Dependencies via polarity-aware SwarmCanvasPalette"
-        );
+        for (name, src) in [("visualizer", visualizer), ("crates_graph", crates_graph)] {
+            assert!(
+                src.contains("SwarmCanvasPalette::for_theme()"),
+                "{name} must paint Swarm 3D / Dependencies via polarity-aware SwarmCanvasPalette"
+            );
+        }
         assert!(
             nucleus_graph.contains("NucleusCanvasPalette::for_theme()"),
             "nucleus_graph.rs must paint Nucleus Graph via polarity-aware NucleusCanvasPalette"
@@ -3125,6 +3135,7 @@ mod draft_tests {
             );
 
             if path.ends_with("visualizer.rs")
+                || path.ends_with("crates_graph.rs")
                 || path.ends_with("nucleus_graph.rs")
                 || path.ends_with("features_graph.rs")
             {

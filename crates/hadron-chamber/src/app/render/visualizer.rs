@@ -3306,19 +3306,18 @@ mod tests {
         assert!(dark.selection_reticle_ring.a > 0.85);
         assert!(dark.hover_reticle.a > 0.80);
 
-        // Source-level SSOT & glyph guards for visualizer.rs.
+        // Source-level SSOT & glyph guards for visualizer.rs (production code only).
         let src = include_str!("visualizer.rs");
-        assert!(src.contains("widgets::capsule_tab_bar("));
-        assert!(src.contains("widgets::capsule_tab_pill("));
-        assert!(src.contains("widgets::chip_button("));
-        assert!(src.contains("widgets::empty_state("));
-        assert!(src.contains("IconName::Close"));
-        assert!(!src.contains(concat!("0xff", "ffff")));
-        assert!(!src.contains('\u{26A1}'), "raw lightning glyph must be replaced");
-        assert!(!src.contains('\u{25CF}'), "raw filled-circle glyph must be replaced");
-        assert!(!src.contains('\u{25CB}'), "raw open-circle glyph must be replaced");
-        assert!(!src.contains('\u{2715}'), "raw multiplication-x glyph must be replaced");
-        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let prod_src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        assert!(prod_src.contains("widgets::capsule_tab_bar("));
+        assert!(prod_src.contains("widgets::capsule_tab_pill("));
+        assert!(prod_src.contains("widgets::chip_button("));
+        assert!(prod_src.contains("IconName::Close"));
+        assert!(!prod_src.contains(concat!("0xff", "ffff")));
+        assert!(!prod_src.contains('\u{26A1}'), "raw lightning glyph must be replaced");
+        assert!(!prod_src.contains('\u{25CF}'), "raw filled-circle glyph must be replaced");
+        assert!(!prod_src.contains('\u{25CB}'), "raw open-circle glyph must be replaced");
+        assert!(!prod_src.contains('\u{2715}'), "raw multiplication-x glyph must be replaced");
         assert!(
             !prod_src.contains(concat!("theme::tab_bar", "_bg(")),
             "visualizer.rs must use bg_elevated/glass_card/accent_soft instead of tab_bar_bg"
