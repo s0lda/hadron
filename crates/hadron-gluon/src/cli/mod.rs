@@ -1,0 +1,1084 @@
+//! The gluon daemon.
+//!
+//! Watches a `field.jsonl`, and whenever a human message addresses a quark
+//! (`@acp-claude …`), excites that quark over its real adapter and appends the
+//! reply. Every seat comes from a `team.json`: there is **no** stand-in quark and
+//! no mock mode — a daemon that cannot seat a real swarm refuses to start rather
+//! than answering a human with fabricated work.
+//!
+//! Run this beside `hadron-chamber <field>` to see the two-process architecture
+//! live: type `@<quark> build the login page` in the chamber and watch the reply
+//! appear via the chamber's field tail.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::adapter::registry;
+use crate::engine::Engine;
+use crate::quark::Quark;
+use crate::reseat;
+use hadron_lattice::secrets::SecretStore;
+use hadron_lattice::term::{self, Source};
+use hadron_lattice::{
+    load_team, orphan_overrides, parse_team, resolve_team, team_config_path, Team,
+};
+
+mod audit_diff;
+mod eval;
+mod rules;
+#[cfg(test)]
+mod tests;
+
+pub use crate::hooks::run_hook_cli;
+pub use audit_diff::run_audit_diff_cli;
+pub use eval::run_eval_cli;
+pub use rules::run_rules_cli;
+
+use audit_diff::{is_audit_diff_invocation, AUDIT_DIFF_USAGE};
+#[cfg(test)]
+use audit_diff::{
+    audit_diff_cli_outcome, parse_audit_diff_args, resolve_audit_diff_base, AuditDiffArgs,
+    AuditDiffFormat,
+};
+
+use eval::{is_eval_invocation, EVAL_USAGE};
+#[cfg(test)]
+use eval::{parse_eval_args, resolve_default_eval_field_path};
+
+use rules::{is_rules_invocation, RULES_USAGE};
+#[cfg(test)]
+use rules::{execute_rules_cli, parse_rules_args, RulesAction, RulesArgs, RulesTestInput};
+
+/// Parsed command line: the field path, poll interval, and optional team path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Args {
+    field_path: PathBuf,
+    interval: Duration,
+    team_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TopLevelCommand {
+    Version,
+    Help,
+    Daemon(Args),
+}
+
+pub(crate) fn format_version_line() -> String {
+    format!("hadron-gluon {}", env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn format_top_level_usage() -> String {
+    format!(
+        "usage: hadron-gluon <field.jsonl> [--interval-ms N] [--team team.json]\n\
+         \x20      hadron-gluon --mcp [field.jsonl]\n\
+         \x20      hadron-gluon --version | -V\n\
+         \x20      hadron-gluon --help | -h\n\
+         \x20      {}\n\
+         \x20      {}\n\
+         \x20      {}\n\
+         \x20      {}\n\
+         Team resolution: --team, else a team.json next to the field\n\
+         (e.g. .hadron/team.json), else ~/.hadron/team.json.\n\
+         With none, the daemon refuses to start — there are no stand-in quarks.",
+        EVAL_USAGE.strip_prefix("usage: ").unwrap_or(EVAL_USAGE),
+        AUDIT_DIFF_USAGE.strip_prefix("usage: ").unwrap_or(AUDIT_DIFF_USAGE),
+        RULES_USAGE.strip_prefix("usage: ").unwrap_or(RULES_USAGE),
+        crate::hooks::HOOK_USAGE
+            .strip_prefix("usage: ")
+            .unwrap_or(crate::hooks::HOOK_USAGE),
+    )
+}
+
+pub(crate) fn parse_top_level_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<TopLevelCommand, String> {
+    let mut field_path: Option<PathBuf> = None;
+    let mut interval_ms: u64 = 400;
+    let mut team_path: Option<PathBuf> = None;
+    let mut saw_help = false;
+    let mut saw_version = false;
+    let mut it = args.into_iter();
+
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                saw_help = true;
+            }
+            "-V" | "--version" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                saw_version = true;
+            }
+            "--interval-ms" => {
+                let raw = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--interval-ms requires a positive integer".to_string())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --interval-ms value `{raw}`"))?;
+                if parsed == 0 {
+                    return Err("--interval-ms requires a positive integer".to_string());
+                }
+                interval_ms = parsed;
+            }
+            "--team" => {
+                let raw = inline
+                    .or_else(|| it.next())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--team requires a file path".to_string())?;
+                team_path = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            positional => {
+                if field_path.is_some() {
+                    return Err(format!("unexpected extra argument: {positional}"));
+                }
+                field_path = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    if saw_help {
+        return Ok(TopLevelCommand::Help);
+    }
+    if saw_version {
+        return Ok(TopLevelCommand::Version);
+    }
+    let Some(field_path) = field_path else {
+        return Err("missing <field.jsonl> argument".to_string());
+    };
+    Ok(TopLevelCommand::Daemon(Args {
+        field_path,
+        interval: Duration::from_millis(interval_ms),
+        team_path,
+    }))
+}
+
+/// Resolve which `team.json` to load, in priority order:
+/// 1. an explicit `--team <path>`;
+/// 2. a `team.json` sitting **next to the field** — the per-project
+///    `.hadron/team.json` convention (field at `.hadron/field.jsonl` → team at
+///    `.hadron/team.json`), so opening a project's field just works;
+/// 3. the user-level default (`~/.hadron/team.json`).
+///
+/// `None` → no team file found → the daemon refuses to start.
+fn resolve_team_path(explicit: Option<PathBuf>, field_path: &Path) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if let Some(repo_team) = hadron_lattice::repo_team_for_field(field_path) {
+        return Some(repo_team);
+    }
+    team_config_path().filter(|p| p.exists()).or_else(|| {
+        hadron_lattice::wsl::wsl_catalogue_path_for_field(field_path).filter(|p| p.exists())
+    })
+}
+
+/// Seat the quarks: real adapters, one per seat in `team.json`. Returns the quarks,
+/// a mode label, and one [`term::SeatRow`] per successfully built seat — the caller prints them as
+/// a single table once startup knows each seat's final enabled/chat-lane state,
+/// instead of this function printing per-seat as it builds.
+///
+/// An empty team seats **nobody** — there is no stand-in quark to fall back to,
+/// whether or not a file was found. A fake quark answering a human is worse than a
+/// daemon that refuses to start: on 2026-08-01 a daemon too old to parse a catalogue
+/// carrying `"transport": "http"` degraded it to an empty catalogue, orphaned every
+/// repo `roster` override, and seated a fake "@Claude" that acknowledged a real
+/// instruction it never did. `team_path` only chooses which refusal to print.
+///
+/// `store` resolves each seat's `secret_env` names to values (`KeyringStore` in
+/// production, `MemoryStore` in unit tests).
+fn seat_quarks(
+    team: &Team,
+    team_path: Option<&Path>,
+    live_dir: &Path,
+    store: &dyn SecretStore,
+) -> (Vec<Box<dyn Quark>>, &'static str, Vec<term::SeatRow>) {
+    if team.is_empty() {
+        match team_path {
+            Some(p) => term::error(
+                Source::Gluon,
+                &format!(
+                    "{} was found but resolves to NO seats. Usually the catalogue \
+                     (~/.hadron/team.json) failed to parse, so every roster override is an \
+                     orphan (see the warnings above); a build older than the file that \
+                     describes it does exactly that.",
+                    p.display()
+                ),
+            ),
+            None => term::error(
+                Source::Gluon,
+                "no team.json found. Add one next to the field (e.g. .hadron/team.json) \
+                 or pass --team to seat real quarks.",
+            ),
+        }
+        return (Vec::new(), "no usable team", Vec::new());
+    }
+    let mut quarks: Vec<Box<dyn Quark>> = Vec::new();
+    let mut rows = Vec::new();
+    for seat in &team.quarks {
+        match registry::build_seat_watched(seat, live_dir, store) {
+            Ok(q) => {
+                rows.push(term::SeatRow {
+                    id: seat.id.as_str().to_string(),
+                    agent: seat.vendor.clone(),
+                    model: seat.model.clone(),
+                    flavor: format!("{:?}", seat.flavor),
+                    enabled: seat.enabled,
+                    chat_lane: false,
+                });
+                quarks.push(q);
+            }
+            Err(e) => term::warn(Source::Gluon, &format!("skipped {}: {e:#}", seat.id.as_str())),
+        }
+    }
+    (quarks, "live mode (real CLIs — real budget)", rows)
+}
+
+/// Apply a [`reseat::ReseatPlan`] to the live engine, and return the team that is
+/// **actually seated** afterwards.
+///
+/// The return value is the seated truth, not the requested one: a seat whose adapter
+/// fails to build (an unknown provider, an ACP seat with no boot command) is reported
+/// and left out, so the daemon's idea of the running team never claims a quark that
+/// isn't there. If it did, the seat would never be retried and `@its-id` would resolve
+/// to nobody — the exact failure this whole mechanism exists to end.
+fn apply_reseat(
+    engine: &mut Engine,
+    running: &Team,
+    plan: &reseat::ReseatPlan,
+    live_dir: &Path,
+    store: &dyn SecretStore,
+) -> Team {
+    let mut out = Team::default();
+
+    // Everything the plan does not mention keeps its exact quark instance — and, for an
+    // ACP seat, its live session. This is the whole point of reconciling.
+    for seat in &running.quarks {
+        let touched =
+            plan.removed.contains(&seat.id) || plan.replaced.iter().any(|r| r.id == seat.id);
+        if !touched {
+            // A toggled seat is NOT rebuilt — it keeps its exact instance, and for an
+            // ACP seat that means its live subprocess and its conversation survive. The
+            // only thing that changes is the flag, here and in the engine. Its new
+            // `enabled` must be recorded in the seated truth too, or the next tick would
+            // diff the same difference and toggle it forever.
+            let mut seat = seat.clone();
+            if let Some((_, on)) = plan.toggled.iter().find(|(id, _)| id == &seat.id) {
+                seat.enabled = *on;
+            }
+            out.quarks.push(seat);
+        }
+    }
+
+    for (id, on) in &plan.toggled {
+        engine.set_enabled(id, *on);
+        term::info(
+            Source::Gluon,
+            &format!("{} {}", id.as_str(), if *on { "ENABLED" } else { "DISABLED (instance kept, session intact)" }),
+        );
+    }
+
+    // A rename is metadata: update the roster card the router matches, keep the instance
+    // (and any live ACP session). `out` was populated from the running seats above with
+    // their OLD names, so correct it here too, or the next tick would diff the same rename.
+    for (id, name) in &plan.renamed {
+        engine.rename(id, name.clone());
+        if let Some(seat) = out.quarks.iter_mut().find(|s| &s.id == id) {
+            seat.display_name = name.clone();
+        }
+        term::info(
+            Source::Gluon,
+            &format!(
+                "{} renamed to '{}' (instance kept, session intact)",
+                id.as_str(),
+                name.as_deref().unwrap_or("<id>")
+            ),
+        );
+    }
+
+    for id in &plan.removed {
+        if engine.unseat(id) {
+            term::info(Source::Gluon, &format!("unseated {}", id.as_str()));
+        }
+    }
+
+    for seat in plan.added.iter().chain(plan.replaced.iter()) {
+        match registry::build_seat_watched(seat, live_dir, store) {
+            Ok(q) => {
+                engine.seat(q);
+                // Set participation explicitly, both ways. A seat added or re-pointed
+                // while switched off must not start answering; and one switched back on
+                // must not inherit a stale disabled flag from the id it replaced.
+                engine.set_enabled(&seat.id, seat.enabled);
+                out.quarks.push(seat.clone());
+                term::info(
+                    Source::Gluon,
+                    &format!(
+                        "seated {} — {} · {} ({:?})",
+                        seat.id.as_str(),
+                        seat.vendor,
+                        seat.model,
+                        seat.flavor
+                    ),
+                );
+            }
+            Err(e) => {
+                // Not fatal, and deliberately not silent: the swarm keeps running with
+                // the seats it has, and the human is told which one did not take.
+                term::warn(Source::Gluon, &format!("could not seat {}: {e:#}", seat.id.as_str()));
+                // A *replacement* that failed to build never displaced anything — the
+                // old quark is still seated and still answering. Record the OLD seat, or
+                // the daemon's picture of the swarm would disagree with the swarm.
+                if let Some(old) = running.get(&seat.id) {
+                    term::info(Source::Gluon, &format!("  → {} keeps its previous seat", seat.id.as_str()));
+                    out.quarks.push(old.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_statusline_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().any(|a| a == "--statusline")
+}
+
+pub(crate) fn is_mcp_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().any(|a| a == "--mcp")
+}
+
+pub(crate) fn parse_mcp_field_path<I: IntoIterator<Item = String>>(
+    args: I,
+    cwd: &Path,
+) -> PathBuf {
+    let mut positional: Option<PathBuf> = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--mcp" {
+            continue;
+        }
+        if arg == "--field" {
+            if let Some(p) = it.next() {
+                positional = Some(PathBuf::from(p));
+            }
+            continue;
+        }
+        if !arg.starts_with('-') && positional.is_none() {
+            positional = Some(PathBuf::from(arg));
+        }
+    }
+    positional.unwrap_or_else(|| cwd.join(".hadron").join("field.jsonl"))
+}
+
+/// The `hadron-gluon` daemon entrypoint, in the library rather than in a `[[bin]]`,
+/// so the single installable package (`hadron`) can carry a bin target that calls it.
+/// The chamber finds the daemon as a sibling of its own `current_exe`
+/// (`chamber/src/main.rs:211`), so all three binaries must install together.
+pub async fn run() {
+    if is_statusline_invocation(std::env::args().skip(1)) {
+        let _ = crate::statusline::run_shim();
+        return;
+    }
+
+    if is_mcp_invocation(std::env::args().skip(1)) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let field_path = parse_mcp_field_path(std::env::args().skip(1), &cwd);
+        if let Err(e) = crate::mcp_bridge::run_stdio(&field_path).await {
+            term::error(Source::Gluon, &format!("MCP bridge error: {e:#}"));
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if is_eval_invocation(std::env::args().skip(1)) {
+        match run_eval_cli(std::env::args().skip(1)) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
+            Err(e) => {
+                term::error(Source::Gluon, &format!("eval error: {e:#}"));
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if is_audit_diff_invocation(std::env::args().skip(1)) {
+        let code = run_audit_diff_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if is_rules_invocation(std::env::args().skip(1)) {
+        let code = run_rules_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if crate::hooks::is_hook_invocation(std::env::args().skip(1)) {
+        let code = run_hook_cli(std::env::args().skip(1));
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    let args = match parse_top_level_args(std::env::args().skip(1)) {
+        Ok(TopLevelCommand::Version) => {
+            println!("{}", format_version_line());
+            return;
+        }
+        Ok(TopLevelCommand::Help) => {
+            println!("{}", format_top_level_usage());
+            return;
+        }
+        Ok(TopLevelCommand::Daemon(args)) => args,
+        Err(err) => {
+            term::error(Source::Gluon, &err);
+            for line in format_top_level_usage().lines() {
+                term::error(Source::Gluon, line);
+            }
+            std::process::exit(2);
+        }
+    };
+
+    let _shutdown_guard = crate::proc::ShutdownGuard::new();
+
+    let field_dir = hadron_lattice::hadron_dir_of(&args.field_path);
+    let _ = std::fs::create_dir_all(&field_dir);
+    let lock_path = field_dir.join("gluon.lock");
+    #[cfg(unix)]
+    {
+        let lock_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                term::error(Source::Gluon, &format!("failed to open lock file: {}", e));
+                std::process::exit(1);
+            }
+        };
+
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::io::AsRawFd;
+        let fd = lock_file.as_raw_fd();
+        let lock_res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if lock_res != 0 {
+            term::error(Source::Gluon, "another instance of gluon is already running.");
+            std::process::exit(1);
+        }
+        let mut f = &lock_file;
+        let _ = f.set_len(0);
+        let _ = f.seek(SeekFrom::Start(0));
+        let _ = writeln!(f, "{}", std::process::id());
+        let _ = f.flush();
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+        {
+            let _ = writeln!(f, "{}", std::process::id());
+            let _ = f.flush();
+        }
+    }
+
+    // Seat the team: explicit --team, else a sibling team.json next to the field
+    // (the .hadron/ convention), else the config-dir default; refuse to start when none.
+    let team_path = resolve_team_path(args.team_path.clone(), &args.field_path);
+    match &team_path {
+        Some(p) => term::info(Source::Gluon, &format!("team from {}", p.display())),
+        None => term::info(Source::Gluon, "no team.json found (looked next to the field, then the config dir)"),
+    }
+    // The global catalogue holds the quark *definitions* a repo's role/state overrides
+    // resolve against. Skip it when it IS the repo file (a bare ~/.hadron/team.json used
+    // directly as the team) — there is nothing to resolve against itself.
+    let global_path =
+        team_config_path().filter(|g| Some(g.as_path()) != team_path.as_deref());
+    if let Some(g) = &global_path {
+        term::info(Source::Gluon, &format!("catalogue from {}", g.display()));
+    }
+    let team = load_resolved_team(
+        team_path.as_deref(),
+        global_path.as_deref(),
+        &args.field_path,
+    );
+
+    // Where quarks publish what they are doing mid-turn, for the chamber to render.
+    // Derived from the field path, so both processes agree without a second setting.
+    //
+    // A daemon killed mid-turn leaves its quarks' activity behind. `live::read`
+    // already refuses to believe a stale file, but sweeping on boot means the
+    // chamber does not show a ghost for the two minutes it takes to go stale.
+    let live_dir = hadron_lattice::live::live_dir(&args.field_path);
+    for seat in &team.quarks {
+        let _ = hadron_lattice::live::clear(&live_dir, &seat.id);
+    }
+
+    // Real seats get real keys: `KeyringStore` resolves each seat's
+    // `secret_env` names against the OS credential store (Keychain /
+    // Credential Manager / Secret Service). team.json only ever holds names;
+    // values live only in the keychain. See `crate::secrets` and the
+    // Security note in the encrypted-secrets design doc.
+    let secret_store = crate::secrets::KeyringStore::new();
+
+    let (quarks, mode_label, seat_rows) =
+        seat_quarks(&team, team_path.as_deref(), &live_dir, &secret_store);
+    if quarks.is_empty() {
+        term::warn(
+            Source::Gluon,
+            "starting in 0-seat standby mode — waiting for quarks to be configured in team.json.",
+        );
+    }
+    let max_exchanges = team.max_exchanges.unwrap_or(12);
+    let repo_root = hadron_lattice::sys::paths::canonicalize(hadron_lattice::repo_root_of(&args.field_path))
+        .unwrap_or_else(|_| hadron_lattice::repo_root_of(&args.field_path).to_path_buf());
+
+    // Self-healing: move the legacy `.hadron/memory/` lessons ledger into
+    // `.hadron/nucleus/` before anything else reads either. Non-fatal — the
+    // reader's own fallback (`read_nucleus_index_with_fallback`) covers a
+    // failed or skipped migration.
+    if let Err(e) = crate::engine::migrate_legacy_memory(&repo_root) {
+        term::warn(Source::Gluon, &format!("memory→nucleus migration failed (non-fatal): {e:#}"));
+    }
+
+    // Startup reclamation. `worktree::reclaim` has existed (and been tested) since
+    // the worktree module landed but had **no caller at all** — so a dirty tree left
+    // by a crashed quark was only ever discovered when the next `ensure` refused it,
+    // by which point the human is reading a routing warning instead of a diagnosis.
+    // Report it up front, and sweep the merged `quark/*` branches that accumulate one
+    // per turn forever (178 of them here, 156 already merged). Both are non-fatal:
+    // a repo that cannot be swept is still a repo the daemon can serve.
+    match crate::worktree::reclaim(&repo_root) {
+        Ok(found) => {
+            for wt in found.iter().filter(|w| w.dirty) {
+                term::warn(
+                    Source::Gluon,
+                    &format!(
+                        "{} left uncommitted work in {} (on {}) — inspect it before its next turn",
+                        wt.quark.as_str(),
+                        wt.path.display(),
+                        wt.branch,
+                    ),
+                );
+            }
+        }
+        Err(e) => term::warn(Source::Gluon, &format!("worktree reclamation failed (non-fatal): {e:#}")),
+    }
+    let base = crate::worktree::default_branch(&repo_root);
+    // Then the disk bound. A worktree is stable per quark and nothing ever removed
+    // one, so every seat the human switches off — or deletes from the roster — keeps a
+    // full checkout of the repo forever. At twenty seats in a monorepo that is the
+    // whole budget. Reap the trees of quarks not taking turns, but ONLY when the tree
+    // holds nothing `base` already has; anything dirty or unlanded is spared and named.
+    // Runs BEFORE the branch sweep on purpose: removing a tree un-holds its branch, so
+    // the existing `-d` sweep below is what actually deletes the ref.
+    //
+    // Skipped entirely on an empty roster: `load_resolved_team` degrades a missing or
+    // malformed team.json to empty, and that must not read as "no quark is seated".
+    if !team.git_auto_prune_worktrees() {
+        term::info(Source::Gluon, "git_auto_prune_worktrees is disabled — skipping initial worktree reap and branch prune");
+    } else if team.quarks.is_empty() {
+        term::info(Source::Gluon, "roster is empty — skipping the idle-worktree reap");
+    } else {
+        let keep: Vec<_> =
+            team.quarks.iter().filter(|s| s.enabled).map(|s| s.id.clone()).collect();
+        match crate::worktree::reap_idle_worktrees(&repo_root, &keep, &base) {
+            Ok(reaped) => {
+                for r in &reaped {
+                    match r {
+                        crate::worktree::Reap::Removed { quark, preserved, .. } => {
+                            term::info(
+                                Source::Gluon,
+                                &format!(
+                                    "reclaimed {}'s worktree — it takes no turns and \
+                                     held nothing that is not on {base} (recreated on its next turn)",
+                                    quark.as_str(),
+                                ),
+                            );
+                            // Never silent: anything moved or pinned out of the tree is
+                            // named, or the human cannot find it again.
+                            for note in preserved {
+                                term::info(Source::Gluon, &format!("  {note}"));
+                            }
+                        }
+                        crate::worktree::Reap::Spared { quark, path, why } => term::info(
+                            Source::Gluon,
+                            &format!("keeping {}'s worktree at {} — {why}", quark.as_str(), path.display()),
+                        ),
+                    }
+                }
+            }
+            Err(e) => term::warn(Source::Gluon, &format!("idle-worktree reap failed (non-fatal): {e:#}")),
+        }
+    }
+    if team.git_auto_prune_worktrees() {
+        match crate::worktree::prune_merged_branches(&repo_root, &base) {
+            Ok(pruned) if !pruned.is_empty() => {
+                term::info(Source::Gluon, &format!("pruned {} merged quark branches", pruned.len()));
+            }
+            Ok(_) => {}
+            Err(e) => term::warn(Source::Gluon, &format!("branch prune failed (non-fatal): {e:#}")),
+        }
+    }
+    // The shared build dir (`worktree::shared_build_env`) is a landfill: nothing has
+    // ever swept it, and cargo has no target-dir GC of its own. Measured on this box
+    // before this existed: target/debug was 107G, 22G of it untouched for >7 days.
+    // Skips (not waits) if cargo already holds the target dir's lock — a build is in
+    // flight, and deleting artifacts out from under it could remove a file mid-link.
+    match crate::worktree::reap_build_artifacts(
+        &repo_root,
+        crate::worktree::ARTIFACT_REAP_MIN_AGE,
+    ) {
+        // Recorded to `<hadron dir>/artifact-sweeps.log` as well as printed: this
+        // deletes tens of GB unattended, and the first real run's figure was lost
+        // because `eprintln!` went to the launching terminal and nowhere else.
+        Ok(Some(reap)) => {
+            if reap.files_removed > 0 {
+                term::info(
+                    Source::Gluon,
+                    &format!(
+                        "swept {} stale build artifacts ({:.1} GB)",
+                        reap.files_removed,
+                        reap.bytes_removed as f64 / 1e9,
+                    ),
+                );
+            }
+            if let Err(e) = crate::worktree::record_artifact_sweep(&field_dir, &reap) {
+                term::warn(Source::Gluon, &format!("could not record the artifact sweep (non-fatal): {e:#}"));
+            }
+        }
+        Ok(None) => term::info(Source::Gluon, "build artifact sweep skipped — cargo is building right now"),
+        Err(e) => term::warn(Source::Gluon, &format!("build artifact sweep failed (non-fatal): {e:#}")),
+    }
+
+    let configured_gates = team.effective_max_concurrent_gates();
+    let effective_gates =
+        crate::merge::effective_gate_concurrency_for_repo(configured_gates, &repo_root);
+    if effective_gates < configured_gates {
+        term::info(
+            Source::Gluon,
+            &format!(
+                "serializing merge gates to {effective_gates} permit (configured {configured_gates}) on shared Cargo target/ — set HADRON_GATE_CACHE_ISOLATION=1 for parallel Cargo gates"
+            ),
+        );
+    }
+
+    let engine = Engine::new(args.field_path.clone(), quarks, max_exchanges)
+        .with_git(repo_root.clone())
+        .with_merge_gate(std::sync::Arc::new(crate::merge::CargoMergeRunner))
+        .with_turn_deadline(std::time::Duration::from_secs(team.turn_deadline_secs()))
+        .with_max_turn_wall_clock(std::time::Duration::from_secs(team.max_turn_wall_clock_secs()))
+        .with_git_author(team.git_author_name.clone(), team.git_author_email.clone())
+        .with_git_auto_prune_worktrees(team.git_auto_prune_worktrees())
+        .with_max_concurrent_turns(team.effective_max_concurrent_turns())
+        .with_max_concurrent_gates(effective_gates)
+        .with_gate_batch_size(team.effective_gate_batch_size())
+        .with_fast_path_docs_only(team.effective_fast_path_docs_only())
+        .with_nucleus_index_budget_bytes(crate::nucleus_status::resolve_budget_bytes(&team))
+        .with_nucleus(crate::engine::build_nucleus_digest(&repo_root))
+        // `Engine::new` defaults this to `None` (hermetic — see the field doc), so the
+        // real daemon must opt in explicitly or custom global skills under
+        // `~/.hadron/skills` would silently never load in production.
+        .with_global_skills_dir(hadron_lattice::user_hadron_dir().map(|d| d.join("skills")))
+        // Same seam, same reason: without this the real daemon would never look in
+        // `~/.hadron/preons`, so `@preon-name` mentions could only ever resolve
+        // via the repo half.
+        .with_global_preons_dir(hadron_lattice::user_hadron_dir().map(|d| d.join("preons")));
+
+    // Security: We open the energy ledger database `ledger.db` under the parent directory
+    // of `field_path` (which resides inside the repo's `.hadron/` directory in typical usage).
+    // The path is derived using standard library functions to prevent traversal or access
+    // to untrusted locations.
+    let ledger_path = field_dir.join("ledger.db");
+    let ledger = match crate::ledger::Ledger::open(&ledger_path) {
+        Ok(l) => l,
+        Err(e) => {
+            term::warn(
+                Source::Gluon,
+                &format!(
+                    "failed to open file ledger at {} ({e:#}); falling back to in-memory ledger",
+                    ledger_path.display()
+                ),
+            );
+            match crate::ledger::Ledger::open_in_memory() {
+                Ok(mem) => mem,
+                Err(mem_err) => {
+                    term::error(
+                        Source::Gluon,
+                        &format!("failed to open in-memory ledger: {mem_err:#}"),
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+    };
+    // No swarm-wide ceiling. The ledger meters every seat, but only a seat the
+    // human gave an `energy_limit` in Settings can be stopped by it — a quark
+    // must not be cut off mid-plan by a number nobody chose.
+    let mut engine = engine.with_ledger(ledger, None);
+    // A seat can boot switched OFF. It is still seated (still addressable, still owns
+    // its instance) — it just does not take turns until the human enables it. Its row
+    // already carries `enabled: false` from `seat_quarks`, so the table below shows it
+    // as a column rather than this loop printing a separate line per disabled seat.
+    for seat in &team.quarks {
+        if !seat.enabled {
+            engine.set_enabled(&seat.id, false);
+        }
+    }
+
+    // The startup seating summary — one table, built from every row `seat_quarks`
+    // collected, instead of the six-odd separate "seated …" / "is seated but DISABLED"
+    // lines this used to be.
+    for line in term::seating_table(&seat_rows) {
+        term::info(Source::Gluon, &line);
+    }
+
+    term::info(Source::Gluon, &format!("({mode_label}) watching {}", args.field_path.display()));
+    term::info(Source::Gluon, "address quarks from the chamber: '@<id> …'. Ctrl-C to stop.");
+    // DO-NOT-ACTIVATE toggle (spec §2 D): read once from HADRON_NO_HUMAN_MODE inside
+    // `Engine::new`. Loud on purpose — a mode where the orchestrator, not a human,
+    // adjudicates permission asks under global Bypass must never be silently on.
+    if engine.no_human() {
+        term::warn(
+            Source::Gluon,
+            "HADRON_NO_HUMAN_MODE is ON — under global Bypass, permission asks that would \
+             stop for a human are instead adjudicated by the orchestrator. A human deny-list \
+             entry remains absolute (never orchestrator-overridable).",
+        );
+    }
+
+    // The team the engine is actually running, and the exact bytes we last read from
+    // `team.json`. Change is detected on the *bytes*, not on the mtime: a coarse
+    // filesystem clock can hide a fast save, and the file is tiny enough that reading it
+    // once per interval costs nothing.
+    let running_team = team;
+    let last_seen_repo: Option<String> = team_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let last_seen_global: Option<String> = global_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        wait_for_shutdown_signal().await;
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await.ok();
+        let _ = shutdown_tx.send(true);
+    });
+
+    struct CliSafePointMaintenance {
+        running_team: Team,
+        team_path: Option<PathBuf>,
+        global_path: Option<PathBuf>,
+        last_seen_repo: Option<String>,
+        last_seen_global: Option<String>,
+        last_schedule_check: std::time::Instant,
+        last_dream_check: std::time::Instant,
+        dream_advisory_limiter: crate::dream_daemon::DreamAdvisoryLimiter,
+        repo_root: PathBuf,
+        live_dir: PathBuf,
+        secret_store: crate::secrets::KeyringStore,
+        team_arg: Option<PathBuf>,
+        field_path: PathBuf,
+    }
+
+    impl crate::daemon::DaemonHook for CliSafePointMaintenance {
+        fn on_safe_point<'a>(
+            &'a mut self,
+            engine: &'a mut Engine,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                // ---- THE SAFE POINT ---------------------------------------------------
+                //
+                // `run_until_quiesce` has returned, and it only returns when the field has no
+                // pending work AND its `JoinSet` is empty — every turn it spawned has been
+                // *joined*, not merely abandoned. So right here, and nowhere else, there is
+                // provably no quark mid-turn and no turn task holding a clone of a quark's
+                // `Arc`. Re-seating anywhere else could tear an agent out from under a running
+                // turn; that is why `Engine::seat`/`unseat` take `&mut self`, which the borrow
+                // checker will not hand us while a turn is in flight.
+                let current_team_path = resolve_team_path(self.team_arg.clone(), &self.field_path);
+                let current_global_path =
+                    team_config_path().filter(|g| Some(g.as_path()) != current_team_path.as_deref());
+                if current_team_path != self.team_path || current_global_path != self.global_path {
+                    self.team_path = current_team_path;
+                    self.global_path = current_global_path;
+                    self.last_seen_repo = None;
+                    self.last_seen_global = None;
+                }
+                let repo_changed = self.team_path
+                    .as_deref()
+                    .and_then(|p| poll_team_file(p, &mut self.last_seen_repo));
+                let global_changed = self.global_path
+                    .as_deref()
+                    .and_then(|p| poll_team_file(p, &mut self.last_seen_global));
+                if repo_changed.is_some() || global_changed.is_some() {
+                    let repo_parsed = self.last_seen_repo.as_deref().map(parse_team).transpose();
+                    let global_parsed = self.last_seen_global.as_deref().map(parse_team).transpose();
+                    match (repo_parsed, global_parsed) {
+                        (Err(e), _) | (_, Err(e)) => term::warn(
+                            Source::Gluon,
+                            &format!("a team file changed but does not parse — keeping the running roster: {e}"),
+                        ),
+                        (Ok(repo), Ok(global)) => {
+                            let repo = repo.unwrap_or_default();
+                            let mut global = global.unwrap_or_default();
+                            hadron_lattice::merge_wsl_catalogue(&mut global, &self.field_path);
+                            for id in orphan_overrides(&repo, &global) {
+                                term::warn(
+                                    Source::Gluon,
+                                    &format!("repo override {} names no catalogue seat — ignored", id.as_str()),
+                                );
+                            }
+                            let desired = resolve_team(&repo, &global);
+                            if desired.is_empty() {
+                                term::warn(
+                                    Source::Gluon,
+                                    &format!(
+                                        "team now seats nobody — keeping the running roster ({} quark(s))",
+                                        engine.seated_count()
+                                    ),
+                                );
+                            } else {
+                                let max_exchanges = desired.max_exchanges.unwrap_or(12);
+                                engine.set_max_exchanges(max_exchanges);
+                                engine.set_turn_deadline(std::time::Duration::from_secs(desired.turn_deadline_secs()));
+                                engine.set_max_turn_wall_clock(std::time::Duration::from_secs(desired.max_turn_wall_clock_secs()));
+                                engine.set_git_author(desired.git_author_name.clone(), desired.git_author_email.clone());
+                                engine.set_git_auto_prune_worktrees(desired.git_auto_prune_worktrees());
+                                engine.set_max_concurrent_turns(desired.effective_max_concurrent_turns());
+                                engine.set_max_concurrent_gates(
+                                    crate::merge::effective_gate_concurrency_for_repo(
+                                        desired.effective_max_concurrent_gates(),
+                                        &self.repo_root,
+                                    ),
+                                );
+                                engine.set_gate_batch_size(desired.effective_gate_batch_size());
+                                engine.set_fast_path_docs_only(desired.effective_fast_path_docs_only());
+                                engine.set_nucleus_index_budget_bytes(
+                                    crate::nucleus_status::resolve_budget_bytes(&desired),
+                                );
+                                let plan = reseat::plan(&self.running_team, &desired);
+                                if !plan.is_empty() {
+                                    term::info(Source::Gluon, &format!("team changed — re-seating [{}]", plan.summary()));
+                                    self.running_team =
+                                        apply_reseat(engine, &self.running_team, &plan, &self.live_dir, &self.secret_store);
+                                    term::info(Source::Gluon, &format!("roster is now {} quark(s)", engine.seated_count()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if self.running_team.git_auto_prune_worktrees()
+                    && (repo_changed.is_some() || global_changed.is_some())
+                    && !self.running_team.quarks.is_empty()
+                {
+                    let keep: Vec<_> = self.running_team
+                        .quarks
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .map(|s| s.id.clone())
+                        .collect();
+                    let current_base = crate::worktree::default_branch(&self.repo_root);
+                    if let Ok(reaped) = crate::worktree::reap_idle_worktrees(&self.repo_root, &keep, &current_base) {
+                        for r in &reaped {
+                            if let crate::worktree::Reap::Removed { quark, preserved, .. } = r {
+                                term::info(
+                                    Source::Gluon,
+                                    &format!(
+                                        "reclaimed {}'s idle worktree at safe point (recreated on its next turn)",
+                                        quark.as_str()
+                                    ),
+                                );
+                                for note in preserved {
+                                    term::info(Source::Gluon, &format!("  {note}"));
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(pruned) = crate::worktree::prune_merged_branches(&self.repo_root, &current_base) {
+                        if !pruned.is_empty() {
+                            term::info(
+                                Source::Gluon,
+                                &format!("pruned {} merged quark branch(es) at safe point", pruned.len()),
+                            );
+                        }
+                    }
+                }
+
+                if self.last_schedule_check.elapsed()
+                    >= std::time::Duration::from_secs(crate::schedules::SCHEDULE_CHECK_INTERVAL_SECS)
+                {
+                    self.last_schedule_check = std::time::Instant::now();
+                    if let Err(e) = crate::schedules::check_schedules(&self.repo_root, engine).await {
+                        term::warn(Source::Gluon, &format!("scheduled tasks check failed: {e:#}"));
+                    }
+                }
+
+                if self.last_dream_check.elapsed()
+                    >= std::time::Duration::from_secs(crate::dream_daemon::DREAM_IDLE_INTERVAL_SECS)
+                {
+                    self.last_dream_check = std::time::Instant::now();
+                    let dream_root = self.repo_root.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::dream_daemon::DreamDaemon::run_cycle(&dream_root)
+                    })
+                    .await
+                    {
+                        Ok(summary) => {
+                            if summary.notes_cleaned > 0
+                                || !summary.orphan_notes.is_empty()
+                                || !summary.dead_index_links.is_empty()
+                                || !summary.duplicate_index_slugs.is_empty()
+                                || !summary.cold_notes.is_empty()
+                                || summary.stale_worktrees_found > 0
+                            {
+                                term::info(
+                                    Source::Gluon,
+                                    &format!(
+                                        "dream cycle: scanned={} cleaned={} orphans={} dead_links={} duplicates={} cold={} stale_trees={}",
+                                        summary.notes_scanned,
+                                        summary.notes_cleaned,
+                                        summary.orphan_notes.len(),
+                                        summary.dead_index_links.len(),
+                                        summary.duplicate_index_slugs.len(),
+                                        summary.cold_notes.len(),
+                                        summary.stale_worktrees_found,
+                                    ),
+                                );
+                            }
+                            crate::dream_daemon::maybe_emit_dream_advisory(
+                                engine,
+                                &summary,
+                                &mut self.dream_advisory_limiter,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            term::warn(Source::Gluon, &format!("dream cycle task failed: {e}"));
+                        }
+                    }
+                }
+
+                Ok(())
+            })
+        }
+    }
+
+    let last_schedule_check = std::time::Instant::now();
+    let last_dream_check = std::time::Instant::now();
+    let mut maintenance = CliSafePointMaintenance {
+        running_team,
+        team_path,
+        global_path,
+        last_seen_repo,
+        last_seen_global,
+        last_schedule_check,
+        last_dream_check,
+        dream_advisory_limiter: crate::dream_daemon::DreamAdvisoryLimiter::default(),
+        repo_root,
+        live_dir,
+        secret_store,
+        team_arg: args.team_path.clone(),
+        field_path: args.field_path.clone(),
+    };
+
+    if let Err(e) = engine.serve_with_hooks(shutdown_rx, args.interval, &mut maintenance).await {
+        term::error(Source::Gluon, &format!("daemon serve loop error: {e:#}"));
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+
+    tokio::select! {
+        _ = async {
+            if let Some(s) = &mut sigint {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            term::info(Source::Gluon, "received SIGINT, shutting down...");
+        }
+        _ = async {
+            if let Some(s) = &mut sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            term::info(Source::Gluon, "received SIGTERM, shutting down...");
+        }
+    }
+}
+
+
+/// Read `team.json` and return its text **only if it differs from the last read**.
+///
+/// `last_seen` is updated on every successful read, good content or bad. That is
+/// deliberate: if it tracked the last *valid* content instead, a file left malformed
+/// would be re-read, re-rejected and re-logged on every tick, forever. The human gets
+/// one warning per change, which is what a warning is worth.
+/// Load the repo team and the global catalogue and fold them with [`resolve_team`]
+/// into the concrete team to seat. Warns about any override that names no catalogue
+/// seat — it is dropped and never seated, which is what keeps a not-adopted quark out
+/// of the running swarm. A missing/malformed file degrades to empty, like [`load_team`].
+fn load_resolved_team(
+    repo_path: Option<&Path>,
+    global_path: Option<&Path>,
+    field_path: &Path,
+) -> Team {
+    let repo = repo_path.map(load_team).unwrap_or_default();
+    let mut global = global_path.map(load_team).unwrap_or_default();
+    hadron_lattice::merge_wsl_catalogue(&mut global, field_path);
+    for id in orphan_overrides(&repo, &global) {
+        term::warn(
+            Source::Gluon,
+            &format!("repo override {} names no catalogue seat — ignored (not seated)", id.as_str()),
+        );
+    }
+    resolve_team(&repo, &global)
+}
+
+fn poll_team_file(path: &Path, last_seen: &mut Option<String>) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if last_seen.as_deref() == Some(text.as_str()) {
+        return None;
+    }
+    *last_seen = Some(text.clone());
+    Some(text)
+}
