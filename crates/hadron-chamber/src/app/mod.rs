@@ -3318,53 +3318,198 @@ impl Chamber {
         let mode = theme_mode_for_is_dark(theme::is_dark());
         Theme::change(mode, None, cx);
 
+        let bg_base = theme::bg_base();
         let bg_surf = theme::bg_surface();
         let bg_surf_raised = theme::bg_surface_raised();
+        let bg_elev = theme::bg_elevated();
         let canvas = theme::canvas_base();
         let in_bg = theme::input_bg();
         let brd = theme::border();
         let pop = theme::popover();
         let acc = theme::accent();
+        let acc_sec = theme::accent_secondary();
+        let txt = theme::text();
+        let txt_sec = theme::text_secondary();
+        let txt_muted = theme::text_muted();
+        let succ = theme::success();
+        let warn = theme::warning();
+        let err = theme::error();
+        let inf = theme::info();
+        let lnk = theme::link();
+        let cmd = theme::command();
 
-        let t = gpui_component::Theme::global_mut(cx);
-        t.title_bar = bg_surf.into();
-        t.tokens.title_bar = gpui::Hsla::from(bg_surf).into();
-        t.title_bar_border = brd.into();
-        t.background = canvas;
-        t.input = in_bg.into();
-        t.secondary = bg_surf.into();
-        t.secondary_hover = bg_surf_raised.into();
-        t.popover = pop.into();
-        t.popover_foreground = theme::text().into();
-        t.tokens.popover = gpui::Hsla::from(pop).into();
-        t.tokens.popover_foreground = gpui::Hsla::from(theme::text()).into();
-        t.border = brd.into();
-        t.drag_border = acc.into();
-        t.selection = theme::selection_bg().into();
-        t.list_active = acc.opacity(0.2).into();
-        t.list_active_border = acc.into();
-        t.accent = theme::surface_active().into();
-        t.tokens.tab_bar_segmented = gpui::Hsla::from(bg_surf_raised).into();
-        t.danger = theme::error().into();
-        t.danger_foreground = theme::text().into();
-        t.link = theme::link().into();
-        t.link_hover = theme::link_hover().into();
-        t.link_active = theme::link_active().into();
-        t.scrollbar_mode = ScrollbarMode::Hover;
-        t.scrollbar = gpui::rgba(0x00000000).into();
-        t.scrollbar_thumb = theme::scrollbar_thumb().into();
-        t.scrollbar_thumb_hover = theme::scrollbar_thumb_hover().into();
-        t.tokens.scrollbar_thumb = gpui::Hsla::from(theme::scrollbar_thumb()).into();
-        t.tokens.scrollbar_thumb_hover = gpui::Hsla::from(theme::scrollbar_thumb_hover()).into();
-        t.window_border = theme::window_border().into();
-        t.window_radius = crate::window_frame::FRAME_RADIUS;
-        t.tokens.background = gpui::Hsla::from(bg_surf).into();
-        t.mode = mode;
-        t.highlight_theme = widgets::github_syntax_theme();
-        t.font_family = ui_font;
-        t.mono_font_family = mono_font;
-        t.font_size = px(ui_size);
-        t.mono_font_size = px(mono_size);
+        Theme::update(cx, |t| {
+            t.mode = mode;
+            t.background = canvas;
+            t.foreground = txt.into();
+            t.title_bar = bg_surf.into();
+            t.title_bar_border = brd.into();
+            t.window_border = theme::window_border().into();
+            t.window_radius = crate::window_frame::FRAME_RADIUS;
+
+            t.border = brd.into();
+            t.input = in_bg.into();
+            t.ring = acc.opacity(0.6).into();
+            t.caret = acc.into();
+            t.drag_border = acc.into();
+            t.drop_target = acc.opacity(0.2).into();
+            t.selection = theme::selection_bg().into();
+            t.overlay = theme::backdrop_scrim().into();
+
+            t.popover = pop.into();
+            t.popover_foreground = txt.into();
+            t.accordion = bg_surf.into();
+            t.group_box = bg_base.into();
+            t.group_box_foreground = txt.into();
+            t.description_list_label = bg_base.into();
+            t.description_list_label_foreground = txt_sec.into();
+            t.skeleton = bg_surf_raised.into();
+            t.progress_bar = acc.into();
+            t.switch = bg_surf_raised.into();
+            t.switch_thumb = txt.into();
+            t.slider_bar = acc.into();
+            t.slider_thumb = pop.into();
+
+            t.muted = bg_elev.into();
+            t.muted_foreground = txt_muted.into();
+            t.secondary = bg_surf.into();
+            t.secondary_hover = bg_surf_raised.into();
+            t.secondary_active = bg_elev.into();
+            t.secondary_foreground = txt_sec.into();
+            t.accent = theme::surface_active().into();
+            t.accent_foreground = txt.into();
+
+            t.primary = acc.into();
+            t.primary_hover = acc.opacity(0.88).into();
+            t.primary_active = acc.opacity(0.76).into();
+            t.primary_foreground = contrast_foreground_for_bg(acc);
+
+            t.success = succ.into();
+            t.success_hover = succ.opacity(0.88).into();
+            t.success_active = succ.opacity(0.76).into();
+            t.success_foreground = contrast_foreground_for_bg(succ);
+
+            t.warning = warn.into();
+            t.warning_hover = warn.opacity(0.88).into();
+            t.warning_active = warn.opacity(0.76).into();
+            t.warning_foreground = contrast_foreground_for_bg(warn);
+
+            t.info = inf.into();
+            t.info_hover = inf.opacity(0.88).into();
+            t.info_active = inf.opacity(0.76).into();
+            t.info_foreground = contrast_foreground_for_bg(inf);
+
+            t.danger = err.into();
+            t.danger_hover = err.opacity(0.88).into();
+            t.danger_active = err.opacity(0.76).into();
+            t.danger_foreground = contrast_foreground_for_bg(err);
+
+            t.button = bg_surf.into();
+            t.button_hover = bg_surf_raised.into();
+            t.button_active = bg_elev.into();
+            t.button_foreground = txt.into();
+            t.button_primary = t.primary;
+            t.button_primary_hover = t.primary_hover;
+            t.button_primary_active = t.primary_active;
+            t.button_primary_foreground = t.primary_foreground;
+            t.button_secondary = t.secondary;
+            t.button_secondary_hover = t.secondary_hover;
+            t.button_secondary_active = t.secondary_active;
+            t.button_secondary_foreground = t.secondary_foreground;
+            t.button_danger = t.danger;
+            t.button_danger_hover = t.danger_hover;
+            t.button_danger_active = t.danger_active;
+            t.button_danger_foreground = t.danger_foreground;
+            t.button_warning = t.warning;
+            t.button_warning_hover = t.warning_hover;
+            t.button_warning_active = t.warning_active;
+            t.button_warning_foreground = t.warning_foreground;
+            t.button_success = t.success;
+            t.button_success_hover = t.success_hover;
+            t.button_success_active = t.success_active;
+            t.button_success_foreground = t.success_foreground;
+            t.button_info = t.info;
+            t.button_info_hover = t.info_hover;
+            t.button_info_active = t.info_active;
+            t.button_info_foreground = t.info_foreground;
+
+            t.colors.list = bg_base.into();
+            t.list_even = bg_surf.into();
+            t.list_head = bg_surf.into();
+            t.list_hover = theme::surface_hover().into();
+            t.list_active = acc.opacity(0.2).into();
+            t.list_active_border = acc.into();
+            t.list_highlight_foreground = acc.into();
+
+            t.table = t.colors.list;
+            t.table_even = t.list_even;
+            t.table_head = t.list_head;
+            t.table_head_foreground = txt_muted.into();
+            t.table_foot = t.list_head;
+            t.table_foot_foreground = txt_muted.into();
+            t.table_hover = t.list_hover;
+            t.table_active = t.list_active;
+            t.table_active_border = t.list_active_border;
+            t.table_row_border = theme::hairline_border();
+
+            t.sidebar = bg_base.into();
+            t.sidebar_foreground = txt.into();
+            t.sidebar_border = brd.into();
+            t.sidebar_accent = theme::surface_hover().into();
+            t.sidebar_accent_foreground = txt.into();
+            t.sidebar_primary = acc.into();
+            t.sidebar_primary_foreground = t.primary_foreground;
+
+            t.tab = gpui::rgba(0x00000000).into();
+            t.tab_foreground = txt_sec.into();
+            t.tab_active = bg_surf.into();
+            t.tab_active_foreground = txt.into();
+            t.tab_bar = bg_base.into();
+            t.tab_bar_segmented = bg_surf_raised.into();
+
+            t.link = lnk.into();
+            t.link_hover = theme::link_hover().into();
+            t.link_active = theme::link_active().into();
+
+            t.scrollbar_mode = ScrollbarMode::Hover;
+            t.scrollbar = gpui::rgba(0x00000000).into();
+            t.scrollbar_thumb = theme::scrollbar_thumb().into();
+            t.scrollbar_thumb_hover = theme::scrollbar_thumb_hover().into();
+
+            t.green = succ.into();
+            t.green_light = succ.opacity(0.65).into();
+            t.red = err.into();
+            t.red_light = err.opacity(0.65).into();
+            t.blue = lnk.into();
+            t.blue_light = lnk.opacity(0.65).into();
+            t.yellow = warn.into();
+            t.yellow_light = warn.opacity(0.65).into();
+            t.magenta = acc_sec.into();
+            t.magenta_light = acc_sec.opacity(0.65).into();
+            t.cyan = cmd.into();
+            t.cyan_light = cmd.opacity(0.65).into();
+
+            // Reconcile every ThemeTokens slot to match the synced ThemeColor palette
+            // so widgets reading either `cx.theme().*` or `cx.theme().tokens.*` stay
+            // consistent and free of leftover upstream default-theme colors/gradients.
+            t.tokens = gpui_component::ThemeTokens::from(&t.colors);
+
+            t.highlight_theme = widgets::github_syntax_theme();
+            t.font_family = ui_font;
+            t.mono_font_family = mono_font;
+            t.font_size = px(ui_size);
+            t.mono_font_size = px(mono_size);
+        });
+    }
+}
+
+/// Choose a high-contrast foreground color (`#0f0f0f` vs `#ffffff`) for a solid semantic fill.
+fn contrast_foreground_for_bg(bg: Rgba) -> Hsla {
+    let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+    if lum >= 0.42 {
+        gpui::rgb(0x0f0f0f).into()
+    } else {
+        gpui::rgb(0xffffff).into()
     }
 }
 
@@ -4223,5 +4368,62 @@ mod tests {
                 && b.contains("alt: true")
                 && b.contains(r#"key: "[""#)
         }));
+    }
+
+    #[gpui::test]
+    fn apply_theme_and_typography_syncs_full_gpui_component_tokens_dark_and_light(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let verify_tokens = |cx: &gpui::App, expected_mode: ThemeMode| {
+            let t = gpui_component::Theme::global(cx);
+            assert_eq!(t.mode, expected_mode);
+            assert_eq!(t.background, theme::canvas_base());
+            assert_eq!(t.foreground, theme::text().into());
+            assert_eq!(t.muted, theme::bg_elevated().into());
+            assert_eq!(t.muted_foreground, theme::text_muted().into());
+            assert_eq!(t.secondary, theme::bg_surface().into());
+            assert_eq!(t.secondary_hover, theme::bg_surface_raised().into());
+            assert_eq!(t.secondary_foreground, theme::text_secondary().into());
+            assert_eq!(t.accent, theme::surface_active().into());
+            assert_eq!(t.accent_foreground, theme::text().into());
+            assert_eq!(t.primary, theme::accent().into());
+            assert_eq!(t.primary_foreground, contrast_foreground_for_bg(theme::accent()));
+            assert_eq!(t.success, theme::success().into());
+            assert_eq!(t.warning, theme::warning().into());
+            assert_eq!(t.info, theme::info().into());
+            assert_eq!(t.danger, theme::error().into());
+            assert_eq!(t.danger_foreground, contrast_foreground_for_bg(theme::error()));
+            assert_eq!(t.colors.list, theme::bg_base().into());
+            assert_eq!(t.list_even, theme::bg_surface().into());
+            assert_eq!(t.list_head, theme::bg_surface().into());
+            assert_eq!(t.list_hover, theme::surface_hover().into());
+            assert_eq!(t.green, theme::success().into());
+            assert_eq!(t.red, theme::error().into());
+            assert_eq!(t.blue, theme::link().into());
+            assert_eq!(t.yellow, theme::warning().into());
+            assert_eq!(t.tokens.muted.color, theme::bg_elevated().into());
+            assert_eq!(t.tokens.list_hover.color, theme::surface_hover().into());
+            assert_eq!(t.tokens.primary.color, theme::accent().into());
+            assert_eq!(t.tokens.background.color, theme::canvas_base());
+
+            let base = gpui_base::Theme::global(cx);
+            assert_eq!(base.tokens.colors.foreground, theme::text().into());
+            assert_eq!(base.tokens.colors.muted, theme::bg_elevated().into());
+            assert_eq!(base.tokens.colors.primary, theme::accent().into());
+        };
+
+        cx.update(|cx| {
+            let prefs = ChamberPrefs::default();
+            Chamber::apply_theme_and_typography(cx, &prefs);
+            verify_tokens(cx, ThemeMode::Dark);
+
+            let mut light_prefs = ChamberPrefs::default();
+            light_prefs.theme_preset = Some(crate::config::ThemePreset::Daylight);
+            Chamber::apply_theme_and_typography(cx, &light_prefs);
+            verify_tokens(cx, ThemeMode::Light);
+        });
     }
 }

@@ -675,7 +675,7 @@ impl super::Chamber {
         let window = self.stats_window;
         let cached = self.cached_stats.borrow().get(&window).cloned();
 
-        let mut col = v_flex().p_4().gap_4();
+        let mut col = v_flex().w_full().min_w_0().p_4().gap_4();
         col = col.child(self.stats_window_tabs("chat-stats-window-tabs", cx));
 
         let Some(cached) = cached else {
@@ -1253,184 +1253,79 @@ impl super::Chamber {
         let (badge_text, badge_level) = eval_health_badge(eval_report.as_ref(), dream_summary);
         let badge_color = eval_health_level_color(badge_level);
 
-        let mut card = session_card().gap_3().child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::text())
-                                .child("Swarm Eval & Health"),
-                        )
-                        .when_some(eval_report.as_ref(), |el, report| {
-                            el.child(
+        let mut card = session_card()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .when(cfg!(test), |this| this.debug_selector(|| "swarm-eval-card".into()))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(format!(
-                                        "{} turns · {} human",
-                                        report.total_turns, report.human_messages
-                                    )),
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child("Swarm Eval & Health"),
                             )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(self.eval_scope_tabs("stats-eval-scope-tabs", cx))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(badge_color.opacity(0.14))
-                                .border_1()
-                                .border_color(badge_color.opacity(0.45))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(badge_color)
-                                .child(badge_text),
-                        ),
-                ),
-        );
+                            .when_some(eval_report.as_ref(), |el, report| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(format!(
+                                            "{} turns · {} human",
+                                            report.total_turns, report.human_messages
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .when(cfg!(test), |this| {
+                                this.debug_selector(|| "swarm-eval-scope-row".into())
+                            })
+                            .child(self.eval_scope_tabs("stats-eval-scope-tabs", cx))
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(badge_color.opacity(0.14))
+                                    .border_1()
+                                    .border_color(badge_color.opacity(0.45))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(badge_color)
+                                    .when(cfg!(test), |this| {
+                                        this.debug_selector(|| "swarm-eval-health-pill".into())
+                                    })
+                                    .child(badge_text),
+                            ),
+                    ),
+            );
 
         if let Some(ref report) = eval_report {
-            let dw_count = report.double_wake_incidents.len();
-            let misfire_count = report.skill_misfires.len();
-            let gate_label = eval_gate_pass_rate_label(&report.gate);
-            let cache_label = eval_cache_hit_label(report.cache_hit_ratio);
             let reliability_issues = reliability_issue_count(&report.reliability);
             let reliability_display = eval_reliability_display(&report.reliability);
-            let reliability_color = if has_severe_reliability_error(&report.reliability) {
-                theme::error()
-            } else if reliability_issues > 0 {
-                theme::warning()
-            } else {
-                theme::success()
-            };
-            let reliability_note = if reliability_issues == 0 {
-                "clean".to_string()
-            } else {
-                let severe = severe_reliability_error_count(&report.reliability);
-                let soft = reliability_warning_count(&report.reliability);
-                format!("{severe} err · {soft} adv")
-            };
 
-            let gate_audit_note = (report.gate.audit_blocks > 0)
-                .then(|| format!("{} audit", report.gate.audit_blocks));
-            let gate_audit_tooltip = (report.gate.audit_blocks > 0).then_some(
-                "Fail-closed diff audit blocks (red-team, invariant linter, project rules, or audit unavailable).",
-            );
-            let turn_lat_value = eval_latency_p50_label(&report.turn_latency);
-            let (turn_lat_note, turn_lat_tip) =
-                eval_latency_note_and_tooltip("Turn", &report.turn_latency);
-            let gate_lat_value = eval_latency_p50_label(&report.gate_latency);
-            let (gate_lat_note, gate_lat_tip) =
-                eval_latency_note_and_tooltip("Gate", &report.gate_latency);
-
-            card = card
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            stat_tile(
-                                "Double-Wakes",
-                                dw_count.to_string(),
-                                if dw_count == 0 {
-                                    theme::success()
-                                } else {
-                                    theme::error()
-                                },
-                            )
-                            .min_w(px(108.0)),
-                        )
-                        .child(
-                            stat_tile_with_note(
-                                "Skill Misfires",
-                                misfire_count.to_string(),
-                                if misfire_count == 0 {
-                                    theme::success()
-                                } else {
-                                    theme::warning()
-                                },
-                                Some(&format!("{} prevented", report.legacy_misfires_prevented)),
-                                Some("Legacy broadcast skill misfires prevented by the current router/selector."),
-                            )
-                            .min_w(px(108.0)),
-                        )
-                        .child(
-                            stat_tile_with_note(
-                                "Gate Pass Rate",
-                                gate_label,
-                                if report.gate.audit_blocks > 0 {
-                                    theme::error()
-                                } else if report.gate.blocked == 0 {
-                                    theme::accent()
-                                } else {
-                                    theme::warning()
-                                },
-                                gate_audit_note.as_deref(),
-                                gate_audit_tooltip,
-                            )
-                            .min_w(px(108.0)),
-                        )
-                        .child(
-                            stat_tile(
-                                "Eval Cache Hit",
-                                cache_label,
-                                theme::accent_secondary(),
-                            )
-                            .min_w(px(108.0)),
-                        )
-                        .child(
-                            stat_tile_with_note(
-                                "Turn p50",
-                                turn_lat_value,
-                                if report.turn_latency.samples == 0 {
-                                    theme::text_muted()
-                                } else {
-                                    theme::info()
-                                },
-                                turn_lat_note.as_deref(),
-                                turn_lat_tip.as_deref(),
-                            )
-                            .min_w(px(108.0)),
-                        )
-                        .child(
-                            stat_tile_with_note(
-                                "Gate p50",
-                                gate_lat_value,
-                                if report.gate_latency.samples == 0 {
-                                    theme::text_muted()
-                                } else {
-                                    theme::accent_secondary()
-                                },
-                                gate_lat_note.as_deref(),
-                                gate_lat_tip.as_deref(),
-                            )
-                            .min_w(px(108.0)),
-                        )
-                        .child(
-                            stat_tile_with_note(
-                                "Reliability",
-                                reliability_issues.to_string(),
-                                reliability_color,
-                                Some(&reliability_note),
-                                Some("Runtime reliability errors, orchestrator halts/recoveries, retries, quota skips, and gate advisories."),
-                            )
-                            .min_w(px(108.0)),
-                        ),
-                );
+            card = card.child(swarm_eval_kpi_grid(report));
 
             if scope == super::EvalScope::Current {
                 if let Some(ref baseline) = eval_baseline_delta {
@@ -1443,6 +1338,7 @@ impl super::Chamber {
                         };
                         let mut trend_row = h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .flex_wrap()
                             .gap_1p5()
@@ -1514,26 +1410,7 @@ impl super::Chamber {
             }
 
             if !incident_lines.is_empty() {
-                let mut reliability_box = v_flex()
-                    .p_2p5()
-                    .gap_1()
-                    .rounded_md()
-                    .bg(theme::glass_card())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_secondary())
-                            .child("Reliability & Incident Details"),
-                    );
-                for (level, line) in incident_lines {
-                    let item_color = eval_health_level_color(level);
-                    reliability_box = reliability_box
-                        .child(div().min_w_0().text_xs().text_color(item_color).child(line));
-                }
-                card = card.child(reliability_box);
+                card = card.child(swarm_eval_reliability_box(incident_lines));
             }
 
             let per_quark_rows = per_quark_eval_rows(&report.per_quark);
@@ -1709,44 +1586,232 @@ impl super::Chamber {
             );
         }
 
-        let dream_display = dream_health_advisories(dream_summary);
-        let mut dream_box = v_flex()
-            .p_2p5()
-            .gap_1()
-            .rounded_md()
-            .bg(theme::glass_card())
-            .border_1()
-            .border_color(theme::hairline_border())
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text_secondary())
-                    .child(dream_display.header),
-            );
-        for (is_actionable, line) in dream_display.lines {
-            if !is_actionable && line == DREAM_HEALTHY_LINE {
-                dream_box = dream_box.child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(Icon::new(IconName::Check).xsmall().text_color(theme::success()))
-                        .child(line),
-                );
-            } else {
-                let line_color = if is_actionable {
-                    theme::warning()
-                } else {
-                    theme::text_muted().into()
-                };
-                dream_box = dream_box.child(div().text_xs().text_color(line_color).child(line));
-            }
-        }
-
-        card.child(dream_box)
+        card.child(swarm_eval_dream_box(dream_summary))
     }
+}
+
+/// Seven KPI tiles for `Swarm Eval & Health` with `px(140.0)` minimum tile width so
+/// multi-word badges and compound values wrap cleanly within their cards.
+fn swarm_eval_kpi_grid(report: &hadron_gluon::eval::TrajectoryEvalReport) -> gpui::Div {
+    let dw_count = report.double_wake_incidents.len();
+    let misfire_count = report.skill_misfires.len();
+    let gate_label = eval_gate_pass_rate_label(&report.gate);
+    let cache_label = eval_cache_hit_label(report.cache_hit_ratio);
+    let reliability_issues = reliability_issue_count(&report.reliability);
+    let reliability_color = if has_severe_reliability_error(&report.reliability) {
+        theme::error()
+    } else if reliability_issues > 0 {
+        theme::warning()
+    } else {
+        theme::success()
+    };
+    let reliability_note = if reliability_issues == 0 {
+        "clean".to_string()
+    } else {
+        let severe = severe_reliability_error_count(&report.reliability);
+        let soft = reliability_warning_count(&report.reliability);
+        format!("{severe} err · {soft} adv")
+    };
+
+    let gate_audit_note =
+        (report.gate.audit_blocks > 0).then(|| format!("{} audit", report.gate.audit_blocks));
+    let gate_audit_tooltip = (report.gate.audit_blocks > 0).then_some(
+        "Fail-closed diff audit blocks (red-team, invariant linter, project rules, or audit unavailable).",
+    );
+    let turn_lat_value = eval_latency_p50_label(&report.turn_latency);
+    let (turn_lat_note, turn_lat_tip) =
+        eval_latency_note_and_tooltip("Turn", &report.turn_latency);
+    let gate_lat_value = eval_latency_p50_label(&report.gate_latency);
+    let (gate_lat_note, gate_lat_tip) =
+        eval_latency_note_and_tooltip("Gate", &report.gate_latency);
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .flex_wrap()
+        .when(cfg!(test), |this| this.debug_selector(|| "swarm-eval-kpi-grid".into()))
+        .child(
+            stat_tile(
+                "Double-Wakes",
+                dw_count.to_string(),
+                if dw_count == 0 {
+                    theme::success()
+                } else {
+                    theme::error()
+                },
+            )
+            .min_w(px(140.0)),
+        )
+        .child(
+            stat_tile_with_note(
+                "Skill Misfires",
+                misfire_count.to_string(),
+                if misfire_count == 0 {
+                    theme::success()
+                } else {
+                    theme::warning()
+                },
+                Some(&format!("{} prevented", report.legacy_misfires_prevented)),
+                Some("Legacy broadcast skill misfires prevented by the current router/selector."),
+            )
+            .min_w(px(140.0)),
+        )
+        .child(
+            stat_tile_with_note(
+                "Gate Pass Rate",
+                gate_label,
+                if report.gate.audit_blocks > 0 {
+                    theme::error()
+                } else if report.gate.blocked == 0 {
+                    theme::accent()
+                } else {
+                    theme::warning()
+                },
+                gate_audit_note.as_deref(),
+                gate_audit_tooltip,
+            )
+            .min_w(px(140.0)),
+        )
+        .child(
+            stat_tile(
+                "Eval Cache Hit",
+                cache_label,
+                theme::accent_secondary(),
+            )
+            .min_w(px(140.0)),
+        )
+        .child(
+            stat_tile_with_note(
+                "Turn p50",
+                turn_lat_value,
+                if report.turn_latency.samples == 0 {
+                    theme::text_muted()
+                } else {
+                    theme::info()
+                },
+                turn_lat_note.as_deref(),
+                turn_lat_tip.as_deref(),
+            )
+            .min_w(px(140.0)),
+        )
+        .child(
+            stat_tile_with_note(
+                "Gate p50",
+                gate_lat_value,
+                if report.gate_latency.samples == 0 {
+                    theme::text_muted()
+                } else {
+                    theme::accent_secondary()
+                },
+                gate_lat_note.as_deref(),
+                gate_lat_tip.as_deref(),
+            )
+            .min_w(px(140.0)),
+        )
+        .child(
+            stat_tile_with_note(
+                "Reliability",
+                reliability_issues.to_string(),
+                reliability_color,
+                Some(&reliability_note),
+                Some("Runtime reliability errors, orchestrator halts/recoveries, retries, quota skips, and gate advisories."),
+            )
+            .min_w(px(140.0)),
+        )
+}
+
+/// Bordered incident and reliability breakdown box inside `Swarm Eval & Health`.
+fn swarm_eval_reliability_box(incident_lines: Vec<(EvalHealthLevel, String)>) -> gpui::Div {
+    let mut reliability_box = v_flex()
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_1()
+        .rounded_md()
+        .bg(theme::glass_card())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .when(cfg!(test), |this| {
+            this.debug_selector(|| "swarm-eval-reliability-box".into())
+        })
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_secondary())
+                .child("Reliability & Incident Details"),
+        );
+    for (level, line) in incident_lines {
+        let item_color = eval_health_level_color(level);
+        reliability_box = reliability_box.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(item_color)
+                .child(line),
+        );
+    }
+    reliability_box
+}
+
+/// Nucleus / Dream health summary box inside `Swarm Eval & Health`.
+fn swarm_eval_dream_box(dream_summary: Option<&hadron_lattice::dream::DreamSummary>) -> gpui::Div {
+    let dream_display = dream_health_advisories(dream_summary);
+    let mut dream_box = v_flex()
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_1()
+        .rounded_md()
+        .bg(theme::glass_card())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .when(cfg!(test), |this| {
+            this.debug_selector(|| "swarm-eval-dream-box".into())
+        })
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_secondary())
+                .child(dream_display.header),
+        );
+    for (is_actionable, line) in dream_display.lines {
+        if !is_actionable && line == DREAM_HEALTHY_LINE {
+            dream_box = dream_box.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(Icon::new(IconName::Check).xsmall().text_color(theme::success()))
+                    .child(div().flex_1().min_w_0().child(line)),
+            );
+        } else {
+            let line_color = if is_actionable {
+                theme::warning()
+            } else {
+                theme::text_muted().into()
+            };
+            dream_box = dream_box.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(line_color)
+                    .child(line),
+            );
+        }
+    }
+    dream_box
 }
 
 fn is_stats_quark_active(
@@ -4066,5 +4131,259 @@ mod tests {
                 && !flame_prod.contains("0xe5c07b"),
             "flamechart.rs must wrap in widgets::session_card() with zero hardcoded hex colors"
         );
+    }
+
+    #[gpui::test]
+    fn swarm_eval_tiles_and_boxes_fit_within_narrow_inspector_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{swarm_eval_dream_box, swarm_eval_kpi_grid, swarm_eval_reliability_box};
+        use crate::app::widgets::{session_card, stat_tile_with_note};
+        use gpui::{
+            AppContext as _, Context, InteractiveElement as _, ParentElement as _, Render,
+            Styled as _, Window, div, px,
+        };
+        use gpui_component::{Root, v_flex};
+        use hadron_gluon::eval::{
+            EVAL_SCHEMA_VERSION, GateSummary, LatencySummary, RuntimeReliabilitySummary,
+            SpendTotals, TrajectoryEvalReport,
+        };
+        use hadron_lattice::dream::{DREAM_SUMMARY_SCHEMA_VERSION, DreamSummary};
+
+        struct EvalLayoutHarness {
+            width: f32,
+            report: TrajectoryEvalReport,
+            dream: DreamSummary,
+        }
+
+        impl Render for EvalLayoutHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+                let incident_lines = vec![
+                    (
+                        super::EvalHealthLevel::Alert,
+                        "• Gate audit blocks (fail-closed): 2 across long worktree branch quark/acp-agy/01MA24EAJK4EV48TP81DSCZ7YK".to_string(),
+                    ),
+                    (
+                        super::EvalHealthLevel::Warning,
+                        "• Turn retries: 3 transient provider capacity errors recovered cleanly".to_string(),
+                    ),
+                ];
+
+                v_flex()
+                    .w(px(self.width))
+                    .min_w_0()
+                    .debug_selector(|| "eval-harness-root".into())
+                    .child(
+                        session_card()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .child(swarm_eval_kpi_grid(&self.report))
+                            .child(swarm_eval_reliability_box(incident_lines))
+                            .child(swarm_eval_dream_box(Some(&self.dream))),
+                    )
+                    .child(
+                        div()
+                            .w(px(108.0))
+                            .child(stat_tile_with_note(
+                                "Cost",
+                                "$123.45".to_string(),
+                                crate::theme::accent(),
+                                Some("!"),
+                                Some("Partial provider reporting"),
+                            )),
+                    )
+            }
+        }
+
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let report = TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: 120,
+            total_turns: 42,
+            human_messages: 7,
+            broadcast_count: 2,
+            double_wake_incidents: Vec::new(),
+            skill_histogram: Default::default(),
+            turns_without_skill: 0,
+            skill_misfires: Vec::new(),
+            selector_version_drift: Vec::new(),
+            legacy_misfires_prevented: 12,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: Some(0.945),
+            gate: GateSummary {
+                passed: 17,
+                blocked: 1,
+                pass_rate: Some(17.0 / 18.0),
+                audit_blocks: 2,
+                ..Default::default()
+            },
+            reliability: RuntimeReliabilitySummary {
+                turn_errors: 3,
+                liveness_advisories: 2,
+                ..Default::default()
+            },
+            turn_latency: LatencySummary {
+                samples: 18,
+                p50_secs: Some(14.2),
+                p90_secs: Some(38.6),
+                max_secs: Some(61.0),
+            },
+            gate_latency: LatencySummary {
+                samples: 18,
+                p50_secs: Some(8.4),
+                p90_secs: Some(19.1),
+                max_secs: Some(27.3),
+            },
+            per_quark: Default::default(),
+        };
+        let dream = DreamSummary {
+            schema_version: DREAM_SUMMARY_SCHEMA_VERSION,
+            notes_scanned: 220,
+            notes_cleaned: 0,
+            stale_worktrees_found: 0,
+            orphan_notes: Vec::new(),
+            dead_index_links: Vec::new(),
+            duplicate_index_slugs: Vec::new(),
+            cold_notes: Vec::new(),
+            oversized_feature_rows: Vec::new(),
+            timestamp: 0,
+        };
+
+        for width in [360.0_f32, 440.0_f32] {
+            let report = report.clone();
+            let dream = dream.clone();
+            let (_, vcx) = cx.add_window_view(move |window, app| {
+                let prefs = crate::config::ChamberPrefs::default();
+                crate::app::Chamber::apply_theme_and_typography(app, &prefs);
+                let view = app.new(|_| EvalLayoutHarness {
+                    width,
+                    report,
+                    dream,
+                });
+                Root::new(view, window, app)
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, app| {
+                let _ = window.draw(app);
+            });
+            vcx.run_until_parked();
+
+            let container = vcx
+                .debug_bounds("eval-harness-root")
+                .expect("eval-harness-root bounds");
+            let grid = vcx
+                .debug_bounds("swarm-eval-kpi-grid")
+                .expect("swarm-eval-kpi-grid bounds");
+            let rel_box = vcx
+                .debug_bounds("swarm-eval-reliability-box")
+                .expect("swarm-eval-reliability-box bounds");
+            let dream_box = vcx
+                .debug_bounds("swarm-eval-dream-box")
+                .expect("swarm-eval-dream-box bounds");
+
+            assert!(
+                grid.right() <= container.right() && grid.left() >= container.left(),
+                "width={width}: grid {grid:?} overflowed container {container:?}"
+            );
+            assert!(
+                rel_box.right() <= container.right() && rel_box.left() >= container.left(),
+                "width={width}: reliability_box {rel_box:?} overflowed container {container:?}"
+            );
+            assert!(
+                dream_box.right() <= container.right() && dream_box.left() >= container.left(),
+                "width={width}: dream_box {dream_box:?} overflowed container {container:?}"
+            );
+
+            for (tile_sel, val_sel, badge_sel, label_sel) in [
+                (
+                    "stat-tile-Double-Wakes",
+                    "stat-tile-value-Double-Wakes",
+                    None,
+                    "stat-tile-label-Double-Wakes",
+                ),
+                (
+                    "stat-tile-Skill Misfires",
+                    "stat-tile-value-Skill Misfires",
+                    Some("stat-tile-badge-Skill Misfires"),
+                    "stat-tile-label-Skill Misfires",
+                ),
+                (
+                    "stat-tile-Gate Pass Rate",
+                    "stat-tile-value-Gate Pass Rate",
+                    Some("stat-tile-badge-Gate Pass Rate"),
+                    "stat-tile-label-Gate Pass Rate",
+                ),
+                (
+                    "stat-tile-Eval Cache Hit",
+                    "stat-tile-value-Eval Cache Hit",
+                    None,
+                    "stat-tile-label-Eval Cache Hit",
+                ),
+                (
+                    "stat-tile-Turn p50",
+                    "stat-tile-value-Turn p50",
+                    Some("stat-tile-badge-Turn p50"),
+                    "stat-tile-label-Turn p50",
+                ),
+                (
+                    "stat-tile-Gate p50",
+                    "stat-tile-value-Gate p50",
+                    Some("stat-tile-badge-Gate p50"),
+                    "stat-tile-label-Gate p50",
+                ),
+                (
+                    "stat-tile-Reliability",
+                    "stat-tile-value-Reliability",
+                    Some("stat-tile-badge-Reliability"),
+                    "stat-tile-label-Reliability",
+                ),
+                (
+                    "stat-tile-Cost",
+                    "stat-tile-value-Cost",
+                    Some("stat-tile-badge-Cost"),
+                    "stat-tile-label-Cost",
+                ),
+            ] {
+                let tile = vcx.debug_bounds(tile_sel).unwrap_or_else(|| panic!("missing {tile_sel}"));
+                let val = vcx.debug_bounds(val_sel).unwrap_or_else(|| panic!("missing {val_sel}"));
+                let label = vcx.debug_bounds(label_sel).unwrap_or_else(|| panic!("missing {label_sel}"));
+
+                assert!(
+                    tile.right() <= container.right() && tile.left() >= container.left(),
+                    "width={width}: {tile_sel} {tile:?} overflowed container {container:?}"
+                );
+                assert!(
+                    val.right() <= tile.right() && val.left() >= tile.left(),
+                    "width={width}: {val_sel} {val:?} overflowed tile {tile:?}"
+                );
+                assert!(
+                    label.right() <= tile.right() && label.left() >= tile.left(),
+                    "width={width}: {label_sel} {label:?} overflowed tile {tile:?}"
+                );
+                if let Some(bsel) = badge_sel {
+                    let badge = vcx.debug_bounds(bsel).unwrap_or_else(|| panic!("missing {bsel}"));
+                    assert!(
+                        badge.right() <= tile.right() && badge.left() >= tile.left(),
+                        "width={width}: {bsel} {badge:?} overflowed tile {tile:?}"
+                    );
+                    assert!(
+                        badge.top() >= val.bottom(),
+                        "width={width}: {bsel} {badge:?} must sit below value {val:?}"
+                    );
+                    assert!(
+                        label.top() >= badge.bottom(),
+                        "width={width}: {label_sel} {label:?} must sit below badge {badge:?}"
+                    );
+                } else {
+                    assert!(
+                        label.top() >= val.bottom(),
+                        "width={width}: {label_sel} {label:?} must sit below value {val:?}"
+                    );
+                }
+            }
+        }
     }
 }

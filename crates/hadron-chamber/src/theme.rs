@@ -1144,13 +1144,6 @@ pub fn link_hex() -> String {
     let b = (c.b * 255.0).round() as u8;
     format!("#{r:02x}{g:02x}{b:02x}")
 }
-pub fn file_link_hex() -> String {
-    let c = file_link();
-    let r = (c.r * 255.0).round() as u8;
-    let g = (c.g * 255.0).round() as u8;
-    let b = (c.b * 255.0).round() as u8;
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
 pub fn link_hover() -> Rgba {
     link()
 }

@@ -1219,9 +1219,8 @@ pub(super) fn task_row(
 /// the Chat tab is where a message is read in full.
 ///
 /// Metadata cells (`@from`, `@to`, time, kind) use `TextView::html` rather than
-/// `TextView::markdown` because `markdown.rs`'s `push_mention_and_command_marks` forces an
-/// inline `pink-400` color mark onto every `@token`, overriding the parent `div().text_color(...)`
-/// and making every quark name in the Event Log render the same pink instead of its own color.
+/// `TextView::markdown` so they render verbatim in the parent `div().text_color(...)`
+/// (preserving each quark's own identity color) without triggering Markdown parsing.
 pub(super) fn log_row<Tz: chrono::TimeZone>(
     ix: usize,
     m: &MessageRow,
@@ -1659,30 +1658,48 @@ pub(super) fn stat_tile_with_note(
     let badge_str = badge.unwrap_or("").to_string();
     let tt_str = tooltip_text.unwrap_or("").to_string();
 
+    let tile_sel = label.to_string();
+    let val_sel = label.to_string();
+    let badge_sel = label.to_string();
+    let label_sel = label.to_string();
+
     v_flex()
         .flex_1()
+        .min_w_0()
         .gap_1()
         .p_3()
         .rounded_lg()
         .bg(theme::glass_card())
         .border_1()
         .border_color(theme::hairline_border())
+        .when(cfg!(test), |this| {
+            this.debug_selector(move || format!("stat-tile-{tile_sel}"))
+        })
         .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(accent)
-                        .child(value),
-                )
-                .when(has_badge, |this| {
-                    let badge_id = SharedString::from(format!("stat-badge-{}", label));
-                    this.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_lg()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(accent)
+                .when(cfg!(test), |this| {
+                    this.debug_selector(move || format!("stat-tile-value-{val_sel}"))
+                })
+                .child(value),
+        )
+        .when(has_badge, |this| {
+            let badge_id = SharedString::from(format!("stat-badge-{}", label));
+            this.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
                         div()
                             .id(badge_id)
+                            .max_w_full()
+                            .min_w_0()
                             .px_1p5()
                             .py_0p5()
                             .rounded_full()
@@ -1692,18 +1709,26 @@ pub(super) fn stat_tile_with_note(
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::warning())
+                            .when(cfg!(test), |this| {
+                                this.debug_selector(move || format!("stat-tile-badge-{badge_sel}"))
+                            })
                             .child(badge_str)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(SharedString::from(tt_str.clone())).build(window, cx)
                             }),
-                    )
-                }),
-        )
+                    ),
+            )
+        })
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_muted())
+                .when(cfg!(test), |this| {
+                    this.debug_selector(move || format!("stat-tile-label-{label_sel}"))
+                })
                 .child(label.to_string()),
         )
 }
