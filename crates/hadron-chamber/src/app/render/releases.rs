@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.5",
+        date: Some("2026-12-17"),
+        added: &[
+            "SSOT run_bounded_with_stdin & Shared wsl_sh_script_command (hadron-lattice, hadron-forge, hadron-gluon, hadron-gatekeeper): Added run_bounded_with_stdin in hadron_lattice::sys::process, rewrote statusline::chain_to_with_timeout to use it, removed statusline.rs from InvariantLinter's backend wait allowlist, unified WSL shell script helpers in wsl_sh_script_command for snapshot.rs and worktree.rs, delegated exec::parse_wsl_unc_path, and enforced CREATE_NO_WINDOW on wsl.exe",
+        ],
+        changed: &[
+            "Modularized hadron-gluon/src/cli/ (hadron-gluon): Split the 3,725-line cli.rs monolith into cli/{mod,eval,audit_diff,rules,tests}.rs with zero behavioral change and preserved pub/pub(crate) entrypoints",
+            "Pruned Superseded Canvas Source Guards (hadron-chamber): Removed redundant had_canvas_mouse_down include_str! assertions in features_graph.rs and nucleus_graph.rs (enforced structurally by InvariantLinter) while retaining overlay stop_propagation and double-click reset tests",
+        ],
+        fixed: &[
+            "Duplicate Spec Task ID Rejection & Production Panic Elimination (hadron-forge, hadron-lattice, hadron-gluon, hadron-gatekeeper, hadron-chamber): Fixed validate_task_dag to reject duplicate task IDs instead of misreporting cycles, removed all unwrap calls in spec_compiler.rs and TaskGraph::compute_waves, and eliminated production expect calls across gluon, gatekeeper, and the final two non-test sites in hadron-chamber (headless_runner.rs and settings/providers.rs)",
+        ],
+    },
+    Release {
         version: "0.34.4",
         date: Some("2026-12-17"),
         added: &[
