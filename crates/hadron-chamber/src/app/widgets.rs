@@ -1663,12 +1663,20 @@ pub(super) fn progress_meter(frac: f32, fill: impl Into<gpui::Fill>) -> impl Int
         )
 }
 
+/// Shared single-line height reserved for compact pill badges (`text_xs` + `py_0p5` +
+/// `border_1`) so tiles and rows with badges match the exact height of badge-less peers.
+pub(super) const STAT_BADGE_SLOT_HEIGHT: gpui::Rems = gpui::rems(1.625);
+
 /// A KPI tile: a big value over a small label, for the session totals row.
 pub(super) fn stat_tile(label: &str, value: String, accent: gpui::Rgba) -> gpui::Div {
     stat_tile_with_note(label, value, accent, None, None)
 }
 
 /// A KPI tile with an optional status note/badge and tooltip info.
+///
+/// Always reserves a fixed single-line badge slot ([`STAT_BADGE_SLOT_HEIGHT`]) and keeps
+/// value, badge, and label on single lines so every tile in a KPI grid renders at the
+/// exact same height whether or not a badge is present.
 pub(super) fn stat_tile_with_note(
     label: &str,
     value: String,
@@ -1676,14 +1684,46 @@ pub(super) fn stat_tile_with_note(
     badge: Option<&str>,
     tooltip_text: Option<&str>,
 ) -> gpui::Div {
-    let has_badge = badge.is_some();
-    let badge_str = badge.unwrap_or("").to_string();
-    let tt_str = tooltip_text.unwrap_or("").to_string();
-
     let tile_sel = label.to_string();
     let val_sel = label.to_string();
-    let badge_sel = label.to_string();
     let label_sel = label.to_string();
+
+    let badge_slot = if let Some(badge) = badge {
+        let badge_id = SharedString::from(format!("stat-badge-{}", label));
+        let badge_str = badge.to_string();
+        let tt_str = tooltip_text.unwrap_or(badge).to_string();
+        let badge_sel = label.to_string();
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .h(STAT_BADGE_SLOT_HEIGHT)
+            .items_center()
+            .child(
+                div()
+                    .id(badge_id)
+                    .max_w_full()
+                    .min_w_0()
+                    .truncate()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme::warning().opacity(0.2))
+                    .border_1()
+                    .border_color(theme::warning().opacity(0.4))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme::warning())
+                    .when(cfg!(test), |this| {
+                        this.debug_selector(move || format!("stat-tile-badge-{badge_sel}"))
+                    })
+                    .child(badge_str)
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(tt_str.clone())).build(window, cx)
+                    }),
+            )
+    } else {
+        h_flex().w_full().min_w_0().h(STAT_BADGE_SLOT_HEIGHT)
+    };
 
     v_flex()
         .flex_1()
@@ -1701,6 +1741,7 @@ pub(super) fn stat_tile_with_note(
             div()
                 .w_full()
                 .min_w_0()
+                .truncate()
                 .text_lg()
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(accent)
@@ -1709,42 +1750,12 @@ pub(super) fn stat_tile_with_note(
                 })
                 .child(value),
         )
-        .when(has_badge, |this| {
-            let badge_id = SharedString::from(format!("stat-badge-{}", label));
-            this.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(badge_id)
-                            .max_w_full()
-                            .min_w_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme::warning().opacity(0.2))
-                            .border_1()
-                            .border_color(theme::warning().opacity(0.4))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::warning())
-                            .when(cfg!(test), |this| {
-                                this.debug_selector(move || format!("stat-tile-badge-{badge_sel}"))
-                            })
-                            .child(badge_str)
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(SharedString::from(tt_str.clone())).build(window, cx)
-                            }),
-                    ),
-            )
-        })
+        .child(badge_slot)
         .child(
             div()
                 .w_full()
                 .min_w_0()
+                .truncate()
                 .text_xs()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_muted())

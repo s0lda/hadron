@@ -717,6 +717,8 @@ impl super::Chamber {
             col = col.child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .items_stretch()
                     .flex_wrap()
                     .gap_3()
                     .child(
@@ -1455,115 +1457,12 @@ impl super::Chamber {
                     } else {
                         format!("@{}", identity.name)
                     };
-                    let gate_color = if row.gate_blocked > 0 {
-                        theme::warning()
-                    } else if row.gate_passed > 0 {
-                        theme::success()
-                    } else {
-                        theme::text_muted()
-                    };
-                    let cache_color = if row.cache_hit_label == "n/a" {
-                        theme::text_muted()
-                    } else {
-                        theme::accent_secondary()
-                    };
-                    let latency_color = if row.turn_p50_label == "n/a" {
-                        theme::text_muted()
-                    } else {
-                        theme::info()
-                    };
-
-                    let mut left = h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(identity.color),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(identity.color)
-                                .child(display_label),
-                        );
-
-                    if row.turn_errors > 0 {
-                        left = left.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(theme::error().opacity(0.14))
-                                .border_1()
-                                .border_color(theme::error().opacity(0.45))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::error())
-                                .child(format!("{} err", row.turn_errors)),
-                        );
-                    }
-
-                    let right = h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme::text())
-                                .child(format!(
-                                    "{} {}",
-                                    row.turns,
-                                    if row.turns == 1 { "turn" } else { "turns" }
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(gate_color)
-                                .child(format!("gate {}P/{}B", row.gate_passed, row.gate_blocked)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(cache_color)
-                                .child(format!("cache {}", row.cache_hit_label)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(latency_color)
-                                .child(format!("p50 {}", row.turn_p50_label)),
-                        );
-
-                    per_quark_box = per_quark_box.child(
-                        h_flex()
-                            .id(("stats-per-quark-eval-row", ix))
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(theme::hairline_border())
-                            .child(left)
-                            .child(right),
-                    );
+                    per_quark_box = per_quark_box.child(swarm_eval_per_quark_row(
+                        ix,
+                        row,
+                        display_label,
+                        identity.color,
+                    ));
                 }
 
                 card = card.child(per_quark_box);
@@ -1628,6 +1527,7 @@ fn swarm_eval_kpi_grid(report: &hadron_gluon::eval::TrajectoryEvalReport) -> gpu
     h_flex()
         .w_full()
         .min_w_0()
+        .items_stretch()
         .gap_2()
         .flex_wrap()
         .when(cfg!(test), |this| this.debug_selector(|| "swarm-eval-kpi-grid".into()))
@@ -1719,6 +1619,128 @@ fn swarm_eval_kpi_grid(report: &hadron_gluon::eval::TrajectoryEvalReport) -> gpu
             )
             .min_w(px(140.0)),
         )
+}
+
+/// Single row inside the `Per-Quark Eval` card. Reserves [`widgets::STAT_BADGE_SLOT_HEIGHT`]
+/// minimum height on the identity/badge side so rows with an `N err` badge match rows
+/// without one.
+fn swarm_eval_per_quark_row(
+    ix: usize,
+    row: &PerQuarkEvalRow,
+    display_label: String,
+    identity_color: gpui::Hsla,
+) -> gpui::Stateful<gpui::Div> {
+    let gate_color = if row.gate_blocked > 0 {
+        theme::warning()
+    } else if row.gate_passed > 0 {
+        theme::success()
+    } else {
+        theme::text_muted()
+    };
+    let cache_color = if row.cache_hit_label == "n/a" {
+        theme::text_muted()
+    } else {
+        theme::accent_secondary()
+    };
+    let latency_color = if row.turn_p50_label == "n/a" {
+        theme::text_muted()
+    } else {
+        theme::info()
+    };
+
+    let mut left = h_flex()
+        .min_w_0()
+        .min_h(widgets::STAT_BADGE_SLOT_HEIGHT)
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(6.0))
+                .rounded_full()
+                .bg(identity_color),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(identity_color)
+                .child(display_label),
+        );
+
+    if row.turn_errors > 0 {
+        left = left.child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme::error().opacity(0.14))
+                .border_1()
+                .border_color(theme::error().opacity(0.45))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::error())
+                .child(format!("{} err", row.turn_errors)),
+        );
+    }
+
+    let right = h_flex()
+        .min_w_0()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme::text())
+                .child(format!(
+                    "{} {}",
+                    row.turns,
+                    if row.turns == 1 { "turn" } else { "turns" }
+                )),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(gate_color)
+                .child(format!("gate {}P/{}B", row.gate_passed, row.gate_blocked)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(cache_color)
+                .child(format!("cache {}", row.cache_hit_label)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(latency_color)
+                .child(format!("p50 {}", row.turn_p50_label)),
+        );
+
+    h_flex()
+        .id(("stats-per-quark-eval-row", ix))
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .when(cfg!(test), |this| {
+            this.debug_selector(move || format!("swarm-eval-per-quark-row-{ix}"))
+        })
+        .child(left)
+        .child(right)
 }
 
 /// Bordered incident and reliability breakdown box inside `Swarm Eval & Health`.
@@ -4137,13 +4159,16 @@ mod tests {
     fn swarm_eval_tiles_and_boxes_fit_within_narrow_inspector_bounds(
         cx: &mut gpui::TestAppContext,
     ) {
-        use super::{swarm_eval_dream_box, swarm_eval_kpi_grid, swarm_eval_reliability_box};
-        use crate::app::widgets::{session_card, stat_tile_with_note};
+        use super::{
+            PerQuarkEvalRow, swarm_eval_dream_box, swarm_eval_kpi_grid, swarm_eval_per_quark_row,
+            swarm_eval_reliability_box,
+        };
+        use crate::app::widgets::{session_card, stat_tile, stat_tile_with_note};
         use gpui::{
             AppContext as _, Context, InteractiveElement as _, ParentElement as _, Render,
-            Styled as _, Window, div, px,
+            Styled as _, Window, px,
         };
-        use gpui_component::{Root, v_flex};
+        use gpui_component::{Root, h_flex, v_flex};
         use hadron_gluon::eval::{
             EVAL_SCHEMA_VERSION, GateSummary, LatencySummary, RuntimeReliabilitySummary,
             SpendTotals, TrajectoryEvalReport,
@@ -4169,6 +4194,25 @@ mod tests {
                     ),
                 ];
 
+                let per_quark_clean = PerQuarkEvalRow {
+                    quark_id: "quark-a".to_string(),
+                    turns: 12,
+                    turn_errors: 0,
+                    gate_passed: 4,
+                    gate_blocked: 0,
+                    cache_hit_label: "94.5%".to_string(),
+                    turn_p50_label: "14.2s".to_string(),
+                };
+                let per_quark_errored = PerQuarkEvalRow {
+                    quark_id: "quark-b".to_string(),
+                    turns: 9,
+                    turn_errors: 2,
+                    gate_passed: 2,
+                    gate_blocked: 1,
+                    cache_hit_label: "88.0%".to_string(),
+                    turn_p50_label: "19.5s".to_string(),
+                };
+
                 v_flex()
                     .w(px(self.width))
                     .min_w_0()
@@ -4180,18 +4224,47 @@ mod tests {
                             .gap_3()
                             .child(swarm_eval_kpi_grid(&self.report))
                             .child(swarm_eval_reliability_box(incident_lines))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .child(swarm_eval_per_quark_row(
+                                        0,
+                                        &per_quark_clean,
+                                        "@Alpha".to_string(),
+                                        crate::theme::info().into(),
+                                    ))
+                                    .child(swarm_eval_per_quark_row(
+                                        1,
+                                        &per_quark_errored,
+                                        "@Beta".to_string(),
+                                        crate::theme::warning().into(),
+                                    )),
+                            )
                             .child(swarm_eval_dream_box(Some(&self.dream))),
                     )
                     .child(
-                        div()
-                            .w(px(108.0))
-                            .child(stat_tile_with_note(
-                                "Cost",
-                                "$123.45".to_string(),
-                                crate::theme::accent(),
-                                Some("!"),
-                                Some("Partial provider reporting"),
-                            )),
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_stretch()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                stat_tile("Turns", "42".to_string(), crate::theme::text())
+                                    .min_w(px(108.0)),
+                            )
+                            .child(
+                                stat_tile_with_note(
+                                    "Cost",
+                                    "$123.45".to_string(),
+                                    crate::theme::accent(),
+                                    Some("!"),
+                                    Some("Partial provider reporting"),
+                                )
+                                .min_w(px(108.0)),
+                            ),
                     )
             }
         }
@@ -4252,7 +4325,7 @@ mod tests {
             timestamp: 0,
         };
 
-        for width in [360.0_f32, 440.0_f32] {
+        for width in [360.0_f32, 440.0_f32, 760.0_f32] {
             let report = report.clone();
             let dream = dream.clone();
             let (_, vcx) = cx.add_window_view(move |window, app| {
@@ -4297,6 +4370,7 @@ mod tests {
                 "width={width}: dream_box {dream_box:?} overflowed container {container:?}"
             );
 
+            let mut kpi_tile_heights: Vec<(&str, f32)> = Vec::new();
             for (tile_sel, val_sel, badge_sel, label_sel) in [
                 (
                     "stat-tile-Double-Wakes",
@@ -4341,6 +4415,12 @@ mod tests {
                     "stat-tile-label-Reliability",
                 ),
                 (
+                    "stat-tile-Turns",
+                    "stat-tile-value-Turns",
+                    None,
+                    "stat-tile-label-Turns",
+                ),
+                (
                     "stat-tile-Cost",
                     "stat-tile-value-Cost",
                     Some("stat-tile-badge-Cost"),
@@ -4350,6 +4430,7 @@ mod tests {
                 let tile = vcx.debug_bounds(tile_sel).unwrap_or_else(|| panic!("missing {tile_sel}"));
                 let val = vcx.debug_bounds(val_sel).unwrap_or_else(|| panic!("missing {val_sel}"));
                 let label = vcx.debug_bounds(label_sel).unwrap_or_else(|| panic!("missing {label_sel}"));
+                kpi_tile_heights.push((tile_sel, f32::from(tile.size.height)));
 
                 assert!(
                     tile.right() <= container.right() && tile.left() >= container.left(),
@@ -4383,6 +4464,37 @@ mod tests {
                         "width={width}: {label_sel} {label:?} must sit below value {val:?}"
                     );
                 }
+            }
+
+            let expected_h = kpi_tile_heights[0].1;
+            for (tile_sel, h) in &kpi_tile_heights {
+                assert!(
+                    (*h - expected_h).abs() <= 0.5,
+                    "width={width}: {tile_sel} height {h} != expected {expected_h}; all={kpi_tile_heights:?}"
+                );
+            }
+
+            let pq0 = vcx
+                .debug_bounds("swarm-eval-per-quark-row-0")
+                .expect("swarm-eval-per-quark-row-0 bounds");
+            let pq1 = vcx
+                .debug_bounds("swarm-eval-per-quark-row-1")
+                .expect("swarm-eval-per-quark-row-1 bounds");
+            assert!(
+                pq0.right() <= container.right() && pq0.left() >= container.left(),
+                "width={width}: per-quark row 0 {pq0:?} overflowed container {container:?}"
+            );
+            assert!(
+                pq1.right() <= container.right() && pq1.left() >= container.left(),
+                "width={width}: per-quark row 1 {pq1:?} overflowed container {container:?}"
+            );
+            if width >= 760.0 {
+                assert!(
+                    (f32::from(pq0.size.height) - f32::from(pq1.size.height)).abs() <= 0.5,
+                    "width={width}: per-quark rows should match height (clean={:?} vs err_badge={:?})",
+                    pq0.size.height,
+                    pq1.size.height
+                );
             }
         }
     }
