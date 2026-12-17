@@ -3773,13 +3773,11 @@ mod tests {
     }
 
     #[test]
-    fn visualizer_canvases_gate_mouse_up_and_eliminate_global_swarm_drag_atomic() {
+    fn swarm_3d_legend_pill_stops_mouse_bubbling() {
+        // Canvas `had_canvas_mouse_down` gating and `static AtomicBool` prohibition across
+        // `app/render/` are structurally enforced by `InvariantLinter` at the merge gate.
         let vis_src = include_str!("visualizer.rs");
         let vis_prod = vis_src.split("#[cfg(test)]\nmod tests").next().unwrap_or(vis_src);
-        assert!(
-            !vis_prod.contains("SWARM_3D_DRAG_MOVED"),
-            "Swarm 3D drag state must live on Chamber (visualizer_drag_moved), not a process-global AtomicBool"
-        );
         let legend_idx = vis_prod
             .find("fn swarm_3d_legend_pill()")
             .expect("swarm_3d_legend_pill must exist");
@@ -3789,30 +3787,5 @@ mod tests {
                 && legend_window.contains(".on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())"),
             "swarm_3d_legend_pill must stop MouseDown+MouseUp bubbling"
         );
-
-        let swarm_idx = vis_prod
-            .find(".id(\"swarm-3d-canvas-viewport\")")
-            .expect("#swarm-3d-canvas-viewport must exist");
-        let swarm_window = &vis_prod[swarm_idx..vis_prod.len().min(swarm_idx + 1400)];
-        assert!(
-            swarm_window.contains("let had_canvas_mouse_down = this.visualizer_last_mouse.take().is_some();")
-                && swarm_window.contains("if had_canvas_mouse_down && !moved"),
-            "#swarm-3d-canvas-viewport must gate on_mouse_up selection/deselection on had_canvas_mouse_down"
-        );
-
-        // Cross-canvas invariant check: every interactive Visualizer canvas that handles
-        // selection/deselection on MouseUpEvent must gate on `had_canvas_mouse_down`.
-        for (name, src) in [
-            ("visualizer.rs", include_str!("visualizer.rs")),
-            ("crates_graph.rs", include_str!("crates_graph.rs")),
-            ("features_graph.rs", include_str!("features_graph.rs")),
-            ("nucleus_graph.rs", include_str!("nucleus_graph.rs")),
-        ] {
-            let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
-            assert!(
-                prod.contains("had_canvas_mouse_down"),
-                "{name} must gate canvas on_mouse_up selection/deselection on had_canvas_mouse_down"
-            );
-        }
     }
 }
