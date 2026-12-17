@@ -20,10 +20,35 @@ pub enum ClaimVerdict {
     StaleEvidence,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NarrowedScope {
+    BinOnly,
+    LibOnly,
+    TestTargetOnly,
+    PositionalFilter,
+    NoFailFast,
+}
+
+impl NarrowedScope {
+    /// Human-readable label matching the diagnostic prose in [`ClaimAuditReport::detail`].
+    pub fn label(self) -> &'static str {
+        match self {
+            NarrowedScope::BinOnly => "`--bin`-only",
+            NarrowedScope::LibOnly => "`--lib`-only",
+            NarrowedScope::TestTargetOnly => "`--test`-scoped",
+            NarrowedScope::PositionalFilter => "filtered",
+            NarrowedScope::NoFailFast => "`--no-fail-fast`",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimAuditReport {
     pub verdict: ClaimVerdict,
     pub claimed_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrowed_scope: Option<NarrowedScope>,
     pub detail: String,
 }
 
@@ -190,17 +215,17 @@ fn has_positional_test_filter(cmd: &str) -> bool {
     false
 }
 
-fn narrowed_scope_label(cmd: &str) -> Option<&'static str> {
+fn detect_narrowed_scope(cmd: &str) -> Option<NarrowedScope> {
     if is_bin_only_command(cmd) {
-        Some("`--bin`-only")
+        Some(NarrowedScope::BinOnly)
     } else if is_lib_only_command(cmd) {
-        Some("`--lib`-only")
+        Some(NarrowedScope::LibOnly)
     } else if is_test_target_only_command(cmd) {
-        Some("`--test`-scoped")
+        Some(NarrowedScope::TestTargetOnly)
     } else if has_positional_test_filter(cmd) {
-        Some("filtered")
+        Some(NarrowedScope::PositionalFilter)
     } else if has_no_fail_fast(cmd) {
-        Some("`--no-fail-fast`")
+        Some(NarrowedScope::NoFailFast)
     } else {
         None
     }
@@ -295,9 +320,11 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
             "report cites failures the gate did not reproduce (pre-existing or a narrower command?)".to_string(),
         ),
     };
+    let mut narrowed_scope = None;
     if let Some(cmd) = &claimed_command {
         if !gate_command.trim().is_empty() && normalize(cmd) != normalize(gate_command) {
             if is_bin_only_command(cmd) && !is_bin_only_command(gate_command) {
+                narrowed_scope = Some(NarrowedScope::BinOnly);
                 let filter_note = if has_positional_test_filter(cmd) {
                     " and positional test filter"
                 } else {
@@ -307,6 +334,7 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
                     "; report ran `--bin`-only `{cmd}`{filter_note} (omits lib/doc/integration tests), gate ran `{gate_command}`"
                 ));
             } else if is_lib_only_command(cmd) && !is_lib_only_command(gate_command) {
+                narrowed_scope = Some(NarrowedScope::LibOnly);
                 let filter_note = if has_positional_test_filter(cmd) {
                     " and positional test filter"
                 } else {
@@ -317,15 +345,18 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
                 ));
             } else if is_test_target_only_command(cmd) && !is_test_target_only_command(gate_command)
             {
+                narrowed_scope = Some(NarrowedScope::TestTargetOnly);
                 detail.push_str(&format!(
                     "; report ran narrowed `--test`-scoped `{cmd}` (omits lib/bin/doc/other integration tests), gate ran `{gate_command}`"
                 ));
             } else if has_positional_test_filter(cmd) && !has_positional_test_filter(gate_command)
             {
+                narrowed_scope = Some(NarrowedScope::PositionalFilter);
                 detail.push_str(&format!(
                     "; report ran filtered test command `{cmd}` (positional test filter omits full suite), gate ran `{gate_command}`"
                 ));
             } else if has_no_fail_fast(cmd) && !has_no_fail_fast(gate_command) {
+                narrowed_scope = Some(NarrowedScope::NoFailFast);
                 detail.push_str(&format!(
                     "; report ran partial/non-gate `--no-fail-fast` `{cmd}`, gate ran `{gate_command}`"
                 ));
@@ -335,14 +366,16 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
         } else if !gate_passed
             && (gate_command.trim().is_empty() || normalize(cmd) != normalize(gate_command))
         {
-            if let Some(kind) = narrowed_scope_label(cmd) {
+            if let Some(scope) = detect_narrowed_scope(cmd) {
+                narrowed_scope = Some(scope);
                 detail.push_str(&format!(
-                    "; report ran narrowed {kind} `{cmd}` while full gate failed"
+                    "; report ran narrowed {} `{cmd}` while full gate failed",
+                    scope.label()
                 ));
             }
         }
     }
-    ClaimAuditReport { verdict, claimed_command, detail }
+    ClaimAuditReport { verdict, claimed_command, narrowed_scope, detail }
 }
 
 /// [`audit_evidence_claims`], plus a check of every `[ev-N]` the Evidence section
@@ -406,41 +439,61 @@ pub fn audit_evidence_claims_with_ledger_and_head(
 
     // Surface a scope-mismatch diagnostic when the report claims a full crate/workspace
     // pass while the highest succeeded ledger test command is narrowed or filtered.
-    let scope_note = if claims_full_pass {
+    let (ledger_scope, scope_note) = if claims_full_pass {
         let scope_pool: Vec<&hadron_lattice::evidence::EvidenceEntry> = if !cited.is_empty() {
             cited.iter().filter_map(|id| lookup(id)).collect()
         } else {
             entries.iter().collect()
         };
-        highest_succeeded_test_command(&scope_pool).and_then(|(ledger_cmd, _)| {
-            if is_lib_only_command(&ledger_cmd) {
-                Some(format!(
-                    "; scope mismatch: highest recorded ledger command is `--lib`-only `{ledger_cmd}` (omits doc/integration tests)"
-                ))
-            } else if is_bin_only_command(&ledger_cmd) {
-                Some(format!(
-                    "; scope mismatch: highest recorded ledger command is `--bin`-only `{ledger_cmd}` (omits lib/doc/integration tests)"
-                ))
-            } else if is_test_target_only_command(&ledger_cmd) {
-                Some(format!(
-                    "; scope mismatch: highest recorded ledger command is `--test`-scoped `{ledger_cmd}` (omits lib/bin/doc/other integration tests)"
-                ))
-            } else if has_positional_test_filter(&ledger_cmd) {
-                Some(format!(
-                    "; scope mismatch: highest recorded ledger command is filtered `{ledger_cmd}` (positional test filter omits full suite)"
-                ))
-            } else if has_no_fail_fast(&ledger_cmd) && !has_no_fail_fast(gate_command) {
-                Some(format!(
-                    "; scope mismatch: highest recorded ledger command used `--no-fail-fast` `{ledger_cmd}`"
-                ))
-            } else {
-                None
-            }
-        })
+        highest_succeeded_test_command(&scope_pool)
+            .map(|(ledger_cmd, _)| {
+                if is_lib_only_command(&ledger_cmd) {
+                    (
+                        Some(NarrowedScope::LibOnly),
+                        Some(format!(
+                            "; scope mismatch: highest recorded ledger command is `--lib`-only `{ledger_cmd}` (omits doc/integration tests)"
+                        )),
+                    )
+                } else if is_bin_only_command(&ledger_cmd) {
+                    (
+                        Some(NarrowedScope::BinOnly),
+                        Some(format!(
+                            "; scope mismatch: highest recorded ledger command is `--bin`-only `{ledger_cmd}` (omits lib/doc/integration tests)"
+                        )),
+                    )
+                } else if is_test_target_only_command(&ledger_cmd) {
+                    (
+                        Some(NarrowedScope::TestTargetOnly),
+                        Some(format!(
+                            "; scope mismatch: highest recorded ledger command is `--test`-scoped `{ledger_cmd}` (omits lib/bin/doc/other integration tests)"
+                        )),
+                    )
+                } else if has_positional_test_filter(&ledger_cmd) {
+                    (
+                        Some(NarrowedScope::PositionalFilter),
+                        Some(format!(
+                            "; scope mismatch: highest recorded ledger command is filtered `{ledger_cmd}` (positional test filter omits full suite)"
+                        )),
+                    )
+                } else if has_no_fail_fast(&ledger_cmd) && !has_no_fail_fast(gate_command) {
+                    (
+                        Some(NarrowedScope::NoFailFast),
+                        Some(format!(
+                            "; scope mismatch: highest recorded ledger command used `--no-fail-fast` `{ledger_cmd}`"
+                        )),
+                    )
+                } else {
+                    (None, None)
+                }
+            })
+            .unwrap_or((None, None))
     } else {
-        None
+        (None, None)
     };
 
+    if let Some(scope) = ledger_scope {
+        base.narrowed_scope = Some(scope);
+    }
     if let Some(note) = &scope_note {
         base.detail.push_str(note);
     }
@@ -483,6 +536,7 @@ pub fn audit_evidence_claims_with_ledger_and_head(
     let with = |verdict: ClaimVerdict, detail: String| ClaimAuditReport {
         verdict,
         claimed_command: base.claimed_command.clone(),
+        narrowed_scope: base.narrowed_scope,
         detail: format!("{detail}; {}", base.detail),
     };
     if claims_success && !failed.is_empty() {
@@ -841,5 +895,35 @@ mod tests {
         // When `gate_command` is empty and gate failed, a narrowed command still gets flagged.
         let r_empty_gate = audit_evidence_claims(&same_as_gate, false, "");
         assert!(r_empty_gate.detail.contains("while full gate failed"), "{}", r_empty_gate.detail);
+        assert_eq!(r_empty_gate.narrowed_scope, Some(NarrowedScope::NoFailFast));
+    }
+
+    #[test]
+    fn populates_typed_narrowed_scope_for_all_five_variants() {
+        let cases = [
+            ("`cargo test -p hadron --bin hadron` → test result: ok", NarrowedScope::BinOnly),
+            ("`cargo test -p hadron --lib` → test result: ok", NarrowedScope::LibOnly),
+            ("`cargo test -p hadron --test smoke` → test result: ok", NarrowedScope::TestTargetOnly),
+            ("`cargo test -p hadron my_filter` → test result: ok", NarrowedScope::PositionalFilter),
+            ("`cargo test --workspace --no-fail-fast` → test result: ok", NarrowedScope::NoFailFast),
+        ];
+        for (ev_line, expected) in cases {
+            let r = audit_evidence_claims(&report(ev_line), false, GATE);
+            assert_eq!(r.narrowed_scope, Some(expected), "for {ev_line}: {}", r.detail);
+        }
+
+        let full = audit_evidence_claims(
+            &report("`cargo test --workspace` → test result: ok"),
+            false,
+            GATE,
+        );
+        assert_eq!(full.narrowed_scope, None);
+
+        // Ledger-detected narrowed scope propagates through cited [ev-N] reports.
+        let mut ledger_ev = ev("ev-1", Some(0), false);
+        ledger_ev.args = vec!["test".into(), "-p".into(), "hadron".into(), "--test".into(), "smoke".into()];
+        let cited_full = report("[ev-1] `cargo test --workspace` → test result: ok");
+        let r_ledger = audit_evidence_claims_with_ledger(&cited_full, false, GATE, &[ledger_ev]);
+        assert_eq!(r_ledger.narrowed_scope, Some(NarrowedScope::TestTargetOnly));
     }
 }

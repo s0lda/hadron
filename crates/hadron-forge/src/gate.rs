@@ -35,6 +35,8 @@ pub struct GatePreflightReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audit_warnings: Vec<String>,
     pub touched_entrypoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_crates: Vec<String>,
     pub test_passed: bool,
     pub summary: String,
     pub output_tail: String,
@@ -83,6 +85,20 @@ pub struct AcceptanceReport {
 }
 
 
+fn touch_entrypoint_file(
+    root_path: &std::path::Path,
+    path: &std::path::Path,
+    touched: &mut Vec<String>,
+) -> Result<(), ForgeError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| ForgeError::Io(format!("read {}: {e}", path.display())))?;
+    hadron_lattice::json_store::write_bytes_atomic(path, &bytes).map_err(ForgeError::Io)?;
+    if let Ok(rel) = path.strip_prefix(root_path) {
+        touched.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(())
+}
+
 /// Recursively find and touch all `src/lib.rs` and `src/main.rs` entrypoints in `root`
 /// to prevent shared `target/` cache reuse bugs.
 pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
@@ -110,15 +126,8 @@ pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
                     dirs_to_visit.push(path);
                 } else if ft.is_file() && (name_str == "lib.rs" || name_str == "main.rs") {
                     if let Some(parent) = path.parent() {
-                        if parent.file_name().map_or(false, |p| p == "src") {
-                            // Touch file mtime atomically by rewriting bytes
-                            let bytes = std::fs::read(&path)
-                                .map_err(|e| ForgeError::Io(format!("read {}: {e}", path.display())))?;
-                            hadron_lattice::json_store::write_bytes_atomic(&path, &bytes)
-                                .map_err(ForgeError::Io)?;
-                            if let Ok(rel) = path.strip_prefix(root_path) {
-                                touched.push(rel.to_string_lossy().replace('\\', "/"));
-                            }
+                        if parent.file_name().is_some_and(|p| p == "src") {
+                            touch_entrypoint_file(root_path, &path, &mut touched)?;
                         }
                     }
                 }
@@ -126,7 +135,119 @@ pub fn touch_crate_entrypoints(root: &Root) -> Result<Vec<String>, ForgeError> {
         }
     }
     touched.sort();
+    touched.dedup();
     Ok(touched)
+}
+
+fn touch_scoped_crate_entrypoints(
+    root: &Root,
+    packages: &[String],
+) -> Result<Vec<String>, ForgeError> {
+    let root_path = root.path();
+    let member_dirs = crate::ast_blast_radius::member_packages_by_dir(root_path);
+    let mut touched = Vec::new();
+    let mut matched_any_member = false;
+
+    for (dir, pkg) in member_dirs {
+        if !packages.iter().any(|p| p == &pkg) {
+            continue;
+        }
+        matched_any_member = true;
+        let src_dir = root_path.join(&dir).join("src");
+        for entry_name in ["lib.rs", "main.rs"] {
+            let entry_path = src_dir.join(entry_name);
+            if entry_path.is_file() {
+                touch_entrypoint_file(root_path, &entry_path, &mut touched)?;
+            }
+        }
+    }
+
+    if !matched_any_member {
+        return touch_crate_entrypoints(root);
+    }
+    touched.sort();
+    touched.dedup();
+    Ok(touched)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreflightScope {
+    Workspace,
+    Crates(Vec<String>),
+}
+
+fn run_bounded_git_lines(
+    cwd: &std::path::Path,
+    args: &[String],
+    label: &str,
+) -> Option<Vec<String>> {
+    let cmd = build_exec_command(cwd, Program::Git, args);
+    let out = run_bounded(cmd, Duration::from_secs(30), label).ok()?;
+    if out.timed_out || out.code != Some(0) {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn changed_files_for_preflight(
+    root: &Root,
+    base_branch: &str,
+    is_dirty: bool,
+) -> Option<Vec<String>> {
+    let cwd = hadron_lattice::sys::paths::canonicalize(root.path()).ok()?;
+    let range = format!("{base_branch}...HEAD");
+    let mut files = run_bounded_git_lines(
+        &cwd,
+        &["diff".into(), "--name-only".into(), range.clone(), "--".into()],
+        &format!("git diff --name-only {range}"),
+    )?;
+    if is_dirty {
+        let wt_changed = run_bounded_git_lines(
+            &cwd,
+            &["diff".into(), "--name-only".into(), "HEAD".into(), "--".into()],
+            "git diff --name-only HEAD",
+        )?;
+        let untracked = run_bounded_git_lines(
+            &cwd,
+            &[
+                "ls-files".into(),
+                "--others".into(),
+                "--exclude-standard".into(),
+            ],
+            "git ls-files --others",
+        )?;
+        files.extend(wt_changed);
+        files.extend(untracked);
+    }
+    Some(files)
+}
+
+fn resolve_preflight_scope(
+    root: &Root,
+    base_branch: &str,
+    is_dirty: bool,
+    full_workspace: bool,
+) -> PreflightScope {
+    if full_workspace || !root.path().join("Cargo.toml").is_file() {
+        return PreflightScope::Workspace;
+    }
+    let Some(changed_files) = changed_files_for_preflight(root, base_branch, is_dirty) else {
+        return PreflightScope::Workspace;
+    };
+    let refs: Vec<&str> = changed_files.iter().map(String::as_str).collect();
+    match crate::ast_blast_radius::resolve_affected_workspace_crates(root.path(), &refs) {
+        crate::ast_blast_radius::AffectedCratesResult::Specific(crates) if !crates.is_empty() => {
+            PreflightScope::Crates(crates)
+        }
+        _ => PreflightScope::Workspace,
+    }
 }
 
 /// Bound on the pre-flight `git diff`: it must never wedge the gate, but needs the
@@ -218,10 +339,26 @@ fn audit_preflight_diff(root: &Root, base_branch: &str) -> PreflightAuditOutcome
 }
 
 /// Run the pre-flight gate check against `base` branch (defaults to repository default branch).
+///
+/// Mirrors `hadron-gluon`'s affected-crate scoping via
+/// [`crate::ast_blast_radius::resolve_affected_workspace_crates`], failing closed to
+/// `--workspace` on root/manifest/lockfile/non-member edits.
 pub fn run_preflight_gate(
     root: &Root,
     base: Option<&str>,
     check_only: bool,
+) -> Result<GatePreflightReport, ForgeError> {
+    run_preflight_gate_with_scope(root, base, check_only, None)
+}
+
+/// Run the pre-flight gate check with an optional `full_workspace` override (`Some(true)` forces
+/// `--workspace` instead of affected-crate scoping; `None` / `Some(false)` uses affected-crate
+/// scoping).
+pub fn run_preflight_gate_with_scope(
+    root: &Root,
+    base: Option<&str>,
+    check_only: bool,
+    full_workspace: Option<bool>,
 ) -> Result<GatePreflightReport, ForgeError> {
     let base_branch = match base {
         Some(b) => b.trim().to_string(),
@@ -285,6 +422,7 @@ pub fn run_preflight_gate(
             audit_findings: Some(findings.clone()),
             audit_warnings: audit.warnings,
             touched_entrypoints: Vec::new(),
+            scoped_crates: Vec::new(),
             test_passed: false,
             summary: "Pre-flight gate FAILED: diff audit rejected changes before running tests".to_string(),
             output_tail: findings,
@@ -292,14 +430,24 @@ pub fn run_preflight_gate(
     }
     let audit_warnings = audit.warnings;
 
-    // 6. Invalidate stale .rlib by touching crate entrypoints
-    let touched_entrypoints = touch_crate_entrypoints(root)?;
-
-    // 7. Run test or check command
-    let cargo_args = if check_only {
-        vec!["check".to_string(), "--workspace".to_string()]
-    } else {
-        vec!["test".to_string(), "--workspace".to_string()]
+    // 6. Resolve affected-crate scope (failing closed to --workspace) and touch entrypoints
+    let scope = resolve_preflight_scope(root, base_branch, is_dirty, full_workspace.unwrap_or(false));
+    let verb = if check_only { "check" } else { "test" };
+    let (touched_entrypoints, scoped_crates, cargo_args) = match scope {
+        PreflightScope::Crates(crates) => {
+            let touched = touch_scoped_crate_entrypoints(root, &crates)?;
+            let mut args = Vec::with_capacity(1 + crates.len() * 2);
+            args.push(verb.to_string());
+            for c in &crates {
+                args.push("-p".to_string());
+                args.push(c.clone());
+            }
+            (touched, crates, args)
+        }
+        PreflightScope::Workspace => {
+            let touched = touch_crate_entrypoints(root)?;
+            (touched, Vec::new(), vec![verb.to_string(), "--workspace".to_string()])
+        }
     };
 
     let cargo_out = exec(root, Program::Cargo, &cargo_args, EXEC_DEADLINE)?;
@@ -338,6 +486,7 @@ pub fn run_preflight_gate(
         audit_findings: None,
         audit_warnings,
         touched_entrypoints,
+        scoped_crates,
         test_passed,
         summary,
         output_tail,
@@ -691,6 +840,126 @@ mod tests {
         assert!(report.ok);
         assert_eq!(report.passed_stages, report.total_stages);
         assert!(report.stages.iter().any(|s| s.stage_name == "Screenshot Artifact Validation"));
+    }
+
+    fn workspace_fixture_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-q"]);
+        run_git(dir.path(), &["branch", "-M", "main"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        run_git(dir.path(), &["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join(".gitignore"), ".hadron/\ntarget/\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/mid\", \"crates/leaf\"]\n",
+        )
+        .unwrap();
+        for (rel, manifest, lib) in [
+            (
+                "crates/core",
+                "[package]\nname = \"ws_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "pub fn core_val() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn core_fails() { assert_eq!(1, 2); } }\n",
+            ),
+            (
+                "crates/mid",
+                "[package]\nname = \"ws_mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nws_core = { path = \"../core\" }\n",
+                "pub fn mid_val() -> i32 { ws_core::core_val() + 1 }\n",
+            ),
+            (
+                "crates/leaf",
+                "[package]\nname = \"ws_leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "pub fn leaf_val() -> i32 { 42 }\n#[cfg(test)]\nmod tests { #[test] fn leaf_ok() { assert_eq!(super::leaf_val(), 42); } }\n",
+            ),
+        ] {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(p.join("Cargo.toml"), manifest).unwrap();
+            std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+        }
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-q", "-m", "init workspace"]);
+        dir
+    }
+
+    #[test]
+    fn preflight_gate_scopes_to_affected_crates_and_supports_full_workspace_override() {
+        let dir = workspace_fixture_repo();
+        run_git(dir.path(), &["checkout", "-q", "-b", "feat/leaf-only"]);
+        std::fs::write(
+            dir.path().join("crates/leaf/src/lib.rs"),
+            "pub fn leaf_val() -> i32 { 43 }\n#[cfg(test)]\nmod tests { #[test] fn leaf_ok() { assert_eq!(super::leaf_val(), 43); } }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "crates/leaf/src/lib.rs"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "edit leaf crate"]);
+
+        let root = Root::new(dir.path());
+        // Default scoped run tests only ws_leaf (passes despite failing test in ws_core).
+        let scoped = run_preflight_gate(&root, Some("main"), false).unwrap();
+        assert!(scoped.ok, "scoped preflight should pass: {scoped:?}");
+        assert!(scoped.test_passed);
+        assert_eq!(scoped.scoped_crates, vec!["ws_leaf".to_string()]);
+        assert_eq!(
+            scoped.touched_entrypoints,
+            vec!["crates/leaf/src/lib.rs".to_string()]
+        );
+
+        // Explicit full_workspace: Some(true) runs --workspace, touches all crates, and catches ws_core failure.
+        let full = run_preflight_gate_with_scope(&root, Some("main"), false, Some(true)).unwrap();
+        assert!(!full.ok, "full_workspace=true must run ws_core and fail");
+        assert!(!full.test_passed);
+        assert!(full.scoped_crates.is_empty());
+        assert_eq!(
+            full.touched_entrypoints,
+            vec![
+                "crates/core/src/lib.rs".to_string(),
+                "crates/leaf/src/lib.rs".to_string(),
+                "crates/mid/src/lib.rs".to_string(),
+            ]
+        );
+
+        // Editing a non-member file fails closed to --workspace.
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(dir.path().join("scripts/ci.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        run_git(dir.path(), &["add", "scripts/ci.sh"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "edit non-member script"]);
+        let fail_closed = run_preflight_gate(&root, Some("main"), true).unwrap();
+        assert!(fail_closed.scoped_crates.is_empty());
+        assert_eq!(fail_closed.touched_entrypoints.len(), 3);
+    }
+
+    #[test]
+    fn resolve_preflight_scope_propagates_reverse_deps_and_fails_closed_on_manifests() {
+        let dir = workspace_fixture_repo();
+        run_git(dir.path(), &["checkout", "-q", "-b", "feat/core-edit"]);
+        std::fs::write(
+            dir.path().join("crates/core/src/lib.rs"),
+            "pub fn core_val() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "crates/core/src/lib.rs"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "edit core"]);
+
+        let root = Root::new(dir.path());
+        assert_eq!(
+            resolve_preflight_scope(&root, "main", false, false),
+            PreflightScope::Crates(vec!["ws_core".to_string(), "ws_mid".to_string()])
+        );
+        assert_eq!(
+            resolve_preflight_scope(&root, "main", false, true),
+            PreflightScope::Workspace
+        );
+
+        // Uncommitted dirty Cargo.toml edit fails closed even when branch only touched core.
+        std::fs::write(
+            dir.path().join("crates/core/Cargo.toml"),
+            "[package]\nname = \"ws_core\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_preflight_scope(&root, "main", true, false),
+            PreflightScope::Workspace
+        );
     }
 }
 

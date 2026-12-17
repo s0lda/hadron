@@ -6,12 +6,15 @@ use rmcp::schemars::JsonSchema;
 use rmcp::{tool, tool_router};
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct PreflightGateArgs {
     /// Base branch to check against (defaults to the repository default branch)
     pub base: Option<String>,
     /// When true, runs `cargo check` instead of full `cargo test`
     pub check_only: Option<bool>,
+    /// When true, forces `--workspace` instead of affected-crate scoping (defaults to false)
+    #[serde(default)]
+    pub full_workspace: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -182,6 +185,9 @@ fn run_audit_diff(
                     Some(&hadron_forge::ast_symbols::ast_reference_lines),
                 ));
             }
+            report
+                .warnings
+                .extend(hadron_gatekeeper::nucleus_health_warnings_for_repo(&cwd));
             let warnings: Vec<AuditDiffWarning> = report
                 .warnings
                 .iter()
@@ -254,7 +260,7 @@ fn run_audit_diff(
                     warnings,
                 })
             } else {
-                let summary = if diff.trim().is_empty() {
+                let summary = if diff.trim().is_empty() && total_warnings == 0 {
                     "Diff audit passed: no changes to audit".to_string()
                 } else if total_warnings == 0 {
                     "Diff audit passed: 0 blocking findings, 0 warnings".to_string()
@@ -296,16 +302,22 @@ fn run_audit_diff(
 impl ForgeMcpServer {
     #[tool(
         name = "hadron_forge_preflight_gate",
-        description = "Run pre-flight merge gate verification (rebase conflict check, touch entrypoints to avoid stale .rlib reuse, and execute workspace tests)"
+        description = "Run pre-flight merge gate verification (rebase conflict check, affected-crate or full-workspace entrypoint touching, and cargo check/test execution)"
     )]
     pub async fn preflight_gate(&self, Parameters(args): Parameters<PreflightGateArgs>) -> Json<ToolResponse> {
         let root = self.root.clone();
         let base = args.base;
         let check_only = args.check_only.unwrap_or(false);
+        let full_workspace = args.full_workspace;
 
         // Run preflight gate on worker thread since cargo test is blocking
         let res = tokio::task::spawn_blocking(move || {
-            hadron_forge::gate::run_preflight_gate(&root, base.as_deref(), check_only)
+            hadron_forge::gate::run_preflight_gate_with_scope(
+                &root,
+                base.as_deref(),
+                check_only,
+                full_workspace,
+            )
         })
         .await;
 
@@ -469,6 +481,7 @@ mod tests {
             .preflight_gate(Parameters(PreflightGateArgs {
                 base: Some("main".to_string()),
                 check_only: Some(true),
+                ..Default::default()
             }))
             .await;
         // In fixture repo, cargo check should succeed
@@ -1144,6 +1157,119 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json["diff_bytes"], branch.len());
+    }
+
+    #[tokio::test]
+    async fn preflight_gate_tool_supports_affected_crate_scoping_and_full_workspace_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git").args(args).current_dir(dir.path()).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["branch", "-M", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join(".gitignore"), ".hadron/\ntarget/\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/b\"]\n",
+        )
+        .unwrap();
+        for (rel, pkg, test_body) in [
+            ("crates/a", "mcp_ws_a", "assert_eq!(1, 2);"),
+            ("crates/b", "mcp_ws_b", "assert_eq!(2, 2);"),
+        ] {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(
+                p.join("Cargo.toml"),
+                format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                p.join("src/lib.rs"),
+                format!("#[cfg(test)]\nmod tests {{ #[test] fn t() {{ {test_body} }} }}\n"),
+            )
+            .unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        run(&["checkout", "-q", "-b", "feat/b-only"]);
+        std::fs::write(
+            dir.path().join("crates/b/src/lib.rs"),
+            "pub fn b() -> u8 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(super::b(), 1); } }\n",
+        )
+        .unwrap();
+        run(&["add", "crates/b/src/lib.rs"]);
+        run(&["commit", "-q", "-m", "edit b"]);
+
+        let server = ForgeMcpServer::new(dir.path());
+        let scoped = server
+            .preflight_gate(Parameters(PreflightGateArgs {
+                base: Some("main".to_string()),
+                check_only: Some(false),
+                full_workspace: Some(false),
+            }))
+            .await;
+        assert!(scoped.0.ok, "scoped run on mcp_ws_b should pass: {:?}", scoped.0);
+        let scoped_json: serde_json::Value =
+            serde_json::from_str(scoped.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(scoped_json["scoped_crates"], serde_json::json!(["mcp_ws_b"]));
+
+        let full = server
+            .preflight_gate(Parameters(PreflightGateArgs {
+                base: Some("main".to_string()),
+                check_only: Some(false),
+                full_workspace: Some(true),
+            }))
+            .await;
+        assert!(!full.0.ok, "full_workspace=true must run mcp_ws_a and fail");
+    }
+
+    #[tokio::test]
+    async fn audit_diff_tool_surfaces_nucleus_integrity_warnings_and_honors_strict() {
+        let dir = fixture_repo();
+        let server = ForgeMcpServer::new(dir.path());
+
+        // Absent .hadron/nucleus/ produces no warnings.
+        let clean = server
+            .audit_diff(Parameters(AuditDiffArgs::default()))
+            .await;
+        assert!(clean.0.ok);
+        let clean_json: serde_json::Value =
+            serde_json::from_str(clean.0.blocks.as_deref().unwrap()).unwrap();
+        assert!(clean_json.get("warnings").is_none(), "{clean_json}");
+
+        // Oversized features.md row surfaces as non-blocking warning and fails under strict: true.
+        let nucleus = dir.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(nucleus.join("notes")).unwrap();
+        let big = "x".repeat(hadron_gatekeeper::FEATURE_ROW_MAX_CHARS);
+        std::fs::write(
+            nucleus.join("features.md"),
+            format!("| **Bloated** | {big} | Live | `src/lib.rs` |\n"),
+        )
+        .unwrap();
+
+        let warned = server
+            .audit_diff(Parameters(AuditDiffArgs::default()))
+            .await;
+        assert!(warned.0.ok, "nucleus warning must be non-blocking: {:?}", warned.0);
+        let warned_json: serde_json::Value =
+            serde_json::from_str(warned.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(warned_json["warnings"][0]["rule_name"], "NucleusIntegrity");
+        assert!(warned_json["summary"].as_str().unwrap_or("").contains("1 warning(s)"));
+
+        let strict = server
+            .audit_diff(Parameters(AuditDiffArgs {
+                strict: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(!strict.0.ok, "strict mode must reject nucleus warning");
+        let strict_json: serde_json::Value =
+            serde_json::from_str(strict.0.blocks.as_deref().unwrap()).unwrap();
+        assert_eq!(strict_json["warnings"][0]["rule_name"], "NucleusIntegrity");
     }
 }
 

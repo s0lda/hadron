@@ -892,6 +892,25 @@ pub(crate) fn audit_diff_cli_outcome(
     }
 }
 
+fn append_nucleus_warnings(repo: &Path, audit: &mut crate::merge::StructuredDiffAudit) {
+    let crate::merge::StructuredDiffAudit::Report(ref mut report) = audit else {
+        return;
+    };
+    let mut warnings = hadron_gatekeeper::nucleus_health_warnings_for_repo(repo);
+    if warnings.is_empty()
+        && !hadron_lattice::clipboard::resolve_shared_hadron_dir(repo)
+            .join("nucleus")
+            .is_dir()
+    {
+        if let Ok(main_root) = crate::snapshot::main_repo_root(repo) {
+            if main_root != repo {
+                warnings = hadron_gatekeeper::nucleus_health_warnings_for_repo(&main_root);
+            }
+        }
+    }
+    report.warnings.extend(warnings);
+}
+
 /// Runs the fail-closed static diff audit (`audit-diff` subcommand), returning exit code `0`/`1`/`2`/`3`.
 ///
 /// Expects `args` to start with the subcommand name (e.g. `["audit-diff", "--staged"]`,
@@ -916,12 +935,10 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
     let repo = crate::snapshot::git_toplevel(&repo_arg).unwrap_or(repo_arg);
     let scope = resolve_audit_diff_scope(&parsed, &repo);
     let scope_label = scope_description(&scope);
-    let (code, report) = audit_diff_cli_outcome(
-        crate::merge::audit_diff_with_scope_with_liveness(&repo, &scope, parsed.liveness),
-        &scope_label,
-        parsed.format,
-        parsed.strict,
-    );
+    let mut audit =
+        crate::merge::audit_diff_with_scope_with_liveness(&repo, &scope, parsed.liveness);
+    append_nucleus_warnings(&repo, &mut audit);
+    let (code, report) = audit_diff_cli_outcome(audit, &scope_label, parsed.format, parsed.strict);
     if !report.is_empty() {
         println!("{report}");
     }
@@ -2896,6 +2913,80 @@ mod tests {
             "--json",
         ]));
         assert_eq!(cli_exit, 0);
+    }
+
+    #[test]
+    fn audit_diff_surfaces_nucleus_integrity_warnings_across_all_formats_and_strict() {
+        let repo = crate::worktree::tests::git_repo();
+        let wt = crate::worktree::ensure(repo.path(), &QuarkId::new("opus"), "01CLINUC").unwrap();
+        std::fs::write(wt.path.join("ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        crate::worktree::commit_turn(&wt, "opus: clean").unwrap();
+        let scope = crate::merge::DiffScope::Branch { base: "main".into() };
+
+        // Absent .hadron/nucleus/ -> clean with 0 warnings.
+        let mut clean_audit = crate::merge::audit_diff_with_scope(&wt.path, &scope);
+        append_nucleus_warnings(&wt.path, &mut clean_audit);
+        let (clean_code, clean_md) =
+            audit_diff_cli_outcome(clean_audit, "`main...HEAD`", AuditDiffFormat::Markdown, true);
+        assert_eq!(clean_code, 0, "{clean_md}");
+
+        // Create oversized features.md row in repo's shared .hadron/nucleus/.
+        let nucleus = repo.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(nucleus.join("notes")).unwrap();
+        let big = "x".repeat(hadron_gatekeeper::FEATURE_ROW_MAX_CHARS);
+        std::fs::write(
+            nucleus.join("features.md"),
+            format!("| **Huge Row** | {big} | Live | `src/lib.rs` |\n"),
+        )
+        .unwrap();
+
+        let make_audit = || {
+            let mut a = crate::merge::audit_diff_with_scope(&wt.path, &scope);
+            append_nucleus_warnings(&wt.path, &mut a);
+            a
+        };
+
+        // Markdown: exit 0 without --strict, exit 1 with --strict.
+        let (md_code, md_out) =
+            audit_diff_cli_outcome(make_audit(), "`main...HEAD`", AuditDiffFormat::Markdown, false);
+        assert_eq!(md_code, 0, "{md_out}");
+        assert!(md_out.contains("NucleusIntegrity"), "{md_out}");
+        assert!(md_out.contains("Huge Row"), "{md_out}");
+
+        // JSON format: surfaces warning in report.warnings.
+        let (json_code, json_out) =
+            audit_diff_cli_outcome(make_audit(), "`main...HEAD`", AuditDiffFormat::Json, false);
+        assert_eq!(json_code, 0, "{json_out}");
+        let json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(json["report"]["warnings"][0]["rule_name"], "NucleusIntegrity");
+
+        // GitHub format: emits ::warning annotation.
+        let (gh_code, gh_out) =
+            audit_diff_cli_outcome(make_audit(), "`main...HEAD`", AuditDiffFormat::Github, false);
+        assert_eq!(gh_code, 0, "{gh_out}");
+        assert!(
+            gh_out.contains("::warning file=.hadron/nucleus/features.md::ProjectRule (NucleusIntegrity):"),
+            "{gh_out}"
+        );
+
+        // SARIF format: emits warning result.
+        let (sarif_code, sarif_out) =
+            audit_diff_cli_outcome(make_audit(), "`main...HEAD`", AuditDiffFormat::Sarif, false);
+        assert_eq!(sarif_code, 0, "{sarif_out}");
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
+        assert_eq!(sarif["runs"][0]["results"][0]["level"], "warning");
+
+        // End-to-end CLI with --strict exits 1.
+        let strict_exit = run_audit_diff_cli(argv(&[
+            "audit-diff",
+            "--base",
+            "main",
+            "--repo",
+            wt.path.to_str().unwrap(),
+            "--strict",
+            "--json",
+        ]));
+        assert_eq!(strict_exit, 1);
     }
 
     #[test]

@@ -57,7 +57,103 @@ pub use liveness::{audit_diff_liveness, LivenessReport, ReferenceFinder, Unwired
 pub mod claim_auditor;
 pub use claim_auditor::{
     audit_evidence_claims, audit_evidence_claims_with_ledger,
-    audit_evidence_claims_with_ledger_and_head, ClaimAuditReport, ClaimVerdict,
+    audit_evidence_claims_with_ledger_and_head, ClaimAuditReport, ClaimVerdict, NarrowedScope,
     STALE_EVIDENCE_COMMIT_GRACE_SECS,
 };
+
+/// Audit `<repo>/.hadron/nucleus/` (resolving across isolated worktrees) with
+/// [`NucleusIntegrityLinter::for_repo`] when that directory exists, returning any
+/// findings as non-blocking [`InvariantViolation`] advisories.
+pub fn nucleus_health_warnings_for_repo(
+    repo_or_worktree: &std::path::Path,
+) -> Vec<InvariantViolation> {
+    let shared_hadron = hadron_lattice::clipboard::resolve_shared_hadron_dir(repo_or_worktree);
+    let nucleus_dir = shared_hadron.join("nucleus");
+    if !nucleus_dir.is_dir() {
+        return Vec::new();
+    }
+    let team_root = shared_hadron.parent().unwrap_or(repo_or_worktree);
+    let health = NucleusIntegrityLinter::for_repo(team_root).lint(&nucleus_dir);
+    let mut out = Vec::new();
+    if health.budget_exceeded {
+        out.push(InvariantViolation {
+            rule_name: "NucleusIntegrity".to_string(),
+            file_path: ".hadron/nucleus/index.md".to_string(),
+            line_number: 0,
+            snippet: format!(
+                "index.md exceeds byte budget ({} / {} B)",
+                health.index_bytes, health.index_budget
+            ),
+        });
+    }
+    for link in &health.broken_links {
+        out.push(InvariantViolation {
+            rule_name: "NucleusIntegrity".to_string(),
+            file_path: ".hadron/nucleus/index.md".to_string(),
+            line_number: 0,
+            snippet: format!("broken nucleus link: {link}"),
+        });
+    }
+    for orphan in &health.orphaned_notes {
+        let name = orphan
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| orphan.display().to_string());
+        out.push(InvariantViolation {
+            rule_name: "NucleusIntegrity".to_string(),
+            file_path: format!(".hadron/nucleus/notes/{name}"),
+            line_number: 0,
+            snippet: format!("orphaned nucleus note: notes/{name}"),
+        });
+    }
+    for row in &health.oversized_feature_rows {
+        out.push(InvariantViolation {
+            rule_name: "NucleusIntegrity".to_string(),
+            file_path: ".hadron/nucleus/features.md".to_string(),
+            line_number: 0,
+            snippet: format!("features.md row exceeds {FEATURE_ROW_MAX_CHARS}-char cap: {row}"),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod nucleus_warning_tests {
+    use super::*;
+
+    #[test]
+    fn nucleus_health_warnings_for_repo_handles_absent_healthy_and_unhealthy_repos() {
+        let absent = tempfile::tempdir().unwrap();
+        assert!(nucleus_health_warnings_for_repo(absent.path()).is_empty());
+
+        let repo = tempfile::tempdir().unwrap();
+        let nucleus = repo.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(nucleus.join("notes")).unwrap();
+        std::fs::write(nucleus.join("notes/ok.md"), "fact\n").unwrap();
+        std::fs::write(nucleus.join("index.md"), "- [ok](notes/ok.md) — valid\n").unwrap();
+        assert!(nucleus_health_warnings_for_repo(repo.path()).is_empty());
+
+        // Introduce an oversized features.md row and a broken link; also verify worktree resolution.
+        let big = "x".repeat(FEATURE_ROW_MAX_CHARS);
+        std::fs::write(
+            nucleus.join("features.md"),
+            format!("| **Huge** | {big} | Live | `a.rs` |\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            nucleus.join("index.md"),
+            "- [ok](notes/ok.md) — valid\n- [missing](notes/missing.md) — broken\n",
+        )
+        .unwrap();
+        let worktree = repo.path().join(".hadron").join("trees").join("q1");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let warnings = nucleus_health_warnings_for_repo(&worktree);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.file_path == ".hadron/nucleus/index.md"
+            && w.snippet.contains("broken nucleus link: notes/missing.md")));
+        assert!(warnings.iter().any(|w| w.file_path == ".hadron/nucleus/features.md"
+            && w.snippet.contains("features.md row exceeds 600-char cap: Huge")));
+    }
+}
 

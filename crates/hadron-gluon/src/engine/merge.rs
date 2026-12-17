@@ -749,23 +749,37 @@ fn head_commit_epoch_secs(wt_path: &std::path::Path) -> Option<u64> {
 }
 
 /// Format an actionable remediation block when a failing merge gate (`tests_passed == false`)
-/// saw a `--lib`-only or `--bin`-only test claim from `ClaimAuditor` against a broader failing
-/// gate command. Returns `None` when no narrow-scope mismatch is present or `gate_cmd` is empty.
+/// saw a narrowed or filtered test claim (`NarrowedScope`) from `ClaimAuditor` against a
+/// broader failing gate command. Returns `None` when no narrow-scope mismatch is present or
+/// `gate_cmd` is empty.
 pub(super) fn format_scope_mismatch_remediation(
     claim: Option<&hadron_gatekeeper::ClaimAuditReport>,
     gate_cmd: &str,
 ) -> Option<String> {
+    use hadron_gatekeeper::NarrowedScope;
+
     let claim = claim?;
     let gate_cmd = gate_cmd.trim();
     if gate_cmd.is_empty() {
         return None;
     }
-    let scope_kind = if claim.detail.contains("`--bin`-only") {
-        "`--bin`-only"
-    } else if claim.detail.contains("`--lib`-only") {
-        "`--lib`-only"
-    } else {
-        return None;
+    let scope = claim.narrowed_scope?;
+    let omission_reason = match scope {
+        NarrowedScope::BinOnly => {
+            "omits lib/doc/integration tests that may have failed at the merge gate"
+        }
+        NarrowedScope::LibOnly => {
+            "omits doc/integration tests that may have failed at the merge gate"
+        }
+        NarrowedScope::TestTargetOnly => {
+            "omits lib/bin/doc and other integration test targets that failed at the merge gate"
+        }
+        NarrowedScope::PositionalFilter => {
+            "runs only a filtered subset of tests while the full suite failed at the merge gate"
+        }
+        NarrowedScope::NoFailFast => {
+            "uses non-gate `--no-fail-fast` execution instead of the exact merge-gate command"
+        }
     };
     let claimed_suffix = claim
         .claimed_command
@@ -776,9 +790,10 @@ pub(super) fn format_scope_mismatch_remediation(
         .unwrap_or_default();
     Some(format!(
         "### Test Scope Mismatch (Action Required)\n\
-         Your previous verification ran a {scope_kind} command{claimed_suffix}, which omits doc/integration/other crate targets that failed at the merge gate.\n\
+         Your previous verification ran a {} command{claimed_suffix}, which {omission_reason}.\n\
          - **Mismatch**: {}\n\
          - **Run the exact full gate command before ending your turn**: `{gate_cmd}`",
+        scope.label(),
         claim.detail
     ))
 }
@@ -2264,6 +2279,7 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
         let verified_claim = hadron_gatekeeper::ClaimAuditReport {
             verdict: hadron_gatekeeper::ClaimVerdict::Verified,
             claimed_command: Some("cargo test".into()),
+            narrowed_scope: None,
             detail: "report claims a pass; gate passed".into(),
         };
         assert!(format_gate_advisory("q", Some(&clean_liv), Some(&verified_claim), &[]).is_none());
@@ -2281,6 +2297,7 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
         let bad_claim = hadron_gatekeeper::ClaimAuditReport {
             verdict: hadron_gatekeeper::ClaimVerdict::Contradicted,
             claimed_command: Some("cargo test -p x".into()),
+            narrowed_scope: None,
             detail: "report claims a pass but the gate FAILED".into(),
         };
         let rule_warn = vec![hadron_gatekeeper::InvariantViolation {
@@ -2302,6 +2319,7 @@ error[E0502]: cannot borrow `self.view` as mutable because it is also borrowed a
         let stale_claim = hadron_gatekeeper::ClaimAuditReport {
             verdict: hadron_gatekeeper::ClaimVerdict::StaleEvidence,
             claimed_command: Some("cargo test --workspace".into()),
+            narrowed_scope: None,
             detail: "evidence [ev-1] predates HEAD commit (100s < 200s)".into(),
         };
         let stale_msg = format_gate_advisory("q", Some(&clean_liv), Some(&stale_claim), &[])
@@ -2850,6 +2868,66 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             None
         );
         assert_eq!(format_scope_mismatch_remediation(None, gate_cmd), None);
+    }
+
+    #[test]
+    fn format_scope_mismatch_remediation_covers_all_five_narrowed_scope_variants() {
+        use hadron_gatekeeper::NarrowedScope;
+
+        let gate_cmd = "cargo test --workspace";
+        let cases = [
+            (
+                "`cargo test -p hadron --bin hadron` -> test result: ok",
+                NarrowedScope::BinOnly,
+                "`--bin`-only",
+            ),
+            (
+                "`cargo test -p hadron --lib` -> test result: ok",
+                NarrowedScope::LibOnly,
+                "`--lib`-only",
+            ),
+            (
+                "`cargo test -p hadron --test smoke` -> test result: ok",
+                NarrowedScope::TestTargetOnly,
+                "`--test`-scoped",
+            ),
+            (
+                "`cargo test -p hadron my_filter` -> test result: ok",
+                NarrowedScope::PositionalFilter,
+                "filtered",
+            ),
+            (
+                "`cargo test --workspace --no-fail-fast` -> test result: ok",
+                NarrowedScope::NoFailFast,
+                "`--no-fail-fast`",
+            ),
+        ];
+        for (ev_line, expected_scope, expected_label) in cases {
+            let claim = hadron_gatekeeper::audit_evidence_claims(
+                &format!("- **Evidence**: {ev_line}"),
+                false,
+                gate_cmd,
+            );
+            assert_eq!(claim.narrowed_scope, Some(expected_scope));
+            let remediation = format_scope_mismatch_remediation(Some(&claim), gate_cmd)
+                .expect("expected remediation for narrowed scope");
+            assert!(
+                remediation.contains(expected_label),
+                "missing {expected_label} in {remediation}"
+            );
+            assert!(remediation.contains(&format!("`{gate_cmd}`")));
+        }
+
+        // Typed field drives remediation directly without brittle prose substring checks.
+        let typed_only = hadron_gatekeeper::ClaimAuditReport {
+            verdict: hadron_gatekeeper::ClaimVerdict::Contradicted,
+            claimed_command: Some("cargo test -p a --test t".into()),
+            narrowed_scope: Some(NarrowedScope::TestTargetOnly),
+            detail: "synthetic mismatch".into(),
+        };
+        let typed_note = format_scope_mismatch_remediation(Some(&typed_only), gate_cmd)
+            .expect("typed narrowed_scope must produce remediation");
+        assert!(typed_note.contains("`--test`-scoped"));
     }
 
     #[tokio::test]
