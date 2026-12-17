@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.3",
+        date: Some("2026-12-17"),
+        added: &[
+            "Native gpui-component 1.0 Virtualized Diff Viewer in Git & Artifacts (hadron-chamber): Upgraded Git > Changes, Branches, Commit diffs, and Mission > Artifacts UnifiedDiff previews to virtualized gpui_component::diff::Diff with Unified/Split toggles, word-level inline emphasis, syntax highlighting, opaque sticky headers, bounded viewports, drag-select/Ctrl+C copy, graceful binary/malformed fallbacks, file icons with truncated paths, Kbd j/k/Enter hints, and static Collapsible sections in Git > Remote",
+            "Native Kbd, Empty & Clipboard Chrome Adoption (hadron-chamber): Backed SSOT widgets::empty_state with Empty and added widgets::kbd_hint backed by Kbd::label; upgraded overlays, roster, project selector, dependencies graph, artifacts, gate explorer, and 3-way diff inspector with Clipboard copy feedback (preserving WSL clipboard + toasts) and session_card/chip_button alignment",
+        ],
+        changed: &[
+            "Full gpui-component 1.0 Theme Token Sync (hadron-chamber): Expanded apply_theme_and_typography to sync complete ThemeColor, ThemeTokens, and gpui_base::Theme tokens via Theme::update with contrast-aware semantic foregrounds across all 8 dark and Daylight Paper light presets",
+            "Parallel Windows CI Split & Cleanup (ci.yml, hadron-chamber): Split Windows CI into parallel windows-headless (dropping redundant cargo check) and windows-backend (45m timeout) jobs with disjoint caches; pruned unused theme::file_link_hex() and scoped nucleus_graph ForceDirectedGraph import to cfg(test)",
+        ],
+        fixed: &[
+            "Swarm Eval & Stats KPI Tile Overflow (hadron-chamber): Moved stat_tile_with_note badges onto a wrapped row beneath value with min_w_0 across tile elements, widened Swarm Eval KPI tiles to 140px, wrapped scope/health headers, and constrained reliability/dream boxes with headless 360px/440px GPUI bounds tests",
+            "Duplicate Git Filter Input Mounting & Per-Frame ForceDirectedGraph Loop (hadron-chamber): Guarded working_diff filter mounting via should_mount_working_diff_filter when commit_diff_panel is also open and removed gratuitous per-frame ForceDirectedGraph::step_simulation work from Git > Remote",
+        ],
+    },
+    Release {
         version: "0.34.2",
         date: Some("2026-12-16"),
         added: &[
