@@ -141,6 +141,8 @@ pub const CARGO_INSTALL_ARGV: &[&str] = &[
     "hadron",
 ];
 
+const _: () = assert!(CARGO_INSTALL_ARGV.len() >= 2);
+
 /// Disk-backed update directory (`~/.hadron/update/`), off tmpfs.
 pub fn update_dir() -> Option<PathBuf> {
     Some(hadron_lattice::user_hadron_dir()?.join("update"))
@@ -154,19 +156,19 @@ pub fn update_build_dir() -> Option<PathBuf> {
 /// Builds the full `cargo install` argument vector with optional `--tag` and `--target-dir`
 /// placed strictly before the final package spec (SSOT shared between CLI and GUI updaters).
 pub fn cargo_install_argv(tag: Option<&str>, build_dir: Option<&Path>) -> Vec<String> {
-    let (pkg, head) = CARGO_INSTALL_ARGV
-        .split_last()
-        .expect("CARGO_INSTALL_ARGV carries at least a program and a package");
-    let mut argv: Vec<String> = head.iter().map(|s| s.to_string()).collect();
-    if let Some(t) = tag {
-        argv.push("--tag".into());
-        argv.push(t.into());
+    let mut argv: Vec<String> = Vec::with_capacity(CARGO_INSTALL_ARGV.len() + 4);
+    if let Some((pkg, head)) = CARGO_INSTALL_ARGV.split_last() {
+        argv.extend(head.iter().map(|s| (*s).to_string()));
+        if let Some(t) = tag {
+            argv.push("--tag".into());
+            argv.push(t.into());
+        }
+        if let Some(dir) = build_dir {
+            argv.push("--target-dir".into());
+            argv.push(dir.to_string_lossy().into_owned());
+        }
+        argv.push((*pkg).to_string());
     }
-    if let Some(dir) = build_dir {
-        argv.push("--target-dir".into());
-        argv.push(dir.to_string_lossy().into_owned());
-    }
-    argv.push(pkg.to_string());
     argv
 }
 

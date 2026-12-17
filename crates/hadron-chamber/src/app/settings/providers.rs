@@ -9,10 +9,17 @@ pub(super) fn unique_seat_id(base: &str, taken: &dyn Fn(&str) -> bool) -> String
     if !taken(base) {
         return base.to_string();
     }
-    (2u32..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|id| !taken(id))
-        .expect("an unbounded counter always finds a free id")
+    let mut n: u64 = 2;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        let Some(next) = n.checked_add(1) else {
+            return candidate;
+        };
+        n = next;
+    }
 }
 
 /// Strip a trailing `-<digits>` suffix (where `<digits> >= 2`) from a seat ID so

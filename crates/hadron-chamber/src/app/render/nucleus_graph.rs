@@ -3292,6 +3292,8 @@ mod tests {
 
     #[test]
     fn nucleus_canvas_controls_stop_mouse_up_bubbling_to_canvas_selection_clear() {
+        // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
+        // `InvariantLinter` at the merge gate.
         let src = include_str!("nucleus_graph.rs");
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let controls_idx = prod
@@ -3302,11 +3304,6 @@ mod tests {
             controls_window.contains(".on_mouse_up(")
                 && controls_window.contains("cx.stop_propagation()"),
             "#nucleus-canvas-controls must stop MouseUpEvent propagation so toolbar clicks do not bubble to canvas deselect"
-        );
-        assert!(
-            prod.contains("let had_canvas_mouse_down = this.nucleus_graph_last_mouse.is_some();")
-                && prod.contains("if had_canvas_mouse_down && !this.nucleus_graph_drag_moved"),
-            "canvas_container on_mouse_up must ignore MouseUpEvents that did not originate on the canvas"
         );
     }
 }

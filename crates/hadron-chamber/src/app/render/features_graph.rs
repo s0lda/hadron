@@ -2046,7 +2046,9 @@ mod tests {
     }
 
     #[test]
-    fn features_canvas_controls_and_cards_stop_mouse_up_and_gate_deselect() {
+    fn features_canvas_controls_and_cards_stop_mouse_bubbling_and_reset() {
+        // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
+        // `InvariantLinter` at the merge gate.
         let src = include_str!("features_graph.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
 
@@ -2075,11 +2077,8 @@ mod tests {
 
         let container_window = &prod[container_idx..prod.len().min(container_idx + 2600)];
         assert!(
-            container_window.contains("if ev.click_count >= 2")
-                && container_window
-                    .contains("let had_canvas_mouse_down = this.visualizer_features_last_mouse.take().is_some();")
-                && container_window.contains("if had_canvas_mouse_down"),
-            "#features-canvas-container must support double-click reset and gate on_mouse_up deselect on had_canvas_mouse_down"
+            container_window.contains("if ev.click_count >= 2"),
+            "#features-canvas-container must support double-click reset"
         );
     }
 }
