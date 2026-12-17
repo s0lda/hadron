@@ -23,6 +23,21 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.4",
+        date: Some("2026-12-17"),
+        added: &[
+            "Affected-Crate Pre-Flight Gate Parity, Typed NarrowedScope & NucleusIntegrity in audit-diff (hadron-forge, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon): Scoped run_preflight_gate and hadron_forge_preflight_gate to affected workspace crates with changed-crate entrypoint touching and full_workspace override, added typed NarrowedScope covering all 5 narrowed test classes in merge-gate remediation, and surfaced NucleusIntegrityLinter advisories in hadron-gluon audit-diff and hadron_forge_audit_diff",
+            "Promoted Canvas & Global AtomicBool InvariantLinter Guards (hadron-gatekeeper, hadron-chamber): Added Chamber Render Global AtomicBool Guard and Chamber Canvas MouseUp Deselect Guard across app/render/**/*.rs at the merge gate and pruned superseded include_str! canvas assertions in visualizer.rs and crates_graph.rs",
+        ],
+        changed: &[
+            "Modularized app/render/git/ & Complete Clipboard Rollout (hadron-chamber): Split 5,496-line git.rs into git/{mod,graph,diff,remote,tests}.rs and upgraded the remaining 7 copy controls across git/diff.rs, nucleus_graph.rs, features_graph.rs, chat.rs, acp_probe.rs, and http_probe.rs to native gpui_component::clipboard::Clipboard while preserving WSL clipboard sync and toasts",
+            "SSOT gluon.lock Liveness Probe & Compatible Cargo.lock Refresh (hadron-chamber, deps): Unified three duplicated PID/flock probes into sys::probe_gluon_running and refreshed 265 compatible Cargo.lock packages (agent-client-protocol 1.3.0, hyper 1.13.1, h2 0.4.21, tokio-rustls 0.26.6, webpki-roots 1.0.12, windows-sys 0.101.0) while preserving gpui 0.3.0 / gpui-component 1.0.0 pins",
+        ],
+        fixed: &[
+            "Latent Production Unwrap Panic Vectors (hadron-chamber, hadron-gluon): Replaced float partial_cmp unwrap with f32::total_cmp in mermaid/layout.rs, matched Option directly in mermaid/render.rs, and removed e.to unwrap in router/mod.rs",
+        ],
+    },
+    Release {
         version: "0.34.3",
         date: Some("2026-12-17"),
         added: &[

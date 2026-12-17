@@ -5,6 +5,29 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.4] - 2026-12-17
+
+### Added
+- **Affected-Crate Pre-Flight Gate Parity, Typed `NarrowedScope` Remediation & `NucleusIntegrity` in `audit-diff` (`hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Aligned `run_preflight_gate` / `run_preflight_gate_with_scope` (`crates/hadron-forge/src/gate.rs`) and `hadron_forge_preflight_gate` (`crates/hadron-forge-mcp/src/tools/gate.rs`) with `hadron-gluon`'s affected-crate scoping via `resolve_affected_workspace_crates` and changed-crate entrypoint touching, failing closed to `--workspace` on root/manifest/lockfile/non-member edits and exposing `full_workspace: Option<bool>` for full workspace sweeps.
+  - Added typed `NarrowedScope` (`BinOnly`, `LibOnly`, `TestTargetOnly`, `PositionalFilter`, `NoFailFast`) on `ClaimAuditReport` (`crates/hadron-gatekeeper/src/{claim_auditor,lib}.rs`) and wired all 5 variants into `format_scope_mismatch_remediation` (`crates/hadron-gluon/src/engine/merge.rs`).
+  - Added SSOT `nucleus_health_warnings_for_repo` (`crates/hadron-gatekeeper/src/lib.rs`) surfacing `NucleusIntegrityLinter::for_repo` findings (oversized `features.md` rows, broken links, orphaned notes, budget overflow) as non-blocking strict-aware warnings in `hadron-gluon audit-diff` (Markdown/JSON/GitHub/SARIF in `crates/hadron-gluon/src/cli.rs`) and `hadron_forge_audit_diff` (`crates/hadron-forge-mcp/src/tools/gate.rs`).
+- **Promoted Canvas & Global `AtomicBool` `InvariantLinter` Merge-Gate Guards (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Added `Chamber Render Global AtomicBool Guard` and `Chamber Canvas MouseUp Deselect Guard` to `InvariantLinter::lint_diff` (`crates/hadron-gatekeeper/src/invariant_linter.rs`) with full `app/render/**/*.rs` corpus verification and nested `app/render/git/*.rs` coverage, and pruned superseded `include_str!` `had_canvas_mouse_down` / `SWARM_3D_DRAG_MOVED` string assertions in `crates/hadron-chamber/src/app/render/{visualizer,crates_graph}.rs`.
+
+### Changed
+- **Modularized `app/render/git/` & Completed `gpui_component::clipboard::Clipboard` Rollout (`hadron-chamber`)**:
+  - Split the 5,496-line `crates/hadron-chamber/src/app/render/git.rs` monolith into cohesive submodules `crates/hadron-chamber/src/app/render/git/{mod,graph,diff,remote,tests}.rs` and updated `include_str!` source guards across `git/tests.rs`, `nucleus_graph.rs`, and `widgets.rs`.
+  - Upgraded the remaining 7 hand-rolled copy buttons across `git/diff.rs` (`Path` and lazy `value_fn` `Patch`), `nucleus_graph.rs`, `features_graph.rs`, `chat.rs`, `settings/acp_probe.rs`, and `settings/http_probe.rs` (unified via SSOT `probe_error_copy_row`) to native `gpui_component::clipboard::Clipboard::new` while preserving WSL system clipboard sync and toast feedback.
+- **SSOT `gluon.lock` Liveness Probe (`hadron-chamber`)**:
+  - Consolidated three duplicated PID + Unix `flock` lock probes across `launcher.rs`, `headless_runner.rs`, and `app/reload.rs` into a single audited `sys::probe_gluon_running` helper in `crates/hadron-chamber/src/sys.rs`.
+- **Compatible `Cargo.lock` Dependency & Security Refresh (`deps`)**:
+  - Refreshed 265 compatible non-breaking packages in `Cargo.lock` (including `agent-client-protocol 1.3.0`, `hyper 1.13.1`, `h2 0.4.21`, `tokio-rustls 0.26.6`, `webpki-roots 1.0.12`, `notify 8.2.2`, `keyring 4.2.0`, `serde_json 1.0.157`, `blake3 1.8.9`, and `windows-sys 0.101.0`) while preserving exact `gpui 0.3.0` / `gpui-component 1.0.0` pins and verifying Windows MSVC cross-target compilation.
+
+### Fixed
+- **Latent Production `.unwrap()` Panic Vectors (`hadron-chamber`, `hadron-gluon`)**:
+  - Replaced `a.partial_cmp(b).unwrap()` with `f32::total_cmp` in `crates/hadron-chamber/src/mermaid/layout.rs`, eliminated `layout_res.unwrap()` in `crates/hadron-chamber/src/mermaid/render.rs`, and replaced `e.to.as_ref().unwrap()` with `find_map` in `crates/hadron-gluon/src/router/mod.rs`.
+
 ## [0.34.3] - 2026-12-17
 
 ### Added
