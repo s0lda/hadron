@@ -808,18 +808,15 @@ impl super::Chamber {
                             .child(entry.description),
                     )
                     .child(
-                        div()
-                            .flex_shrink_0()
+                        gpui_component::kbd::Kbd::label(entry.keys)
+                            .outline()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
                             .bg(theme::bg_surface_raised())
-                            .border_1()
                             .border_color(theme::hairline_border())
                             .font_family(mono_font.clone())
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(entry.keys),
+                            .text_color(theme::text_secondary()),
                     );
                 rows = rows.child(row);
             }
@@ -875,17 +872,15 @@ impl super::Chamber {
                                             .child("Keyboard Shortcuts"),
                                     )
                                     .child(
-                                        div()
+                                        gpui_component::kbd::Kbd::label("Ctrl+/")
+                                            .outline()
                                             .px_2()
                                             .py_0p5()
                                             .rounded_md()
                                             .bg(theme::bg_surface_raised())
-                                            .border_1()
                                             .border_color(theme::hairline_border())
                                             .font_family(mono_font.clone())
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child("Ctrl+/"),
+                                            .text_color(theme::text_secondary()),
                                     ),
                             )
                             .child(
@@ -919,10 +914,36 @@ impl super::Chamber {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("Press Esc or Ctrl+/ to close"),
+                                    .child("Press")
+                                    .child(
+                                        gpui_component::kbd::Kbd::label("Esc")
+                                            .outline()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(theme::bg_surface_raised())
+                                            .border_color(theme::hairline_border())
+                                            .font_family(mono_font.clone())
+                                            .text_color(theme::text_secondary()),
+                                    )
+                                    .child("or")
+                                    .child(
+                                        gpui_component::kbd::Kbd::label("Ctrl+/")
+                                            .outline()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(theme::bg_surface_raised())
+                                            .border_color(theme::hairline_border())
+                                            .font_family(mono_font.clone())
+                                            .text_color(theme::text_secondary()),
+                                    )
+                                    .child("to close"),
                             )
                             .child(
                                 widgets::chip_button("shortcuts-close")
@@ -2027,14 +2048,14 @@ impl super::Chamber {
                                             .child("Quick Project Switcher"),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
+                                        gpui_component::kbd::Kbd::label("Ctrl+O")
+                                            .outline()
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .rounded_md()
                                             .bg(theme::glass_surface())
-                                            .text_color(theme::text_muted())
-                                            .child("Ctrl+O"),
+                                            .border_color(theme::hairline_border())
+                                            .text_color(theme::text_muted()),
                                     ),
                             )
                             .child(
@@ -2079,11 +2100,32 @@ impl super::Chamber {
                             .gap_1p5()
                             .children(if filtered_projects.is_empty() {
                                 vec![
-                                    div()
+                                    gpui_component::empty::Empty::new()
                                         .py_6()
-                                        .text_center()
-                                        .text_color(theme::text_muted())
-                                        .child("No matching projects found.")
+                                        .px_4()
+                                        .header(
+                                            gpui_component::empty::EmptyHeader::new()
+                                                .media(
+                                                    gpui_component::empty::EmptyMedia::new()
+                                                        .with_variant(
+                                                            gpui_component::empty::EmptyMediaVariant::Icon,
+                                                        )
+                                                        .bg(theme::glass_surface())
+                                                        .text_color(theme::text_muted())
+                                                        .child(Icon::new(IconName::Folder).small()),
+                                                )
+                                                .title(
+                                                    gpui_component::empty::EmptyTitle::new()
+                                                        .text_color(theme::text())
+                                                        .child("No matching projects"),
+                                                )
+                                                .description(
+                                                    gpui_component::empty::EmptyDescription::new()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .child("Try another filter or click 'Open Folder…'."),
+                                                ),
+                                        )
                                         .into_any_element(),
                                 ]
                             } else {
@@ -2604,6 +2646,100 @@ mod tests {
             compact.contains("modal_scroll_viewport(\"processes-scroll\","),
             "process_scroll_viewport must use modal_scroll_viewport"
         );
+    }
+
+    #[test]
+    fn gpui_component_kbd_empty_and_clipboard_render_and_wire_cleanly() {
+        use gpui::{Context, Render, TestAppContext, Window};
+        use std::sync::{Arc, Mutex};
+
+        struct ChromeWidgetsHarness {
+            copied: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Render for ChromeWidgetsHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let copied = self.copied.clone();
+                v_flex()
+                    .w(px(480.0))
+                    .h(px(360.0))
+                    .gap_3()
+                    .p_4()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(gpui_component::kbd::Kbd::label("Ctrl+/").outline())
+                            .child(gpui_component::kbd::Kbd::label("Esc").outline())
+                            .child(
+                                gpui_component::clipboard::Clipboard::new("test-copy-btn")
+                                    .label("Copy")
+                                    .tooltip("Copy test payload")
+                                    .value("hadron-payload")
+                                    .on_copied(move |val, _, _| {
+                                        if let Ok(mut guard) = copied.lock() {
+                                            *guard = Some(val.to_string());
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        gpui_component::empty::Empty::new().header(
+                            gpui_component::empty::EmptyHeader::new()
+                                .media(
+                                    gpui_component::empty::EmptyMedia::new()
+                                        .with_variant(
+                                            gpui_component::empty::EmptyMediaVariant::Icon,
+                                        )
+                                        .child(Icon::new(IconName::Folder).small()),
+                                )
+                                .title(
+                                    gpui_component::empty::EmptyTitle::new()
+                                        .child("No recent projects"),
+                                )
+                                .description(
+                                    gpui_component::empty::EmptyDescription::new()
+                                        .child("Open a folder to begin."),
+                                ),
+                        ),
+                    )
+            }
+        }
+
+        let _guard = theme::lock_obsidian_theme();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+
+        let copied = Arc::new(Mutex::new(None));
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| ChromeWidgetsHarness {
+            copied: copied.clone(),
+        });
+        vcx.refresh().expect("refresh ChromeWidgetsHarness");
+
+        // Verify production wiring across upgraded chrome sites.
+        let overlays_prod = include_str!("overlays.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(overlays_prod.contains("gpui_component::kbd::Kbd::label("));
+        assert!(overlays_prod.contains("gpui_component::empty::Empty::new()"));
+
+        let roster_prod = include_str!("roster.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(roster_prod.contains("gpui_component::empty::Empty::new()"));
+
+        let selector_prod = include_str!("selector.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(selector_prod.contains("gpui_component::empty::Empty::new()"));
+
+        let crates_prod = include_str!("crates_graph.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or("");
+        assert!(crates_prod.contains("gpui_component::clipboard::Clipboard::new("));
     }
 }
 

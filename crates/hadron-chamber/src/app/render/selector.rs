@@ -130,12 +130,44 @@ impl super::Chamber {
                                     .gap_2()
                                     .overflow_y_scroll()
                                     .children(if filtered_projects.is_empty() {
+                                        let (empty_title, empty_desc) = if search_text.is_empty() {
+                                            (
+                                                "No recent projects",
+                                                "Click 'Open Folder…' to open a workspace and begin.",
+                                            )
+                                        } else {
+                                            (
+                                                "No matching projects",
+                                                "Try a different folder name or path filter.",
+                                            )
+                                        };
                                         vec![
-                                            div()
+                                            gpui_component::empty::Empty::new()
                                                 .py_8()
-                                                .text_center()
-                                                .text_color(theme::text_muted())
-                                                .child("No recent projects found. Click 'Open Folder…' to begin.")
+                                                .px_4()
+                                                .header(
+                                                    gpui_component::empty::EmptyHeader::new()
+                                                        .media(
+                                                            gpui_component::empty::EmptyMedia::new()
+                                                                .with_variant(
+                                                                    gpui_component::empty::EmptyMediaVariant::Icon,
+                                                                )
+                                                                .bg(theme::glass_surface())
+                                                                .text_color(theme::text_muted())
+                                                                .child(Icon::new(IconName::Folder).small()),
+                                                        )
+                                                        .title(
+                                                            gpui_component::empty::EmptyTitle::new()
+                                                                .text_color(theme::text())
+                                                                .child(empty_title),
+                                                        )
+                                                        .description(
+                                                            gpui_component::empty::EmptyDescription::new()
+                                                                .text_xs()
+                                                                .text_color(theme::text_muted())
+                                                                .child(empty_desc),
+                                                        ),
+                                                )
                                                 .into_any_element(),
                                         ]
                                     } else {

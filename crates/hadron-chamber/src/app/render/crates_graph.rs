@@ -1216,34 +1216,36 @@ impl super::Chamber {
                                                 .child(crate_rel_dir),
                                         )
                                         .when_some(copy_payload, |row, (copy_path, toast_msg)| {
+                                            let chamber = cx.entity();
+                                            let clip_id = gpui::SharedString::from(format!(
+                                                "copy-crate-path-{c_name}"
+                                            ));
                                             row.child(
-                                                widgets::chip_button("copy-crate-path")
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Copy relative crate path")
-                                                            .build(window, cx)
-                                                    })
+                                                div()
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        crate::sys::copy_to_system_clipboard(
-                                                            &copy_path,
-                                                        );
-                                                        cx.write_to_clipboard(
-                                                            gpui::ClipboardItem::new_string(
-                                                                copy_path.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast(
-                                                            ToastKind::Success,
-                                                            toast_msg.clone(),
-                                                            Some(2),
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(Icon::new(IconName::Copy).xsmall())
-                                                    .child("Copy Path"),
+                                                    .child(
+                                                        gpui_component::clipboard::Clipboard::new(
+                                                            clip_id,
+                                                        )
+                                                        .label("Copy Path")
+                                                        .tooltip("Copy relative crate path")
+                                                        .value(copy_path)
+                                                        .on_copied(move |copied, _window, cx| {
+                                                            crate::sys::copy_to_system_clipboard(
+                                                                copied.as_ref(),
+                                                            );
+                                                            chamber.update(cx, |this, cx| {
+                                                                this.show_toast(
+                                                                    ToastKind::Success,
+                                                                    toast_msg.clone(),
+                                                                    Some(2),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    ),
                                             )
                                         })
                                         .child(

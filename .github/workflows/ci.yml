@@ -90,8 +90,8 @@ jobs:
           cargo check -p hadron --features gui --all-targets
           cargo test --no-fail-fast -p hadron --features gui --lib
 
-  windows-headless-and-backend:
-    name: Windows headless build & backend tests
+  windows-headless:
+    name: Windows headless build & lib tests
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -105,12 +105,31 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-headless
 
-      - name: Headless check, build & lib tests (no GPUI/Vulkan)
+      - name: Headless build & lib tests (no GPUI/Vulkan)
         run: |
-          cargo check -p hadron --no-default-features --bins
           cargo build -p hadron --no-default-features --bins
           cargo test -p hadron --no-default-features --lib
+
+  windows-backend:
+    name: Windows backend crate tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-backend
 
       - name: Backend crate tests
         run: |

@@ -42,16 +42,41 @@ impl super::Chamber {
         }
 
         if sorted_quarks.is_empty() {
-            let empty_msg = match selected_tab {
-                RosterTab::Active => "no active quarks",
-                RosterTab::All => "no quarks yet",
+            let (empty_title, empty_desc) = match selected_tab {
+                RosterTab::Active => (
+                    "No active quarks",
+                    "Adopt or enable a quark in Settings to collaborate.",
+                ),
+                RosterTab::All => (
+                    "No quarks yet",
+                    "Open Settings to add a quark to your catalogue.",
+                ),
             };
             rows = rows.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::text_muted())
-                    .p_3()
-                    .child(empty_msg),
+                gpui_component::empty::Empty::new()
+                    .py_6()
+                    .px_3()
+                    .header(
+                        gpui_component::empty::EmptyHeader::new()
+                            .media(
+                                gpui_component::empty::EmptyMedia::new()
+                                    .with_variant(gpui_component::empty::EmptyMediaVariant::Icon)
+                                    .bg(theme::bg_surface())
+                                    .text_color(theme::text_muted())
+                                    .child(Icon::new(IconName::Cpu).small()),
+                            )
+                            .title(
+                                gpui_component::empty::EmptyTitle::new()
+                                    .text_color(theme::text())
+                                    .child(empty_title),
+                            )
+                            .description(
+                                gpui_component::empty::EmptyDescription::new()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(empty_desc),
+                            ),
+                    ),
             );
         }
 
