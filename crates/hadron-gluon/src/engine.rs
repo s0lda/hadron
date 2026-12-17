@@ -907,13 +907,12 @@ impl Engine {
     /// point). A no-op (`false`) for an id that is not seated: a chat lane
     /// with no work lane to route `Work` traffic to makes no sense.
     pub fn seat_chat_lane(&mut self, id: &QuarkId, mut quark: Box<dyn Quark>) -> bool {
-        if !self.quarks.contains_key(id) {
+        let Some(lanes) = self.quarks.get_mut(id) else {
             return false;
-        }
+        };
         quark.become_chat_lane();
         let slot = self.cancel_slots.entry((id.clone(), Lane::Chat)).or_default().clone();
         quark.attach_cancel_slot(slot);
-        let lanes = self.quarks.get_mut(id).expect("checked above");
         lanes.chat = Some(Arc::new(AsyncMutex::new(quark)));
         true
     }

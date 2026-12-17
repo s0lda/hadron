@@ -1642,7 +1642,9 @@ impl super::AcpQuark {
             }
         }
 
-        let session = self.session.as_ref().expect("just booted");
+        let Some(session) = self.session.as_ref() else {
+            anyhow::bail!("ACP session missing after boot");
+        };
 
         // The posture the permission handler will apply for this turn.
         *session.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;

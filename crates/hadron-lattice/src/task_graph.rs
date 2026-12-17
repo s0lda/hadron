@@ -238,10 +238,20 @@ impl TaskGraph {
         for t in &self.tasks {
             for dep in &t.depends_on {
                 if dep != &t.id && in_degrees.contains_key(dep) {
-                    let edges = adj.get_mut(dep).unwrap();
-                    if !edges.contains(&t.id) {
-                        edges.push(t.id.clone());
-                        *in_degrees.get_mut(&t.id).unwrap() += 1;
+                    let added = if let Some(edges) = adj.get_mut(dep) {
+                        if !edges.contains(&t.id) {
+                            edges.push(t.id.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if added {
+                        if let Some(deg) = in_degrees.get_mut(&t.id) {
+                            *deg += 1;
+                        }
                     }
                 }
             }
@@ -269,14 +279,18 @@ impl TaskGraph {
             let mut wave_nodes = Vec::new();
             for id in &current_wave_ids {
                 visited.insert(id.clone());
-                wave_nodes.push(map.get(id).unwrap().clone());
+                if let Some(node) = map.get(id) {
+                    wave_nodes.push(node.clone());
+                }
             }
 
             // Decrement in_degree for dependent tasks
             for id in &current_wave_ids {
-                for next_id in adj.get(id).unwrap() {
-                    if let Some(deg) = in_degrees.get_mut(next_id) {
-                        *deg = deg.saturating_sub(1);
+                if let Some(dependents) = adj.get(id) {
+                    for next_id in dependents {
+                        if let Some(deg) = in_degrees.get_mut(next_id) {
+                            *deg = deg.saturating_sub(1);
+                        }
                     }
                 }
             }

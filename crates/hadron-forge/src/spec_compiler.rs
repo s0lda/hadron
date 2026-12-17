@@ -62,9 +62,14 @@ pub fn is_valid_slug(slug: &str) -> bool {
 
 /// Topologically check if the list of tasks forms a valid DAG (no cycles or missing deps).
 pub fn validate_task_dag(tasks: &[SpecTaskInput]) -> Result<(), String> {
-    let task_ids: HashSet<usize> = tasks.iter().map(|t| t.id).collect();
-    let mut in_degree: HashMap<usize, usize> = HashMap::new();
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut task_ids: HashSet<usize> = HashSet::with_capacity(tasks.len());
+    for task in tasks {
+        if !task_ids.insert(task.id) {
+            return Err(format!("Duplicate task ID: Task {}", task.id));
+        }
+    }
+    let mut in_degree: HashMap<usize, usize> = HashMap::with_capacity(task_ids.len());
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::with_capacity(task_ids.len());
 
     for &id in &task_ids {
         in_degree.insert(id, 0);
@@ -79,8 +84,8 @@ pub fn validate_task_dag(tasks: &[SpecTaskInput]) -> Result<(), String> {
                     task.id, dep
                 ));
             }
-            adj.get_mut(&dep).unwrap().push(task.id);
-            *in_degree.get_mut(&task.id).unwrap() += 1;
+            adj.entry(dep).or_default().push(task.id);
+            *in_degree.entry(task.id).or_insert(0) += 1;
         }
     }
 
@@ -105,7 +110,7 @@ pub fn validate_task_dag(tasks: &[SpecTaskInput]) -> Result<(), String> {
         }
     }
 
-    if visited < tasks.len() {
+    if visited < task_ids.len() {
         return Err("Cycle detected in task dependencies".to_string());
     }
 
@@ -435,6 +440,35 @@ mod tests {
             },
         ];
         assert!(validate_task_dag(&tasks).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_task_ids_without_misclassifying_as_cycle() {
+        let tasks = vec![
+            SpecTaskInput {
+                id: 1,
+                title: "First Task 1".to_string(),
+                dependencies: vec![],
+                files_create: vec![],
+                files_modify: vec![],
+                files_test: vec![],
+                steps: vec![],
+            },
+            SpecTaskInput {
+                id: 1,
+                title: "Duplicate Task 1".to_string(),
+                dependencies: vec![],
+                files_create: vec![],
+                files_modify: vec![],
+                files_test: vec![],
+                steps: vec![],
+            },
+        ];
+        let err = validate_task_dag(&tasks).expect_err("duplicate IDs must fail validation");
+        assert!(
+            err.contains("Duplicate task ID: Task 1"),
+            "expected explicit duplicate-ID error, got: {err}"
+        );
     }
 
     #[test]

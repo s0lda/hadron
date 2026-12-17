@@ -367,9 +367,9 @@ pub type ReferenceFinder<'a> = &'a dyn Fn(&str, &str) -> Vec<usize>;
 
 /// For each candidate: `(real references, use-line mentions)` across production code.
 fn count_references(root: &Path, candidates: &[Candidate], finder: Option<ReferenceFinder>) -> Vec<(usize, usize)> {
-    let word_res: Vec<Regex> = candidates
+    let word_res: Vec<Option<Regex>> = candidates
         .iter()
-        .map(|c| Regex::new(&format!(r"\b{}\b", regex::escape(&c.symbol))).expect("escaped symbol"))
+        .map(|c| Regex::new(&format!(r"\b{}\b", regex::escape(&c.symbol))).ok())
         .collect();
     let mut counts = vec![(0usize, 0usize); candidates.len()];
     for path in production_rs_files(root) {
@@ -388,6 +388,7 @@ fn count_references(root: &Path, candidates: &[Candidate], finder: Option<Refere
                 .join("\n")
         });
         for (i, re) in word_res.iter().enumerate() {
+            let Some(re) = re.as_ref() else { continue };
             // Word matching is a cheap pre-filter: the finder only parses files that
             // mention the symbol at all.
             let hits: Vec<usize> = if let (Some(find), Some(src)) = (finder, prod_src.as_deref()) {

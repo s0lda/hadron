@@ -253,10 +253,9 @@ fn poll_field_page(
 
     let mut line_start = 0usize;
     while line_start <= last_nl {
-        let rel_nl = complete[line_start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .expect("complete slice ends with newline");
+        let Some(rel_nl) = complete[line_start..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
         let line_end_excl = line_start + rel_nl;
         let next_line_start = line_end_excl + 1;
         let line = &complete[line_start..line_end_excl];

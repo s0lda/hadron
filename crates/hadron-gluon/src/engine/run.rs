@@ -1489,36 +1489,47 @@ impl super::Engine {
                         };
 
                         if ready_candidates.len() == 1 {
-                            let cand = ready_candidates.into_iter().next().expect("len == 1");
-                            let assignment = cand
-                                .branch_assignment
-                                .unwrap_or_else(|| {
-                                    cand.driver
-                                        .as_ref()
-                                        .expect("checked driver above")
-                                        .assignment
-                                });
-                            let _ = hadron_lattice::live::publish(
-                                &live_dir,
-                                &hadron_lattice::Activity::new(
-                                    QuarkId::new("gluon"),
-                                    hadron_lattice::live::Doing::Working,
-                                    &format!("provisioning worktree for @{}", cand.target.as_str()),
-                                ),
-                            );
-                            let root_c = root.clone();
-                            let field_c = self.field_path.clone();
-                            let target_c = cand.target.clone();
-                            let carry = cand.resuming_interrupted || cand.resuming_error_recovery;
-                            let res = tokio::task::spawn_blocking(move || {
-                                provision_one(root_c, field_c, target_c, assignment, carry)
-                            })
-                            .await
-                            .unwrap_or_else(|e| {
-                                Err(anyhow::anyhow!("worktree provisioning task panicked: {e}"))
-                            });
-                            let _ = hadron_lattice::live::clear(&live_dir, &QuarkId::new("gluon"));
-                            provisioned.push((cand, Some(res)));
+                            if let Some(cand) = ready_candidates.into_iter().next() {
+                                let assignment = cand
+                                    .branch_assignment
+                                    .or_else(|| cand.driver.as_ref().map(|d| d.assignment));
+                                let res = if let Some(assignment) = assignment {
+                                    let _ = hadron_lattice::live::publish(
+                                        &live_dir,
+                                        &hadron_lattice::Activity::new(
+                                            QuarkId::new("gluon"),
+                                            hadron_lattice::live::Doing::Working,
+                                            &format!(
+                                                "provisioning worktree for @{}",
+                                                cand.target.as_str()
+                                            ),
+                                        ),
+                                    );
+                                    let root_c = root.clone();
+                                    let field_c = self.field_path.clone();
+                                    let target_c = cand.target.clone();
+                                    let carry =
+                                        cand.resuming_interrupted || cand.resuming_error_recovery;
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        provision_one(root_c, field_c, target_c, assignment, carry)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        Err(anyhow::anyhow!(
+                                            "worktree provisioning task panicked: {e}"
+                                        ))
+                                    });
+                                    let _ =
+                                        hadron_lattice::live::clear(&live_dir, &QuarkId::new("gluon"));
+                                    res
+                                } else {
+                                    Err(anyhow::anyhow!(
+                                        "missing turn assignment while provisioning worktree for @{}",
+                                        cand.target.as_str()
+                                    ))
+                                };
+                                provisioned.push((cand, Some(res)));
+                            }
                         } else {
                             let _ = hadron_lattice::live::publish(
                                 &live_dir,
@@ -1533,18 +1544,22 @@ impl super::Engine {
                             );
                             let mut handles = Vec::with_capacity(ready_candidates.len());
                             for cand in &ready_candidates {
+                                let assignment = cand
+                                    .branch_assignment
+                                    .or_else(|| cand.driver.as_ref().map(|d| d.assignment));
+                                let Some(assignment) = assignment else {
+                                    let target_name = cand.target.as_str().to_string();
+                                    handles.push(tokio::task::spawn_blocking(move || {
+                                        Err(anyhow::anyhow!(
+                                            "missing turn assignment while provisioning worktree for @{target_name}"
+                                        ))
+                                    }));
+                                    continue;
+                                };
                                 let root_c = root.clone();
                                 let field_c = self.field_path.clone();
                                 let target_c = cand.target.clone();
                                 let carry = cand.resuming_interrupted || cand.resuming_error_recovery;
-                                let assignment = cand
-                                    .branch_assignment
-                                    .unwrap_or_else(|| {
-                                        cand.driver
-                                            .as_ref()
-                                            .expect("checked driver above")
-                                            .assignment
-                                    });
                                 handles.push(tokio::task::spawn_blocking(move || {
                                     provision_one(root_c, field_c, target_c, assignment, carry)
                                 }));
