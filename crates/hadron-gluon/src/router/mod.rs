@@ -120,16 +120,14 @@ pub fn is_request_answered(events_after: &[Event], req: &Event, target: &QuarkId
 /// Only the newest unanswered request is returned. Two quarks masked at once therefore
 /// resolve one per dispatch pass, which the engine's re-read loop already does.
 pub fn next_pending(events: &[Event]) -> Option<QuarkId> {
-    events
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, e)| e.to.is_some() && is_turn_request(e))
-        .find(|(idx, e)| {
-            let target = e.to.as_ref().unwrap();
-            !is_request_answered(&events[idx + 1..], e, target)
-        })
-        .map(|(_, e)| e.to.clone().unwrap())
+    events.iter().enumerate().rev().find_map(|(idx, e)| {
+        let target = e.to.as_ref()?;
+        if is_turn_request(e) && !is_request_answered(&events[idx + 1..], e, target) {
+            Some(target.clone())
+        } else {
+            None
+        }
+    })
 }
 
 /// Does event `e` represent `quark` completing a turn that answers `request_id` (or

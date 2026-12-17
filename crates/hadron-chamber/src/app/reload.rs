@@ -720,40 +720,7 @@ impl FieldPoll {
 /// blocks the daemon.
 fn probe_gluon_running(field_path: &std::path::Path) -> bool {
     let field_dir = hadron_lattice::hadron_dir_of(field_path);
-    let lock_path = field_dir.join("gluon.lock");
-    if !lock_path.exists() {
-        return false;
-    }
-    if let Ok(content) = std::fs::read_to_string(&lock_path) {
-        if let Some(first_line) = content.lines().next() {
-            if let Ok(pid) = first_line.trim().parse::<u32>() {
-                if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, &field_dir) {
-                    return true;
-                }
-            }
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        else {
-            return false;
-        };
-        let fd = file.as_raw_fd();
-        let acquired = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
-        if acquired {
-            unsafe { libc::flock(fd, libc::LOCK_UN) };
-        }
-        !acquired
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    crate::sys::probe_gluon_running(&field_dir)
 }
 
 

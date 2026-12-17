@@ -6,6 +6,7 @@
 
 use hadron_lattice::term::{self, Source};
 
+#[cfg(any(feature = "gui", test))]
 use crate::sys::read_lock_pid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,44 +293,13 @@ pub fn run_cli() {
         }
 
         // Check if gluon is running
-        let gluon_lock_path = field_dir.join("gluon.lock");
-        let mut gluon_running = false;
-        if gluon_lock_path.exists() {
-            if let Some(pid) = read_lock_pid(&gluon_lock_path) {
-                if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, &field_dir) {
-                    gluon_running = true;
-                    #[cfg(feature = "gui")]
-                    {
-                        gluon_pid = Some(pid);
-                    }
-                }
-            }
-            if !gluon_running {
-                #[cfg(unix)]
-                {
-                    if let Ok(file) = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&gluon_lock_path)
-                    {
-                        use std::os::unix::io::AsRawFd;
-                        let fd = file.as_raw_fd();
-                        let lock_res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-                        if lock_res == 0 {
-                            unsafe { libc::flock(fd, libc::LOCK_UN) };
-                        } else {
-                            gluon_running = true;
-                        }
-                    }
-                }
-            }
-        }
+        let gluon_running = crate::sys::probe_gluon_running(&field_dir);
 
         if gluon_running {
             term::info(Source::Chamber, "gluon is running.");
             #[cfg(feature = "gui")]
             {
-                gluon_pid = read_lock_pid(&gluon_lock_path);
+                gluon_pid = read_lock_pid(&field_dir.join("gluon.lock"));
                 gluon_running_no_pid = gluon_pid.is_none();
             }
         } else {

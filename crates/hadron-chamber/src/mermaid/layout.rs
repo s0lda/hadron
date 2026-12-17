@@ -263,7 +263,7 @@ fn layout_flowchart(diagram: &FlowchartDiagram) -> FlowchartLayout {
                         let label = diagram.nodes.get(id).map_or("", |n| &n.label);
                         estimate_node_width(label)
                     })
-                    .max_by(|a, b| a.partial_cmp(b).unwrap())
+                    .max_by(f32::total_cmp)
                     .unwrap_or(120.0)
             })
             .collect();
@@ -694,4 +694,42 @@ fn layout_class_as_flowchart(diagram: &ClassDiagram) -> FlowchartLayout {
     }
 
     layout_flowchart(&flowchart)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_flowchart_layout_uses_total_cmp_without_panicking() {
+        let mut diagram = FlowchartDiagram {
+            direction: Direction::LeftRight,
+            ..Default::default()
+        };
+        for (id, label) in [("a", "Short"), ("b", "A considerably longer horizontal label")] {
+            diagram.nodes.insert(
+                id.to_string(),
+                MermaidNode {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    shape: NodeShape::Rectangle,
+                    subgraph_id: None,
+                },
+            );
+            diagram.node_order.push(id.to_string());
+        }
+        diagram.edges.push(MermaidEdge {
+            from: "a".to_string(),
+            to: "b".to_string(),
+            label: None,
+            style: EdgeStyle::SolidArrow,
+        });
+
+        let layout = layout_flowchart(&diagram);
+        assert_eq!(layout.nodes.len(), 2);
+        assert!(layout.canvas_width > 0.0 && layout.canvas_height > 0.0);
+        // Verify total_cmp handles NaN safely where partial_cmp().unwrap() would panic.
+        let widths = [120.0f32, f32::NAN, 180.0f32];
+        assert!(widths.into_iter().max_by(f32::total_cmp).is_some());
+    }
 }

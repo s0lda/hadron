@@ -1491,7 +1491,43 @@ pub fn resolve_gluon_binary() -> std::path::PathBuf {
 pub fn read_lock_pid(lock_path: &Path) -> Option<u32> {
     std::fs::read_to_string(lock_path)
         .ok()
-        .and_then(|content| content.trim().parse::<u32>().ok())
+        .and_then(|content| content.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
+}
+
+/// Returns `true` if a live `hadron-gluon` daemon holds `gluon.lock` for `field_dir`.
+///
+/// Checks the PID recorded in `gluon.lock` via [`hadron_lattice::sys::inspect::is_process_alive_in_dir`]
+/// first (handling both local processes and WSL UNC workspaces), then falls back on Unix to a
+/// non-blocking `flock(LOCK_EX | LOCK_NB)` probe (immediately unlocking with `LOCK_UN` when acquired)
+/// to detect daemons holding the lock without a readable PID.
+pub fn probe_gluon_running(field_dir: &Path) -> bool {
+    let lock_path = field_dir.join("gluon.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    if let Some(pid) = read_lock_pid(&lock_path) {
+        if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, field_dir) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            let acquired = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
+            if acquired {
+                unsafe { libc::flock(fd, libc::LOCK_UN) };
+            } else {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Resolve the program and argument vector to spawn `hadron-gluon` for `field_path`.
@@ -2988,6 +3024,59 @@ mod tests {
         assert_eq!(rebound.rel_path, "media/demo.gif");
         assert!(rebound.abs_path(root).ends_with("media/demo.gif"));
         assert!(!rebound.rebind_renamed_path("other", "renamed", root));
+    }
+
+    #[test]
+    fn probe_gluon_running_detects_missing_stale_non_gluon_pid_and_flocked_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(
+            !probe_gluon_running(dir.path()),
+            "missing gluon.lock must report not running"
+        );
+
+        let lock_path = dir.path().join("gluon.lock");
+        std::fs::write(&lock_path, "999999999\nextra-line\n").expect("write stale pid");
+        assert_eq!(read_lock_pid(&lock_path), Some(999_999_999));
+        assert!(
+            !probe_gluon_running(dir.path()),
+            "dead PID without flock must report not running"
+        );
+
+        // Current test process is not named `hadron-gluon`, so PID-reuse protection must reject it.
+        std::fs::write(&lock_path, format!("{}\n", std::process::id())).expect("write own pid");
+        assert!(
+            !probe_gluon_running(dir.path()),
+            "live non-gluon PID without flock must not report gluon running"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .expect("open lock file");
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0,
+                "acquire exclusive flock on gluon.lock"
+            );
+            assert!(
+                probe_gluon_running(dir.path()),
+                "exclusively flocked gluon.lock must report running"
+            );
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) },
+                0,
+                "unlock gluon.lock before drop"
+            );
+            drop(lock_file);
+            assert!(
+                !probe_gluon_running(dir.path()),
+                "unlocked gluon.lock must report not running"
+            );
+        }
     }
 }
 

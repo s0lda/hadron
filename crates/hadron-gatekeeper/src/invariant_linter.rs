@@ -792,6 +792,223 @@ impl CanvasSizingTracker {
     }
 }
 
+const CHAMBER_RENDER_GLOBAL_ATOMIC_RULE: &str = "Chamber Render Global AtomicBool Guard";
+const CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE: &str = "Chamber Canvas MouseUp Deselect Guard";
+
+fn contains_exact_ident(haystack: &str, needle: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let idx = offset + rel;
+        let end = idx + needle.len();
+        let prev_is_ident = idx > 0
+            && haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let next_is_ident = haystack[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !prev_is_ident && !next_is_ident {
+            return true;
+        }
+        offset = idx + needle.len();
+    }
+    false
+}
+
+fn has_static_item_keyword(code: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find("static") {
+        let idx = offset + rel;
+        let end = idx + "static".len();
+        let prev = code[..idx].chars().next_back();
+        let prev_blocks = prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'');
+        let next_blocks = code[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !prev_blocks && !next_blocks {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Detect process-global `static ... AtomicBool` declarations in Chamber render modules
+/// (drag state must live per-instance on `Chamber`, never in a process-global static).
+fn has_render_global_atomic_bool(trimmed: &str) -> bool {
+    let code = strip_line_comments_and_strings(trimmed);
+    has_static_item_keyword(&code) && contains_exact_ident(&code, "AtomicBool")
+}
+
+/// Detect selection-clearing mutations (`*selected* = None` or `*selected*.take(`) on a stripped line.
+fn line_clears_selection(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("selected") {
+        let start = offset + rel;
+        let mut end = start + "selected".len();
+        while let Some(ch) = code[end..].chars().next() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let after = code[end..].trim_start();
+        if after.starts_with(".take(") {
+            return true;
+        }
+        if let Some(rhs) = after.strip_prefix('=') {
+            if !rhs.starts_with('=') {
+                let rhs_trimmed = rhs.trim_start();
+                if let Some(after_none) = rhs_trimmed.strip_prefix("None") {
+                    let next_is_ident = after_none
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if !next_is_ident {
+                        return true;
+                    }
+                }
+            }
+        }
+        offset = end;
+    }
+    false
+}
+
+fn line_has_canvas_mouse_down_guard(code: &str) -> bool {
+    code.contains("had_canvas_mouse_down")
+        || code.contains("canvas_mouse_down")
+        || (code.contains("last_mouse") && code.contains(".is_some()"))
+}
+
+struct PendingMouseUpDeselect {
+    line_number: usize,
+    raw_line: String,
+    deselect_line_number: Option<usize>,
+    deselect_raw_line: Option<String>,
+    paren_depth: usize,
+    has_added_line: bool,
+    has_deselect: bool,
+    has_canvas_mouse_down_guard: bool,
+    waived: bool,
+}
+
+/// Tracks `.on_mouse_up(...)` handlers in `crates/hadron-chamber/src/app/render/` and flags
+/// handlers that clear selection (`*selected* = None` or `*selected*.take()`) without checking
+/// a per-instance canvas mouse-down guard (`had_canvas_mouse_down` / `*_last_mouse*.is_some()`).
+#[derive(Default)]
+struct CanvasMouseUpDeselectTracker {
+    active: Option<PendingMouseUpDeselect>,
+}
+
+impl CanvasMouseUpDeselectTracker {
+    fn reset(&mut self) {
+        self.active = None;
+    }
+
+    fn process_line(
+        &mut self,
+        file_path: &str,
+        line_number: usize,
+        is_added: bool,
+        raw_trimmed: &str,
+        out: &mut Vec<InvariantViolation>,
+    ) {
+        let waived_on_line =
+            crate::waiver::line_waives_rule(raw_trimmed, CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE);
+        let code = strip_line_comments_and_strings(raw_trimmed);
+        if code.is_empty() {
+            if let Some(pending) = self.active.as_mut() {
+                pending.waived |= waived_on_line;
+            }
+            return;
+        }
+
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let rest = &code[i..];
+            if self.active.is_none() {
+                if rest.starts_with(".on_mouse_up(") {
+                    let mut pending = PendingMouseUpDeselect {
+                        line_number,
+                        raw_line: raw_trimmed.to_string(),
+                        deselect_line_number: None,
+                        deselect_raw_line: None,
+                        paren_depth: 1,
+                        has_added_line: is_added,
+                        has_deselect: false,
+                        has_canvas_mouse_down_guard: line_has_canvas_mouse_down_guard(&code),
+                        waived: waived_on_line,
+                    };
+                    if line_clears_selection(&code) {
+                        pending.has_deselect = true;
+                        pending.deselect_line_number = Some(line_number);
+                        pending.deselect_raw_line = Some(raw_trimmed.to_string());
+                    }
+                    self.active = Some(pending);
+                    i += ".on_mouse_up(".len();
+                    continue;
+                }
+                i += rest.chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+
+            let mut closed_now = false;
+            if let Some(pending) = self.active.as_mut() {
+                pending.has_added_line |= is_added;
+                pending.waived |= waived_on_line;
+                if line_has_canvas_mouse_down_guard(&code) {
+                    pending.has_canvas_mouse_down_guard = true;
+                }
+                if line_clears_selection(&code) {
+                    pending.has_deselect = true;
+                    if pending.deselect_line_number.is_none() {
+                        pending.deselect_line_number = Some(line_number);
+                        pending.deselect_raw_line = Some(raw_trimmed.to_string());
+                    }
+                }
+                if bytes[i] == b'(' {
+                    pending.paren_depth += 1;
+                } else if bytes[i] == b')' {
+                    pending.paren_depth -= 1;
+                    if pending.paren_depth == 0 {
+                        closed_now = true;
+                    }
+                }
+            }
+
+            if closed_now {
+                if let Some(pending) = self.active.take() {
+                    if pending.has_added_line
+                        && pending.has_deselect
+                        && !pending.has_canvas_mouse_down_guard
+                        && !pending.waived
+                    {
+                        let report_line = pending.deselect_line_number.unwrap_or(pending.line_number);
+                        let report_raw = pending.deselect_raw_line.unwrap_or(pending.raw_line);
+                        out.push(InvariantViolation {
+                            rule_name: CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE.to_string(),
+                            file_path: file_path.to_string(),
+                            line_number: report_line,
+                            snippet: format!(
+                                "{report_raw} // gate canvas on_mouse_up deselect on `had_canvas_mouse_down` (`*_last_mouse.take().is_some()`)"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+}
+
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
     let mut search = haystack;
     while let Some(idx) = search.find(needle) {
@@ -1693,12 +1910,14 @@ impl InvariantLinter {
         let mut in_absolute_chain = false;
         let mut in_resizable_panel_chain = false;
         let mut canvas_sizing = CanvasSizingTracker::default();
+        let mut canvas_mouseup = CanvasMouseUpDeselectTracker::default();
         let mut sh_has_pipefail = false;
         let mut test_flock = TestFlockTracker::default();
 
         for line in diff.lines() {
             if let Some(raw_path) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+                canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
                 current_file = raw_path.trim().to_string();
                 current_line = 0;
@@ -1724,6 +1943,7 @@ impl InvariantLinter {
 
             if line.starts_with("@@ ") {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+                canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
@@ -1758,6 +1978,7 @@ impl InvariantLinter {
             let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(code_line);
             if brace_scan_text.is_empty() && trimmed.starts_with("#[cfg(test)]") {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+                canvas_mouseup.reset();
                 continue;
             }
 
@@ -1768,6 +1989,7 @@ impl InvariantLinter {
             if !is_comment_or_string_line(trimmed) {
                 if is_ui_render_signature(trimmed) {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
+                    canvas_mouseup.reset();
                     in_ui_render_fn = true;
                     bg_exec.reset();
                     event_handler.reset();
@@ -1823,8 +2045,16 @@ impl InvariantLinter {
                     trimmed,
                     &mut violations,
                 );
+                canvas_mouseup.process_line(
+                    &current_file,
+                    current_line,
+                    is_added,
+                    trimmed,
+                    &mut violations,
+                );
             } else {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
+                canvas_mouseup.reset();
             }
 
             if current_file.ends_with(".sh") && line_enables_sh_pipefail(trimmed) {
@@ -2226,6 +2456,28 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: format!(
                                 "{trimmed} // capture stdout into a variable then `grep -Fq <<< \"$out\"` to avoid SIGPIPE under pipefail"
+                            ),
+                        },
+                    );
+                }
+
+                // 17. Chamber Render Global AtomicBool Guard: drag/hover state in `app/render/`
+                // must live on per-instance `Chamber` fields, never process-global `static ... AtomicBool`.
+                if is_prod_rs
+                    && is_chamber_render_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_render_global_atomic_bool(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: CHAMBER_RENDER_GLOBAL_ATOMIC_RULE.to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // store drag/UI flags per-instance on Chamber, not in a process-global static AtomicBool"
                             ),
                         },
                     );
@@ -4350,5 +4602,213 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
             "expected trailing un-unlocked LOCK_EX after prior LOCK_UN to be flagged, got: {violations:?}"
         );
         assert_eq!(violations[0].line_number, 7);
+    }
+
+    #[test]
+    fn test_chamber_render_global_atomic_bool_guard_and_corpus() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/visualizer.rs b/crates/hadron-chamber/src/app/render/visualizer.rs
++++ b/crates/hadron-chamber/src/app/render/visualizer.rs
+@@ -1,1 +1,14 @@
++static DRAG_MOVED: AtomicBool = AtomicBool::new(false);
++pub(crate) static OTHER_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++fn ok_ref(_x: &'static AtomicBool) {}
++let local_flag = AtomicBool::new(false);
++// static COMMENTED: AtomicBool = AtomicBool::new(false);
++static WAIVED: AtomicBool = AtomicBool::new(false); // hadron-allow(chamber-render-global-atomic-bool-guard): intentional
++#[cfg(test)]
++mod tests {
++    static TEST_ONLY: AtomicBool = AtomicBool::new(false);
++}
+diff --git a/crates/hadron-chamber/src/app/render/git/diff.rs b/crates/hadron-chamber/src/app/render/git/diff.rs
++++ b/crates/hadron-chamber/src/app/render/git/diff.rs
+@@ -1,1 +1,2 @@
++static NESTED_DRAG: AtomicBool = AtomicBool::new(false);
+diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
++++ b/crates/hadron-chamber/src/sys.rs
+@@ -1,1 +1,2 @@
++static PROCESS_WIDE: AtomicBool = AtomicBool::new(false);
+";
+        let violations: Vec<InvariantViolation> = linter
+            .lint_diff(diff)
+            .into_iter()
+            .filter(|v| v.rule_name == CHAMBER_RENDER_GLOBAL_ATOMIC_RULE)
+            .collect();
+        let snippets: Vec<&str> = violations.iter().map(|v| v.snippet.as_str()).collect();
+        assert_eq!(
+            violations.len(),
+            3,
+            "expected 3 unwaived production render static AtomicBool violations (including nested git/diff.rs), got: {snippets:?}"
+        );
+        assert!(violations[0].snippet.contains("DRAG_MOVED"));
+        assert!(violations[1].snippet.contains("OTHER_FLAG"));
+        assert!(violations[2].snippet.contains("NESTED_DRAG"));
+        assert_eq!(
+            violations[2].file_path,
+            "crates/hadron-chamber/src/app/render/git/diff.rs"
+        );
+
+        // Zero false positives across all existing Chamber render/**/*.rs files.
+        let render_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hadron-chamber/src/app/render");
+        let mut files = Vec::new();
+        collect_rs_files(&render_dir, &mut files);
+        assert!(!files.is_empty());
+        let mut existing_violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&render_dir)
+                .expect("relative render path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let diff_path = format!("crates/hadron-chamber/src/app/render/{rel}");
+            let content = std::fs::read_to_string(&path).expect("read render rs file");
+            let mut full_diff = format!(
+                "diff --git a/{diff_path} b/{diff_path}\n+++ b/{diff_path}\n@@ -1,0 +1,1 @@\n"
+            );
+            for line in content.lines() {
+                full_diff.push('+');
+                full_diff.push_str(line);
+                full_diff.push('\n');
+            }
+            existing_violations.extend(
+                linter
+                    .lint_diff(&full_diff)
+                    .into_iter()
+                    .filter(|v| v.rule_name == CHAMBER_RENDER_GLOBAL_ATOMIC_RULE),
+            );
+        }
+        assert!(
+            existing_violations.is_empty(),
+            "existing render/**/*.rs files must produce zero {CHAMBER_RENDER_GLOBAL_ATOMIC_RULE} false positives, got: {existing_violations:?}"
+        );
+    }
+
+    #[test]
+    fn test_chamber_canvas_mouseup_deselect_guard_and_corpus() {
+        let linter = InvariantLinter::new();
+        let diff = "\
+diff --git a/crates/hadron-chamber/src/app/render/visualizer.rs b/crates/hadron-chamber/src/app/render/visualizer.rs
++++ b/crates/hadron-chamber/src/app/render/visualizer.rs
+@@ -1,1 +1,45 @@
++fn bad_deselect() {
++    div()
++        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
++            if !this.drag_moved {
++                this.visualizer_selected_quark = None;
++                cx.notify();
++            }
++        }))
++        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
++            if !this.drag_moved && this.visualizer_selected_crate.take().is_some() {
++                cx.notify();
++            }
++        }))
++        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
++            let had_canvas_mouse_down = this.visualizer_last_mouse.take().is_some();
++            if had_canvas_mouse_down && !this.drag_moved {
++                this.visualizer_selected_quark = None;
++                cx.notify();
++            }
++        }))
++        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
++        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
++            this.visualizer_crates_last_mouse = None;
++            this.visualizer_crates_drag_moved = false;
++            cx.stop_propagation();
++        }))
++        .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
++            this.visualizer_selected_quark = None;
++        }))
++        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
++            this.visualizer_selected_quark = None; // hadron-allow(chamber-canvas-mouse-up-deselect-guard): intentional
++        }));
++}
++#[cfg(test)]
++mod tests {
++    fn test_only() {
++        div().on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
++            this.visualizer_selected_quark = None;
++        }));
++    }
++}
+diff --git a/crates/hadron-chamber/src/app/render/git/diff.rs b/crates/hadron-chamber/src/app/render/git/diff.rs
++++ b/crates/hadron-chamber/src/app/render/git/diff.rs
+@@ -1,1 +1,7 @@
++fn nested_render_guards() {
++    let _ = std::fs::read_to_string(\"foo\");
++    let _ = canvas(|_, _, _| {}, |_, _, _, _| {});
++    div().on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
++        this.selected_hunk = None;
++    }));
++}
+";
+        let all = linter.lint_diff(diff);
+        let mouseup_violations: Vec<&InvariantViolation> = all
+            .iter()
+            .filter(|v| v.rule_name == CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE)
+            .collect();
+        assert_eq!(
+            mouseup_violations.len(),
+            3,
+            "expected 3 unguarded on_mouse_up deselect violations (= None, .take(), nested git/diff.rs), got: {mouseup_violations:?}"
+        );
+        assert!(mouseup_violations[0].snippet.contains("visualizer_selected_quark = None"));
+        assert!(mouseup_violations[1].snippet.contains("visualizer_selected_crate.take()"));
+        assert_eq!(
+            mouseup_violations[2].file_path,
+            "crates/hadron-chamber/src/app/render/git/diff.rs"
+        );
+        // Verify nested `app/render/git/diff.rs` is also covered by UI I/O and Canvas Sizing guards.
+        assert!(
+            all.iter().any(|v| {
+                v.file_path == "crates/hadron-chamber/src/app/render/git/diff.rs"
+                    && v.rule_name == "UI Render-Thread I/O Guard"
+            }),
+            "nested app/render/git/*.rs must be covered by UI Render-Thread I/O Guard"
+        );
+        assert!(
+            all.iter().any(|v| {
+                v.file_path == "crates/hadron-chamber/src/app/render/git/diff.rs"
+                    && v.rule_name == CANVAS_SIZING_GUARD_RULE
+            }),
+            "nested app/render/git/*.rs must be covered by GPUI Canvas Explicit Sizing Guard"
+        );
+
+        // Zero false positives across all existing Chamber render/**/*.rs files.
+        let render_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../hadron-chamber/src/app/render");
+        let mut files = Vec::new();
+        collect_rs_files(&render_dir, &mut files);
+        assert!(!files.is_empty());
+        let mut existing_violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(&render_dir)
+                .expect("relative render path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let diff_path = format!("crates/hadron-chamber/src/app/render/{rel}");
+            let content = std::fs::read_to_string(&path).expect("read render rs file");
+            let mut full_diff = format!(
+                "diff --git a/{diff_path} b/{diff_path}\n+++ b/{diff_path}\n@@ -1,0 +1,1 @@\n"
+            );
+            for line in content.lines() {
+                full_diff.push('+');
+                full_diff.push_str(line);
+                full_diff.push('\n');
+            }
+            existing_violations.extend(
+                linter
+                    .lint_diff(&full_diff)
+                    .into_iter()
+                    .filter(|v| v.rule_name == CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE),
+            );
+        }
+        assert!(
+            existing_violations.is_empty(),
+            "existing render/**/*.rs files must produce zero {CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE} false positives, got: {existing_violations:?}"
+        );
     }
 }

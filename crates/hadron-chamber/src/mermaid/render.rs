@@ -177,44 +177,46 @@ impl RenderOnce for MermaidCard {
             )
             .child(
                 // Body View (Visual Diagram or Code)
-                if is_code_mode || is_error || layout_res.is_none() {
-                    // Code Block / Error fallback view
-                    v_flex()
-                        .w_full()
-                        .p_3()
-                        .bg(crate::theme::field_base())
-                        .font_family(crate::fonts::MONO_FAMILY)
-                        .text_xs()
-                        .text_color(crate::theme::text())
-                        .child(
-                            div()
-                                .overflow_x_scrollbar()
-                                .child(source.to_string()),
-                        )
-                        .into_any_element()
-                } else {
-                    // Visual Interactive Diagram
-                    match layout_res.unwrap() {
-                        LayoutResult::Flowchart(f) => render_flowchart_canvas(f).into_any_element(),
-                        LayoutResult::Sequence(s) => render_sequence_canvas(s).into_any_element(),
-                        LayoutResult::Pie(p) => render_pie_canvas(p).into_any_element(),
-                        LayoutResult::Raw { diagram_type, source } => v_flex()
+                match layout_res {
+                    Some(layout) if !is_code_mode && !is_error => {
+                        // Visual Interactive Diagram
+                        match layout {
+                            LayoutResult::Flowchart(f) => render_flowchart_canvas(f).into_any_element(),
+                            LayoutResult::Sequence(s) => render_sequence_canvas(s).into_any_element(),
+                            LayoutResult::Pie(p) => render_pie_canvas(p).into_any_element(),
+                            LayoutResult::Raw { diagram_type, source } => v_flex()
+                                .p_3()
+                                .gap_2()
+                                .font_family(crate::fonts::MONO_FAMILY)
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(crate::theme::text_muted())
+                                        .child(format!("Diagram: {diagram_type}")),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_x_scrollbar()
+                                        .child(source),
+                                )
+                                .into_any_element(),
+                        }
+                    }
+                    _ => {
+                        // Code Block / Error fallback view
+                        v_flex()
+                            .w_full()
                             .p_3()
-                            .gap_2()
+                            .bg(crate::theme::field_base())
                             .font_family(crate::fonts::MONO_FAMILY)
                             .text_xs()
-                            .child(
-                                div()
-                                    .text_color(crate::theme::text_muted())
-                                    .child(format!("Diagram: {diagram_type}")),
-                            )
+                            .text_color(crate::theme::text())
                             .child(
                                 div()
                                     .overflow_x_scrollbar()
-                                    .child(source),
+                                    .child(source.to_string()),
                             )
-                            .into_any_element(),
-
+                            .into_any_element()
                     }
                 },
             )

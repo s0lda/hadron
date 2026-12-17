@@ -1450,33 +1450,7 @@ pub fn parse_headless_command(args: &[String]) -> Option<HeadlessCommand> {
 
 /// Returns `true` if a live `hadron-gluon` daemon holds `gluon.lock` for `field_dir`.
 pub(crate) fn is_gluon_running(field_dir: &Path) -> bool {
-    let lock_path = field_dir.join("gluon.lock");
-    if !lock_path.exists() {
-        return false;
-    }
-    if let Some(pid) = crate::sys::read_lock_pid(&lock_path) {
-        if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, field_dir) {
-            return true;
-        }
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            let lock_res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if lock_res == 0 {
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
-            } else {
-                return true;
-            }
-        }
-    }
-    false
+    crate::sys::probe_gluon_running(field_dir)
 }
 
 /// Evaluates `field.jsonl` events after `submission_id` to determine whether the swarm has
