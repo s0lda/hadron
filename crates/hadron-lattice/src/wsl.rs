@@ -879,6 +879,47 @@ pub fn git_command(cwd: &Path) -> std::process::Command {
     wsl_aware_command(cwd, "git")
 }
 
+/// Build a `std::process::Command` that runs a POSIX `sh -c <script> sh <args...>`
+/// inside `linux_cwd` for a WSL distribution.
+///
+/// On Windows, wraps via `wsl.exe -d <distro> --cd <linux_cwd> --exec sh -c ...`
+/// with `CREATE_NO_WINDOW`. On non-Windows hosts (including Linux unit tests that
+/// exercise WSL UNC flows locally), runs `sh` directly in `linux_cwd`.
+pub fn wsl_sh_script_command(
+    distro: &str,
+    linux_cwd: &Path,
+    script: &str,
+    args: &[&str],
+) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("wsl.exe");
+        c.args([
+            "-d",
+            distro,
+            "--cd",
+            &linux_cwd.to_string_lossy().replace('\\', "/"),
+            "--exec",
+            "sh",
+            "-c",
+            script,
+            "sh",
+        ]);
+        c.args(args);
+        c.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = distro;
+        let mut c = std::process::Command::new("sh");
+        c.current_dir(linux_cwd).args(["-c", script, "sh"]);
+        c.args(args);
+        c
+    }
+}
+
 /// Build the `wsl.exe` command and argument vector to launch a Linux-native `hadron-gluon`
 /// daemon inside `distro` on `linux_field_path`.
 pub fn build_wsl_gluon_command(
@@ -1380,7 +1421,53 @@ mod tests {
             .join(":");
         assert!(
             path_env.ends_with(&expected_env_suffix),
-            "wsl_user_path_env drifted from WSL_USER_BIN_DIRS/WSL_SYSTEM_BIN_DIRS: {path_env}"
+            "wsl_user_path_env drifted from WSL_USER_BIN_DIRS: {path_env}"
         );
+    }
+
+    #[test]
+    fn test_wsl_sh_script_command_builds_expected_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"printf '%s:%s' "$1" "$2""#;
+        let cmd = wsl_sh_script_command("Ubuntu", dir.path(), script, &["alpha", "beta"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        #[cfg(windows)]
+        {
+            assert_eq!(cmd.get_program(), "wsl.exe");
+            let cwd_fwd = dir.path().to_string_lossy().replace('\\', "/");
+            assert_eq!(
+                args,
+                vec![
+                    "-d",
+                    "Ubuntu",
+                    "--cd",
+                    &cwd_fwd,
+                    "--exec",
+                    "sh",
+                    "-c",
+                    script,
+                    "sh",
+                    "alpha",
+                    "beta",
+                ]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cmd.get_program(), "sh");
+            assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+            assert_eq!(args, vec!["-c", script, "sh", "alpha", "beta"]);
+            let out = crate::sys::process::run_bounded(
+                cmd,
+                std::time::Duration::from_secs(5),
+                "test-wsl-sh-script",
+            )
+            .unwrap();
+            assert!(out.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "alpha:beta");
+        }
     }
 }

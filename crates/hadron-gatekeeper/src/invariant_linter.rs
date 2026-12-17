@@ -426,7 +426,6 @@ fn is_backend_wait_exempt_path(path: &str) -> bool {
     let norm = path.replace('\\', "/");
     // Interactive PTY driver and bounded post-kill child reapers legitimately call `.wait()`.
     norm.ends_with("crates/hadron-forge/src/pty.rs")
-        || norm.ends_with("crates/hadron-gluon/src/statusline.rs")
         || norm.ends_with("crates/hadron-chamber/src/launcher.rs")
 }
 
@@ -4026,13 +4025,15 @@ diff --git a/crates/hadron-chamber/src/launcher.rs b/crates/hadron-chamber/src/l
             .collect();
         assert_eq!(
             backend_violations.len(),
-            2,
-            "expected bare sync child.wait() blocked in merge.rs and .output() still blocked in launcher.rs, got: {backend_violations:?}"
+            3,
+            "expected bare sync child.wait() blocked in merge.rs and statusline.rs and .output() still blocked in launcher.rs, got: {backend_violations:?}"
         );
         assert_eq!(backend_violations[0].file_path, "crates/hadron-gluon/src/merge.rs");
         assert!(backend_violations[0].snippet.contains("child.wait()"));
-        assert_eq!(backend_violations[1].file_path, "crates/hadron-chamber/src/launcher.rs");
-        assert!(backend_violations[1].snippet.contains(".output()"));
+        assert_eq!(backend_violations[1].file_path, "crates/hadron-gluon/src/statusline.rs");
+        assert!(backend_violations[1].snippet.contains("child.wait()"));
+        assert_eq!(backend_violations[2].file_path, "crates/hadron-chamber/src/launcher.rs");
+        assert!(backend_violations[2].snippet.contains(".output()"));
     }
 
     #[test]

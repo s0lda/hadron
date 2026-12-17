@@ -150,7 +150,8 @@ pub fn arg_is_jailed(arg: &str) -> bool {
 /// Bounded subprocess primitives re-exported from the workspace SSOT in
 /// [`hadron_lattice::sys::process`].
 pub use hadron_lattice::sys::process::{
-    low_priority_enabled, parse_low_priority_flag, run_bounded, BoundedOutput,
+    low_priority_enabled, parse_low_priority_flag, run_bounded, run_bounded_with_stdin,
+    BoundedOutput,
 };
 
 /// What a jailed command did, as the agent sees it: text, capped.
@@ -195,46 +196,11 @@ pub fn kill_process_group(pid: u32) {
 
 /// Parse a Windows WSL UNC path (`\\wsl.localhost\<distro>\<linux_path>`, `\\wsl$\...`,
 /// or verbatim `\\?\UNC\wsl.localhost\...`) into `(distro, linux_path)`.
+///
+/// Delegates to [`hadron_lattice::wsl::parse_wsl_unc_path`] as the single source of truth.
 pub fn parse_wsl_unc_path(path: &Path) -> Option<(String, String)> {
-    let s = path.to_str()?;
-    let normalized = s.replace('/', "\\");
-    let without_verbatim = if let Some(s) = normalized
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
-    {
-        format!(r"\\{s}")
-    } else if let Some(s) = normalized.strip_prefix(r"\\?\") {
-        if s.starts_with(r"\\") {
-            s.to_string()
-        } else {
-            format!(r"\\{s}")
-        }
-    } else {
-        normalized
-    };
-
-    let rest = if let Some(stripped) = without_verbatim.strip_prefix(r"\\wsl.localhost\") {
-        stripped
-    } else if let Some(stripped) = without_verbatim.strip_prefix(r"\\wsl$\") {
-        stripped
-    } else {
-        return None;
-    };
-    if rest.is_empty() {
-        return None;
-    }
-    let (distro, linux_part) = match rest.find('\\') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if distro.is_empty() {
-        return None;
-    }
-    let mut linux_path_str = linux_part.replace('\\', "/");
-    if !linux_path_str.starts_with('/') {
-        linux_path_str.insert(0, '/');
-    }
-    Some((distro.to_string(), linux_path_str))
+    hadron_lattice::wsl::parse_wsl_unc_path(path)
+        .map(|(distro, linux_path)| (distro, linux_path.to_string_lossy().replace('\\', "/")))
 }
 
 /// Build the `Command` that [`exec`] spawns for `program` and `args` in `cwd`.
@@ -266,6 +232,11 @@ pub fn build_exec_command(cwd: &Path, program: Program, args: &[String]) -> Comm
             "WSLENV",
             "GIT_TERMINAL_PROMPT/u:CARGO_BUILD_JOBS/u:RUST_TEST_THREADS/u:RAYON_NUM_THREADS/u:HADRON_TEST_LOW_PRIORITY/u",
         );
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
         cmd
     } else {
         let mut cmd = Command::new(program.as_str());

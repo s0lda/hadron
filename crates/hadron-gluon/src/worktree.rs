@@ -904,41 +904,12 @@ fn reap_build_artifacts_wsl(
         return Ok(Some(ArtifactReap::default()));
     }
 
-    let cmd = {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let mut c = std::process::Command::new("wsl.exe");
-            c.args([
-                "-d",
-                distro,
-                "--cd",
-                &linux_root.to_string_lossy().replace('\\', "/"),
-                "--exec",
-                "sh",
-                "-c",
-                WSL_ARTIFACT_REAP_SCRIPT,
-                "sh",
-                &cutoff_arg,
-                dry_arg,
-            ]);
-            c.creation_flags(0x08000000);
-            c
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = distro;
-            let mut c = std::process::Command::new("sh");
-            c.current_dir(linux_root).args([
-                "-c",
-                WSL_ARTIFACT_REAP_SCRIPT,
-                "sh",
-                &cutoff_arg,
-                dry_arg,
-            ]);
-            c
-        }
-    };
+    let cmd = hadron_lattice::wsl::wsl_sh_script_command(
+        distro,
+        linux_root,
+        WSL_ARTIFACT_REAP_SCRIPT,
+        &[&cutoff_arg, dry_arg],
+    );
 
     let output = hadron_lattice::sys::process::run_bounded(
         cmd,

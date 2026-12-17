@@ -172,75 +172,18 @@ fn chain_to_with_timeout(
     payload: &str,
     deadline: std::time::Duration,
 ) -> anyhow::Result<String> {
-    use hadron_lattice::sys::ConfigureProcessGroup;
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    cmd.set_process_group();
-
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = payload.as_bytes().to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&bytes);
-        });
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(command);
+    let out = hadron_lattice::sys::run_bounded_with_stdin(
+        cmd,
+        payload.as_bytes(),
+        deadline,
+        "statusline chain command",
+    )?;
+    if out.timed_out {
+        anyhow::bail!("statusline chain command timed out after {deadline:?}");
     }
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let res = stdout.read_to_end(&mut buf).map(|_| buf);
-            let _ = tx.send(res);
-        });
-    } else {
-        let _ = tx.send(Ok(Vec::new()));
-    }
-
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                let remaining = deadline
-                    .saturating_sub(start.elapsed())
-                    .max(std::time::Duration::from_millis(50));
-                let bytes = match rx.recv_timeout(remaining) {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(e)) => return Err(e.into()),
-                    Err(_) => {
-                        hadron_lattice::sys::process::kill_process_group(pid);
-                        anyhow::bail!(
-                            "statusline chain command stdout timed out after {deadline:?}"
-                        );
-                    }
-                };
-                return Ok(String::from_utf8_lossy(&bytes).to_string());
-            }
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    hadron_lattice::sys::process::kill_process_group(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    anyhow::bail!("statusline chain command timed out after {deadline:?}");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => {
-                hadron_lattice::sys::process::kill_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-        }
-    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 /// Read back the telemetry an agy turn produced.

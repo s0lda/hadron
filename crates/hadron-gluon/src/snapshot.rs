@@ -143,6 +143,11 @@ pub fn git_with_env(repo_root: &Path, args: &[&str], envs: &[(&str, &str)]) -> a
         for a in args {
             c.arg(hadron_lattice::wsl::translate_arg_for_wsl(&distro, a));
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
         c
     } else {
         let clean_root = hadron_lattice::sys::paths::simplified(repo_root);
@@ -316,41 +321,12 @@ fn create_atomic_sh(
     refname: &str,
 ) -> Option<anyhow::Result<String>> {
     let mut cmd = if let Some((distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(repo_root) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let mut c = Command::new("wsl.exe");
-            c.args([
-                "-d",
-                &distro,
-                "--cd",
-                &linux_cwd.to_string_lossy().replace('\\', "/"),
-                "--exec",
-                "sh",
-                "-c",
-                ATOMIC_SNAPSHOT_CREATE_SCRIPT,
-                "sh",
-                id,
-                label,
-                refname,
-            ]);
-            c.creation_flags(0x08000000);
-            c
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = distro;
-            let mut c = Command::new("sh");
-            c.current_dir(linux_cwd).args([
-                "-c",
-                ATOMIC_SNAPSHOT_CREATE_SCRIPT,
-                "sh",
-                id,
-                label,
-                refname,
-            ]);
-            c
-        }
+        hadron_lattice::wsl::wsl_sh_script_command(
+            &distro,
+            &linux_cwd,
+            ATOMIC_SNAPSHOT_CREATE_SCRIPT,
+            &[id, label, refname],
+        )
     } else if cfg!(unix) {
         let mut c = Command::new("sh");
         c.current_dir(repo_root).args([

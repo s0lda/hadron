@@ -45,21 +45,59 @@ pub fn low_priority_enabled() -> bool {
 /// Always pins stdin to `Stdio::null()` and drains stdout/stderr on a worker thread
 /// via `wait_with_output` to avoid pipe-fill deadlocks.
 pub fn run_bounded(
+    cmd: Command,
+    deadline: Duration,
+    label: &str,
+) -> std::io::Result<BoundedOutput> {
+    run_bounded_inner(cmd, None, deadline, label)
+}
+
+/// Run `cmd` with `stdin_bytes` piped to its standard input under a wall-clock `deadline`,
+/// killing its entire process group on expiry.
+///
+/// Shares process-group setup, low-priority scheduling, stdout/stderr draining, and
+/// deadline enforcement with [`run_bounded`], writing `stdin_bytes` on a dedicated
+/// thread and dropping the pipe so the child observes EOF.
+pub fn run_bounded_with_stdin(
+    cmd: Command,
+    stdin_bytes: &[u8],
+    deadline: Duration,
+    label: &str,
+) -> std::io::Result<BoundedOutput> {
+    run_bounded_inner(cmd, Some(stdin_bytes), deadline, label)
+}
+
+fn run_bounded_inner(
     mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
     deadline: Duration,
     label: &str,
 ) -> std::io::Result<BoundedOutput> {
     let low_priority = low_priority_enabled();
     cmd.set_process_group_with_priority(low_priority);
 
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = cmd.spawn()?;
+    cmd.stdin(if stdin_bytes.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
     let pid = child.id();
 
     if low_priority {
         lower_process_group_priority(pid);
+    }
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = bytes.to_vec();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&payload);
+            });
+        }
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -338,6 +376,57 @@ mod tests {
             assert!(!slow.success());
             assert_eq!(slow.code, None);
             assert!(slow.stderr_lossy().contains("test-slow timed out"));
+        }
+    }
+
+    #[test]
+    fn run_bounded_with_stdin_pipes_input_and_enforces_timeout() {
+        #[cfg(unix)]
+        {
+            let cat_cmd = Command::new("cat");
+            let out = run_bounded_with_stdin(
+                cat_cmd,
+                b"hello-bounded-stdin",
+                Duration::from_secs(5),
+                "test-stdin-cat",
+            )
+            .unwrap();
+            assert!(out.success());
+            assert!(!out.timed_out);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "hello-bounded-stdin");
+
+            // Empty stdin closes cleanly so `cat` gets EOF immediately.
+            let empty_cmd = Command::new("cat");
+            let empty =
+                run_bounded_with_stdin(empty_cmd, b"", Duration::from_secs(5), "test-stdin-empty")
+                    .unwrap();
+            assert!(empty.success());
+            assert!(empty.stdout.is_empty());
+
+            // Child exiting without reading stdin must not hang or fail.
+            let true_cmd = Command::new("true");
+            let early = run_bounded_with_stdin(
+                true_cmd,
+                b"ignored-input",
+                Duration::from_secs(5),
+                "test-stdin-true",
+            )
+            .unwrap();
+            assert!(early.success());
+
+            let mut slow_cmd = Command::new("sleep");
+            slow_cmd.arg("10");
+            let slow = run_bounded_with_stdin(
+                slow_cmd,
+                b"{}",
+                Duration::from_millis(120),
+                "test-stdin-slow",
+            )
+            .unwrap();
+            assert!(slow.timed_out);
+            assert!(!slow.success());
+            assert_eq!(slow.code, None);
+            assert!(slow.stderr_lossy().contains("test-stdin-slow timed out"));
         }
     }
 
