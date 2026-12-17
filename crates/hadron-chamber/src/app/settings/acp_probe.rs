@@ -366,6 +366,48 @@ impl super::Chamber {
         .detach();
     }
 
+    /// Render a probe error note with an adjacent native `Clipboard` button
+    /// (preserving WSL host clipboard sync + toast feedback).
+    pub(super) fn probe_error_copy_row(
+        row_id: &'static str,
+        copy_id: &'static str,
+        msg: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let chamber = cx.entity();
+        h_flex()
+            .id(row_id)
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(msg.clone()),
+            )
+            .child(
+                gpui_component::clipboard::Clipboard::new(copy_id)
+                    .tooltip("Copy error to clipboard")
+                    .value(msg)
+                    .on_copied(move |copied, _window, cx| {
+                        crate::sys::copy_to_system_clipboard(copied.as_ref());
+                        let _ = chamber.update(cx, |this, cx| {
+                            this.show_toast(
+                                ToastKind::Success,
+                                "Copied error to clipboard",
+                                Some(2),
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// A small status note for an in-progress/failed `agy` bridge venv provisioning —
     /// `None` when there is nothing worth saying (no probe open, or it already
     /// succeeded — a working bridge needs no announcement).
@@ -381,27 +423,14 @@ impl super::Chamber {
             AgyBridgeState::Ready => return None,
             AgyBridgeState::Failed(reason) => (format!("Bridge setup failed: {reason}"), true),
         };
-        let base = div().text_xs().text_color(theme::text_muted());
         Some(if is_error {
-            // Click-to-copy, same reasoning as the model-probe error note: a failure
-            // reason (e.g. a `pip install` stderr tail) is often longer than the panel.
-            let full = msg.clone();
-            base.id("agy-bridge-note")
-                .cursor_pointer()
-                .hover(|s| s.text_color(theme::text_secondary()))
-                .child(format!("{msg}  ·  click to copy"))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    crate::sys::copy_to_system_clipboard(&full);
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
-                    this.toast_manager.push(
-                        ToastKind::Success,
-                        "Copied error to clipboard".to_string(),
-                        Some(2),
-                    );
-                }))
-                .into_any_element()
+            Self::probe_error_copy_row("agy-bridge-note", "agy-bridge-note-copy", msg, cx)
         } else {
-            base.child(msg).into_any_element()
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(msg)
+                .into_any_element()
         })
     }
 
@@ -452,25 +481,14 @@ impl super::Chamber {
                 .search_placeholder("Search models..."),
         );
         if let Some((msg, is_error)) = self.probe_note() {
-            let base = div().text_xs().text_color(theme::text_muted());
             let note_el = if is_error {
-                let full = msg.clone();
-                base.id("acp-model-note")
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme::text_secondary()))
-                    .child(format!("{msg}  ·  click to copy"))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        crate::sys::copy_to_system_clipboard(&full);
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
-                        this.toast_manager.push(
-                            ToastKind::Success,
-                            "Copied error to clipboard".to_string(),
-                            Some(2),
-                        );
-                    }))
-                    .into_any_element()
+                Self::probe_error_copy_row("acp-model-note", "acp-model-note-copy", msg, cx)
             } else {
-                base.child(msg).into_any_element()
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(msg)
+                    .into_any_element()
             };
             col = col.child(note_el);
         }

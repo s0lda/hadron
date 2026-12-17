@@ -98,25 +98,14 @@ impl super::Chamber {
                 .search_placeholder("Search models..."),
         );
         if let Some((msg, is_error)) = self.http_probe_note() {
-            let base = div().text_xs().text_color(theme::text_muted());
             let note_el = if is_error {
-                let full = msg.clone();
-                base.id("http-model-note")
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme::text_secondary()))
-                    .child(format!("{msg}  \u{b7}  click to copy"))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        crate::sys::copy_to_system_clipboard(&full);
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
-                        this.toast_manager.push(
-                            ToastKind::Success,
-                            "Copied error to clipboard".to_string(),
-                            Some(2),
-                        );
-                    }))
-                    .into_any_element()
+                Self::probe_error_copy_row("http-model-note", "http-model-note-copy", msg, cx)
             } else {
-                base.child(msg).into_any_element()
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(msg)
+                    .into_any_element()
             };
             col = col.child(note_el);
         }

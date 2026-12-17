@@ -2987,25 +2987,27 @@ impl super::Chamber {
                                 let copy_body = m.body.clone();
                                 let ent_btn = chamber_entity.clone();
                                 div()
-                                    .id(SharedString::from(format!("copy-msg-btn-{ix}")))
-                                    .cursor_pointer()
-                                    .p_1()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(theme::surface_hover()).text_color(theme::text()))
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .tooltip(|window, cx| Tooltip::new("Copy message text").build(window, cx))
-                                    .on_click(move |_, window, cx| {
-                                        let text = copy_body.clone();
-                                        ent_btn.update(cx, |this, cx| {
-                                            this.handle_context_menu_action(
-                                                ContextMenuAction::CopyText(text),
-                                                cx,
-                                            );
-                                        });
-                                        window.refresh();
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
                                     })
-                                    .child(Icon::new(IconName::Copy).xsmall())
+                                    .child(
+                                        gpui_component::clipboard::Clipboard::new(
+                                            SharedString::from(format!("copy-msg-btn-{ix}")),
+                                        )
+                                        .tooltip("Copy message text")
+                                        .value(copy_body)
+                                        .on_copied(move |copied, _window, cx| {
+                                            crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                            let _ = ent_btn.update(cx, |this, cx| {
+                                                this.show_toast(
+                                                    ToastKind::Success,
+                                                    "Copied to clipboard",
+                                                    Some(2),
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    )
                             }),
                     )
                     .when_some(summary_chip, |this, chip| this.child(chip))

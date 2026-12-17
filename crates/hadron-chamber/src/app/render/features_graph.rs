@@ -1485,28 +1485,23 @@ impl super::Chamber {
                             )
                         })
                         .when_some(copy_target, |row, rel_path| {
+                            let chamber = cx.entity();
                             row.child(
-                                widgets::chip_button(("feature-ep-copy", ix))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Copy repository-relative path")
-                                            .build(window, cx)
-                                    })
-                                    .child(Icon::new(IconName::Copy).xsmall())
-                                    .child("Copy Path")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        crate::sys::copy_to_system_clipboard(&rel_path);
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            rel_path.clone(),
-                                        ));
-                                        this.show_toast(
-                                            ToastKind::Success,
-                                            format!("Copied {rel_path}"),
-                                            Some(2),
-                                            cx,
-                                        );
-                                    })),
+                                gpui_component::clipboard::Clipboard::new(("feature-ep-copy", ix))
+                                    .label("Copy Path")
+                                    .tooltip("Copy repository-relative path")
+                                    .value(rel_path)
+                                    .on_copied(move |copied, _window, cx| {
+                                        crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                        let _ = chamber.update(cx, |this, cx| {
+                                            this.show_toast(
+                                                ToastKind::Success,
+                                                format!("Copied {copied}"),
+                                                Some(2),
+                                                cx,
+                                            );
+                                        });
+                                    }),
                             )
                         })
                         .into_any_element()

@@ -2382,7 +2382,14 @@ mod draft_tests {
         let chat = include_str!("render/chat.rs");
         let roster = include_str!("render/roster.rs");
         let terminal = include_str!("render/terminal.rs");
-        let git = include_str!("render/git.rs");
+        let git_owned = [
+            include_str!("render/git/mod.rs"),
+            include_str!("render/git/graph.rs"),
+            include_str!("render/git/diff.rs"),
+            include_str!("render/git/remote.rs"),
+        ]
+        .join("\n");
+        let git = git_owned.as_str();
         let stats = include_str!("render/stats.rs");
         let selector = include_str!("render/selector.rs");
         let overlay = include_str!("settings/overlay.rs");
@@ -2424,7 +2431,14 @@ mod draft_tests {
     fn round2_inspector_modernisation_ssot_pills_chips_empty_states_and_icons_stay_wired() {
         let artifacts = include_str!("render/artifacts.rs");
         let gate_explorer = include_str!("render/gate_explorer.rs");
-        let git = include_str!("render/git.rs");
+        let git_owned = [
+            include_str!("render/git/mod.rs"),
+            include_str!("render/git/graph.rs"),
+            include_str!("render/git/diff.rs"),
+            include_str!("render/git/remote.rs"),
+        ]
+        .join("\n");
+        let git = git_owned.as_str();
         let terminal = include_str!("render/terminal.rs");
         let diff_inspector = include_str!("render/diff_inspector.rs");
         let dag_visualizer = include_str!("render/dag_visualizer.rs");
@@ -2765,6 +2779,15 @@ mod draft_tests {
         out
     }
 
+    fn git_render_sources() -> [&'static str; 4] {
+        [
+            include_str!("render/git/mod.rs"),
+            include_str!("render/git/graph.rs"),
+            include_str!("render/git/diff.rs"),
+            include_str!("render/git/remote.rs"),
+        ]
+    }
+
     fn prod_code_only(src: &str) -> String {
         strip_comments_and_string_literals(prod_code_slice(src), true)
     }
@@ -2775,9 +2798,17 @@ mod draft_tests {
 
     #[test]
     fn git_and_diff_inspector_ssot_widgets_and_no_raw_glyphs() {
-        let git_code = prod_code_only(include_str!("render/git.rs"));
+        let git_code = git_render_sources()
+            .into_iter()
+            .map(prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
         let diff_code = prod_code_only(include_str!("render/diff_inspector.rs"));
-        let git_str = prod_code_with_strings(include_str!("render/git.rs"));
+        let git_str = git_render_sources()
+            .into_iter()
+            .map(prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
         let diff_str = prod_code_with_strings(include_str!("render/diff_inspector.rs"));
 
         for (name, code, with_str) in [
@@ -2811,8 +2842,9 @@ mod draft_tests {
             "git.rs must route branch/snapshot toggles through SSOT widgets::filter_pill"
         );
         assert!(
-            git_code.contains("IconName::Copy") && git_code.contains("IconName::Redo"),
-            "git.rs must use vector IconName::Copy and IconName::Redo"
+            (git_code.contains("IconName::Copy") || git_code.contains("Clipboard::new"))
+                && git_code.contains("IconName::Redo"),
+            "git.rs must use vector IconName::Copy or native Clipboard::new and IconName::Redo"
         );
     }
 
@@ -2916,9 +2948,10 @@ mod draft_tests {
         assert!(
             nucleus_code.contains("IconName::Minus")
                 && nucleus_code.contains("IconName::Plus")
-                && nucleus_code.contains("IconName::Copy")
+                && (nucleus_code.contains("IconName::Copy")
+                    || nucleus_code.contains("Clipboard::new"))
                 && nucleus_code.contains("IconName::File"),
-            "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/File for note inspector actions"
+            "nucleus_graph.rs must use vector IconName::Minus/Plus for zoom and Copy/Clipboard/File for note inspector actions"
         );
         assert!(
             !nucleus_str.contains(".child(\"−\")") && !nucleus_str.contains(".child(\"+\")"),
@@ -2939,12 +2972,20 @@ mod draft_tests {
         let scrubber_code = prod_code_only(include_str!("render/scrubber.rs"));
         let overlays_code = prod_code_only(include_str!("render/overlays.rs"));
         let providers_code = prod_code_only(include_str!("settings/providers.rs"));
-        let git_code = prod_code_only(include_str!("render/git.rs"));
+        let git_code = git_render_sources()
+            .into_iter()
+            .map(prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let scrubber_str = prod_code_with_strings(include_str!("render/scrubber.rs"));
         let overlays_str = prod_code_with_strings(include_str!("render/overlays.rs"));
         let providers_str = prod_code_with_strings(include_str!("settings/providers.rs"));
-        let git_str = prod_code_with_strings(include_str!("render/git.rs"));
+        let git_str = git_render_sources()
+            .into_iter()
+            .map(prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
 
         for (name, src) in [
             ("scrubber", &scrubber_code),
@@ -3065,7 +3106,7 @@ mod draft_tests {
                 && fg_code.contains("IconName::Redo")
                 && fg_code.contains("IconName::Minus")
                 && fg_code.contains("IconName::Plus")
-                && fg_code.contains("IconName::Copy")
+                && (fg_code.contains("IconName::Copy") || fg_code.contains("Clipboard::new"))
                 && fg_code.contains("IconName::File")
                 && fg_code.contains("IconName::Search"),
             "features_graph.rs must route widgets and icons through SSOT primitives"
@@ -3082,7 +3123,7 @@ mod draft_tests {
                 && chat_code.contains("widgets::empty_state(")
                 && chat_code.contains("IconName::Close")
                 && chat_code.contains("IconName::Search")
-                && chat_code.contains("IconName::Copy")
+                && (chat_code.contains("IconName::Copy") || chat_code.contains("Clipboard::new"))
                 && chat_code.contains("IconName::ArrowDown"),
             "chat.rs must route tabs, actions, and icons through SSOT primitives"
         );
