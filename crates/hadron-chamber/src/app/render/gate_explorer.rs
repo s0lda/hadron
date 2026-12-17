@@ -445,33 +445,35 @@ impl Chamber {
             );
         }
 
+        let chamber = cx.entity();
+        let copy_clip_id = SharedString::from(format!("gate-explorer-copy-log-{q_copy}"));
         let mut action_buttons = h_flex()
             .items_center()
             .flex_wrap()
             .gap_1p5()
             .child(
-                widgets::chip_button("gate-explorer-copy-log-btn")
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Copy gate output log to clipboard").build(window, cx)
-                    })
-                    .child(Icon::new(IconName::Copy).xsmall())
-                    .child("Copy Log")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        crate::sys::copy_to_system_clipboard(&copy_log_text);
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            copy_log_text.clone(),
-                        ));
-                        this.toast_manager.push(
-                            ToastKind::Info,
-                            format!(
-                                "Copied gate log for @{q_copy} ({copy_line_count} line{})",
-                                if copy_line_count == 1 { "" } else { "s" }
-                            ),
-                            Some(2),
-                        );
-                        cx.notify();
-                    })),
+                div()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        gpui_component::clipboard::Clipboard::new(copy_clip_id)
+                            .label("Copy Log")
+                            .tooltip("Copy gate output log to clipboard")
+                            .value(copy_log_text)
+                            .on_copied(move |copied, _window, cx| {
+                                crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                let _ = chamber.update(cx, |this, cx| {
+                                    this.toast_manager.push(
+                                        ToastKind::Info,
+                                        format!(
+                                            "Copied gate log for @{q_copy} ({copy_line_count} line{})",
+                                            if copy_line_count == 1 { "" } else { "s" }
+                                        ),
+                                        Some(2),
+                                    );
+                                    cx.notify();
+                                });
+                            }),
+                    ),
             );
 
         if finished_count > 0 {
@@ -521,14 +523,9 @@ impl Chamber {
                 })),
         );
 
-        let header_card = v_flex()
+        let header_card = widgets::session_card()
             .w_full()
             .p_2p5()
-            .gap_2()
-            .rounded_lg()
-            .bg(theme::glass_card())
-            .border_1()
-            .border_color(theme::hairline_border())
             .child(
                 h_flex()
                     .w_full()
@@ -582,7 +579,7 @@ impl Chamber {
         let mut test_list = v_flex().w_full().gap_1();
         if filtered_tests.is_empty() {
             test_list = test_list.child(widgets::empty_state(
-                None,
+                Some(IconName::Search),
                 "No Matching Test Cases",
                 "No matching test cases recorded yet.",
             ));
@@ -631,18 +628,14 @@ impl Chamber {
 
                 if row.status == GateTestStatus::Failed {
                     item = item.child(
-                        div()
-                            .id(("gate-test-dispatch-fix", ix))
-                            .flex_shrink_0()
+                        widgets::chip_button(("gate-test-dispatch-fix", ix))
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
                             .bg(theme::error().opacity(0.16))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .border_color(theme::error().opacity(0.45))
                             .text_color(theme::error())
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.85))
+                            .hover(|s| s.bg(theme::error().opacity(0.24)))
                             .child("Dispatch Fix")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -713,12 +706,39 @@ impl Chamber {
                 ),
             );
 
+        let focus_chat_shortcut = if cfg!(target_os = "macos") {
+            "Cmd+L"
+        } else {
+            "Ctrl+L"
+        };
+
         root.child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::text_muted())
-                .child(format!("Live Output ({} lines)", stream.lines.len())),
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::text_muted())
+                        .child(format!("Live Output ({} lines)", stream.lines.len())),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(widgets::kbd_hint(focus_chat_shortcut))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("focus chat"),
+                        ),
+                ),
         )
         .child(tail_container)
     }
@@ -936,5 +956,75 @@ mod tests {
         assert_eq!(removed_last, 1);
         assert!(streams.is_empty());
         assert_eq!(selected, None);
+    }
+
+    #[gpui::test]
+    fn gate_explorer_native_empty_clipboard_and_kbd_primitives_render_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, Window};
+
+        struct GateUiHarness;
+
+        impl Render for GateUiHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                v_flex()
+                    .w(px(480.0))
+                    .h(px(360.0))
+                    .gap_2()
+                    .p_3()
+                    .child(
+                        widgets::session_card()
+                            .w_full()
+                            .p_2p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        gpui_component::clipboard::Clipboard::new(
+                                            "gate-test-clip",
+                                        )
+                                        .label("Copy Log")
+                                        .value("gate output"),
+                                    )
+                                    .child(widgets::chip_button("gate-test-fix").child("Dispatch Fix"))
+                                    .child(widgets::kbd_hint("Ctrl+L")),
+                            ),
+                    )
+                    .child(widgets::empty_state(
+                        Some(IconName::CircleCheck),
+                        "Merge Gate Test Explorer",
+                        "No merge-gate runs streamed yet.",
+                    ))
+            }
+        }
+
+        let _guard = theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| GateUiHarness);
+        vcx.refresh().expect("refresh GateUiHarness");
+
+        // Verify production wiring in gate_explorer.rs and widgets.rs.
+        let gate_prod = include_str!("gate_explorer.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(gate_prod.contains("gpui_component::clipboard::Clipboard::new("));
+        assert!(gate_prod.contains("widgets::session_card()"));
+        assert!(gate_prod.contains("widgets::kbd_hint("));
+        assert!(gate_prod.contains("widgets::empty_state("));
+
+        let widgets_prod = include_str!("../widgets.rs")
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .unwrap_or("");
+        assert!(widgets_prod.contains("gpui_component::empty::Empty::new()"));
+        assert!(widgets_prod.contains("gpui_component::kbd::Kbd::label("));
     }
 }

@@ -1,6 +1,11 @@
 use super::*;
-use gpui_component::ActiveTheme;
+use gpui_component::{
+    ActiveTheme,
+    diff::{Diff, DiffFile, DiffHoverHighlight, DiffInlineUnit, DiffMode, DiffParseOptions, DiffState},
+};
 use hadron_lattice::artifacts::{ArtifactMeta, ArtifactPayload};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 /// Filter tabs displayed above the Artifact Bus list.
 pub(super) const ARTIFACT_KIND_FILTERS: [(&str, Option<&str>); 5] = [
@@ -37,6 +42,202 @@ pub(super) fn classify_diff_line(line: &str) -> DiffLineKind {
         DiffLineKind::Removed
     } else {
         DiffLineKind::Context
+    }
+}
+
+/// Parse a `UnifiedDiff` artifact payload into [`DiffFile`] entries for native
+/// `gpui_component::diff::Diff` rendering, accepting truncated hunks as a fallback.
+/// Returns `None` when the text is empty or not a structured unified patch so the
+/// caller falls back cleanly to the tokenized line viewer.
+pub(super) fn parse_artifact_unified_diff(diff_text: &str) -> Option<Vec<DiffFile>> {
+    let parsed = DiffFile::parse(diff_text)
+        .or_else(|_| {
+            DiffFile::parse_with(diff_text, DiffParseOptions::new().truncated_hunks(true))
+        })
+        .ok()?;
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn render_fallback_unified_diff(
+    diff_text: &str,
+    mono_font: gpui::SharedString,
+) -> gpui::AnyElement {
+    let mut col = v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded_md()
+        .bg(theme::input_bg())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .py_1()
+        .font_family(mono_font);
+    for (line_ix, line) in diff_text.lines().enumerate() {
+        let kind = classify_diff_line(line);
+        let mut row = div()
+            .id(("artifact-diff-line", line_ix))
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_0p5()
+            .text_xs();
+        row = match kind {
+            DiffLineKind::Header => row
+                .bg(theme::bg_elevated())
+                .text_color(theme::text())
+                .font_weight(gpui::FontWeight::BOLD),
+            DiffLineKind::Hunk => row
+                .bg(theme::bg_surface_raised())
+                .text_color(theme::info()),
+            DiffLineKind::Added => row
+                .bg(theme::git_added().opacity(0.12))
+                .text_color(theme::success()),
+            DiffLineKind::Removed => row
+                .bg(theme::git_deleted().opacity(0.12))
+                .text_color(theme::error()),
+            DiffLineKind::Context => row.text_color(theme::text_secondary()),
+        };
+        col = col.child(row.child(line.to_string()));
+    }
+    col.into_any_element()
+}
+
+/// Render-scoped native `gpui_component::diff::Diff` preview for `ArtifactPayload::UnifiedDiff`.
+/// Uses `window.use_keyed_state` keyed by artifact identity and content hash so `DiffState`
+/// survives re-renders without adding fields to `Chamber`, and falls back gracefully on
+/// raw/non-standard diff snippets.
+#[derive(gpui::IntoElement)]
+pub(super) struct ArtifactNativeDiffPreview {
+    key: SharedString,
+    diff_text: String,
+    mono_font: SharedString,
+}
+
+impl ArtifactNativeDiffPreview {
+    pub(super) fn new(
+        key: impl Into<SharedString>,
+        diff_text: impl Into<String>,
+        mono_font: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            diff_text: diff_text.into(),
+            mono_font: mono_font.into(),
+        }
+    }
+}
+
+impl gpui::RenderOnce for ArtifactNativeDiffPreview {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let Some(files) = parse_artifact_unified_diff(&self.diff_text) else {
+            return render_fallback_unified_diff(&self.diff_text, self.mono_font);
+        };
+
+        let mut hasher = DefaultHasher::new();
+        self.diff_text.hash(&mut hasher);
+        let content_hash = hasher.finish();
+        let state_key = SharedString::from(format!("artifact-diff-{}-{content_hash:x}", self.key));
+
+        let diff_state = window.use_keyed_state(state_key, cx, |_window, cx| {
+            DiffState::new(files, cx).with_inline_unit(Some(DiffInlineUnit::Word))
+        });
+
+        let mode = diff_state.read(cx).mode();
+        let file_count = diff_state.read(cx).files().len();
+        let copy_shortcut = if cfg!(target_os = "macos") {
+            "Cmd+C"
+        } else {
+            "Ctrl+C"
+        };
+
+        let state_unified = diff_state.clone();
+        let state_split = diff_state.clone();
+
+        let toolbar = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child(if file_count == 1 {
+                                "1 file".to_string()
+                            } else {
+                                format!("{file_count} files")
+                            }),
+                    )
+                    .child(widgets::kbd_hint(copy_shortcut))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("copy selection"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        widgets::filter_pill(
+                            SharedString::from(format!("artifact-diff-unified-{}", self.key)),
+                            mode == DiffMode::Unified,
+                        )
+                        .child("Unified")
+                        .on_click(move |_, _, cx| {
+                            state_unified.update(cx, |s, cx| s.set_mode(DiffMode::Unified, cx));
+                        }),
+                    )
+                    .child(
+                        widgets::filter_pill(
+                            SharedString::from(format!("artifact-diff-split-{}", self.key)),
+                            mode == DiffMode::Split,
+                        )
+                        .child("Split")
+                        .on_click(move |_, _, cx| {
+                            state_split.update(cx, |s, cx| s.set_mode(DiffMode::Split, cx));
+                        }),
+                    ),
+            );
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(toolbar)
+            .child(
+                Diff::new(&diff_state)
+                    .w_full()
+                    .min_w_0()
+                    .h(px(420.0))
+                    .bg(theme::bg_surface())
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .hover_highlight(DiffHoverHighlight::Both)
+                    .sticky_header(true)
+                    .syntax_highlight(true)
+                    .render_header_prefix(|file, _window, _cx| {
+                        gpui::img(crate::symbols::file_icon_path(file.path().as_ref()))
+                            .size_3p5()
+                            .flex_none()
+                    }),
+            )
+            .into_any_element()
     }
 }
 
@@ -248,7 +449,7 @@ impl Chamber {
             .into_any_element()
         } else if filtered.is_empty() {
             widgets::empty_state(
-                None,
+                Some(IconName::Search),
                 "No Matching Artifacts",
                 "No artifacts match this filter.",
             )
@@ -497,21 +698,28 @@ impl Chamber {
 
         let mut actions = h_flex().flex_shrink_0().items_center().gap_1p5();
         if let Some(raw_text) = copy_payload {
+            let chamber = cx.entity();
+            let clip_id = SharedString::from(format!("artifact-copy-btn-{copy_id}"));
             actions = actions.child(
-                widgets::chip_button("artifact-copy-btn")
-                    .py_1()
-                    .child(Icon::new(IconName::Copy).xsmall())
-                    .child("Copy")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        crate::sys::copy_to_system_clipboard(&raw_text);
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw_text.clone()));
-                        this.show_toast(
-                            ToastKind::Info,
-                            format!("Copied `{copy_id}` to clipboard"),
-                            Some(3),
-                            cx,
-                        );
-                    })),
+                div()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        gpui_component::clipboard::Clipboard::new(clip_id)
+                            .label("Copy")
+                            .tooltip("Copy raw artifact to clipboard")
+                            .value(raw_text)
+                            .on_copied(move |copied, _window, cx| {
+                                crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                let _ = chamber.update(cx, |this, cx| {
+                                    this.show_toast(
+                                        ToastKind::Info,
+                                        format!("Copied `{copy_id}` to clipboard"),
+                                        Some(3),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    ),
             );
         }
         actions = actions
@@ -619,45 +827,12 @@ impl Chamber {
                         .on_link_click(crate::app::handle_chat_link_click),
                     )
                     .into_any_element(),
-                ArtifactPayload::UnifiedDiff(diff_text) => {
-                    let mut col = v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .rounded_md()
-                        .bg(theme::input_bg())
-                        .border_1()
-                        .border_color(theme::hairline_border())
-                        .py_1()
-                        .font_family(mono_font.clone());
-                    for (line_ix, line) in diff_text.lines().enumerate() {
-                        let kind = classify_diff_line(line);
-                        let mut row = div()
-                            .id(("artifact-diff-line", line_ix))
-                            .w_full()
-                            .min_w_0()
-                            .px_2()
-                            .py_0p5()
-                            .text_xs();
-                        row = match kind {
-                            DiffLineKind::Header => row
-                                .bg(theme::bg_elevated())
-                                .text_color(theme::text())
-                                .font_weight(gpui::FontWeight::BOLD),
-                            DiffLineKind::Hunk => row
-                                .bg(theme::bg_surface_raised())
-                                .text_color(theme::info()),
-                            DiffLineKind::Added => row
-                                .bg(theme::git_added().opacity(0.12))
-                                .text_color(theme::success()),
-                            DiffLineKind::Removed => row
-                                .bg(theme::git_deleted().opacity(0.12))
-                                .text_color(theme::error()),
-                            DiffLineKind::Context => row.text_color(theme::text_secondary()),
-                        };
-                        col = col.child(row.child(line.to_string()));
-                    }
-                    col.into_any_element()
-                }
+                ArtifactPayload::UnifiedDiff(diff_text) => ArtifactNativeDiffPreview::new(
+                    format!("{}-{}", meta.id, meta.created_at),
+                    diff_text.clone(),
+                    mono_font,
+                )
+                .into_any_element(),
                 ArtifactPayload::OpenApiJson(val) => {
                     let pretty = format_artifact_raw_text(&ArtifactPayload::OpenApiJson(val.clone()));
                     let mut col = v_flex()
@@ -907,5 +1082,112 @@ mod tests {
                 && !empty_branch.contains(".flex_1()"),
             "No Shared Artifacts empty state must not wrap empty_state in a centered flex_1 container"
         );
+    }
+
+    #[test]
+    fn test_parse_artifact_unified_diff_structured_and_fallback() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
+ pub fn greet() {
+-    println!(\"old\");
++    println!(\"new\");
++    println!(\"extra\");
+ }
+";
+        let files = parse_artifact_unified_diff(patch).expect("valid git patch must parse");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "src/lib.rs");
+
+        // Truncated hunk fallback still parses cleanly.
+        let truncated = "\
+--- a/src/demo.rs
++++ b/src/demo.rs
+@@ -1,10 +1,11 @@
+ let a = 1;
++let b = 2;
+";
+        let truncated_files =
+            parse_artifact_unified_diff(truncated).expect("truncated hunk must parse via fallback");
+        assert_eq!(truncated_files.len(), 1);
+
+        // Non-standard bare lines and empty input return None so fallback line viewer activates.
+        assert!(parse_artifact_unified_diff("").is_none());
+        assert!(parse_artifact_unified_diff("+added\n-removed").is_none());
+    }
+
+    #[gpui::test]
+    fn artifact_native_diff_preview_renders_unified_split_and_fallback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, Window};
+
+        const SAMPLE_PATCH: &str = "\
+diff --git a/crates/demo/src/main.rs b/crates/demo/src/main.rs
+--- a/crates/demo/src/main.rs
++++ b/crates/demo/src/main.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    println!(\"before\");
++    println!(\"after\");
+ }
+";
+
+        struct ArtifactDiffHarness {
+            patch: String,
+            fallback: String,
+        }
+
+        impl Render for ArtifactDiffHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let mono = cx.theme().mono_font_family.clone();
+                v_flex()
+                    .w(px(640.0))
+                    .h(px(600.0))
+                    .gap_2()
+                    .child(ArtifactNativeDiffPreview::new(
+                        "demo-patch",
+                        self.patch.clone(),
+                        mono.clone(),
+                    ))
+                    .child(ArtifactNativeDiffPreview::new(
+                        "demo-raw",
+                        self.fallback.clone(),
+                        mono,
+                    ))
+            }
+        }
+
+        let _guard = theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| ArtifactDiffHarness {
+            patch: SAMPLE_PATCH.to_string(),
+            fallback: "+added line\n-removed line".to_string(),
+        });
+        vcx.refresh().expect("refresh ArtifactDiffHarness");
+
+        // Verify DiffState supports switching between Unified and Split modes cleanly.
+        let files = parse_artifact_unified_diff(SAMPLE_PATCH).unwrap();
+        let state = cx.new(|cx| DiffState::new(files, cx));
+        assert_eq!(cx.read_entity(&state, |s, _| s.mode()), DiffMode::Unified);
+        cx.update_entity(&state, |s, cx| s.set_mode(DiffMode::Split, cx));
+        assert_eq!(cx.read_entity(&state, |s, _| s.mode()), DiffMode::Split);
+
+        // Verify production wiring in artifacts.rs.
+        let prod = include_str!("artifacts.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(prod.contains("ArtifactNativeDiffPreview::new("));
+        assert!(prod.contains("gpui_component::clipboard::Clipboard::new("));
+        assert!(prod.contains("widgets::empty_state("));
     }
 }

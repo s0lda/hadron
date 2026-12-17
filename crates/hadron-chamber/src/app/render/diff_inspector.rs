@@ -945,8 +945,12 @@ impl Chamber {
             self.git_selected_branch.as_deref(),
         );
         let working_active = self.git_selected_branch.is_none();
-        let target_bar = h_flex()
+        let target_refspec = format!("{base_ref}..{theirs_ref}");
+        let chamber_for_ref_copy = cx.entity();
+        let ref_copy_id = SharedString::from(format!("diff3way-copy-ref-{base_ref}-{theirs_ref}"));
+        let target_bar = widgets::session_card()
             .id("diff3way-target-bar")
+            .flex_row()
             .flex_none()
             .w_full()
             .flex_wrap()
@@ -955,10 +959,6 @@ impl Chamber {
             .gap_2()
             .px_2()
             .py_1p5()
-            .rounded_md()
-            .bg(theme::glass_card())
-            .border_1()
-            .border_color(theme::hairline_border())
             .child(
                 h_flex()
                     .items_center()
@@ -980,6 +980,28 @@ impl Chamber {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::accent())
                             .child(format!("{base_ref} ⟷ {theirs_ref}")),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(
+                                gpui_component::clipboard::Clipboard::new(ref_copy_id)
+                                    .tooltip("Copy git ref range")
+                                    .value(target_refspec)
+                                    .on_copied(move |copied, _window, cx| {
+                                        crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                        let _ = chamber_for_ref_copy.update(cx, |this, cx| {
+                                            this.show_toast(
+                                                ToastKind::Info,
+                                                format!("Copied `{copied}` to clipboard"),
+                                                Some(2),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -1042,6 +1064,7 @@ impl Chamber {
                         widgets::chip_button("diff3way-target-branches-btn")
                             .child(Icon::new(IconName::ChevronRight).xsmall())
                             .child("Branches")
+                            .child(widgets::kbd_hint("1"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.select_git_subtab(GitSubtab::Branches, cx);
                             })),
@@ -1355,9 +1378,20 @@ impl Chamber {
         let steering_bar = (staged_count > 0 || rejected_count > 0).then(|| {
             let file_for_directive = primary_file.clone();
             let quark_for_directive = default_steer_quark.clone();
+            let copy_directive_text = {
+                let directive = self
+                    .diff_steering
+                    .dispatch_steering_directive(&default_steer_quark, &primary_file);
+                let draft_msg = self.diff_steering.draft_commit_message(&format!(
+                    "chore(steer): partial staging for {primary_file}"
+                ));
+                format!("{directive}\n{draft_msg}")
+            };
+            let chamber_for_steer_copy = cx.entity();
             h_flex()
                 .flex_none()
                 .w_full()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_2()
@@ -1381,6 +1415,31 @@ impl Chamber {
                     h_flex()
                         .gap_1p5()
                         .items_center()
+                        .child(
+                            div()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(
+                                    gpui_component::clipboard::Clipboard::new(
+                                        "diff-steer-copy-directive",
+                                    )
+                                    .label("Copy")
+                                    .tooltip("Copy steering directive to clipboard")
+                                    .value(copy_directive_text)
+                                    .on_copied(move |copied, _window, cx| {
+                                        crate::sys::copy_to_system_clipboard(copied.as_ref());
+                                        let _ = chamber_for_steer_copy.update(cx, |this, cx| {
+                                            this.show_toast(
+                                                ToastKind::Info,
+                                                "Copied diff steering directive to clipboard",
+                                                Some(2),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ),
+                        )
                         .child(
                             widgets::chip_button("diff-steer-dispatch-btn")
                                 .px_2()
@@ -1794,5 +1853,67 @@ mod tests {
             diff3way_quick_switch_branches(None, "main", None),
             Vec::<String>::new()
         );
+    }
+
+    #[gpui::test]
+    fn diff_inspector_native_empty_clipboard_kbd_and_card_primitives_render_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render, Window};
+
+        struct DiffInspectorUiHarness;
+
+        impl Render for DiffInspectorUiHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                v_flex()
+                    .w(px(520.0))
+                    .h(px(360.0))
+                    .gap_2()
+                    .p_3()
+                    .child(
+                        widgets::session_card()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1p5()
+                            .child(
+                                gpui_component::clipboard::Clipboard::new("diff3way-test-clip")
+                                    .tooltip("Copy git ref range")
+                                    .value("main..HEAD"),
+                            )
+                            .child(
+                                widgets::chip_button("diff3way-test-branches")
+                                    .child("Branches")
+                                    .child(widgets::kbd_hint("1")),
+                            ),
+                    )
+                    .child(widgets::empty_state(
+                        Some(IconName::File),
+                        "No 3-Way Differences",
+                        "The working tree is clean relative to base `main`.",
+                    ))
+            }
+        }
+
+        let _guard = theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let (_view, vcx) = cx.add_window_view(|_window, _cx| DiffInspectorUiHarness);
+        vcx.refresh().expect("refresh DiffInspectorUiHarness");
+
+        // Verify production wiring in diff_inspector.rs.
+        let prod = include_str!("diff_inspector.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or("");
+        assert!(prod.contains("gpui_component::clipboard::Clipboard::new("));
+        assert!(prod.contains("widgets::session_card()"));
+        assert!(prod.contains("widgets::kbd_hint("));
+        assert!(prod.contains("widgets::empty_state("));
     }
 }

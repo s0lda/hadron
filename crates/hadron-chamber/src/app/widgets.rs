@@ -929,12 +929,41 @@ pub(super) fn empty_hint(text: &'static str) -> impl IntoElement {
     div().text_sm().text_color(theme::text_muted()).child(text)
 }
 
-/// Shared empty-state card with optional vector icon, title, and muted detail copy.
+/// Shared empty-state card backed by native `gpui_component::empty::Empty` with
+/// optional vector icon, title, and muted detail copy.
 pub(super) fn empty_state(
     icon: Option<IconName>,
     title: impl Into<gpui::SharedString>,
     detail: impl Into<gpui::SharedString>,
 ) -> gpui::Div {
+    let mut header = gpui_component::empty::EmptyHeader::new()
+        .gap_1p5()
+        .title(
+            gpui_component::empty::EmptyTitle::new()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::text())
+                .child(title.into()),
+        )
+        .description(
+            gpui_component::empty::EmptyDescription::new()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(detail.into()),
+        );
+    if let Some(ic) = icon {
+        header = header.media(
+            gpui_component::empty::EmptyMedia::new()
+                .with_variant(gpui_component::empty::EmptyMediaVariant::Icon)
+                .mb_0()
+                .rounded_full()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::hairline_border())
+                .text_color(theme::text_muted())
+                .child(Icon::new(ic).small().text_color(theme::text_muted())),
+        );
+    }
     v_flex()
         .w_full()
         .p_4()
@@ -945,32 +974,25 @@ pub(super) fn empty_state(
         .bg(theme::glass_card())
         .border_1()
         .border_color(theme::hairline_border())
-        .when_some(icon, |this, ic| {
-            this.child(
-                div()
-                    .p_2()
-                    .rounded_full()
-                    .bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(theme::hairline_border())
-                    .child(Icon::new(ic).small().text_color(theme::text_muted())),
-            )
-        })
         .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::text())
-                .text_center()
-                .child(title.into()),
+            gpui_component::empty::Empty::new()
+                .flex_none()
+                .p_0()
+                .gap_1p5()
+                .header(header),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .text_center()
-                .child(detail.into()),
-        )
+}
+
+/// Shared outlined keyboard-shortcut badge backed by native `gpui_component::kbd::Kbd::label`.
+pub(super) fn kbd_hint(label: impl Into<gpui::SharedString>) -> gpui_component::kbd::Kbd {
+    gpui_component::kbd::Kbd::label(label)
+        .outline()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(theme::bg_surface_raised())
+        .border_color(theme::hairline_border())
+        .text_color(theme::text_secondary())
 }
 
 /// Shared filter pill with stable 1px border geometry, soft accent selection, and hover wash.
@@ -2837,12 +2859,14 @@ mod draft_tests {
             "stats.rs must use vector IconName::Check for milestone and healthy status icons"
         );
         assert!(
-            gate_code.contains("IconName::Copy") && gate_code.contains("IconName::Close"),
-            "gate_explorer.rs must use vector IconName::Copy and IconName::Close for Copy Log / Clear"
+            (gate_code.contains("IconName::Copy") || gate_code.contains("Clipboard::new"))
+                && gate_code.contains("IconName::Close"),
+            "gate_explorer.rs must use vector IconName::Copy or native Clipboard::new and IconName::Close for Copy Log / Clear"
         );
         assert!(
-            artifacts_code.contains("IconName::Copy") && artifacts_code.contains("IconName::Close"),
-            "artifacts.rs must use vector IconName::Copy and IconName::Close for preview actions"
+            (artifacts_code.contains("IconName::Copy") || artifacts_code.contains("Clipboard::new"))
+                && artifacts_code.contains("IconName::Close"),
+            "artifacts.rs must use vector IconName::Copy or native Clipboard::new and IconName::Close for preview actions"
         );
         assert!(
             dag_code.contains("IconName::Check"),
