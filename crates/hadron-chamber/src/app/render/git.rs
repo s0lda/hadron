@@ -1,5 +1,10 @@
 use super::*;
 use gpui_component::ActiveTheme;
+use gpui_component::collapsible::Collapsible;
+use gpui_component::diff::{
+    Diff, DiffFile, DiffHoverHighlight, DiffInlineUnit, DiffMode, DiffParseOptions, DiffState,
+};
+use gpui_component::kbd::Kbd;
 
 /// Which collapsible-diff panel a toggle click targets. The Changes rail and the
 /// per-branch diff share one renderer (`file_diff_rows`) but keep independent
@@ -19,6 +24,60 @@ impl DiffPanel {
             Self::Commit => "commit",
         }
     }
+
+    const fn id_u8(self) -> u8 {
+        match self {
+            Self::Changes => 0,
+            Self::Branch => 1,
+            Self::Commit => 2,
+        }
+    }
+}
+
+/// Ensures `Chamber::git_diff_filter_input` is never mounted twice in one frame when
+/// `Git > Changes` renders both `commit_diff_panel` and `working_diff` with `> 1` file.
+pub(super) fn should_mount_working_diff_filter(
+    commit_panel_shown: bool,
+    commit_diff_len: usize,
+    working_diff_len: usize,
+) -> bool {
+    working_diff_len > 1 && !(commit_panel_shown && commit_diff_len > 1)
+}
+
+/// Parse an in-memory `FileDiff` into `gpui_component::diff::DiffFile` entries for the
+/// virtualized native diff viewer, returning a descriptive reason when fallback rendering
+/// is required (binary/metadata-only or unparseable hunks).
+pub(super) fn parse_file_diff_for_native_viewer(
+    file: &crate::vcs::FileDiff,
+) -> Result<Vec<DiffFile>, String> {
+    if file.hunks.is_empty() {
+        return Err("No textual hunks (binary or metadata-only change).".to_string());
+    }
+    let patch = Chamber::format_file_diff_patch(file);
+    let parsed = DiffFile::parse(&patch)
+        .or_else(|_| DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true)))
+        .map_err(|err| err.to_string())?;
+    if parsed.is_empty() {
+        return Err("No renderable diff files parsed.".to_string());
+    }
+    Ok(parsed)
+}
+
+fn diff_viewport_height_px(file: &crate::vcs::FileDiff) -> f32 {
+    let estimated_rows: usize = file
+        .hunks
+        .iter()
+        .map(|h| h.lines.len().saturating_add(2))
+        .sum::<usize>()
+        .saturating_add(2);
+    ((estimated_rows as f32) * 22.0 + 28.0).clamp(140.0, 420.0)
+}
+
+fn hash_diff_patch(patch: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    patch.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Parse `(old_start, new_start)` line numbers from a unified diff hunk header
@@ -346,14 +405,22 @@ impl super::Chamber {
 
                 let diff_content = if has_commit_diff || has_working_diff {
                     let mut col = v_flex().w_full().gap_2();
+                    let commit_panel_shown = selected_commit.is_some() && has_commit_diff;
+                    let commit_diff_len = self.git_commit_diff.as_ref().map_or(0, Vec::len);
                     if let Some(commit_hash) = selected_commit.filter(|_| has_commit_diff) {
                         col = col.child(self.commit_diff_panel(&commit_hash, cx));
                     }
                     if let Some(diffs) = self.working_diff.as_ref().filter(|d| !d.is_empty()) {
-                        col = col.child(self.file_diff_rows(
+                        let show_filter = should_mount_working_diff_filter(
+                            commit_panel_shown,
+                            commit_diff_len,
+                            diffs.len(),
+                        );
+                        col = col.child(self.file_diff_rows_with_filter(
                             diffs,
                             &self.changes_open_ixs,
                             DiffPanel::Changes,
+                            show_filter,
                             cx,
                         ));
                     }
@@ -450,6 +517,34 @@ impl super::Chamber {
             .min_h_0()
             .child(h_flex().flex_none().px_3().py_2().child(subtabs))
             .child(git_pane)
+            .when(
+                matches!(
+                    selected,
+                    GitSubtab::Branches | GitSubtab::Worktrees | GitSubtab::Graph
+                ),
+                |col| {
+                    col.child(
+                        h_flex()
+                            .id("git-nav-kbd-hints")
+                            .flex_none()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .px_3()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(theme::hairline_border())
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(Kbd::label("j"))
+                            .child(Kbd::label("k"))
+                            .child("navigate")
+                            .child(div().px_1().child("·"))
+                            .child(Kbd::label("Enter"))
+                            .child("inspect"),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -2714,9 +2809,222 @@ impl super::Chamber {
             .collect()
     }
 
-    /// One collapsible row per changed file: `path  +A −R`, expanding to its hunks.
-    /// Shared by the Changes rail and the per-branch diff so both render identically;
-    /// `panel` only selects which open-row set a toggle click mutates.
+    pub(super) fn set_git_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.git_diff_mode == mode {
+            return;
+        }
+        self.git_diff_mode = mode;
+        for (_, state) in self.git_diff_states.borrow().values() {
+            state.update(cx, |s, cx| s.set_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
+    fn diff_mode_toggle(&self, prefix: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.git_diff_mode;
+        widgets::capsule_tab_bar(SharedString::from(format!("{prefix}-diff-mode-toggle")))
+            .p_0p5()
+            .child(
+                widgets::capsule_tab_pill(
+                    SharedString::from(format!("{prefix}-diff-mode-unified")),
+                    mode == DiffMode::Unified,
+                )
+                .px_2()
+                .py_0p5()
+                .text_xs()
+                .child("Unified")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_git_diff_mode(DiffMode::Unified, cx);
+                })),
+            )
+            .child(
+                widgets::capsule_tab_pill(
+                    SharedString::from(format!("{prefix}-diff-mode-split")),
+                    mode == DiffMode::Split,
+                )
+                .px_2()
+                .py_0p5()
+                .text_xs()
+                .child("Split")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_git_diff_mode(DiffMode::Split, cx);
+                })),
+            )
+    }
+
+    fn native_diff_state_for_file(
+        &self,
+        panel: DiffPanel,
+        ix: usize,
+        file: &crate::vcs::FileDiff,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<DiffState>, String> {
+        if file.hunks.is_empty() {
+            return Err("No textual hunks (binary or metadata-only change).".to_string());
+        }
+        let patch = Self::format_file_diff_patch(file);
+        let patch_hash = hash_diff_patch(&patch);
+        let key = (panel.id_u8(), ix);
+        let mode = self.git_diff_mode;
+
+        if let Some((cached_hash, cached_state)) = self.git_diff_states.borrow().get(&key) {
+            if *cached_hash == patch_hash && cached_state.read(cx).mode() == mode {
+                return Ok(cached_state.clone());
+            }
+        }
+
+        // `Diff` resolves tree-sitter captures dynamically against `cx.theme().highlight_theme`
+        // (synced to `widgets::github_syntax_theme()` in `apply_theme_and_typography`).
+        let diff_files = parse_file_diff_for_native_viewer(file)?;
+        let state = cx.new(|cx| {
+            DiffState::new(diff_files, cx)
+                .with_mode(mode)
+                .with_inline_unit(Some(DiffInlineUnit::Word))
+        });
+        self.git_diff_states
+            .borrow_mut()
+            .insert(key, (patch_hash, state.clone()));
+        Ok(state)
+    }
+
+    fn render_fallback_file_diff(
+        file: &crate::vcs::FileDiff,
+        reason: &str,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        if file.hunks.is_empty() {
+            return div()
+                .w_full()
+                .px_3()
+                .py_2()
+                .my_1()
+                .rounded_md()
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::hairline_border())
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(reason.to_string())
+                .into_any_element();
+        }
+
+        let hunk_numbers: Vec<Vec<(Option<usize>, Option<usize>)>> = file
+            .hunks
+            .iter()
+            .map(|hunk| compute_hunk_line_numbers(&hunk.header, &hunk.lines))
+            .collect();
+        let max_ln = hunk_numbers
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .flat_map(|(old_n, new_n)| [old_n, new_n])
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let digits = max_ln.max(1).to_string().len().max(3);
+        let gutter_col_w = px((digits as f32) * 7.5 + 10.0);
+
+        let mut lines = v_flex()
+            .w_full()
+            .text_sm()
+            .pt_1()
+            .pb_2()
+            .font_family(cx.theme().mono_font_family.clone());
+        for (hunk, line_nums) in file.hunks.iter().zip(hunk_numbers.iter()) {
+            lines = lines.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .my_1()
+                    .rounded_sm()
+                    .bg(theme::bg_surface())
+                    .border_y_1()
+                    .border_color(theme::glass_highlight())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(hunk.header.clone()),
+            );
+            for (line, &(old_ln, new_ln)) in hunk.lines.iter().zip(line_nums.iter()) {
+                let (row_bg, sign_str, sign_color, bold_sign, content) = match line {
+                    crate::vcs::DiffLine::Context(c) => {
+                        (None, " ", theme::text_muted(), false, c.as_str())
+                    }
+                    crate::vcs::DiffLine::Added(a) => (
+                        Some(theme::git_added().opacity(0.10)),
+                        "+",
+                        theme::success(),
+                        true,
+                        a.as_str(),
+                    ),
+                    crate::vcs::DiffLine::Removed(r) => (
+                        Some(theme::git_deleted().opacity(0.10)),
+                        "−",
+                        theme::error(),
+                        true,
+                        r.as_str(),
+                    ),
+                };
+                let old_label = old_ln.map_or_else(String::new, |n| n.to_string());
+                let new_label = new_ln.map_or_else(String::new, |n| n.to_string());
+
+                lines = lines.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .when_some(row_bg, |d, bg| d.bg(bg))
+                        .child(
+                            div()
+                                .w(gutter_col_w)
+                                .flex_none()
+                                .pr_1p5()
+                                .text_right()
+                                .text_color(theme::text_muted())
+                                .text_xs()
+                                .child(old_label),
+                        )
+                        .child(
+                            div()
+                                .w(gutter_col_w)
+                                .flex_none()
+                                .pr_1p5()
+                                .text_right()
+                                .text_color(theme::text_muted())
+                                .text_xs()
+                                .border_r_1()
+                                .border_color(theme::hairline_border())
+                                .child(new_label),
+                        )
+                        .child(
+                            div()
+                                .w(px(18.0))
+                                .flex_none()
+                                .text_center()
+                                .text_color(sign_color)
+                                .text_xs()
+                                .when(bold_sign, |d| d.font_weight(gpui::FontWeight::BOLD))
+                                .child(sign_str),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme::text())
+                                .child(crate::syntax::highlight_code_line_element(
+                                    content,
+                                    Some(&file.path),
+                                )),
+                        ),
+                );
+            }
+        }
+        lines.into_any_element()
+    }
+
+    /// One collapsible row per changed file: `path  +A −R`, expanding to a virtualized
+    /// native `gpui_component::diff::Diff` viewport (with graceful fallback). Shared by
+    /// the Changes rail, branch diff, and commit diff; `panel` selects which open-row set
+    /// a toggle click mutates.
     pub(super) fn file_diff_rows(
         &self,
         diffs: &[crate::vcs::FileDiff],
@@ -2724,22 +3032,38 @@ impl super::Chamber {
         panel: DiffPanel,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        self.file_diff_rows_with_filter(diffs, open, panel, diffs.len() > 1, cx)
+    }
+
+    pub(super) fn file_diff_rows_with_filter(
+        &self,
+        diffs: &[crate::vcs::FileDiff],
+        open: &std::collections::HashSet<usize>,
+        panel: DiffPanel,
+        show_filter_input: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let mut list = v_flex().w_full();
+        let panel_id = panel.id_u8();
+        self.git_diff_states
+            .borrow_mut()
+            .retain(|&(p, ix), _| p != panel_id || ix < diffs.len());
+
         let trimmed_query = self.git_diff_filter_query.trim().to_string();
-        let has_query = diffs.len() > 1 && !trimmed_query.is_empty();
-        let visible_indices = if diffs.len() > 1 {
+        let has_query = !diffs.is_empty() && !trimmed_query.is_empty();
+        let visible_indices = if diffs.len() > 1 || has_query {
             Self::filter_diff_indices(diffs, &trimmed_query)
         } else {
             (0..diffs.len()).collect()
         };
 
-        if diffs.len() > 1 {
-            let total = diffs.len();
-            let open_count = (0..total).filter(|i| open.contains(i)).count();
-            let all_open = open_count == total;
-            let all_closed = open_count == 0;
-            let prefix = panel.id_prefix();
+        let total = diffs.len();
+        let open_count = (0..total).filter(|i| open.contains(i)).count();
+        let all_open = open_count == total;
+        let all_closed = open_count == 0;
+        let prefix = panel.id_prefix();
 
+        if total > 1 && show_filter_input {
             let filter_bar = h_flex()
                 .w_full()
                 .min_w_0()
@@ -2780,43 +3104,65 @@ impl super::Chamber {
                     )
                 });
             list = list.child(filter_bar);
+        }
 
-            let expand_btn =
-                widgets::chip_button(SharedString::from(format!("{prefix}-diff-expand-all")))
-                    .when(all_open, |s| s.opacity(0.5))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Expand all files in this diff").build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_all_diff_files_open(panel, total, true, cx);
-                    }))
-                    .child(Icon::new(IconName::ChevronDown).xsmall())
-                    .child("Expand All");
-
-            let collapse_btn =
-                widgets::chip_button(SharedString::from(format!("{prefix}-diff-collapse-all")))
-                    .when(all_closed, |s| s.opacity(0.5))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Collapse all files in this diff").build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_all_diff_files_open(panel, total, false, cx);
-                    }))
-                    .child(Icon::new(IconName::ChevronUp).xsmall())
-                    .child("Collapse All");
-
-            let status_label = if has_query {
+        if total > 0 {
+            let status_label = if total == 1 {
+                if open_count == 1 {
+                    "1/1 expanded".to_string()
+                } else {
+                    "0/1 expanded".to_string()
+                }
+            } else if has_query {
                 format!("{}/{total} files · {open_count} expanded", visible_indices.len())
             } else {
                 format!("{open_count}/{total} expanded")
             };
 
+            let mut right_controls = h_flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(self.diff_mode_toggle(prefix, cx));
+
+            if total > 1 {
+                let expand_btn =
+                    widgets::chip_button(SharedString::from(format!("{prefix}-diff-expand-all")))
+                        .when(all_open, |s| s.opacity(0.5))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Expand all files in this diff").build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_all_diff_files_open(panel, total, true, cx);
+                        }))
+                        .child(Icon::new(IconName::ChevronDown).xsmall())
+                        .child("Expand All");
+
+                let collapse_btn = widgets::chip_button(SharedString::from(format!(
+                    "{prefix}-diff-collapse-all"
+                )))
+                .when(all_closed, |s| s.opacity(0.5))
+                .tooltip(|window, cx| {
+                    Tooltip::new("Collapse all files in this diff").build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_all_diff_files_open(panel, total, false, cx);
+                }))
+                .child(Icon::new(IconName::ChevronUp).xsmall())
+                .child("Collapse All");
+
+                right_controls = right_controls.child(expand_btn).child(collapse_btn);
+            }
+
             list = list.child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .pb_1p5()
                     .child(
                         div()
@@ -2824,14 +3170,7 @@ impl super::Chamber {
                             .text_color(theme::text_muted())
                             .child(status_label),
                     )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1p5()
-                            .child(expand_btn)
-                            .child(collapse_btn),
-                    ),
+                    .child(right_controls),
             );
 
             if visible_indices.is_empty() {
@@ -2863,13 +3202,19 @@ impl super::Chamber {
             let file = &diffs[ix];
             let title = h_flex()
                 .flex_1()
-                .gap_2()
+                .gap_1p5()
                 .items_center()
                 .min_w_0()
+                .child(
+                    gpui::img(crate::symbols::file_icon_path(&file.path))
+                        .size_3()
+                        .flex_none(),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .truncate()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .child(file.path.clone()),
                 )
@@ -2903,7 +3248,6 @@ impl super::Chamber {
                 );
 
             let is_open = open.contains(&ix);
-            let prefix = panel.id_prefix();
             let clean_path = file.path.trim();
             let has_path = !clean_path.is_empty();
 
@@ -2933,7 +3277,7 @@ impl super::Chamber {
                     );
                 }))
                 .child(Icon::new(IconName::Copy).xsmall())
-                .child("Copy Path");
+                .child("Path");
 
                 let copy_patch_chip = widgets::chip_button(SharedString::from(format!(
                     "{prefix}-diff-copy-patch-{ix}"
@@ -2955,7 +3299,7 @@ impl super::Chamber {
                     );
                 }))
                 .child(Icon::new(IconName::Copy).xsmall())
-                .child("Copy Patch");
+                .child("Patch");
 
                 let open_chip = widgets::chip_button(SharedString::from(format!(
                     "{prefix}-diff-open-file-{ix}"
@@ -2970,7 +3314,7 @@ impl super::Chamber {
                     this.open_in_editor(&target, None, cx);
                 }))
                 .child(Icon::new(IconName::File).xsmall())
-                .child("Open File");
+                .child("Open");
 
                 right_actions = right_actions
                     .child(copy_chip)
@@ -2988,8 +3332,9 @@ impl super::Chamber {
             );
 
             let header = h_flex()
-                .id(("diff-file", ix))
+                .id((SharedString::from(format!("{prefix}-diff-file")), ix))
                 .w_full()
+                .min_w_0()
                 .gap_2()
                 .justify_between()
                 .items_center()
@@ -3015,121 +3360,46 @@ impl super::Chamber {
                 .child(title)
                 .child(right_actions);
 
-            let mut row = v_flex().w_full().child(header);
+            let mut row = v_flex().w_full().min_w_0().child(header);
             if is_open {
-                let hunk_numbers: Vec<Vec<(Option<usize>, Option<usize>)>> = file
-                    .hunks
-                    .iter()
-                    .map(|hunk| compute_hunk_line_numbers(&hunk.header, &hunk.lines))
-                    .collect();
-                let max_ln = hunk_numbers
-                    .iter()
-                    .flat_map(|rows| rows.iter())
-                    .flat_map(|(old_n, new_n)| [old_n, new_n])
-                    .flatten()
-                    .copied()
-                    .max()
-                    .unwrap_or(0);
-                let digits = max_ln.max(1).to_string().len().max(3);
-                let gutter_col_w = px((digits as f32) * 7.5 + 10.0);
-
-                let mut lines = v_flex()
-                    .w_full()
-                    .text_sm()
-                    .pt_1()
-                    .pb_2()
-                    .font_family(cx.theme().mono_font_family.clone());
-                for (hunk, line_nums) in file.hunks.iter().zip(hunk_numbers.iter()) {
-                    lines = lines.child(
+                let diff_body = match self.native_diff_state_for_file(panel, ix, file, cx) {
+                    Ok(diff_state) => {
+                        let viewport_h = diff_viewport_height_px(file);
                         div()
+                            .id((SharedString::from(format!("{prefix}-native-diff")), ix))
                             .w_full()
-                            .px_2()
-                            .py_1()
-                            .my_1()
-                            .rounded_sm()
-                            .bg(theme::bg_surface())
-                            .border_y_1()
-                            .border_color(theme::glass_highlight())
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(hunk.header.clone()),
-                    );
-                    for (line, &(old_ln, new_ln)) in hunk.lines.iter().zip(line_nums.iter()) {
-                        let (row_bg, sign_str, sign_color, bold_sign, content) = match line {
-                            crate::vcs::DiffLine::Context(c) => {
-                                (None, " ", theme::text_muted(), false, c.as_str())
-                            }
-                            crate::vcs::DiffLine::Added(a) => (
-                                Some(theme::git_added().opacity(0.10)),
-                                "+",
-                                theme::success(),
-                                true,
-                                a.as_str(),
-                            ),
-                            crate::vcs::DiffLine::Removed(r) => (
-                                Some(theme::git_deleted().opacity(0.10)),
-                                "−",
-                                theme::error(),
-                                true,
-                                r.as_str(),
-                            ),
-                        };
-                        let old_label = old_ln.map_or_else(String::new, |n| n.to_string());
-                        let new_label = new_ln.map_or_else(String::new, |n| n.to_string());
-
-                        lines = lines.child(
-                            h_flex()
-                                .w_full()
-                                .items_start()
-                                .when_some(row_bg, |d, bg| d.bg(bg))
-                                .child(
-                                    div()
-                                        .w(gutter_col_w)
-                                        .flex_none()
-                                        .pr_1p5()
-                                        .text_right()
-                                        .text_color(theme::text_muted())
-                                        .text_xs()
-                                        .child(old_label),
-                                )
-                                .child(
-                                    div()
-                                        .w(gutter_col_w)
-                                        .flex_none()
-                                        .pr_1p5()
-                                        .text_right()
-                                        .text_color(theme::text_muted())
-                                        .text_xs()
-                                        .border_r_1()
-                                        .border_color(theme::hairline_border())
-                                        .child(new_label),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(18.0))
-                                        .flex_none()
-                                        .text_center()
-                                        .text_color(sign_color)
-                                        .text_xs()
-                                        .when(bold_sign, |d| {
-                                            d.font_weight(gpui::FontWeight::BOLD)
-                                        })
-                                        .child(sign_str),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(theme::text())
-                                        .child(crate::syntax::highlight_code_line_element(
-                                            content,
-                                            Some(&file.path),
-                                        )),
-                                ),
-                        );
+                            .min_w_0()
+                            .h(px(viewport_h))
+                            .mt_1()
+                            .mb_1p5()
+                            .rounded_md()
+                            .overflow_hidden()
+                            // Prevent clicks/drags inside Diff from bubbling to `git-tab-panel`
+                            // and stealing focus from `DiffState::focus_handle` (breaks Ctrl+C copy).
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(
+                                Diff::new(&diff_state)
+                                    .sticky_header(true)
+                                    .hover_highlight(DiffHoverHighlight::Both)
+                                    .syntax_highlight(true)
+                                    .line_number(true)
+                                    .change_background(true)
+                                    .bg(theme::bg_surface())
+                                    .border_color(theme::hairline_border())
+                                    .rounded_md()
+                                    .render_header_prefix(|file, _, _| {
+                                        gpui::img(crate::symbols::file_icon_path(file.path()))
+                                            .size_3()
+                                            .flex_none()
+                                    }),
+                            )
+                            .into_any_element()
                     }
-                }
-                row = row.child(lines);
+                    Err(reason) => Self::render_fallback_file_diff(file, &reason, cx),
+                };
+                row = row.child(diff_body);
             }
             list = list.child(row.border_b_1().border_color(theme::glass_highlight()));
         }
@@ -3145,17 +3415,15 @@ impl super::Chamber {
         let mut container = v_flex().w_full().gap_3().pt_1();
 
         // 1. Header & Actions Bar
-        let header = h_flex()
+        let header = widgets::session_card()
+            .flex_row()
             .w_full()
             .items_center()
             .justify_between()
             .p_2p5()
-            .rounded_lg()
-            .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::border())
             .child(
                 v_flex()
+                    .flex_1()
                     .min_w_0()
                     .gap_0p5()
                     .child(
@@ -3188,21 +3456,10 @@ impl super::Chamber {
 
         // 2. Remote Tracking & Sync Card
         let remote_card = match &self.git_remote_info {
-            None => v_flex()
-                .p_3()
-                .rounded_lg()
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border())
+            None => widgets::session_card()
                 .child(Self::muted("Loading remote tracking info...")),
             Some(info) => {
-                let mut card = v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border());
+                let mut card = widgets::session_card();
 
                 let header_row = h_flex()
                     .w_full()
@@ -3229,18 +3486,9 @@ impl super::Chamber {
                 let header_row = if let Some(slug) = &info.repo_slug {
                     let url_clone = info.remote_url.clone();
                     header_row.child(
-                        h_flex()
-                            .id("open-remote-url-btn")
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_0p5()
+                        widgets::chip_button("open-remote-url-btn")
                             .rounded_full()
-                            .bg(theme::bg_surface_raised())
-                            .text_xs()
                             .text_color(theme::accent())
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.85))
                             .child(slug.clone())
                             .on_click(cx.listener(move |_, _, _, _| {
                                 crate::sys::open_path_or_url(&url_clone);
@@ -3327,21 +3575,10 @@ impl super::Chamber {
 
         // 3. Local Repository Health (Repo Monitor)
         let health_card = match &self.repo_health_report {
-            None => v_flex()
-                .p_3()
-                .rounded_lg()
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border())
+            None => widgets::session_card()
                 .child(Self::muted("Running repository health check...")),
             Some(report) => {
-                let mut card = v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border());
+                let mut card = widgets::session_card();
 
                 let (badge_text, badge_bg, badge_fg) = if report.is_healthy() {
                     ("Clean", theme::bg_surface_raised(), theme::text_muted())
@@ -3464,20 +3701,8 @@ impl super::Chamber {
                     let orphans_count = report.nucleus_orphaned_notes.len();
                     let broken_count = report.nucleus_broken_links.len();
                     nucleus_header = nucleus_header.child(
-                        h_flex()
-                            .id("dispatch-nucleus-fix")
-                            .gap_1p5()
-                            .items_center()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(theme::bg_surface_raised())
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                        widgets::chip_button("dispatch-nucleus-fix")
                             .text_color(theme::accent())
-                            .cursor_pointer()
                             .hover(|s| s.bg(theme::accent_soft()))
                             .child(Icon::new(IconName::Bot).small())
                             .child("Dispatch Fix")
@@ -3515,21 +3740,6 @@ impl super::Chamber {
                     )));
                 }
 
-                let mut graph = crate::app::render::nucleus_graph::ForceDirectedGraph::new();
-                for broken in &report.nucleus_broken_links {
-                    graph.add_node(broken, 0.0, 0.0);
-                }
-                for orphan in &report.nucleus_orphaned_notes {
-                    graph.add_node(orphan.to_string_lossy().to_string(), 10.0, 10.0);
-                }
-                graph.step_simulation(100.0, 0.05, 0.9);
-                if !graph.nodes.is_empty() {
-                    nucleus_details = nucleus_details.child(div().child(format!(
-                        "Knowledge graph simulation: {} active nodes tracked",
-                        graph.nodes.len()
-                    )));
-                }
-
                 card = card.child(nucleus_row).child(nucleus_details);
 
                 card
@@ -3540,21 +3750,10 @@ impl super::Chamber {
         // 4. GitHub Remote Issues & PRs
         let github_card = if let Some(info) = &self.git_remote_info {
             if !info.is_github {
-                v_flex()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border())
+                widgets::session_card()
                     .child(Self::muted("Remote is not a GitHub repository. Issues & PR tracking requires GitHub."))
             } else {
-                let mut card = v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border());
+                let mut card = widgets::session_card().gap_2p5();
 
                 let slug = info.repo_slug.as_deref().unwrap_or("GitHub");
                 let gh_header = h_flex()
@@ -3588,7 +3787,7 @@ impl super::Chamber {
                     );
                 }
 
-                // GitHub Actions workflow runs
+                // GitHub Actions workflow runs (static Collapsible — no motion_id)
                 let actions_summary = match &self.github_actions {
                     Some(runs) => {
                         let failed = runs.iter().filter(|r| r.is_failed()).count();
@@ -3603,19 +3802,44 @@ impl super::Chamber {
                     }
                     None => ("—".to_string(), theme::text_muted()),
                 };
+                let actions_open = self.git_remote_actions_open;
                 let actions_header = h_flex()
+                    .id("gh-actions-collapsible-trigger")
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::text())
-                    .child("GitHub Actions")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_remote_actions_open = !this.git_remote_actions_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(if actions_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme::text_muted()),
+                            )
+                            .child("GitHub Actions"),
+                    )
                     .child(div().text_color(actions_summary.1).child(actions_summary.0));
-                card = card.child(actions_header);
 
-                if let Some(runs) = &self.github_actions {
+                let actions_body: gpui::AnyElement = if let Some(runs) = &self.github_actions {
                     if runs.is_empty() {
-                        card = card.child(div().pl_2().child(Self::muted("No recent workflow runs.")));
+                        div()
+                            .pl_2()
+                            .child(Self::muted("No recent workflow runs."))
+                            .into_any_element()
                     } else {
                         let mut run_list = v_flex().gap_1p5();
                         for (ix, run) in runs.iter().take(8).enumerate() {
@@ -3688,16 +3912,14 @@ impl super::Chamber {
                                 let branch = run.head_branch.clone();
                                 let run_url = run.url.clone();
                                 row = row.child(
-                                    div()
-                                        .id(("gh-action-fix", ix))
+                                    widgets::chip_button(("gh-action-fix", ix))
                                         .px_1p5()
                                         .py_0p5()
-                                        .rounded_sm()
                                         .bg(theme::accent_soft())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent())
-                                        .cursor_pointer()
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .child("Dispatch Fix")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -3714,28 +3936,64 @@ impl super::Chamber {
                             }
                             run_list = run_list.child(row);
                         }
-                        card = card.child(run_list);
+                        run_list.into_any_element()
                     }
                 } else {
-                    card = card.child(div().pl_2().child(Self::muted("No workflow runs fetched yet.")));
-                }
+                    div()
+                        .pl_2()
+                        .child(Self::muted("No workflow runs fetched yet."))
+                        .into_any_element()
+                };
+                card = card.child(
+                    Collapsible::new()
+                        .open(actions_open)
+                        .gap_1p5()
+                        .child(actions_header)
+                        .content(actions_body),
+                );
 
                 // Security Warnings (CodeQL & Dependabot)
                 let alerts = self.github_security_alerts.as_deref().unwrap_or(&[]);
                 let alert_count = alerts.len();
+                let security_open = self.git_remote_security_open;
                 let security_header = h_flex()
+                    .id("gh-security-collapsible-trigger")
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .pt_1()
+                    .cursor_pointer()
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::text())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_remote_security_open = !this.git_remote_security_open;
+                        cx.notify();
+                    }))
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .child("Security Warnings (CodeQL & Dependabot)"),
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(if security_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .flex_none()
+                                .text_color(theme::text_muted()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child("Security Warnings (CodeQL & Dependabot)"),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -3763,17 +4021,14 @@ impl super::Chamber {
                                     "Dispatch Fix"
                                 };
                                 actions.child(
-                                    div()
-                                        .id("gh-sec-alerts-dispatch-all")
+                                    widgets::chip_button("gh-sec-alerts-dispatch-all")
                                         .px_1p5()
                                         .py_0p5()
-                                        .rounded_sm()
                                         .bg(theme::accent_soft())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent())
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.85))
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .child(btn_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -3787,168 +4042,203 @@ impl super::Chamber {
                                 )
                             }),
                     );
-                card = card.child(security_header);
 
-                if let Some(alerts) = &self.github_security_alerts {
-                    if alerts.is_empty() {
-                        card = card.child(div().pl_2().child(Self::muted("No open security warnings.")));
-                    } else {
-                        let mut alert_list = v_flex().gap_1p5();
-                        for (ix, alert) in alerts.iter().take(10).enumerate() {
-                            let url_clone = alert.url.clone();
-                            let sev_upper = alert.severity.to_ascii_uppercase();
-                            let sev_color = match alert.severity.to_ascii_lowercase().as_str() {
-                                "critical" | "high" | "error" => theme::error(),
-                                "medium" | "warning" => theme::warning(),
-                                _ => theme::accent(),
-                            };
-                            let loc_suffix = alert
-                                .location
-                                .as_deref()
-                                .map(|l| format!(" ({l})"))
-                                .unwrap_or_default();
-                            let alert_title = format!(
-                                "[{}] {}: {}{}",
-                                alert.source, alert.rule_id, alert.summary, loc_suffix
-                            );
-                            let alert_for_fix = alert.clone();
-                            let alert_for_close = alert.clone();
-
-                            let row = h_flex()
-                                .id(("gh-sec-alert-row", ix))
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .p_1p5()
-                                .rounded_md()
-                                .bg(theme::bg_surface_raised())
-                                .border_1()
-                                .border_color(sev_color)
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.85))
-                                .on_click(cx.listener(move |_, _, _, _| {
-                                    crate::sys::open_path_or_url(&url_clone);
-                                }))
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::bg_surface())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(sev_color)
-                                        .child(format!("#{} {}", alert.number, sev_upper)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(theme::text())
-                                        .child(alert_title),
-                                )
-                                .child(
-                                    div()
-                                        .id(("gh-sec-alert-fix", ix))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::accent_soft())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::accent())
-                                        .cursor_pointer()
-                                        .child("Dispatch Fix")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.chat_tab = ChatTab::Chat;
-                                            this.post_chat_message(
-                                                Actor::Human,
-                                                alert_for_fix.remediation_prompt(),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id(("gh-sec-alert-close", ix))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::bg_surface())
-                                        .border_1()
-                                        .border_color(theme::border())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::text_secondary())
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(theme::text()))
-                                        .child("Close")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                                            let slug = this
-                                                .git_remote_info
-                                                .as_ref()
-                                                .and_then(|r| r.repo_slug.clone());
-                                            let src = alert_for_close.source.clone();
-                                            let num = alert_for_close.number;
-                                            cx.spawn(async move |this, cx| {
-                                                let src_bg = src.clone();
-                                                let res = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        crate::vcs::close_github_security_alert(
-                                                            &root,
-                                                            slug.as_deref(),
-                                                            &src_bg,
-                                                            num,
-                                                            "Closed from Hadron Chamber Security Warnings.",
-                                                        )
-                                                    })
-                                                    .await;
-                                                let _ = this.update(cx, |chamber, cx| {
-                                                    if res.is_ok() {
-                                                        if let Some(list) = &mut chamber.github_security_alerts {
-                                                            list.retain(|a| !(a.number == num && a.source == src));
-                                                        }
-                                                        chamber.github_status_msg = Some(
-                                                            format!("Closed {src} security alert #{num} on GitHub."),
-                                                        );
-                                                    } else if let Err(e) = res {
-                                                        chamber.github_status_msg = Some(e);
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        })),
+                let security_body: gpui::AnyElement =
+                    if let Some(alerts) = &self.github_security_alerts {
+                        if alerts.is_empty() {
+                            div()
+                                .pl_2()
+                                .child(Self::muted("No open security warnings."))
+                                .into_any_element()
+                        } else {
+                            let mut alert_list = v_flex().gap_1p5();
+                            for (ix, alert) in alerts.iter().take(10).enumerate() {
+                                let url_clone = alert.url.clone();
+                                let sev_upper = alert.severity.to_ascii_uppercase();
+                                let sev_color = match alert.severity.to_ascii_lowercase().as_str() {
+                                    "critical" | "high" | "error" => theme::error(),
+                                    "medium" | "warning" => theme::warning(),
+                                    _ => theme::accent(),
+                                };
+                                let loc_suffix = alert
+                                    .location
+                                    .as_deref()
+                                    .map(|l| format!(" ({l})"))
+                                    .unwrap_or_default();
+                                let alert_title = format!(
+                                    "[{}] {}: {}{}",
+                                    alert.source, alert.rule_id, alert.summary, loc_suffix
                                 );
-                            alert_list = alert_list.child(row);
+                                let alert_for_fix = alert.clone();
+                                let alert_for_close = alert.clone();
+
+                                let row = h_flex()
+                                    .id(("gh-sec-alert-row", ix))
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .p_1p5()
+                                    .rounded_md()
+                                    .bg(theme::bg_surface_raised())
+                                    .border_1()
+                                    .border_color(sev_color)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_click(cx.listener(move |_, _, _, _| {
+                                        crate::sys::open_path_or_url(&url_clone);
+                                    }))
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::bg_surface())
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(sev_color)
+                                            .child(format!("#{} {}", alert.number, sev_upper)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(theme::text())
+                                            .child(alert_title),
+                                    )
+                                    .child(
+                                        widgets::chip_button(("gh-sec-alert-fix", ix))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .bg(theme::accent_soft())
+                                            .text_color(theme::accent())
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .child("Dispatch Fix")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.chat_tab = ChatTab::Chat;
+                                                this.post_chat_message(
+                                                    Actor::Human,
+                                                    alert_for_fix.remediation_prompt(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        widgets::chip_button(("gh-sec-alert-close", ix))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .child("Close")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let root = crate::vcs::repo_root_of(&this.path)
+                                                    .to_path_buf();
+                                                let slug = this
+                                                    .git_remote_info
+                                                    .as_ref()
+                                                    .and_then(|r| r.repo_slug.clone());
+                                                let src = alert_for_close.source.clone();
+                                                let num = alert_for_close.number;
+                                                cx.spawn(async move |this, cx| {
+                                                    let src_bg = src.clone();
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            crate::vcs::close_github_security_alert(
+                                                                &root,
+                                                                slug.as_deref(),
+                                                                &src_bg,
+                                                                num,
+                                                                "Closed from Hadron Chamber Security Warnings.",
+                                                            )
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |chamber, cx| {
+                                                        if res.is_ok() {
+                                                            if let Some(list) =
+                                                                &mut chamber.github_security_alerts
+                                                            {
+                                                                list.retain(|a| {
+                                                                    !(a.number == num
+                                                                        && a.source == src)
+                                                                });
+                                                            }
+                                                            chamber.github_status_msg = Some(
+                                                                format!("Closed {src} security alert #{num} on GitHub."),
+                                                            );
+                                                        } else if let Err(e) = res {
+                                                            chamber.github_status_msg = Some(e);
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    );
+                                alert_list = alert_list.child(row);
+                            }
+                            alert_list.into_any_element()
                         }
-                        card = card.child(alert_list);
-                    }
-                } else {
-                    card = card.child(div().pl_2().child(Self::muted("No security alerts fetched yet.")));
-                }
+                    } else {
+                        div()
+                            .pl_2()
+                            .child(Self::muted("No security alerts fetched yet."))
+                            .into_any_element()
+                    };
+                card = card.child(
+                    Collapsible::new()
+                        .open(security_open)
+                        .gap_1p5()
+                        .child(security_header)
+                        .content(security_body),
+                );
 
                 // Pull requests list
                 let pr_count = self.github_prs.as_ref().map(|p| p.len()).unwrap_or(0);
+                let prs_open = self.git_remote_prs_open;
                 let pr_header = h_flex()
+                    .id("gh-prs-collapsible-trigger")
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::text())
-                    .child("Pull Requests")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_remote_prs_open = !this.git_remote_prs_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(if prs_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme::text_muted()),
+                            )
+                            .child("Pull Requests"),
+                    )
                     .child(div().text_color(theme::text_muted()).child(format!("{pr_count} open")));
-                card = card.child(pr_header);
 
-                if let Some(prs) = &self.github_prs {
+                let pr_body: gpui::AnyElement = if let Some(prs) = &self.github_prs {
                     if prs.is_empty() {
-                        card = card.child(div().pl_2().child(Self::muted("No open pull requests.")));
+                        div()
+                            .pl_2()
+                            .child(Self::muted("No open pull requests."))
+                            .into_any_element()
                     } else {
                         let mut pr_list = v_flex().gap_1p5();
                         for (ix, pr) in prs.iter().take(10).enumerate() {
@@ -3993,17 +4283,15 @@ impl super::Chamber {
                                         .child(pr.head_branch.clone()),
                                 )
                                 .child(
-                                    div()
-                                        .id(("gh-pr-dispatch", ix))
+                                    widgets::chip_button(("gh-pr-dispatch", ix))
                                         .flex_shrink_0()
                                         .px_1p5()
                                         .py_0p5()
-                                        .rounded_sm()
                                         .bg(theme::accent_soft())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent())
-                                        .cursor_pointer()
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .child("Dispatch Fix")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -4016,28 +4304,63 @@ impl super::Chamber {
                                 );
                             pr_list = pr_list.child(row);
                         }
-                        card = card.child(pr_list);
+                        pr_list.into_any_element()
                     }
                 } else {
-                    card = card.child(div().pl_2().child(Self::muted("No PRs fetched yet.")));
-                }
+                    div()
+                        .pl_2()
+                        .child(Self::muted("No PRs fetched yet."))
+                        .into_any_element()
+                };
+                card = card.child(
+                    Collapsible::new()
+                        .open(prs_open)
+                        .gap_1p5()
+                        .child(pr_header)
+                        .content(pr_body),
+                );
 
                 // Issues list
                 let issue_count = self.github_issues.as_ref().map(|i| i.len()).unwrap_or(0);
+                let issues_open = self.git_remote_issues_open;
                 let issue_header = h_flex()
+                    .id("gh-issues-collapsible-trigger")
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .pt_1()
+                    .cursor_pointer()
                     .text_xs()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::text())
-                    .child("Issues")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_remote_issues_open = !this.git_remote_issues_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(if issues_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme::text_muted()),
+                            )
+                            .child("Issues"),
+                    )
                     .child(div().text_color(theme::text_muted()).child(format!("{issue_count} open")));
-                card = card.child(issue_header);
 
-                if let Some(issues) = &self.github_issues {
+                let issue_body: gpui::AnyElement = if let Some(issues) = &self.github_issues {
                     if issues.is_empty() {
-                        card = card.child(div().pl_2().child(Self::muted("No open issues.")));
+                        div()
+                            .pl_2()
+                            .child(Self::muted("No open issues."))
+                            .into_any_element()
                     } else {
                         let mut issue_list = v_flex().gap_1p5();
                         for (ix, issue) in issues.iter().take(10).enumerate() {
@@ -4082,17 +4405,15 @@ impl super::Chamber {
                                         .child(issue.author.clone()),
                                 )
                                 .child(
-                                    div()
-                                        .id(("gh-issue-dispatch", ix))
+                                    widgets::chip_button(("gh-issue-dispatch", ix))
                                         .flex_shrink_0()
                                         .px_1p5()
                                         .py_0p5()
-                                        .rounded_sm()
                                         .bg(theme::accent_soft())
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent())
-                                        .cursor_pointer()
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .child("Dispatch")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -4105,21 +4426,26 @@ impl super::Chamber {
                                 );
                             issue_list = issue_list.child(row);
                         }
-                        card = card.child(issue_list);
+                        issue_list.into_any_element()
                     }
                 } else {
-                    card = card.child(div().pl_2().child(Self::muted("No issues fetched yet.")));
-                }
+                    div()
+                        .pl_2()
+                        .child(Self::muted("No issues fetched yet."))
+                        .into_any_element()
+                };
+                card = card.child(
+                    Collapsible::new()
+                        .open(issues_open)
+                        .gap_1p5()
+                        .child(issue_header)
+                        .content(issue_body),
+                );
 
                 card
             }
         } else {
-            v_flex()
-                .p_3()
-                .rounded_lg()
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border())
+            widgets::session_card()
                 .child(Self::muted("No remote configured for this workspace."))
         };
         container = container.child(github_card);
@@ -4789,5 +5115,382 @@ index 111..222 100644
         assert_eq!(Chamber::filter_diff_indices(&diffs, "git.rs"), vec![2]);
         assert_eq!(Chamber::filter_diff_indices(&diffs, "engine"), vec![1]);
         assert!(Chamber::filter_diff_indices(&diffs, "nonexistent").is_empty());
+    }
+
+    #[gpui::test]
+    fn native_diff_state_renders_unified_and_split_modes_and_handles_fallback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{div, prelude::*, px, Render};
+        use gpui_component::diff::{Diff, DiffHoverHighlight, DiffInlineUnit, DiffMode, DiffState};
+        use gpui_component::Root;
+
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let file = crate::vcs::FileDiff {
+            path: "crates/hadron-chamber/src/app/render/git.rs".into(),
+            added: 2,
+            removed: 1,
+            hunks: vec![crate::vcs::Hunk {
+                header: "@@ -10,3 +10,4 @@ fn demo()".into(),
+                lines: vec![
+                    crate::vcs::DiffLine::Context("let alpha = 1;".into()),
+                    crate::vcs::DiffLine::Removed("let beta = old_value();".into()),
+                    crate::vcs::DiffLine::Added("let beta = new_value();".into()),
+                    crate::vcs::DiffLine::Added("let gamma = 42;".into()),
+                ],
+            }],
+        };
+
+        let parsed = super::parse_file_diff_for_native_viewer(&file)
+            .expect("valid unified FileDiff should parse for native Diff");
+        assert_eq!(parsed.len(), 1);
+
+        struct DiffModeHarness {
+            state: gpui::Entity<DiffState>,
+            viewport_h: f32,
+        }
+
+        impl Render for DiffModeHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(520.0))
+                    .h(px(self.viewport_h))
+                    .debug_selector(|| "native-diff-viewport".into())
+                    .child(
+                        Diff::new(&self.state)
+                            .sticky_header(true)
+                            .hover_highlight(DiffHoverHighlight::Both)
+                            .syntax_highlight(true)
+                            .line_number(true)
+                            .change_background(true)
+                            .bg(crate::theme::bg_surface()),
+                    )
+            }
+        }
+
+        let diff_state = cx.new(|cx| {
+            DiffState::new(parsed, cx)
+                .with_mode(DiffMode::Unified)
+                .with_inline_unit(Some(DiffInlineUnit::Word))
+        });
+        let viewport_h = super::diff_viewport_height_px(&file);
+        let state_for_view = diff_state.clone();
+        let (_, vcx) = cx.add_window_view(move |window, app| {
+            let prefs = crate::config::ChamberPrefs::default();
+            Chamber::apply_theme_and_typography(app, &prefs);
+            let view = app.new(|_| DiffModeHarness {
+                state: state_for_view,
+                viewport_h,
+            });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        diff_state.read_with(vcx, |state, _| {
+            assert_eq!(state.mode(), DiffMode::Unified);
+            assert_eq!(state.inline_unit(), Some(DiffInlineUnit::Word));
+        });
+        let bounds = vcx
+            .debug_bounds("native-diff-viewport")
+            .expect("native diff viewport bounds");
+        assert!(
+            f32::from(bounds.size.height) <= 420.0 && f32::from(bounds.size.height) >= 140.0,
+            "viewport height must stay bounded: {:?}",
+            bounds.size.height
+        );
+
+        diff_state.update(vcx, |state, cx| state.set_mode(DiffMode::Split, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+        diff_state.read_with(vcx, |state, _| {
+            assert_eq!(state.mode(), DiffMode::Split);
+        });
+
+        // Graceful fallback for binary/metadata-only (empty hunks) and unparseable hunks.
+        let binary_or_empty = crate::vcs::FileDiff {
+            path: "assets/logo.png".into(),
+            added: 0,
+            removed: 0,
+            hunks: Vec::new(),
+        };
+        assert!(super::parse_file_diff_for_native_viewer(&binary_or_empty).is_err());
+
+        let malformed = crate::vcs::FileDiff {
+            path: "src/broken.rs".into(),
+            added: 1,
+            removed: 0,
+            hunks: vec![crate::vcs::Hunk {
+                header: "@@ invalid @@".into(),
+                lines: vec![crate::vcs::DiffLine::Added("let x = 1;".into())],
+            }],
+        };
+        assert!(super::parse_file_diff_for_native_viewer(&malformed).is_err());
+        cx.update(|app| {
+            let _ = Chamber::render_fallback_file_diff(&binary_or_empty, "Binary file", app);
+            let _ = Chamber::render_fallback_file_diff(&malformed, "Malformed hunk", app);
+        });
+    }
+
+    #[gpui::test]
+    fn git_changes_mounts_diff_filter_input_at_most_once(cx: &mut gpui::TestAppContext) {
+        use gpui::{div, prelude::*, px, Render};
+        use gpui_component::input::{Input, InputState};
+        use gpui_component::{Root, Sizable};
+
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        // Pure guard truth table across commit + working diff combinations.
+        assert!(!super::should_mount_working_diff_filter(true, 2, 2));
+        assert!(!super::should_mount_working_diff_filter(true, 5, 3));
+        assert!(super::should_mount_working_diff_filter(true, 1, 2));
+        assert!(super::should_mount_working_diff_filter(false, 3, 2));
+        assert!(!super::should_mount_working_diff_filter(true, 2, 1));
+        assert!(!super::should_mount_working_diff_filter(false, 0, 1));
+
+        struct SingleFilterHarness {
+            filter_input: gpui::Entity<InputState>,
+            commit_files: usize,
+            working_files: usize,
+        }
+
+        impl Render for SingleFilterHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let commit_shows_filter = self.commit_files > 1;
+                let working_shows_filter = super::should_mount_working_diff_filter(
+                    true,
+                    self.commit_files,
+                    self.working_files,
+                );
+                gpui_component::v_flex()
+                    .w(px(460.0))
+                    .gap_2()
+                    .when(commit_shows_filter, |col| {
+                        col.child(
+                            div()
+                                .debug_selector(|| "commit-filter-slot".into())
+                                .child(Input::new(&self.filter_input).xsmall().w_full()),
+                        )
+                    })
+                    .when(working_shows_filter, |col| {
+                        col.child(
+                            div()
+                                .debug_selector(|| "working-filter-slot".into())
+                                .child(Input::new(&self.filter_input).xsmall().w_full()),
+                        )
+                    })
+            }
+        }
+
+        let (_, vcx) = cx.add_window_view(|window, app| {
+            let filter_input = app.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
+            let view = app.new(|_| SingleFilterHarness {
+                filter_input,
+                commit_files: 3,
+                working_files: 4,
+            });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        assert!(vcx.debug_bounds("commit-filter-slot").is_some());
+        assert!(
+            vcx.debug_bounds("working-filter-slot").is_none(),
+            "working_diff must not mount git_diff_filter_input when commit_diff_panel already mounts it"
+        );
+
+        let git_prod = include_str!("git.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            git_prod.contains("should_mount_working_diff_filter("),
+            "Git > Changes must guard working_diff filter mounting via should_mount_working_diff_filter"
+        );
+    }
+
+    #[gpui::test]
+    fn git_remote_static_collapsibles_toggle_and_zero_force_directed_graph(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{div, prelude::*, px, Render};
+        use gpui_component::collapsible::Collapsible;
+        use gpui_component::Root;
+
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        struct RemoteCollapsibleHarness {
+            actions_open: bool,
+            security_open: bool,
+            prs_open: bool,
+            issues_open: bool,
+        }
+
+        impl Render for RemoteCollapsibleHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                gpui_component::v_flex()
+                    .w(px(440.0))
+                    .gap_2()
+                    .child(
+                        Collapsible::new()
+                            .open(self.actions_open)
+                            .child(div().h(px(20.0)).child("GitHub Actions"))
+                            .content(
+                                div()
+                                    .h(px(24.0))
+                                    .debug_selector(|| "gh-actions-content".into())
+                                    .child("Run #1"),
+                            ),
+                    )
+                    .child(
+                        Collapsible::new()
+                            .open(self.security_open)
+                            .child(div().h(px(20.0)).child("Security Warnings"))
+                            .content(
+                                div()
+                                    .h(px(24.0))
+                                    .debug_selector(|| "gh-security-content".into())
+                                    .child("Alert #1"),
+                            ),
+                    )
+                    .child(
+                        Collapsible::new()
+                            .open(self.prs_open)
+                            .child(div().h(px(20.0)).child("Pull Requests"))
+                            .content(
+                                div()
+                                    .h(px(24.0))
+                                    .debug_selector(|| "gh-prs-content".into())
+                                    .child("PR #1"),
+                            ),
+                    )
+                    .child(
+                        Collapsible::new()
+                            .open(self.issues_open)
+                            .child(div().h(px(20.0)).child("Issues"))
+                            .content(
+                                div()
+                                    .h(px(24.0))
+                                    .debug_selector(|| "gh-issues-content".into())
+                                    .child("Issue #1"),
+                            ),
+                    )
+            }
+        }
+
+        let (root, vcx) = cx.add_window_view(|window, app| {
+            let view = app.new(|_| RemoteCollapsibleHarness {
+                actions_open: true,
+                security_open: true,
+                prs_open: true,
+                issues_open: true,
+            });
+            Root::new(view, window, app)
+        });
+        let harness = root
+            .read_with(vcx, |r, _| {
+                r.view().clone().downcast::<RemoteCollapsibleHarness>().ok()
+            })
+            .expect("RemoteCollapsibleHarness root view");
+
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        for sel in [
+            "gh-actions-content",
+            "gh-security-content",
+            "gh-prs-content",
+            "gh-issues-content",
+        ] {
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "{sel} must render when Collapsible::open(true)"
+            );
+        }
+
+        harness.update(vcx, |h, cx| {
+            h.actions_open = false;
+            h.security_open = false;
+            h.prs_open = false;
+            h.issues_open = false;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        for sel in [
+            "gh-actions-content",
+            "gh-security-content",
+            "gh-prs-content",
+            "gh-issues-content",
+        ] {
+            assert!(
+                vcx.debug_bounds(sel).is_none(),
+                "{sel} must hide when Collapsible::open(false)"
+            );
+        }
+
+        let git_prod = include_str!("git.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            git_prod.contains("Collapsible::new()"),
+            "git.rs must wrap Git > Remote sections in Collapsible::new()"
+        );
+        assert!(
+            !git_prod.contains(".motion_id("),
+            "git.rs must NOT use animated .motion_id(...) on Collapsible (Lavapipe zero-animation invariant)"
+        );
+        assert!(
+            !git_prod.contains("ForceDirectedGraph") && !git_prod.contains("step_simulation"),
+            "git.rs must not run per-frame ForceDirectedGraph::step_simulation"
+        );
+        assert!(
+            git_prod.contains("crate::symbols::file_icon_path(") && git_prod.contains(".truncate()"),
+            "git.rs file headers must use file_icon_path and .truncate()"
+        );
+        assert!(
+            git_prod.contains("Kbd::label(\"j\")")
+                && git_prod.contains("Kbd::label(\"k\")")
+                && git_prod.contains("Kbd::label(\"Enter\")"),
+            "git.rs must render Kbd::label hints for j/k/Enter navigation"
+        );
+        assert!(
+            git_prod.contains("widgets::session_card()"),
+            "git.rs Git > Remote must use SSOT widgets::session_card()"
+        );
     }
 }
