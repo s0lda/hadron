@@ -1,36 +1,16 @@
-use std::collections::{HashMap, HashSet};
-
 use hadron_lattice::term::{self, Source};
 use hadron_lattice::{
     Actor, Event, Kind, QuarkId, QuarkState,
 };
-use tokio::task::AbortHandle;
 use ulid::Ulid;
 
 
 impl super::Engine {
-    /// Abort `key`'s in-flight turn, if it has one: removed from `in_flight`,
-    /// its handle taken out and aborted. Pure bookkeeping — no field append, no
-    /// lock — so a caller that aborts several keys for one seat (a whole-seat
-    /// reboot, below) can decide for itself whether to ground once or per key.
-    /// Returns whether it was in flight.
-    pub(super) fn abort_in_flight(
-        key: &(QuarkId, super::Lane),
-        in_flight: &mut HashSet<(QuarkId, super::Lane)>,
-        abort_handles: &mut HashMap<(QuarkId, super::Lane), AbortHandle>,
-    ) -> bool {
-        let was_in_flight = in_flight.remove(key);
-        if let Some(handle) = abort_handles.remove(key) {
-            handle.abort();
-        }
-        was_in_flight
-    }
-
     /// Append the terminal `Status{Ground}` an abandoned turn needs so the
     /// message it was answering reads as *answered* and `next_pending` does
     /// not re-select the quark onto the abandoned turn.
     ///
-    /// Paired with [`Self::abort_in_flight`] at both places a turn gets cut
+    /// Paired with [`super::run::InFlight::abort`] at both places a turn gets cut
     /// short outside the normal `join_next` path (Task 9 of `.hadron/docs/
     /// plans/2026-07-31-responsive-orchestrator.md`) — a human's force-restart
     /// ([`Self::service_reboots`], below) and a graceful cancel that never
@@ -38,7 +18,7 @@ impl super::Engine {
     /// fallback used to abort without grounding, so the abandoned assignment's
     /// dispatch record stayed unanswered and the next pass re-excited the
     /// quark onto the stale task instead of the message that actually
-    /// interrupted it. Kept separate from `abort_in_flight` rather than one
+    /// interrupted it. Kept separate from `InFlight::abort` rather than one
     /// combined call: a reboot aborts up to two lanes but grounds the SEAT
     /// once (`Status` carries no lane), which only the caller can decide.
     ///
@@ -91,8 +71,7 @@ impl super::Engine {
     pub(super) async fn service_reboots(
         &mut self,
         events: &[Event],
-        in_flight: &mut HashSet<(QuarkId, super::Lane)>,
-        abort_handles: &mut HashMap<(QuarkId, super::Lane), AbortHandle>,
+        in_flight: &mut super::run::InFlight,
     ) -> anyhow::Result<Vec<QuarkId>> {
         let mut grounded: Vec<QuarkId> = Vec::new();
 
@@ -138,7 +117,7 @@ impl super::Engine {
             let mut was_in_flight = false;
             for lane in [super::Lane::Work, super::Lane::Chat] {
                 let key = (target.clone(), lane);
-                if Self::abort_in_flight(&key, in_flight, abort_handles) {
+                if in_flight.abort(&key) {
                     was_in_flight = true;
                 }
             }

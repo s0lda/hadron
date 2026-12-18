@@ -8,7 +8,6 @@ use crate::mock::MockQuark;
 use crate::router::next_pending;
 use hadron_lattice::{Mode, QuarkState};
 use std::fs;
-use tokio::task::AbortHandle;
 
 /// The daemon is launched as `hadron-gluon .hadron/field.jsonl` — a *relative*
 /// path. That path's ancestors end in the empty path, and `"".join(".hadron")`
@@ -5365,13 +5364,12 @@ async fn a_reboot_before_the_baseline_is_ignored_but_one_after_it_resets_the_idl
         vec![Box::new(ResettableQuark { id: QuarkId::new("q"), was_reset: was_reset.clone() })],
         10,
     );
-    let mut in_flight: HashSet<(QuarkId, Lane)> = HashSet::new();
-    let mut handles: HashMap<(QuarkId, Lane), AbortHandle> = HashMap::new();
+    let mut in_flight = super::run::InFlight::default();
 
     // Pre-boot reboot: swallowed by the baseline.
     append_event(&field, &Event::new(Actor::Human, Some(QuarkId::new("q")), Kind::Reboot)).unwrap();
     let events = read_events(&field).unwrap();
-    engine.service_reboots(&events, &mut in_flight, &mut handles).await.unwrap();
+    engine.service_reboots(&events, &mut in_flight).await.unwrap();
     assert!(
         !was_reset.load(Ordering::SeqCst),
         "a reboot that predates the daemon must be stale-ignored, not serviced"
@@ -5380,7 +5378,7 @@ async fn a_reboot_before_the_baseline_is_ignored_but_one_after_it_resets_the_idl
     // A reboot past the watermark resets the idle quark's session.
     append_event(&field, &Event::new(Actor::Human, Some(QuarkId::new("q")), Kind::Reboot)).unwrap();
     let events = read_events(&field).unwrap();
-    engine.service_reboots(&events, &mut in_flight, &mut handles).await.unwrap();
+    engine.service_reboots(&events, &mut in_flight).await.unwrap();
     assert!(
         was_reset.load(Ordering::SeqCst),
         "a reboot past the watermark must reset the idle quark's session"
@@ -5403,14 +5401,13 @@ async fn a_reboot_appended_after_a_clear_truncation_still_resets_the_quark() {
         vec![Box::new(ResettableQuark { id: QuarkId::new("q"), was_reset: was_reset.clone() })],
         10,
     );
-    let mut in_flight: HashSet<(QuarkId, Lane)> = HashSet::new();
-    let mut handles: HashMap<(QuarkId, Lane), AbortHandle> = HashMap::new();
+    let mut in_flight = super::run::InFlight::default();
 
     // Some pre-clear history, then baseline over it (services nothing).
     append_event(&field, &Event::new(Actor::Human, Some(QuarkId::new("q")), Kind::Reboot)).unwrap();
     append_event(&field, &Event::new(Actor::Human, None, Kind::Message { body: "hi".into() })).unwrap();
     let events = read_events(&field).unwrap();
-    engine.service_reboots(&events, &mut in_flight, &mut handles).await.unwrap();
+    engine.service_reboots(&events, &mut in_flight).await.unwrap();
     assert!(!was_reset.load(Ordering::SeqCst), "baseline must not service history");
 
     // `/clear`: the live field is truncated to empty, then a fresh reboot lands (the
@@ -5418,7 +5415,7 @@ async fn a_reboot_appended_after_a_clear_truncation_still_resets_the_quark() {
     std::fs::write(&field, "").unwrap();
     append_event(&field, &Event::new(Actor::Human, Some(QuarkId::new("q")), Kind::Reboot)).unwrap();
     let events = read_events(&field).unwrap();
-    engine.service_reboots(&events, &mut in_flight, &mut handles).await.unwrap();
+    engine.service_reboots(&events, &mut in_flight).await.unwrap();
     assert!(
         was_reset.load(Ordering::SeqCst),
         "a post-/clear reboot must reset the quark even though the baseline events were truncated away"
