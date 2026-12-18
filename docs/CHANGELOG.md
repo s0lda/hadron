@@ -5,6 +5,26 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.6] - 2026-12-18
+
+### Added
+- **Polarity-Aware White `Chat Input` Caret & Bounded Child Reap (`hadron-chamber`, `hadron-lattice`, `hadron-gatekeeper`)**:
+  - Added SSOT `theme::caret()` (`crates/hadron-chamber/src/theme.rs`) returning pure white (`#ffffff`) across all 7 dark presets and high-contrast `theme::text()` on light themes (`Daylight Paper` and custom light presets), wired into `ThemeColor::caret` in `Chamber::apply_theme_and_typography` (`crates/hadron-chamber/src/app/mod.rs`).
+  - Added SSOT `hadron_lattice::sys::process::reap_child_bounded` (re-exported via `hadron_lattice::sys`) and adopted it in `crates/hadron-chamber/src/launcher.rs` to replace blocking `child.wait()` on exit with a 2s bounded `try_wait()` reap and warning log.
+  - Promoted `detect_sandbox_platform_for_path(` and `detect_display_environment(` into `InvariantLinter`'s `UI Render-Thread I/O Guard` (`has_ui_subprocess_call`) and removed `crates/hadron-chamber/src/launcher.rs` from `is_backend_wait_exempt_path` (leaving `pty.rs` as the sole PTY exemption).
+
+### Changed
+- **Modularized `invariant_linter/` & `app/render/stats/` (`hadron-gatekeeper`, `hadron-chamber`)**:
+  - Split the 4,815-line `crates/hadron-gatekeeper/src/invariant_linter.rs` monolith into `crates/hadron-gatekeeper/src/invariant_linter/{mod,paths,scanners,guards,tests}.rs`, preserving public APIs and eliminating its remaining production `.expect()`.
+  - Split the 4,501-line `crates/hadron-chamber/src/app/render/stats.rs` monolith into `crates/hadron-chamber/src/app/render/stats/{mod,eval,tests}.rs` and updated `include_str!` source-guard tests in `widgets.rs` and `nucleus_graph.rs`.
+- **Dependency & Security Freshness Upgrades (`deps`, `hadron-gluon`, `hadron-forge`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Refreshed compatible `Cargo.lock` packages (`cc 1.15.0`, `kurbo 0.13.2`, `zbus 6.7.0`, `zbus_macros 6.7.0`) and upgraded `base64` (`0.22 -> 0.23`), `sha2` (`0.10 -> 0.11` via SSOT `SemanticCas::finalize_hex` / `hash_bytes`), `notify` (`8 -> 9`), and `rusqlite` (`0.31 -> 0.44` with bundled `libsqlite3-sys 0.41.0`) across `hadron-gluon`, `hadron-forge`, and `hadron-chamber`.
+
+### Fixed
+- **Off-Thread `Settings > Environment` Probes & Equalized KPI Tile Heights (`hadron-chamber`, `hadron-lattice`)**:
+  - Moved `detect_display_environment` and `detect_sandbox_platform_for_path` off the GPUI render thread (`app/settings/providers.rs`) into background `WorkspaceScan::gather` (`app/reload.rs`), cached `sys::is_wsl()` with `OnceLock`, and cached definitive `false` outcomes per distro in `hadron_lattice::wsl::is_wsl_bwrap_available` (while still retrying transient timeouts).
+  - Equalized Swarm Eval and Stats KPI tile and per-quark row heights across narrow and wide inspector widths (`app/render/stats/`).
+
 ## [0.34.5] - 2026-12-17
 
 ### Added

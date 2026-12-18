@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.6",
+        date: Some("2026-12-18"),
+        added: &[
+            "Polarity-Aware White Chat Input Caret & Bounded Child Reap (hadron-chamber, hadron-lattice, hadron-gatekeeper): Added SSOT theme::caret() returning pure white on all 7 dark presets and theme::text() on Daylight Paper and custom light themes, added reap_child_bounded in hadron_lattice::sys::process for launcher.rs exit teardown, dropped launcher.rs from InvariantLinter's backend wait allowlist, and guarded environment/sandbox probes in UI render paths",
+        ],
+        changed: &[
+            "Modularized invariant_linter & render/stats (hadron-gatekeeper, hadron-chamber): Split 4,815-line invariant_linter.rs into invariant_linter/{mod,paths,scanners,guards,tests}.rs with zero production expect calls, and split 4,501-line render/stats.rs into render/stats/{mod,eval,tests}.rs",
+            "Dependency & Security Freshness Upgrades (deps, hadron-gluon, hadron-forge, hadron-forge-mcp, hadron-chamber): Refreshed cc 1.15.0, kurbo 0.13.2, and zbus 6.7.0 in Cargo.lock and upgraded base64 0.23, sha2 0.11, notify 9, and rusqlite 0.44 with bundled libsqlite3-sys 0.41.0",
+        ],
+        fixed: &[
+            "Off-Thread Settings Environment Probes & Equalized KPI Heights (hadron-chamber, hadron-lattice): Offloaded Settings > Environment display and sandbox platform detection to background WorkspaceScan::gather, cached sys::is_wsl via OnceLock and definitive false outcomes in is_wsl_bwrap_available, and equalized Swarm Eval and Stats KPI tile and row heights",
+        ],
+    },
+    Release {
         version: "0.34.5",
         date: Some("2026-12-17"),
         added: &[
