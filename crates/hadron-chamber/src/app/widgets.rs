@@ -2401,7 +2401,12 @@ mod draft_tests {
         ]
         .join("\n");
         let git = git_owned.as_str();
-        let stats = include_str!("render/stats.rs");
+        let stats_owned = [
+            include_str!("render/stats/mod.rs"),
+            include_str!("render/stats/eval.rs"),
+        ]
+        .join("\n");
+        let stats = stats_owned.as_str();
         let selector = include_str!("render/selector.rs");
         let overlay = include_str!("settings/overlay.rs");
         let providers = include_str!("settings/providers.rs");
@@ -2861,14 +2866,26 @@ mod draft_tests {
 
     #[test]
     fn sprint3_render_files_ssot_widgets_and_no_raw_glyphs() {
-        let stats_code = prod_code_only(include_str!("render/stats.rs"));
+        let stats_sources = [
+            include_str!("render/stats/mod.rs"),
+            include_str!("render/stats/eval.rs"),
+        ];
+        let stats_code = stats_sources
+            .into_iter()
+            .map(prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
         let gate_code = prod_code_only(include_str!("render/gate_explorer.rs"));
         let artifacts_code = prod_code_only(include_str!("render/artifacts.rs"));
         let dag_code = prod_code_only(include_str!("render/dag_visualizer.rs"));
         let pty_code = prod_code_only(include_str!("render/pty_grid.rs"));
         let term_code = prod_code_only(include_str!("render/terminal.rs"));
 
-        let stats_str = prod_code_with_strings(include_str!("render/stats.rs"));
+        let stats_str = stats_sources
+            .into_iter()
+            .map(prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
         let gate_str = prod_code_with_strings(include_str!("render/gate_explorer.rs"));
         let artifacts_str = prod_code_with_strings(include_str!("render/artifacts.rs"));
         let dag_str = prod_code_with_strings(include_str!("render/dag_visualizer.rs"));
