@@ -1780,13 +1780,12 @@ async fn a_panicking_turn_errors_only_its_own_quark() {
 
     let dir = tempfile::tempdir().unwrap();
     let field = dir.path().join("field.jsonl");
-    for to in ["boom", "slow"] {
-        crate::field::append_event(
-            &field,
-            &Event::new(Actor::Human, Some(QuarkId::new(to)), Kind::Message { body: "go".into() }),
-        )
-        .unwrap();
-    }
+    // One message naming both, so the two turns are dispatched concurrently.
+    crate::field::append_event(
+        &field,
+        &Event::new(Actor::Human, None, Kind::Message { body: "@boom do X and @slow do Y".into() }),
+    )
+    .unwrap();
     let mut engine = Engine::new(field.clone(), vec![Box::new(Boom), Box::new(Slow)], 8);
     let err = engine.run_until_quiesce().await.expect_err("the panic surfaces");
     assert!(format!("{err:#}").contains("panicked"), "{err:#}");
