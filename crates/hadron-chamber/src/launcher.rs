@@ -401,8 +401,19 @@ pub fn run_cli() {
                         hadron_lattice::sys::process::kill_process_group(spid);
                     }
                 }
-                let _ = child.kill();
-                let _ = child.wait();
+                if !hadron_lattice::sys::reap_child_bounded(
+                    &mut child,
+                    std::time::Duration::from_secs(2),
+                    "spawned hadron-gluon",
+                ) {
+                    term::warn(
+                        Source::Chamber,
+                        &format!(
+                            "spawned hadron-gluon child (PID {}) did not exit within 2s after kill; skipping blocking wait.",
+                            child.id()
+                        ),
+                    );
+                }
             }
         }
 

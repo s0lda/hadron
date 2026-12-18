@@ -133,6 +133,35 @@ fn run_bounded_inner(
 #[cfg(any(windows, test))]
 const TASKKILL_DEADLINE: Duration = Duration::from_secs(3);
 
+/// Kill and reap `child` by polling `try_wait()` up to `timeout`, never blocking
+/// indefinitely on `Child::wait()`.
+///
+/// Returns `true` if the child exited and was reaped within `timeout`, or `false`
+/// if `try_wait()` errored or the child remained un-reaped after `timeout`.
+pub fn reap_child_bounded(child: &mut std::process::Child, timeout: Duration, label: &str) -> bool {
+    let _ = label;
+    match child.try_wait() {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let _ = child.kill();
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20).min(timeout - elapsed));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Poll a spawned child with `try_wait()` until it exits or `deadline` expires,
 /// killing and reaping the child on timeout.
 ///
@@ -446,6 +475,27 @@ mod tests {
             assert!(
                 slow_child.try_wait().unwrap().is_some(),
                 "timed out child must be killed and reaped"
+            );
+        }
+    }
+
+    #[test]
+    fn reap_child_bounded_handles_exited_and_running_children() {
+        #[cfg(unix)]
+        {
+            let mut done_child = Command::new("true").spawn().unwrap();
+            let start = std::time::Instant::now();
+            while done_child.try_wait().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(reap_child_bounded(&mut done_child, Duration::from_millis(10), "done-child"));
+
+            let mut slow_child = Command::new("sleep").arg("10").spawn().unwrap();
+            assert!(reap_child_bounded(&mut slow_child, Duration::from_secs(2), "slow-child"));
+            assert!(
+                slow_child.try_wait().unwrap().is_some(),
+                "reap_child_bounded must kill and reap running child"
             );
         }
     }

@@ -10,8 +10,8 @@ pub use inspect::{
 pub use paths::{normalize_path, normalize_path_str};
 pub use process::{
     apply_team_resource_limits, kill_process_group, low_priority_enabled,
-    lower_process_group_priority, parse_low_priority_flag, run_bounded, run_bounded_with_stdin,
-    BoundedOutput, ConfigureProcessGroup,
+    lower_process_group_priority, parse_low_priority_flag, reap_child_bounded, run_bounded,
+    run_bounded_with_stdin, BoundedOutput, ConfigureProcessGroup,
 };
 pub use shell::{command_for_script, default_shell};
 
