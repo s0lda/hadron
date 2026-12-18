@@ -3,8 +3,11 @@ use std::path::{Component, Path, PathBuf};
 /// Strip a leading `file://` scheme (case-insensitive) after trimming ASCII whitespace.
 pub fn strip_file_url_prefix(url: &str) -> Option<&str> {
     let trimmed = url.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        Some(&trimmed[7..])
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        trimmed.get(7..)
     } else {
         None
     }
@@ -187,5 +190,13 @@ mod tests {
             Some("index.html")
         );
         assert_eq!(strip_file_url_prefix("http://localhost:3000"), None);
+
+        // Multi-byte UTF-8 characters spanning byte index 7 must never panic.
+        assert_eq!(strip_file_url_prefix("localhö"), None);
+        assert_eq!(strip_file_url_prefix("http:/é"), None);
+        assert_eq!(strip_file_url_prefix("héllo🚀"), None);
+        assert!(!is_allowed_local_origin("localhö"));
+        assert!(!is_allowed_local_origin("http:/é"));
+        assert!(!is_allowed_local_origin("http://localhö:8080/"));
     }
 }

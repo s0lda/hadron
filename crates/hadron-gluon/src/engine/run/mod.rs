@@ -1295,7 +1295,10 @@ impl super::Engine {
                                 }
                             }
                         }
-                        let locks_path = root.join(".hadron").join("locks.json");
+                        let locks_path = root
+                            .join(".hadron")
+                            .join("locks")
+                            .join("intent_locks.json");
                         if locks_path.exists() {
                             let lock_table =
                                 hadron_lattice::locks::IntentLockTable::load_from_file(&locks_path);
