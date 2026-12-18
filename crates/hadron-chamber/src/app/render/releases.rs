@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.7",
+        date: Some("2026-12-18"),
+        added: &[],
+        changed: &[
+            "Modularized engine/run & chamber/vcs (hadron-gluon, hadron-chamber): Split 4,271-line engine/run.rs into engine/run/{mod,in_flight,dispatch,join,tests}.rs with a single typed InFlight table replacing 6 hand-synced maps, and split 4,520-line vcs.rs into vcs/{mod,diff,branches,graph,github,tests}.rs",
+            "Unified Deferred Startup & Cached resolved_team (hadron-chamber): Unified non-WSL Chamber::new onto the deferred background startup path (StartupReadinessInput::deferred_initial) and cached resolved_team on Chamber to remove per-row team resolution cloning",
+            "Tightened InvariantLinter Allowlists (hadron-gatekeeper, hadron-forge): Removed obsolete is_mcp_root_join_exempt_path and dead lint_file, migrated nucleus.rs to wsl::git_command, and guarded workspace_io.rs, wsl.rs, symbols.rs, and vcs/",
+        ],
+        fixed: &[
+            "Panic Isolation & Truthful Checkpoint Notices (hadron-gluon): Switched run_until_quiesce to join_next_with_id so panicking turns only error their own quark, surfaced checkpoint and superseded-branch archive failures accurately, and aligned the pre-turn lease radar with .hadron/locks/intent_locks.json",
+            "Local-Origin SSRF, Screenshot Jail & Honest Web Stubs (hadron-forge, hadron-forge-mcp, hadron-gluon): Added UTF-8-safe SSOT is_allowed_local_origin and strip_file_url_prefix rejecting userinfo bypasses and supporting IPv6 [::1], hardened is_jailed_screenshot_path against nonexistent-parent traversal, jailed tools/screenshot.rs reads, and replaced fake stubbed web/capture success responses with explicit unimplemented errors",
+            "Serialized Intent Leases & Ledger Warnings (hadron-lattice, hadron-forge-mcp): Protected intent_locks.json against concurrent races and corrupt-table wipes via a WSL-9P-safe create_new sidecar lockfile, wired is_locked_by_other into peers_detect_conflicts, and warned on skipped unparseable or non-UTF-8 ledger lines",
+            "Chamber Flex Wrapping & UTF-8 Cursor Safety (hadron-chamber): Fixed flex overflow in toasts, composer footer, and message headers, and added char-boundary cursor helpers preventing multi-byte UTF-8 slicing panics",
+        ],
+    },
+    Release {
         version: "0.34.6",
         date: Some("2026-12-18"),
         added: &[
