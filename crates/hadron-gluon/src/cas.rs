@@ -31,11 +31,22 @@ impl SemanticCas {
         &self.root_dir
     }
 
+    /// Formats a finalized SHA-256 digest as a lowercase hex string.
+    fn finalize_hex(hasher: Sha256) -> String {
+        use std::fmt::Write;
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for &byte in digest.as_slice() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
     /// Computes deterministic SHA-256 content hash of input bytes.
     pub fn hash_bytes(input: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(input);
-        format!("{:x}", hasher.finalize())
+        Self::finalize_hex(hasher)
     }
 
     /// Computes deterministic content hash across multiple file paths and contents.
@@ -49,7 +60,7 @@ impl SemanticCas {
             hasher.update(content);
             hasher.update(b"\0");
         }
-        format!("{:x}", hasher.finalize())
+        Self::finalize_hex(hasher)
     }
 
     /// Returns `true` if `key` is a single, path-traversal-safe CAS filename key

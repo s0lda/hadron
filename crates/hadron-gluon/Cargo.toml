@@ -10,8 +10,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-rusqlite = { version = "0.31", features = ["bundled"] }
-notify = "8"
+rusqlite = { version = "0.44", features = ["bundled"] }
+notify = "9"
 hadron-lattice = { path = "../hadron-lattice" }
 hadron-gatekeeper = { path = "../hadron-gatekeeper" }
 hadron-forge = { path = "../hadron-forge" }
@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 anyhow = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 async-trait = "0.1"
 ulid = { version = "1", features = ["serde"] }
 tokio = { version = "1", features = [

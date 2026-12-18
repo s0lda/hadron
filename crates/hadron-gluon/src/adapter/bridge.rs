@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Current spec version for the Antigravity Python bridge dependencies and venv configuration.
 /// Bump this whenever minimum package versions or required dependencies change.
@@ -60,9 +59,7 @@ pub enum BridgeHealth {
 
 /// Compute a SHA256 hex digest of the embedded bridge script.
 pub fn compute_script_hash() -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(AGY_ACP_PY.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::cas::SemanticCas::hash_bytes(AGY_ACP_PY.as_bytes())
 }
 
 /// `~/.hadron/bridges/agy` — where the script and its venv live.

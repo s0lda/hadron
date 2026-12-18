@@ -81,7 +81,7 @@ libc = "0.2"
 # same posture hadron-gluon already declares. A workspace build unifies the two
 # anyway; stating it here keeps a standalone `-p hadron-chamber` build hermetic
 # on a machine (Windows) that ships no sqlite.
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [features]
 default = ["gui"]
