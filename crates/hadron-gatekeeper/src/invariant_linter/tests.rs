@@ -10,8 +10,13 @@ fn test_invariant_linter_bans_unqualified_colors() {
     let mut linter = InvariantLinter::new();
     linter.add_forbidden_pattern("One Font Family", r"font_family\s*=\s*.*,");
 
-    let code_bad = "theme.font_family = \"JetBrains Mono, Menlo, monospace\";";
-    let violations = linter.lint_file("crates/hadron-chamber/src/app/theme.rs", code_bad);
+    let diff = "\
+diff --git a/crates/hadron-chamber/src/app/theme.rs b/crates/hadron-chamber/src/app/theme.rs
++++ b/crates/hadron-chamber/src/app/theme.rs
+@@ -1,0 +1,1 @@
++theme.font_family = \"JetBrains Mono, Menlo, monospace\";
+";
+    let violations = linter.lint_diff(diff);
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].rule_name, "One Font Family");
 }
@@ -679,7 +684,7 @@ fn test_invariant_linter_catches_prod_lock_unwrap_expect_and_allows_recovery_com
 }
 
 #[test]
-fn test_invariant_linter_catches_unjailed_mcp_tool_root_join_and_allows_exempts_and_tests() {
+fn test_invariant_linter_catches_unjailed_mcp_tool_root_join_across_all_tools() {
     let linter = InvariantLinter::new();
     let diff = "\
 diff --git a/crates/hadron-forge-mcp/src/tools/edit.rs b/crates/hadron-forge-mcp/src/tools/edit.rs
@@ -707,14 +712,52 @@ diff --git a/crates/hadron-forge-mcp/src/tools/screenshot.rs b/crates/hadron-for
     let violations = linter.lint_diff(diff);
     assert_eq!(
         violations.len(),
-        2,
-        "expected 2 MCP Tool Root Jail Guard violations, got: {violations:?}"
+        4,
+        "expected 4 MCP Tool Root Jail Guard violations (including inspect.rs and screenshot.rs), got: {violations:?}"
     );
     assert!(violations
         .iter()
         .all(|v| v.rule_name == "MCP Tool Root Jail Guard"));
     assert_eq!(violations[0].file_path, "crates/hadron-forge-mcp/src/tools/edit.rs");
     assert_eq!(violations[1].file_path, "crates/hadron-forge-mcp/src/tools/edit.rs");
+    assert_eq!(violations[2].file_path, "crates/hadron-forge-mcp/src/tools/inspect.rs");
+    assert_eq!(violations[3].file_path, "crates/hadron-forge-mcp/src/tools/screenshot.rs");
+}
+
+#[test]
+fn test_invariant_linter_guards_nucleus_git_and_modularized_chamber_backend_files() {
+    let linter = InvariantLinter::new();
+    let raw_git = concat!("std::process::Command::new(\"", "git", "\")");
+    let diff = format!(
+        "\
+diff --git a/crates/hadron-forge/src/nucleus.rs b/crates/hadron-forge/src/nucleus.rs
++++ b/crates/hadron-forge/src/nucleus.rs
+@@ -130,1 +130,2 @@ fn git_in_dir()
++    let _c = {raw_git};
+diff --git a/crates/hadron-chamber/src/vcs/github.rs b/crates/hadron-chamber/src/vcs/github.rs
++++ b/crates/hadron-chamber/src/vcs/github.rs
+@@ -10,1 +10,2 @@ fn fetch()
++    let _out = cmd.output();
+diff --git a/crates/hadron-chamber/src/workspace_io.rs b/crates/hadron-chamber/src/workspace_io.rs
++++ b/crates/hadron-chamber/src/workspace_io.rs
+@@ -10,1 +10,2 @@ fn probe()
++    let _out = cmd.output();
+diff --git a/crates/hadron-chamber/src/wsl.rs b/crates/hadron-chamber/src/wsl.rs
++++ b/crates/hadron-chamber/src/wsl.rs
+@@ -10,1 +10,2 @@ fn probe()
++    let _out = cmd.output();
+diff --git a/crates/hadron-chamber/src/symbols.rs b/crates/hadron-chamber/src/symbols.rs
++++ b/crates/hadron-chamber/src/symbols.rs
+@@ -10,1 +10,2 @@ fn probe()
++    let _out = cmd.output();
+"
+    );
+    let violations = linter.lint_diff(&diff);
+    assert_eq!(violations.len(), 5, "expected 5 violations, got: {violations:?}");
+    assert_eq!(violations[0].file_path, "crates/hadron-forge/src/nucleus.rs");
+    assert!(violations[1..]
+        .iter()
+        .all(|v| v.rule_name == "Backend Unbounded Subprocess Guard"));
 }
 
 #[test]

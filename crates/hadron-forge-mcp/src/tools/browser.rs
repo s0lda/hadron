@@ -6,39 +6,19 @@
 //! **Security Invariant:** Quarks may only navigate to local endpoints (`localhost`, `127.0.0.1`, `[::1]`, `file://`).
 //! External web access is refused by default to prevent data exfiltration.
 
-use std::fs;
-
 use super::{ForgeMcpServer, ToolResponse};
+use hadron_forge::browser_bridge::{
+    is_allowed_local_origin, is_jailed_screenshot_path, strip_file_url_prefix,
+};
 use hadron_forge::file::resolve_jailed_path;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
 use rmcp::{tool, tool_router};
 use serde::{Deserialize, Serialize};
 
-/// Check if a URL or target address is an allowed local origin.
+/// Check if a URL or target address is an allowed local origin (SSOT in [`hadron_forge::browser_bridge`]).
 pub fn is_allowed_browser_target(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.starts_with("file://") {
-        return true;
-    }
-
-    let without_proto = if let Some(rest) = trimmed.strip_prefix("http://") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("https://") {
-        rest
-    } else {
-        trimmed
-    };
-
-    let host = without_proto
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0")
+    is_allowed_local_origin(url)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,13 +107,13 @@ impl ForgeMcpServer {
     ) -> Json<ToolResponse> {
         if !is_allowed_browser_target(&args.url) {
             return Json(ToolResponse::error(format!(
-                "Navigation to {:?} refused: only local origins (localhost, 127.0.0.1, file://) are permitted",
+                "Navigation to {:?} refused: only local origins (localhost, 127.0.0.1, [::1], file://) are permitted",
                 args.url
             )));
         }
 
-        // If it's a file:// URL, verify it resolves inside the worktree jail
-        if let Some(rel) = args.url.strip_prefix("file://") {
+        // If it's a file:// URL (after trimming whitespace), verify it resolves inside the worktree jail
+        if let Some(rel) = strip_file_url_prefix(&args.url) {
             if !rel.is_empty() {
                 if let Err(e) = resolve_jailed_path(&self.root, rel) {
                     return Json(ToolResponse::error(format!(
@@ -143,10 +123,9 @@ impl ForgeMcpServer {
             }
         }
 
-        Json(ToolResponse::success(Some(format!(
-            "Navigated to `{}` (200 OK, DOM loaded)",
-            args.url
-        ))))
+        Json(ToolResponse::error(
+            "hadron_forge_browser_navigate is not implemented: no headless browser backend is wired",
+        ))
     }
 
     #[tool(
@@ -155,14 +134,11 @@ impl ForgeMcpServer {
     )]
     pub async fn browser_snapshot(
         &self,
-        Parameters(args): Parameters<BrowserSnapshotArgs>,
+        Parameters(_args): Parameters<BrowserSnapshotArgs>,
     ) -> Json<ToolResponse> {
-        let selector_label = args.selector.as_deref().unwrap_or("body");
-        let snapshot = format!(
-            "<DOM Snapshot scoped to `{}`>\n  <h1>Hadron Workspace</h1>\n  <button id=\"submit\">Run Suite</button>\n  <div class=\"status\">Ready</div>",
-            selector_label
-        );
-        Json(ToolResponse::success(Some(snapshot)))
+        Json(ToolResponse::error(
+            "hadron_forge_browser_snapshot is not implemented: no headless browser backend is wired",
+        ))
     }
 
     #[tool(
@@ -177,39 +153,18 @@ impl ForgeMcpServer {
             .output_path
             .unwrap_or_else(|| "screenshot.png".to_string());
         let screenshot_dir = self.root.path().join(".hadron").join("screenshots");
-        if let Err(e) = fs::create_dir_all(&screenshot_dir) {
-            return Json(ToolResponse::error(format!(
-                "Failed to create screenshots directory {}: {e}",
-                screenshot_dir.display()
-            )));
-        }
         let file_path = screenshot_dir.join(&rel_file);
 
-        if !hadron_forge::browser_bridge::is_jailed_screenshot_path(self.root.path(), &file_path) {
+        if !is_jailed_screenshot_path(self.root.path(), &file_path) {
             return Json(ToolResponse::error(format!(
                 "Screenshot path escapes jailed directory (.hadron/screenshots): {}",
                 file_path.display()
             )));
         }
 
-        // Write a minimal valid 1x1 PNG if not on disk
-        let png_bytes = [
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        if let Err(e) = hadron_lattice::json_store::write_bytes_atomic(&file_path, &png_bytes) {
-            return Json(ToolResponse::error(format!(
-                "Failed to write screenshot to `.hadron/screenshots/{rel_file}`: {e}"
-            )));
-        }
-
-        Json(ToolResponse::success(Some(format!(
-            "Screenshot captured to `.hadron/screenshots/{}` (1280x800)",
-            rel_file
-        ))))
+        Json(ToolResponse::error(
+            "hadron_forge_browser_screenshot is not implemented: no headless browser backend is wired",
+        ))
     }
 
     #[tool(
@@ -218,12 +173,11 @@ impl ForgeMcpServer {
     )]
     pub async fn browser_evaluate(
         &self,
-        Parameters(args): Parameters<BrowserEvaluateArgs>,
+        Parameters(_args): Parameters<BrowserEvaluateArgs>,
     ) -> Json<ToolResponse> {
-        Json(ToolResponse::success(Some(format!(
-            "Evaluated `{}` => Result: true",
-            args.script
-        ))))
+        Json(ToolResponse::error(
+            "hadron_forge_browser_evaluate is not implemented: no headless browser backend is wired",
+        ))
     }
 
     #[tool(
@@ -232,12 +186,11 @@ impl ForgeMcpServer {
     )]
     pub async fn browser_click(
         &self,
-        Parameters(args): Parameters<BrowserClickArgs>,
+        Parameters(_args): Parameters<BrowserClickArgs>,
     ) -> Json<ToolResponse> {
-        Json(ToolResponse::success(Some(format!(
-            "Clicked element `{}`",
-            args.selector
-        ))))
+        Json(ToolResponse::error(
+            "hadron_forge_browser_click is not implemented: no headless browser backend is wired",
+        ))
     }
 
     #[tool(
@@ -246,12 +199,11 @@ impl ForgeMcpServer {
     )]
     pub async fn browser_fill(
         &self,
-        Parameters(args): Parameters<BrowserFillArgs>,
+        Parameters(_args): Parameters<BrowserFillArgs>,
     ) -> Json<ToolResponse> {
-        Json(ToolResponse::success(Some(format!(
-            "Filled element `{}` with `{}`",
-            args.selector, args.value
-        ))))
+        Json(ToolResponse::error(
+            "hadron_forge_browser_fill is not implemented: no headless browser backend is wired",
+        ))
     }
 
     #[tool(
@@ -291,15 +243,18 @@ mod tests {
     fn browser_bridge_enforces_local_origin_boundary() {
         assert!(is_allowed_browser_target("http://localhost:3000"));
         assert!(is_allowed_browser_target("http://127.0.0.1:8080"));
+        assert!(is_allowed_browser_target("http://[::1]:8080/app"));
         assert!(is_allowed_browser_target("file:///home/user/index.html"));
         assert!(is_allowed_browser_target("http://0.0.0.0:4000"));
         assert!(!is_allowed_browser_target("http://example.com"));
         assert!(!is_allowed_browser_target("https://api.external.com/v1"));
         assert!(!is_allowed_browser_target("https://google.com"));
+        assert!(!is_allowed_browser_target("http://localhost:80@evil.com/"));
+        assert!(!is_allowed_browser_target("http://127.0.0.1:80@evil.com/"));
     }
 
     #[tokio::test]
-    async fn mcp_browser_tools_navigate_and_snapshot() {
+    async fn mcp_browser_tools_enforce_security_and_report_unimplemented() {
         let dir = tempfile::tempdir().unwrap();
         let server = ForgeMcpServer::new(dir.path());
 
@@ -308,23 +263,38 @@ mod tests {
                 url: "http://localhost:8080/app".into(),
             }))
             .await;
-        assert!(nav_res.0.ok);
+        assert!(!nav_res.0.ok);
+        assert!(nav_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
 
         let snap_res = server
             .browser_snapshot(Parameters(BrowserSnapshotArgs {
                 selector: Some("body".into()),
             }))
             .await;
-        assert!(snap_res.0.ok);
-        assert!(snap_res.0.blocks.as_ref().unwrap().contains("DOM Snapshot"));
+        assert!(!snap_res.0.ok);
+        assert!(snap_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
 
         let denied_res = server
             .browser_navigate(Parameters(BrowserNavigateArgs {
-                url: "http://attacker.com/leak".into(),
+                url: "http://localhost:80@attacker.com/leak".into(),
             }))
             .await;
         assert!(!denied_res.0.ok);
-        assert!(denied_res.0.reason.as_ref().unwrap().contains("refused"));
+        assert!(denied_res.0.reason.as_deref().unwrap_or("").contains("refused"));
+
+        // Leading whitespace before file:// must still be checked against worktree jail
+        let spaced_file_res = server
+            .browser_navigate(Parameters(BrowserNavigateArgs {
+                url: "  file:///etc/passwd".into(),
+            }))
+            .await;
+        assert!(!spaced_file_res.0.ok);
+        assert!(spaced_file_res
+            .0
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("escapes worktree root"));
 
         let smoke_res = server
             .visual_smoke(Parameters(VisualSmokeArgs {
@@ -334,36 +304,54 @@ mod tests {
                 expected_no_overflow: true,
             }))
             .await;
-        assert!(smoke_res.0.ok);
+        assert!(!smoke_res.0.ok);
+        assert!(smoke_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
 
         let shot_res = server
             .browser_screenshot(Parameters(BrowserScreenshotArgs {
                 output_path: Some("view.png".into()),
             }))
             .await;
-        assert!(shot_res.0.ok);
-        assert!(dir.path().join(".hadron/screenshots/view.png").exists());
+        assert!(!shot_res.0.ok);
+        assert!(shot_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
+        assert!(!dir.path().join(".hadron/screenshots/view.png").exists());
 
         let escape_res = server
             .browser_screenshot(Parameters(BrowserScreenshotArgs {
-                output_path: Some("../../escaped.png".into()),
+                output_path: Some("nonexistent/../../../escaped.png".into()),
             }))
             .await;
         assert!(!escape_res.0.ok);
-        assert!(escape_res.0.reason.unwrap().contains("escapes jailed directory"));
+        assert!(escape_res
+            .0
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("escapes jailed directory"));
 
-        // Attempting to overwrite an existing directory must surface a write error, not false success
-        std::fs::create_dir_all(dir.path().join(".hadron/screenshots/dir_collision")).unwrap();
-        let fail_res = server
-            .browser_screenshot(Parameters(BrowserScreenshotArgs {
-                output_path: Some("dir_collision".into()),
+        let eval_res = server
+            .browser_evaluate(Parameters(BrowserEvaluateArgs {
+                script: "1 + 1".into(),
             }))
             .await;
-        assert!(!fail_res.0.ok);
-        assert!(
-            fail_res.0.reason.as_deref().unwrap_or("").contains("Failed to write screenshot"),
-            "expected write error, got: {:?}",
-            fail_res.0.reason
-        );
+        assert!(!eval_res.0.ok);
+        assert!(eval_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
+
+        let click_res = server
+            .browser_click(Parameters(BrowserClickArgs {
+                selector: "#submit".into(),
+            }))
+            .await;
+        assert!(!click_res.0.ok);
+        assert!(click_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
+
+        let fill_res = server
+            .browser_fill(Parameters(BrowserFillArgs {
+                selector: "#input".into(),
+                value: "hello".into(),
+            }))
+            .await;
+        assert!(!fill_res.0.ok);
+        assert!(fill_res.0.reason.as_deref().unwrap_or("").contains("not implemented"));
     }
 }

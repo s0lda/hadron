@@ -24,7 +24,6 @@ pub(super) fn is_test_or_build_path(path: &str) -> bool {
 pub(super) fn is_wsl_command_exempt_path(path: &str) -> bool {
     path.ends_with("/wsl.rs")
         || path == "wsl.rs"
-        || path.ends_with("crates/hadron-forge/src/nucleus.rs")
         || path.ends_with("crates/hadron-gatekeeper/src/invariant_linter.rs")
         || path.contains("crates/hadron-gatekeeper/src/invariant_linter/")
 }
@@ -83,11 +82,6 @@ pub(super) fn is_mcp_tools_path(path: &str) -> bool {
     path.ends_with(".rs") && path.contains("crates/hadron-forge-mcp/src/tools/")
 }
 
-pub(super) fn is_mcp_root_join_exempt_path(path: &str) -> bool {
-    path.ends_with("crates/hadron-forge-mcp/src/tools/inspect.rs")
-        || path.ends_with("crates/hadron-forge-mcp/src/tools/screenshot.rs")
-}
-
 pub(super) fn is_backend_subprocess_guarded_path(path: &str) -> bool {
     let norm = path.replace('\\', "/");
     if !norm.ends_with(".rs") {
@@ -108,17 +102,21 @@ pub(super) fn is_backend_subprocess_guarded_path(path: &str) -> bool {
     ];
     // Non-UI Chamber backend modules must also route subprocesses through `run_bounded`,
     // while `crates/hadron-chamber/src/sys.rs` stays excluded for interactive OS file dialogs.
-    const CHAMBER_BACKEND_FILES: [&str; 6] = [
+    const CHAMBER_BACKEND_FILES: [&str; 9] = [
         "crates/hadron-chamber/src/headless_runner.rs",
         "crates/hadron-chamber/src/launcher.rs",
         "crates/hadron-chamber/src/vcs.rs",
         "crates/hadron-chamber/src/rpc_client.rs",
+        "crates/hadron-chamber/src/workspace_io.rs",
+        "crates/hadron-chamber/src/wsl.rs",
+        "crates/hadron-chamber/src/symbols.rs",
         "crates/hadron-chamber/src/app/update.rs",
         "crates/hadron-chamber/src/app/command_helpers.rs",
     ];
     BACKEND_SRC_PREFIXES
         .iter()
         .any(|prefix| norm.contains(prefix))
+        || norm.contains("crates/hadron-chamber/src/vcs/")
         || CHAMBER_BACKEND_FILES
             .iter()
             .any(|suffix| norm.ends_with(suffix))

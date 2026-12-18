@@ -130,9 +130,7 @@ pub fn distill_lesson(
 pub(crate) fn git_in_dir(cwd: &Path) -> std::process::Command {
     #[cfg(not(windows))]
     if let Some((_distro, linux_cwd)) = hadron_lattice::wsl::parse_wsl_unc_path(cwd) {
-        let mut c = std::process::Command::new("git");
-        c.current_dir(linux_cwd);
-        return c;
+        return hadron_lattice::wsl::git_command(&linux_cwd);
     }
     hadron_lattice::wsl::git_command(cwd)
 }

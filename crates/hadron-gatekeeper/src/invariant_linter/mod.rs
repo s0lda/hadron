@@ -29,8 +29,7 @@ use paths::{
     is_atomic_write_ssot_path, is_backend_subprocess_guarded_path, is_chamber_render_path,
     is_chamber_source_path, is_chamber_strict_ui_path, is_chamber_sys_path, is_chamber_ui_method_path,
     is_chamber_ui_path, is_chamber_widgets_path, is_common_test_path, is_danger_token_exempt_path,
-    is_hadron_workspace_path, is_mcp_root_join_exempt_path, is_mcp_tools_path,
-    is_test_or_build_path, is_wsl_command_exempt_path,
+    is_hadron_workspace_path, is_mcp_tools_path, is_test_or_build_path, is_wsl_command_exempt_path,
 };
 use scanners::{
     has_event_handler_opener, has_window_state_hook, is_background_offload_marker,
@@ -624,7 +623,6 @@ impl InvariantLinter {
                 // through `resolve_jailed_path*`, never raw `self.root.join(...)` / `self.root.path().join(...)`.
                 if is_prod_rs
                     && is_mcp_tools_path(&current_file)
-                    && !is_mcp_root_join_exempt_path(&current_file)
                     && !is_comment_or_string_line(trimmed)
                     && has_unjailed_mcp_root_join(trimmed)
                 {
@@ -873,93 +871,5 @@ impl InvariantLinter {
             blocks: violations,
             warnings,
         }
-    }
-
-    pub fn lint_file(&self, path: &str, content: &str) -> Vec<InvariantViolation> {
-        // If content looks like a unified diff, parse as diff
-        if content.starts_with("diff --git") || content.contains("\n+++ b/") {
-            return self.lint_diff(content);
-        }
-
-        let mut violations = Vec::new();
-        let mut cfg_test = CfgTestTracker::new();
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let (brace_scan_text, in_cfg_test) = cfg_test.begin_line(line);
-
-            if path.ends_with(".rs") && !is_test_or_build_path(path) {
-                if (trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow("))
-                    && trimmed.contains("dead_code")
-                {
-                    push_unless_waived(
-                        &mut violations,
-                        trimmed,
-                        None,
-                        InvariantViolation {
-                            rule_name: "Ban Allow Dead Code".to_string(),
-                            file_path: path.to_string(),
-                            line_number: idx + 1,
-                            snippet: trimmed.to_string(),
-                        },
-                    );
-                }
-            }
-
-            for (name, re) in &self.rules {
-                if name == "Ban Allow Dead Code" {
-                    continue;
-                }
-                if re.is_match(line) {
-                    push_unless_waived(
-                        &mut violations,
-                        line,
-                        None,
-                        InvariantViolation {
-                            rule_name: name.clone(),
-                            file_path: path.to_string(),
-                            line_number: idx + 1,
-                            snippet: trimmed.to_string(),
-                        },
-                    );
-                }
-            }
-
-            if !self.project_rules.is_empty() {
-                let raw_line = line.strip_suffix('\r').unwrap_or(line);
-                let in_test_context =
-                    is_common_test_path(path) || (path.ends_with(".rs") && in_cfg_test);
-                for rule in &self.project_rules {
-                    if rule.severity != RuleSeverity::Block
-                        || !rule_applies_to_file(rule, path, in_test_context)
-                    {
-                        continue;
-                    }
-                    if rule.regex.is_match(raw_line) {
-                        push_unless_waived(
-                            &mut violations,
-                            raw_line,
-                            Some(&rule.id),
-                            InvariantViolation {
-                                rule_name: if rule.name.trim().is_empty() {
-                                    rule.id.clone()
-                                } else {
-                                    rule.name.clone()
-                                },
-                                file_path: path.to_string(),
-                                line_number: idx + 1,
-                                snippet: if rule.message.trim().is_empty() {
-                                    trimmed.to_string()
-                                } else {
-                                    format!("{trimmed} — {}", rule.message.trim())
-                                },
-                            },
-                        );
-                    }
-                }
-            }
-
-            cfg_test.finish_line(brace_scan_text);
-        }
-        violations
     }
 }

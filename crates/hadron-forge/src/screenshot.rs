@@ -108,9 +108,6 @@ impl ScreenshotManager {
         filename: Option<&str>,
         target: Option<ScreenshotTarget>,
     ) -> Result<ScreenshotMetadata, ForgeError> {
-        let dir = self.screenshots_dir();
-        fs::create_dir_all(&dir).map_err(|e| ForgeError::Io(format!("failed to create screenshots dir: {e}")))?;
-
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -123,8 +120,11 @@ impl ScreenshotManager {
 
         let target_path = validate_screenshot_path(&self.root, &fname)?;
 
-        // Perform capture via platform tools or fallback synthetic image
         let (width, height, bytes) = self.execute_capture(&target_path, target)?;
+
+        let dir = self.screenshots_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|e| ForgeError::Io(format!("failed to create screenshots dir: {e}")))?;
 
         let byte_size = bytes.len() as u64;
         fs::write(&target_path, bytes)
@@ -266,23 +266,10 @@ impl ScreenshotManager {
         _target_path: &Path,
         _target: Option<ScreenshotTarget>,
     ) -> Result<(u32, u32, Vec<u8>), ForgeError> {
-        // Minimal valid 1x1 transparent PNG payload header
-        // Signature: 89 50 4E 47 0D 0A 1A 0A
-        // IHDR chunk: 00 00 00 0D 49 48 44 52 00 00 00 01 00 00 00 01 08 06 00 00 00 1F 15 C4 89
-        // IDAT chunk: 00 00 00 0A 49 44 41 54 78 9C 63 00 01 00 00 05 00 01 0D 0A 2D B4
-        // IEND chunk: 00 00 00 00 49 45 4E 44 AE 42 60 82
-        let minimal_png: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG Header
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR
-            0x00, 0x00, 0x07, 0x80, // width: 1920
-            0x00, 0x00, 0x04, 0x38, // height: 1080
-            0x08, 0x06, 0x00, 0x00, 0x00, 0xE0, 0xD4, 0x1A, 0x77,
-            0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, // IDAT
-            0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
-            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82, // IEND
-        ];
-
-        Ok((1920, 1080, minimal_png.to_vec()))
+        Err(ForgeError::Rejected(
+            "desktop/window screenshot capture is not implemented: no screen-capture backend is wired"
+                .into(),
+        ))
     }
 }
 
@@ -318,17 +305,24 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_capture_list_and_prune() {
+    fn screenshot_capture_returns_unimplemented_and_list_prune_operate_on_real_files() {
         let temp = tempfile::tempdir().unwrap();
         let root = Root::new(temp.path().to_path_buf());
         let manager = ScreenshotManager::new(root);
 
-        let cap1 = manager.capture(Some("shot1.png"), None).unwrap();
-        assert_eq!(cap1.filename, "shot1.png");
-        assert!(cap1.byte_size > 0);
+        // Traversal is rejected before unimplemented error
+        let traversal = manager.capture(Some("../escape.png"), None).unwrap_err();
+        assert!(traversal.to_string().contains("directory traversal"));
 
-        let cap2 = manager.capture(Some("shot2.png"), None).unwrap();
-        assert_eq!(cap2.filename, "shot2.png");
+        // Capture refuses to write a fake PNG
+        let cap_err = manager.capture(Some("shot1.png"), None).unwrap_err();
+        assert!(cap_err.to_string().contains("not implemented"));
+        assert!(!manager.screenshots_dir().exists());
+
+        // Seed real files to verify list & prune
+        fs::create_dir_all(manager.screenshots_dir()).unwrap();
+        fs::write(manager.screenshots_dir().join("shot1.png"), b"png1").unwrap();
+        fs::write(manager.screenshots_dir().join("shot2.png"), b"png2").unwrap();
 
         let list = manager.list().unwrap();
         assert_eq!(list.len(), 2);

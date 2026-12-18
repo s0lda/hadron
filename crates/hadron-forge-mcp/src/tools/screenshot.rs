@@ -4,6 +4,7 @@
 //! allowing agents to capture and verify graphical UI without risk of PII leakage.
 
 use super::{ForgeMcpServer, ToolResponse};
+use hadron_forge::file::resolve_jailed_path;
 use hadron_forge::screenshot::{Region, ScreenshotManager, ScreenshotTarget};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
@@ -81,10 +82,9 @@ impl ForgeMcpServer {
 
         match manager.capture(args.filename.as_deref(), target) {
             Ok(meta) => {
-                let full_path = self.root.path().join(&meta.path);
-                let base64_png = std::fs::read(&full_path)
-                    .or_else(|_| std::fs::read(&meta.path))
+                let base64_png = resolve_jailed_path(&self.root, &meta.path)
                     .ok()
+                    .and_then(|jailed| std::fs::read(&jailed).ok())
                     .map(|bytes| {
                         use base64::Engine;
                         base64::prelude::BASE64_STANDARD.encode(&bytes)
@@ -154,7 +154,7 @@ pub mod tests {
         let temp = tempdir().unwrap();
         let server = ForgeMcpServer::new(temp.path().to_path_buf());
 
-        // Capture
+        // Capture returns honest unimplemented error without creating fake PNGs
         let cap_res = server
             .screenshot_capture(Parameters(ScreenshotCaptureArgs {
                 filename: Some("ui-test.png".into()),
@@ -164,9 +164,18 @@ pub mod tests {
                 display: None,
             }))
             .await;
-        assert!(cap_res.0.ok);
-        let blocks = cap_res.0.blocks.unwrap();
-        assert!(blocks.contains("ui-test.png"));
+        assert!(!cap_res.0.ok);
+        assert!(cap_res
+            .0
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("not implemented"));
+
+        // Seed a real screenshot file to verify list & prune
+        let shots_dir = temp.path().join(".hadron").join("screenshots");
+        std::fs::create_dir_all(&shots_dir).unwrap();
+        std::fs::write(shots_dir.join("ui-test.png"), b"real-png-bytes").unwrap();
 
         // List
         let list_res = server.screenshot_list().await;

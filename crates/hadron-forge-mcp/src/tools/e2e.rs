@@ -135,7 +135,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn e2e_tool_runs_assertions_and_captures_screenshot() {
+    async fn e2e_tool_reports_unimplemented_without_creating_fake_screenshot() {
         let temp = tempfile::tempdir().unwrap();
         let server = ForgeMcpServer::new(temp.path());
 
@@ -154,16 +154,6 @@ mod tests {
                     E2eStepArgs::Navigate {
                         url: "file://index.html".into(),
                     },
-                    E2eStepArgs::AssertElementExists {
-                        selector: "h1".into(),
-                    },
-                    E2eStepArgs::AssertText {
-                        selector: "h1".into(),
-                        expected_contains: "Welcome".into(),
-                    },
-                    E2eStepArgs::Click {
-                        selector: "submit".into(),
-                    },
                     E2eStepArgs::Screenshot {
                         output_path: "verify_page.png".into(),
                     },
@@ -171,9 +161,14 @@ mod tests {
             }))
             .await;
 
-        assert!(res.0.ok);
-        assert!(res.0.blocks.unwrap().contains("Basic Page Check"));
-        assert!(temp
+        assert!(!res.0.ok);
+        assert!(res
+            .0
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("not implemented"));
+        assert!(!temp
             .path()
             .join(".hadron/screenshots/verify_page.png")
             .exists());
