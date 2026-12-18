@@ -175,6 +175,16 @@ pub fn read_events(path: &Path) -> std::io::Result<Vec<Event>> {
 /// and un-parseable lines are skipped (same contract as [`read_events`]). A
 /// missing file yields `(vec![], offset)`.
 pub fn read_new(path: &Path, offset: u64) -> std::io::Result<(Vec<Event>, u64)> {
+    read_new_with_warning_sink(path, offset, |msg| {
+        crate::term::warn(crate::term::Source::Gluon, msg);
+    })
+}
+
+fn read_new_with_warning_sink(
+    path: &Path,
+    offset: u64,
+    mut on_warn: impl FnMut(&str),
+) -> std::io::Result<(Vec<Event>, u64)> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), offset)),
@@ -194,10 +204,19 @@ pub fn read_new(path: &Path, offset: u64) -> std::io::Result<(Vec<Event>, u64)> 
     let consumed = complete.len() as u64;
 
     let mut out = Vec::new();
+    let mut line_offset = offset;
     for line in complete.split(|&b| b == b'\n') {
+        let this_offset = line_offset;
+        line_offset = line_offset.saturating_add(line.len() as u64 + 1);
         let text = match std::str::from_utf8(line) {
             Ok(t) => t.trim(),
-            Err(_) => continue,
+            Err(err) => {
+                on_warn(&format!(
+                    "skipping non-UTF-8 ledger line in {} at byte {this_offset}: {err}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         if text.is_empty() {
             continue;
@@ -208,7 +227,13 @@ pub fn read_new(path: &Path, offset: u64) -> std::io::Result<(Vec<Event>, u64)> 
             for item in serde_json::Deserializer::from_str(text).into_iter::<Event>() {
                 match item {
                     Ok(ev) => out.push(ev),
-                    Err(_) => break,
+                    Err(err) => {
+                        on_warn(&format!(
+                            "skipping unparseable ledger line in {} at byte {this_offset}: {err}",
+                            path.display()
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -460,5 +485,65 @@ mod tests {
 
         let after = read_events(&path).unwrap();
         assert_eq!(after, vec![post1, post2]);
+    }
+
+    #[test]
+    fn read_new_warns_on_unparseable_and_non_utf8_lines_while_skipping() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("field.jsonl");
+        let e1 = Event::new(Actor::Human, None, Kind::Message { body: "first".into() });
+        let e2 = Event::new(Actor::Human, None, Kind::Message { body: "second".into() });
+        let mut raw = Vec::new();
+        raw.extend_from_slice(serde_json::to_string(&e1).unwrap().as_bytes());
+        raw.push(b'\n');
+        raw.extend_from_slice(b"{corrupt json\n");
+        raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        raw.extend_from_slice(serde_json::to_string(&e2).unwrap().as_bytes());
+        raw.push(b'\n');
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut warnings = Vec::new();
+        let (events, off) = read_new_with_warning_sink(&path, 0, |msg| {
+            warnings.push(msg.to_string());
+        })
+        .unwrap();
+
+        assert_eq!(events, vec![e1, e2]);
+        assert_eq!(off, raw.len() as u64);
+        assert_eq!(warnings.len(), 2, "expected 2 warnings, got: {warnings:?}");
+        assert!(
+            warnings[0].contains("unparseable ledger line") && warnings[0].contains("field.jsonl"),
+            "unexpected json warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("non-UTF-8 ledger line") && warnings[1].contains("field.jsonl"),
+            "unexpected utf-8 warning: {}",
+            warnings[1]
+        );
+
+        // Concatenated valid JSON objects on one line must recover with zero warnings.
+        let concat_path = dir.path().join("concat.jsonl");
+        let e3 = Event::new(Actor::Human, None, Kind::Message { body: "a".into() });
+        let e4 = Event::new(Actor::Human, None, Kind::Message { body: "b".into() });
+        std::fs::write(
+            &concat_path,
+            format!(
+                "{}{}\n",
+                serde_json::to_string(&e3).unwrap(),
+                serde_json::to_string(&e4).unwrap()
+            ),
+        )
+        .unwrap();
+        let mut concat_warnings = Vec::new();
+        let (concat_events, _) = read_new_with_warning_sink(&concat_path, 0, |msg| {
+            concat_warnings.push(msg.to_string());
+        })
+        .unwrap();
+        assert_eq!(concat_events, vec![e3, e4]);
+        assert!(
+            concat_warnings.is_empty(),
+            "valid concatenated events must not warn: {concat_warnings:?}"
+        );
     }
 }

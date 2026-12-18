@@ -4,11 +4,118 @@
 //! concurrent write overlap while keeping orthogonal tasks parallel.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 use crate::QuarkId;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
+
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_STALE_LOCK_AGE: Duration = Duration::from_secs(30);
+
+fn sidecar_lock_path(target: &Path) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("intent_locks.json"));
+    name.push(".lock");
+    target.with_file_name(name)
+}
+
+/// Cross-process WSL-9P-safe atomic lockfile guard (`OpenOptions::create_new`,
+/// never `File::lock`/`LockFileEx`), with stale lock eviction and RAII cleanup.
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl FileLockGuard {
+    fn acquire(target: &Path, timeout: Duration, stale_after: Duration) -> Result<Self, String> {
+        let lock_path = sidecar_lock_path(target);
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create lock dir {}: {e}", parent.display()))?;
+        }
+
+        let start = Instant::now();
+        let mut backoff = Duration::from_millis(5);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    if let Err(err) = writeln!(file, "pid={}", std::process::id()) {
+                        crate::term::warn(
+                            crate::term::Source::Gluon,
+                            &format!("failed to write pid to lockfile {}: {err}", lock_path.display()),
+                        );
+                    }
+                    // Drop the file handle immediately so stale cleanup can rename/unlink on Windows.
+                    drop(file);
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Self::try_evict_stale(&lock_path, stale_after) {
+                        continue;
+                    }
+                    if start.elapsed() >= timeout {
+                        return Err(format!(
+                            "timed out waiting for intent lockfile {}",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    return Err(format!("create lockfile {}: {e}", lock_path.display()));
+                }
+            }
+        }
+    }
+
+    fn try_evict_stale(lock_path: &Path, stale_after: Duration) -> bool {
+        let modified = match std::fs::metadata(lock_path).and_then(|m| m.modified()) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let age = SystemTime::now().duration_since(modified).unwrap_or_default();
+        if age < stale_after {
+            return false;
+        }
+        let mut stale_name = lock_path
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+            .unwrap_or_default();
+        stale_name.push(format!(".stale.{}", Ulid::new()));
+        let stale_path = lock_path.with_file_name(stale_name);
+        if std::fs::rename(lock_path, &stale_path).is_ok() {
+            Self::remove_lock_file(&stale_path);
+            return true;
+        }
+        false
+    }
+
+    fn remove_lock_file(path: &Path) {
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                crate::term::warn(
+                    crate::term::Source::Gluon,
+                    &format!("failed to remove intent lockfile {}: {err}", path.display()),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        Self::remove_lock_file(&self.path);
+    }
+}
 
 /// An acquired lock lease representing exclusive write intent over a set of paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +157,8 @@ impl IntentLockTable {
 
         let mut conflicts = Vec::new();
         for p in paths {
-            if let Some((holder, _, _, _)) = self.locks.get(p) {
-                if holder != &quark {
-                    conflicts.push(p.clone());
-                }
+            if self.is_locked_by_other(p, &quark) {
+                conflicts.push(p.clone());
             }
         }
 
@@ -91,7 +196,7 @@ impl IntentLockTable {
     }
 
     /// Check if a path is currently locked by a different quark.
-    pub fn is_locked_by_other(&self, path: &PathBuf, quark: &QuarkId) -> bool {
+    pub fn is_locked_by_other(&self, path: &Path, quark: &QuarkId) -> bool {
         if let Some((holder, _, acquired, ttl)) = self.locks.get(path) {
             if acquired.elapsed() < *ttl && holder != quark {
                 return true;
@@ -149,35 +254,76 @@ impl IntentLockTable {
         }
     }
 
-    /// Load persisted leases from disk, restoring active ones with their original IDs.
-    pub fn load_from_file(path: &std::path::Path) -> Self {
+    /// Load persisted leases from disk, returning `Ok(empty)` if the file does not exist
+    /// and `Err` if the file exists but is unreadable or corrupt JSON (so callers never
+    /// silently wipe active leases on a subsequent save).
+    pub fn try_load_from_file(path: &Path) -> Result<Self, String> {
         let mut table = Self::new();
-        if let Ok(data) = std::fs::read_to_string(path) {
-            if let Ok(leases) = serde_json::from_str::<Vec<LockLease>>(&data) {
-                let now = chrono::Utc::now();
-                for lease in leases {
-                    if lease.expires_at > now {
-                        if let Ok(remaining) = (lease.expires_at - now).to_std() {
-                            table.restore_lease(lease, remaining);
-                        }
-                    }
+        let Some(leases) = crate::json_store::read_json_if_exists::<Vec<LockLease>>(path)? else {
+            return Ok(table);
+        };
+        let now = chrono::Utc::now();
+        for lease in leases {
+            if lease.expires_at > now {
+                if let Ok(remaining) = (lease.expires_at - now).to_std() {
+                    table.restore_lease(lease, remaining);
                 }
             }
         }
-        table
+        Ok(table)
+    }
+
+    /// Best-effort read-only load of persisted leases from disk.
+    /// Logs a warning and returns an empty table if the file is unreadable or corrupt,
+    /// without modifying the file on disk. Read-modify-write callers must use
+    /// [`Self::update_file`] or [`Self::try_load_from_file`].
+    pub fn load_from_file(path: &Path) -> Self {
+        match Self::try_load_from_file(path) {
+            Ok(table) => table,
+            Err(err) => {
+                crate::term::warn(
+                    crate::term::Source::Gluon,
+                    &format!("ignoring unreadable or corrupt intent lock table: {err}"),
+                );
+                Self::new()
+            }
+        }
     }
 
     /// Persist active leases to disk atomically via temp-file + rename.
-    pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         let active = self.active_leases();
         crate::json_store::write_json_atomic(path, &active)
             .map_err(std::io::Error::other)
+    }
+
+    /// Perform a cross-process serialized read-modify-write transaction on `path`
+    /// guarded by a WSL-9P-safe atomic lockfile (`create_new`, RAII drop) and
+    /// atomic temp-file-and-rename persistence.
+    ///
+    /// The closure returns `Ok((value, dirty))`; `path` is rewritten only when
+    /// `dirty` is `true`. Refuses to proceed if `path` exists with corrupt JSON.
+    pub fn update_file<T, F>(path: &Path, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(T, bool), String>,
+    {
+        let _guard = FileLockGuard::acquire(path, DEFAULT_LOCK_TIMEOUT, DEFAULT_STALE_LOCK_AGE)?;
+        let mut table = Self::try_load_from_file(path)
+            .map_err(|e| format!("Failed to load intent locks: {e}"))?;
+        let (result, dirty) = f(&mut table)?;
+        if dirty {
+            table
+                .save_to_file(path)
+                .map_err(|e| format!("Failed to persist lease to {}: {e}", path.display()))?;
+        }
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
     use tempfile::tempdir;
 
     #[test]
@@ -194,7 +340,7 @@ mod tests {
             .unwrap();
         table.save_to_file(&path).unwrap();
         assert!(path.is_file());
-        let restored = IntentLockTable::load_from_file(&path);
+        let restored = IntentLockTable::try_load_from_file(&path).unwrap();
         assert_eq!(restored.active_leases().len(), 1);
         let tmps: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -202,5 +348,122 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(tmps.is_empty(), "atomic write must leave no .tmp files");
+    }
+
+    #[test]
+    fn corrupt_locks_file_returns_error_and_update_file_never_wipes_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("intent_locks.json");
+        let corrupt = "{not valid json at all";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let err = IntentLockTable::try_load_from_file(&path)
+            .expect_err("corrupt locks.json must fail to load");
+        assert!(err.contains("parse "), "expected parse error, got: {err}");
+
+        let update_err = IntentLockTable::update_file(&path, |table| {
+            let lease = table
+                .try_acquire(
+                    QuarkId::new("alpha"),
+                    &[PathBuf::from("src/lib.rs")],
+                    Duration::from_secs(60),
+                )
+                .map_err(|c| format!("conflict: {c:?}"))?;
+            Ok((lease, true))
+        })
+        .expect_err("update_file must refuse to overwrite corrupt locks.json");
+        assert!(
+            update_err.contains("Failed to load intent locks"),
+            "unexpected error: {update_err}"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "corrupt locks.json bytes must remain intact on disk"
+        );
+        assert!(
+            !sidecar_lock_path(&path).exists(),
+            "lockfile guard must be removed on error"
+        );
+    }
+
+    #[test]
+    fn update_file_serializes_concurrent_lease_acquisitions() {
+        let dir = tempdir().unwrap();
+        let path = Arc::new(dir.path().join("locks").join("intent_locks.json"));
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let outcomes: Vec<(bool, bool)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|i| {
+                    let path = Arc::clone(&path);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        let quark = QuarkId::new(format!("worker-{i}"));
+                        let own_path = PathBuf::from(format!("src/worker_{i}.rs"));
+                        let shared_path = PathBuf::from("src/shared.rs");
+                        barrier.wait();
+
+                        // Every worker acquires its own orthogonal path.
+                        let own_ok = IntentLockTable::update_file(&path, |table| {
+                            table
+                                .try_acquire(quark.clone(), &[own_path], Duration::from_secs(60))
+                                .map(|_| ((), true))
+                                .map_err(|c| format!("conflict: {c:?}"))
+                        })
+                        .is_ok();
+
+                        // All workers race for the same shared path; exactly one must win.
+                        let shared_ok = IntentLockTable::update_file(&path, |table| {
+                            table
+                                .try_acquire(quark, &[shared_path], Duration::from_secs(60))
+                                .map(|_| ((), true))
+                                .map_err(|c| format!("conflict: {c:?}"))
+                        })
+                        .is_ok();
+
+                        (own_ok, shared_ok)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let own_wins = outcomes.iter().filter(|(own, _)| *own).count();
+        let shared_wins = outcomes.iter().filter(|(_, shared)| *shared).count();
+        assert_eq!(own_wins, threads, "every orthogonal lease acquisition must succeed");
+        assert_eq!(shared_wins, 1, "exactly one worker may acquire the contested shared path");
+
+        let final_table = IntentLockTable::try_load_from_file(&path).unwrap();
+        assert_eq!(
+            final_table.active_leases().len(),
+            threads + 1,
+            "all orthogonal leases plus the single shared lease must persist without lost updates"
+        );
+        assert!(
+            !sidecar_lock_path(&path).exists(),
+            "sidecar lockfile must be cleaned up after transactions"
+        );
+    }
+
+    #[test]
+    fn file_lock_guard_reclaims_stale_lockfile() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("intent_locks.json");
+        let lock_path = sidecar_lock_path(&target);
+        std::fs::write(&lock_path, "pid=999999\n").unwrap();
+
+        {
+            let _guard = FileLockGuard::acquire(
+                &target,
+                Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .expect("stale lockfile must be evicted and re-acquired");
+            assert!(lock_path.is_file());
+        }
+        assert!(!lock_path.exists(), "lockfile must be removed on Drop");
     }
 }

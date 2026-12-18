@@ -76,9 +76,64 @@ impl ForgeMcpServer {
     )]
     pub async fn peers_detect_conflicts(&self, Parameters(_args): Parameters<PeerConflictsArgs>) -> Json<ToolResponse> {
         let root = self.root.clone();
+        let lock_file = lock_file_path(self.root.path());
 
         let res = tokio::task::spawn_blocking(move || {
-            hadron_forge::peers::detect_cross_worktree_conflicts(&root)
+            let mut report = hadron_forge::peers::detect_cross_worktree_conflicts(&root)?;
+            match hadron_lattice::locks::IntentLockTable::try_load_from_file(&lock_file) {
+                Ok(table) if !table.active_leases().is_empty() => {
+                    if let Ok(peers) = hadron_forge::peers::list_peer_worktrees(&root) {
+                        for peer in peers {
+                            let peer_quark = hadron_lattice::QuarkId::new(&peer.peer_id);
+                            for file in peer.modified_files {
+                                if table.is_locked_by_other(std::path::Path::new(&file), &peer_quark)
+                                    && !report.conflicts.iter().any(|c| c.file_path == file)
+                                {
+                                    let holders: Vec<String> = table
+                                        .active_leases()
+                                        .into_iter()
+                                        .filter(|l| {
+                                            l.quark != peer_quark
+                                                && l.paths.iter().any(|p| p == std::path::Path::new(&file))
+                                        })
+                                        .map(|l| l.quark.as_str().to_string())
+                                        .collect();
+                                    let mut conflicting_peers = vec![peer.peer_id.clone()];
+                                    conflicting_peers.extend(holders.iter().cloned());
+                                    report.conflicts.push(hadron_forge::peers::WorktreeConflict {
+                                        file_path: file.clone(),
+                                        conflicting_peers,
+                                        branches: vec![peer.branch.clone()],
+                                        severity: hadron_forge::peers::ConflictSeverity::Warning,
+                                        description: format!(
+                                            "File '{}' modified by '{}' while leased by sibling quark(s): {}",
+                                            file,
+                                            peer.peer_id,
+                                            holders.join(", ")
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        if report.conflicts.len() != report.conflicts_detected {
+                            report.conflicts.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+                            report.conflicts_detected = report.conflicts.len();
+                            report.summary = format!(
+                                "Cross-worktree collision WARNING: {} file(s) concurrently modified or lease-conflicted across {} active peer trees",
+                                report.conflicts_detected, report.total_peers_inspected
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    hadron_lattice::term::warn(
+                        hadron_lattice::term::Source::Gluon,
+                        &format!("peers_detect_conflicts skipped unreadable intent locks: {err}"),
+                    );
+                }
+            }
+            Ok::<_, hadron_forge::file::ForgeError>(report)
         })
         .await;
 
@@ -112,19 +167,21 @@ impl ForgeMcpServer {
         let ttl = std::time::Duration::from_secs(args.ttl_secs.unwrap_or(1800));
 
         let res = tokio::task::spawn_blocking(move || {
-            let mut table = hadron_lattice::locks::IntentLockTable::load_from_file(&lock_file);
-            match table.try_acquire(quark, &paths, ttl) {
-                Ok(lease) => {
-                    table
-                        .save_to_file(&lock_file)
-                        .map_err(|e| format!("Failed to persist lease to {}: {e}", lock_file.display()))?;
-                    Ok(serde_json::to_string_pretty(&lease).unwrap_or_default())
+            hadron_lattice::locks::IntentLockTable::update_file(&lock_file, |table| {
+                match table.try_acquire(quark, &paths, ttl) {
+                    Ok(lease) => Ok((serde_json::to_string_pretty(&lease).unwrap_or_default(), true)),
+                    Err(conflicts) => {
+                        let conflict_strs: Vec<String> = conflicts
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        Err(format!(
+                            "Conflict: paths already leased by sibling quarks: {:?}",
+                            conflict_strs
+                        ))
+                    }
                 }
-                Err(conflicts) => {
-                    let conflict_strs: Vec<String> = conflicts.iter().map(|p| p.to_string_lossy().to_string()).collect();
-                    Err(format!("Conflict: paths already leased by sibling quarks: {:?}", conflict_strs))
-                }
-            }
+            })
         })
         .await;
 
@@ -151,14 +208,10 @@ impl ForgeMcpServer {
         };
 
         let res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-            let mut table = hadron_lattice::locks::IntentLockTable::load_from_file(&lock_file);
-            let released = table.release_by_id(&quark, lease_id);
-            if released {
-                table
-                    .save_to_file(&lock_file)
-                    .map_err(|e| format!("Failed to persist lease release to {}: {e}", lock_file.display()))?;
-            }
-            Ok(released)
+            hadron_lattice::locks::IntentLockTable::update_file(&lock_file, |table| {
+                let released = table.release_by_id(&quark, lease_id);
+                Ok((released, released))
+            })
         })
         .await;
 
@@ -180,14 +233,16 @@ impl ForgeMcpServer {
     ) -> Json<ToolResponse> {
         let lock_file = lock_file_path(self.root.path());
         let res = tokio::task::spawn_blocking(move || {
-            let table = hadron_lattice::locks::IntentLockTable::load_from_file(&lock_file);
+            let table = hadron_lattice::locks::IntentLockTable::try_load_from_file(&lock_file)
+                .map_err(|e| format!("Failed to load intent locks: {e}"))?;
             let leases = table.active_leases();
-            serde_json::to_string_pretty(&leases).unwrap_or_else(|_| "[]".to_string())
+            Ok::<String, String>(serde_json::to_string_pretty(&leases).unwrap_or_else(|_| "[]".to_string()))
         })
         .await;
 
         match res {
-            Ok(json) => Json(ToolResponse::success(Some(json))),
+            Ok(Ok(json)) => Json(ToolResponse::success(Some(json))),
+            Ok(Err(e)) => Json(ToolResponse::error(e)),
             Err(e) => Json(ToolResponse::error(format!("List leases task failed: {e}"))),
         }
     }
@@ -309,7 +364,7 @@ mod tests {
     async fn peers_acquire_lease_surfaces_persistence_error() {
         let (_tmp, _main, peer_a) = fixture_multitree_repo();
         let server = ForgeMcpServer::new(&peer_a);
-        // Block the lock file path with a directory so `save_to_file` fails cleanly on every OS.
+        // Block the lock file path with a directory so load/persist fails cleanly on every OS.
         let lock_path = lock_file_path(server.root.path());
         std::fs::create_dir_all(&lock_path).unwrap();
 
@@ -322,13 +377,94 @@ mod tests {
             .await;
         assert!(
             !acq_res.0.ok,
-            "acquire_lease must return an error when intent-locks persistence fails"
+            "acquire_lease must return an error when intent-locks I/O fails"
         );
+        let reason = acq_res.0.reason.as_deref().unwrap_or("");
         assert!(
-            acq_res.0.reason.as_deref().unwrap_or("").contains("Failed to persist lease"),
-            "expected persistence error message, got: {:?}",
-            acq_res.0.reason
+            reason.contains("Failed to load intent locks") || reason.contains("Failed to persist lease"),
+            "expected lock table I/O error message, got: {reason:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn peers_reject_corrupt_lock_table_without_wiping_it() {
+        let (_tmp, _main, peer_a) = fixture_multitree_repo();
+        let server = ForgeMcpServer::new(&peer_a);
+        let lock_path = lock_file_path(server.root.path());
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let corrupt = "{corrupt-leases-payload";
+        std::fs::write(&lock_path, corrupt).unwrap();
+
+        let acq_res = server
+            .peers_acquire_lease(Parameters(PeerAcquireLeaseArgs {
+                quark_id: "worker-alpha".to_string(),
+                paths: vec!["crates/lib.rs".to_string()],
+                ttl_secs: Some(60),
+            }))
+            .await;
+        assert!(!acq_res.0.ok, "acquire must fail on corrupt lock table");
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            corrupt,
+            "corrupt lock table must not be overwritten"
+        );
+
+        let list_res = server.peers_list_leases(Parameters(PeerListLeasesArgs {})).await;
+        assert!(!list_res.0.ok, "list_leases must surface corrupt lock table error");
+    }
+
+    #[tokio::test]
+    async fn peers_detect_conflicts_flags_edits_violating_other_quark_lease() {
+        let (_tmp, _main, peer_a) = fixture_multitree_repo();
+        let server = ForgeMcpServer::new(&peer_a);
+
+        // Sibling worker-beta holds a lease on leased.rs while peer-alpha edits it locally.
+        let acq_res = server
+            .peers_acquire_lease(Parameters(PeerAcquireLeaseArgs {
+                quark_id: "worker-beta".to_string(),
+                paths: vec!["leased.rs".to_string()],
+                ttl_secs: Some(60),
+            }))
+            .await;
+        assert!(acq_res.0.ok);
+        std::fs::write(peer_a.join("leased.rs"), "pub fn edit() {}\n").unwrap();
+
+        let res = server
+            .peers_detect_conflicts(Parameters(PeerConflictsArgs {}))
+            .await;
+        assert!(!res.0.ok, "editing a file leased by another quark must flag a conflict");
+        let blocks = res.0.blocks.as_deref().unwrap_or("");
+        assert!(blocks.contains("leased.rs"), "expected leased.rs in report: {blocks}");
+        assert!(blocks.contains("worker-beta"), "expected lease holder in report: {blocks}");
+    }
+
+    #[tokio::test]
+    async fn peers_acquire_lease_serializes_concurrent_mcp_calls() {
+        let (_tmp, _main, peer_a) = fixture_multitree_repo();
+        let server = std::sync::Arc::new(ForgeMcpServer::new(&peer_a));
+
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let srv = std::sync::Arc::clone(&server);
+            handles.push(tokio::spawn(async move {
+                srv.peers_acquire_lease(Parameters(PeerAcquireLeaseArgs {
+                    quark_id: format!("worker-{i}"),
+                    paths: vec!["crates/shared.rs".to_string()],
+                    ttl_secs: Some(60),
+                }))
+                .await
+                .0
+                .ok
+            }));
+        }
+
+        let mut winners = 0;
+        for h in handles {
+            if h.await.unwrap() {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "exactly one concurrent MCP acquire call may win the shared path");
     }
 }
 
