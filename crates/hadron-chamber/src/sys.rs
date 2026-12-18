@@ -1084,13 +1084,18 @@ pub fn spawn_editor(choice: &EditorChoice, path: &Path, line: Option<u32>) -> Re
 }
 
 /// Returns true if running inside Windows Subsystem for Linux (WSL).
+///
+/// Cached via `OnceLock` so `/proc/version` is read at most once per process.
 pub fn is_wsl() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::env::var("WSL_DISTRO_NAME").is_ok()
-            || std::fs::read_to_string("/proc/version")
-                .map(|v| v.to_lowercase().contains("microsoft") || v.contains("WSL"))
-                .unwrap_or(false)
+        static IS_WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_WSL.get_or_init(|| {
+            std::env::var("WSL_DISTRO_NAME").is_ok()
+                || std::fs::read_to_string("/proc/version")
+                    .map(|v| v.to_lowercase().contains("microsoft") || v.contains("WSL"))
+                    .unwrap_or(false)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {

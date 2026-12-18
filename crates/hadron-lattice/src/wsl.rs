@@ -455,7 +455,8 @@ fn resolve_wsl_program_path_probe(distro: &str, program: &str) -> (Option<String
 
 /// Check whether Bubblewrap (`bwrap`) is installed and functional inside `distro`.
 ///
-/// Positive availability is cached per `distro` for the lifetime of the process.
+/// Non-timeout results (both available and absent) are cached per `distro` for the
+/// lifetime of the process; transient probe timeouts are retried on the next call.
 pub fn is_wsl_bwrap_available(distro: &str) -> bool {
     #[cfg(windows)]
     {
@@ -464,35 +465,28 @@ pub fn is_wsl_bwrap_available(distro: &str) -> bool {
         use std::sync::{Mutex, OnceLock};
 
         static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(&cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(distro) {
-            return cached;
-        }
+        let (ok, _timed_out) = get_or_probe_map(&CACHE, distro.to_string(), || {
+            let (bwrap_opt, resolve_timed_out) = resolve_wsl_program_path_probe(distro, "bwrap");
+            let Some(bwrap_path) = bwrap_opt else {
+                return (false, resolve_timed_out);
+            };
 
-        let Some(bwrap_path) = resolve_wsl_program_path(distro, "bwrap") else {
-            return false;
-        };
-
-        let mut cmd = Command::new("wsl.exe");
-        cmd.args([
-            "-d",
-            distro,
-            "--exec",
-            &bwrap_path,
-            "--ro-bind",
-            "/",
-            "/",
-            "true",
-        ]);
-        let ok = crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-bwrap-probe")
-            .map(|o| o.success())
-            .unwrap_or(false);
-
-        if ok {
-            map.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(distro.to_string(), true);
-        }
+            let mut cmd = Command::new("wsl.exe");
+            cmd.args([
+                "-d",
+                distro,
+                "--exec",
+                &bwrap_path,
+                "--ro-bind",
+                "/",
+                "/",
+                "true",
+            ]);
+            match crate::sys::process::run_bounded(cmd, WSL_PROBE_DEADLINE, "wsl-bwrap-probe") {
+                Ok(out) => (out.success(), out.timed_out),
+                Err(_) => (false, false),
+            }
+        });
         ok
     }
     #[cfg(not(windows))]
@@ -1392,6 +1386,24 @@ mod tests {
         });
         assert_eq!((r3, t3), (true, false));
         assert_eq!(route_calls, 2);
+
+        // Definitive negative results (`(false, false)`) are cached too so absent tools
+        // like `bwrap` do not repeatedly spawn `wsl.exe`.
+        let bwrap_map: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        let mut bwrap_calls = 0usize;
+        let (b1, bt1) = get_or_probe_map(&bwrap_map, "Ubuntu".to_string(), || {
+            bwrap_calls += 1;
+            (false, false)
+        });
+        assert_eq!((b1, bt1), (false, false));
+        assert_eq!(bwrap_calls, 1);
+
+        let (b2, bt2) = get_or_probe_map(&bwrap_map, "Ubuntu".to_string(), || {
+            bwrap_calls += 1;
+            (true, false)
+        });
+        assert_eq!((b2, bt2), (false, false));
+        assert_eq!(bwrap_calls, 1);
     }
 
     #[test]

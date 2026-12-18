@@ -1703,7 +1703,12 @@ impl super::Chamber {
                 )),
         );
 
-        let disp_env = crate::sys::detect_display_environment();
+        let disp_env = self.cached_display_env.as_ref();
+        let disp_text_color = if disp_env.is_some() {
+            theme::text()
+        } else {
+            theme::text_muted()
+        };
         let display_card = settings_card_section(
             "Display & Desktop Environment",
             Some(IconName::Settings),
@@ -1712,27 +1717,64 @@ impl super::Chamber {
                 .child(settings_field(
                     "Display server",
                     Some("Active desktop windowing protocol (X11 or Wayland compositor)."),
-                    div().text_sm().text_color(theme::text()).child(disp_env.server).into_any_element(),
+                    div()
+                        .text_sm()
+                        .text_color(disp_text_color)
+                        .child(disp_env.map(|e| e.server).unwrap_or("Detecting..."))
+                        .into_any_element(),
                 ))
                 .child(settings_field(
                     "Layer Shell protocol",
                     Some("Wayland zwlr_layer_shell_v1 protocol support for desktop overlays."),
-                    div().text_sm().text_color(theme::text()).child(disp_env.layer_shell_status).into_any_element(),
+                    div()
+                        .text_sm()
+                        .text_color(disp_text_color)
+                        .child(
+                            disp_env
+                                .map(|e| e.layer_shell_status)
+                                .unwrap_or("Detecting..."),
+                        )
+                        .into_any_element(),
                 ))
                 .child(settings_field(
                     "Notification backend",
                     Some("Platform notification delivery mechanism (PowerShell host toast on WSL, notify-send on Linux)."),
-                    div().text_sm().text_color(theme::text()).child(disp_env.notification_backend).into_any_element(),
+                    div()
+                        .text_sm()
+                        .text_color(disp_text_color)
+                        .child(
+                            disp_env
+                                .map(|e| e.notification_backend)
+                                .unwrap_or("Detecting..."),
+                        )
+                        .into_any_element(),
                 ))
                 .child(settings_field(
                     "Graphics pipeline",
                     Some("Vulkan / GPU hardware driver or LAVAPIPE software CPU fallback."),
-                    div().text_sm().text_color(theme::text()).child(disp_env.graphics_pipeline).into_any_element(),
+                    div()
+                        .text_sm()
+                        .text_color(disp_text_color)
+                        .child(
+                            disp_env
+                                .map(|e| e.graphics_pipeline)
+                                .unwrap_or("Detecting..."),
+                        )
+                        .into_any_element(),
                 )),
         );
 
-        let sandbox_platform = hadron_gatekeeper::detect_sandbox_platform_for_path(&self.path);
+        let sandbox_platform = self.cached_sandbox_platform;
         let is_sandbox_on = self.prefs.sandbox_mode != hadron_lattice::SandboxMode::Off;
+        let (containment_color, containment_label) = if !is_sandbox_on {
+            (theme::warning(), "Disabled (Host Execution)")
+        } else {
+            match sandbox_platform {
+                Some(p) if p.is_isolated() => (theme::success(), "Active (Native Isolation)"),
+                Some(_) => (theme::warning(), "Host Fallback"),
+                None => (theme::text_muted(), "Detecting..."),
+            }
+        };
         let sandbox_card = settings_card_section(
             "Native Process Sandbox Engine",
             Some(IconName::Settings),
@@ -1761,25 +1803,23 @@ impl super::Chamber {
                 .child(settings_field(
                     "Active sandbox driver",
                     Some("Platform kernel containment mechanism jailing tool and command execution."),
-                    div().text_sm().text_color(theme::text()).child(sandbox_platform.name()).into_any_element(),
+                    div()
+                        .text_sm()
+                        .text_color(if sandbox_platform.is_some() {
+                            theme::text()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(sandbox_platform.map(|p| p.name()).unwrap_or("Detecting..."))
+                        .into_any_element(),
                 ))
                 .child(settings_field(
                     "Containment status",
                     Some("Whether process, filesystem, and network isolation are enforced by the platform driver."),
-                    div().text_sm().text_color(if !is_sandbox_on {
-                        theme::warning()
-                    } else if sandbox_platform.is_isolated() {
-                        theme::success()
-                    } else {
-                        theme::warning()
-                    })
-                        .child(if !is_sandbox_on {
-                            "Disabled (Host Execution)"
-                        } else if sandbox_platform.is_isolated() {
-                            "Active (Native Isolation)"
-                        } else {
-                            "Host Fallback"
-                        })
+                    div()
+                        .text_sm()
+                        .text_color(containment_color)
+                        .child(containment_label)
                         .into_any_element(),
                 )),
         );

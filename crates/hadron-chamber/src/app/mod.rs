@@ -657,6 +657,12 @@ struct Chamber {
     /// Bounded default Auto thread cap (`default_auto_test_max_threads()`) computed off-thread in `WorkspaceScan::gather`
     /// so `settings/providers.rs` never triggers Linux `/proc` & `/sys/fs/cgroup` reads on the render thread.
     pub(super) cached_auto_test_max_threads: Option<usize>,
+    /// Display server / compositor diagnostic snapshot gathered off-thread in `WorkspaceScan::gather`
+    /// so `settings/providers.rs` never reads `/proc/version` on the render thread.
+    pub(super) cached_display_env: Option<crate::sys::DisplayEnvironment>,
+    /// Active native sandbox platform detected off-thread in `WorkspaceScan::gather`
+    /// so `settings/providers.rs` never spawns `wsl.exe` / `bwrap` probes on the render thread.
+    pub(super) cached_sandbox_platform: Option<hadron_gatekeeper::SandboxPlatform>,
     /// A debounced window-bounds save is already in flight, so a drag (which
     /// re-renders every frame) coalesces into one write instead of one per frame.
     bounds_save_pending: bool,
@@ -2818,6 +2824,8 @@ impl Chamber {
             cached_wslconfig_advisory: None,
             cached_wsl_distros: Vec::new(),
             cached_auto_test_max_threads: None,
+            cached_display_env: None,
+            cached_sandbox_platform: None,
             cached_research_titles: std::collections::HashMap::new(),
             pending_research_title_paths: std::collections::HashSet::new(),
             visualizer_last_tick: None,
@@ -3364,7 +3372,7 @@ impl Chamber {
             t.border = brd.into();
             t.input = in_bg.into();
             t.ring = acc.opacity(0.6).into();
-            t.caret = acc.into();
+            t.caret = theme::caret().into();
             t.drag_border = acc.into();
             t.drop_target = acc.opacity(0.2).into();
             t.selection = theme::selection_bg().into();

@@ -784,6 +784,18 @@ pub fn text_muted() -> Rgba {
     resolve_color(|t| t.text_muted, rgb(0x7a7a7a))
 }
 
+/// Blinking text-input cursor (caret) color: crisp pure white on dark themes
+/// (maximizing readability against dark `input_bg` rather than accent purple),
+/// and primary dark ink (`text()`) on light themes (`Daylight Paper` / custom light)
+/// so the cursor stays high-contrast against light `input_bg`.
+pub fn caret() -> Rgba {
+    if is_dark() {
+        rgb(0xffffff)
+    } else {
+        text()
+    }
+}
+
 // --- GitHub Semantic Syntax Tokens ---
 pub fn syntax_attribute() -> Rgba { resolve_color(|t| t.syntax_attribute, rgb(0xb392f0)) }
 pub fn syntax_boolean() -> Rgba { resolve_color(|t| t.syntax_boolean, rgb(0x79b8ff)) }
@@ -2334,6 +2346,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn caret_is_white_on_dark_presets_and_high_contrast_on_light_themes() {
+        let _guard = lock_obsidian_theme();
+
+        for preset in [
+            crate::config::ThemePreset::Obsidian,
+            crate::config::ThemePreset::Oled,
+            crate::config::ThemePreset::Midnight,
+            crate::config::ThemePreset::Tokyo,
+            crate::config::ThemePreset::Nord,
+            crate::config::ThemePreset::Catppuccin,
+            crate::config::ThemePreset::Gruvbox,
+        ] {
+            set_active_preset(preset);
+            assert_eq!(
+                caret(),
+                rgb(0xffffff),
+                "{preset:?} dark preset caret must be pure white (#ffffff)"
+            );
+            assert!(
+                contrast_ratio(caret(), input_bg()) >= 7.0,
+                "{preset:?} caret contrast against input_bg must be >=7.0:1 (got {:.2})",
+                contrast_ratio(caret(), input_bg())
+            );
+        }
+
+        // Daylight Paper preset: must NOT be white on white; falls back to high-contrast text().
+        set_active_preset(crate::config::ThemePreset::Daylight);
+        assert_eq!(caret(), text());
+        assert_ne!(caret(), rgb(0xffffff));
+        assert!(
+            contrast_ratio(caret(), input_bg()) >= 7.0,
+            "Daylight caret contrast against input_bg must be >=7.0:1 (got {:.2})",
+            contrast_ratio(caret(), input_bg())
+        );
+
+        // Custom light theme also resolves caret to primary dark text ink.
+        set_active_custom_theme(Some(crate::config::ThemeDefinition::preset_daylight()));
+        assert_eq!(caret(), text());
+        assert!(contrast_ratio(caret(), input_bg()) >= 7.0);
     }
 }
 
