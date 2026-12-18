@@ -286,6 +286,27 @@ pub(super) fn gate_retry_message(quark: &str) -> String {
     )
 }
 
+/// Clamp a UTF-8 byte cursor to `text.len()` and walk backward to a valid char boundary.
+pub(super) fn clamp_cursor_to_char_boundary(text: &str, cursor: usize) -> usize {
+    let mut safe = cursor.min(text.len());
+    while safe > 0 && !text.is_char_boundary(safe) {
+        safe -= 1;
+    }
+    safe
+}
+
+/// Whether `cursor` lies on the first line (no `\n` before it), safely clamped to a char boundary.
+pub(super) fn is_cursor_on_first_line(text: &str, cursor: usize) -> bool {
+    let safe = clamp_cursor_to_char_boundary(text, cursor);
+    !text[..safe].contains('\n')
+}
+
+/// Whether `cursor` lies on the last line (no `\n` at or after it), safely clamped to a char boundary.
+pub(super) fn is_cursor_on_last_line(text: &str, cursor: usize) -> bool {
+    let safe = clamp_cursor_to_char_boundary(text, cursor);
+    !text[safe..].contains('\n')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OnboardingReadiness {
     pub git_ready: bool,
@@ -1003,8 +1024,7 @@ impl super::Chamber {
                         } else if this.history_index.is_some() {
                             let state = this.input.read(cx);
                             let text = state.value().to_string();
-                            let cursor = state.cursor().min(text.len());
-                            let on_last_line = !text[cursor..].contains('\n');
+                            let on_last_line = is_cursor_on_last_line(&text, state.cursor());
                             if on_last_line && this.navigate_prompt_history(1, window, cx) {
                                 cx.stop_propagation();
                             }
@@ -1017,8 +1037,7 @@ impl super::Chamber {
                         } else {
                             let state = this.input.read(cx);
                             let text = state.value().to_string();
-                            let cursor = state.cursor().min(text.len());
-                            let on_line_0 = !text[..cursor].contains('\n');
+                            let on_line_0 = is_cursor_on_first_line(&text, state.cursor());
                             if on_line_0 && this.navigate_prompt_history(-1, window, cx) {
                                 cx.stop_propagation();
                             }
@@ -1175,16 +1194,21 @@ impl super::Chamber {
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .flex_wrap()
+                                    .gap_2()
                                     .justify_between()
                                     .mt_2()
                                     .items_center()
                                     .child(
                                         h_flex()
+                                            .flex_wrap()
+                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
                                             .child(
                                                 div()
                                                     .id("global-mode")
+                                                    .flex_shrink_0()
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cycle_global_mode(cx)
@@ -1200,6 +1224,7 @@ impl super::Chamber {
                                             .child(
                                                 div()
                                                     .id("global-sandbox")
+                                                    .flex_shrink_0()
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cycle_sandbox_mode(cx)
@@ -1214,6 +1239,7 @@ impl super::Chamber {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .w(px(1.0))
                                                     .h(px(14.0))
                                                     .mx_0p5()
@@ -1222,6 +1248,7 @@ impl super::Chamber {
                                             .child(
                                                 h_flex()
                                                     .id("picker-quark")
+                                                    .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
                                                     .px_2()
@@ -1251,6 +1278,7 @@ impl super::Chamber {
                                             .child(
                                                 h_flex()
                                                     .id("picker-file")
+                                                    .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
                                                     .px_2()
@@ -1280,6 +1308,7 @@ impl super::Chamber {
                                             .child(
                                                 h_flex()
                                                     .id("picker-command")
+                                                    .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
                                                     .px_2()
@@ -1309,6 +1338,7 @@ impl super::Chamber {
                                             .child(
                                                 h_flex()
                                                     .id("composer-preview-toggle")
+                                                    .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
                                                     .px_2()
@@ -1359,9 +1389,13 @@ impl super::Chamber {
                                             ),
                                     )
                                     .child(
-                                        div().text_xs().text_color(theme::text_muted()).child(
-                                            crate::vcs::format_working_dir(&self.path),
-                                        ),
+                                        div()
+                                            .min_w_0()
+                                            .max_w_full()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(crate::vcs::format_working_dir(&self.path)),
                                     ),
                             )
                     })
@@ -1501,8 +1535,7 @@ impl super::Chamber {
     pub(super) fn render_onboarding_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let git_ready =
             self.git_ready || self.git_branches.as_ref().is_some_and(|b| !b.is_empty());
-        let resolved = resolve_team(&self.team, &self.global);
-        let readiness = compute_onboarding_readiness(git_ready, &resolved);
+        let readiness = compute_onboarding_readiness(git_ready, &self.resolved_team);
 
         let git_row = if readiness.git_ready {
             v_flex()
@@ -2915,18 +2948,25 @@ impl super::Chamber {
                         h_flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .w_full()
+                            .min_w_0()
                             .child(
                                 h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         h_flex()
+                                            .flex_shrink_0()
                                             .items_center()
                                             .gap_1p5()
                                             .child(
                                                 div()
                                                     .size(px(6.0))
+                                                    .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(id.color),
                                             )
@@ -2940,6 +2980,7 @@ impl super::Chamber {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(theme::text_muted())
                                             .child(crate::model::format_timestamp(m.ts.with_timezone(&tz), self.prefs.timestamp_format)),
@@ -2948,6 +2989,8 @@ impl super::Chamber {
                                         let to_name = self.resolve_identity(to.trim_start_matches('@')).name;
                                         this.child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_xs()
                                                 .text_color(theme::text_muted())
                                                 .child(format!("→ {}", to_name.trim_start_matches('@'))),
@@ -2976,6 +3019,8 @@ impl super::Chamber {
                                         } else {
                                             this.child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_xs()
                                                     .text_color(theme::text_muted())
                                                     .child(format!("({})", parts.join(" | "))),
@@ -2987,6 +3032,7 @@ impl super::Chamber {
                                 let copy_body = m.body.clone();
                                 let ent_btn = chamber_entity.clone();
                                 div()
+                                    .flex_shrink_0()
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
@@ -3029,7 +3075,7 @@ impl super::Chamber {
                             .then(|| parse_skill_block_notice(&m.body))
                             .flatten(),
                         |this, notice| {
-                            let resolved_team = resolve_team(&self.team, &self.global);
+                            let resolved_team = &self.resolved_team;
                             let preceding_task = self.view.messages[..ix]
                                 .iter()
                                 .rev()
@@ -3246,10 +3292,7 @@ impl super::Chamber {
         cx: &mut Context<Self>,
     ) {
         let value = self.input.read(cx).value().to_string();
-        let mut cursor = self.input.read(cx).cursor().min(value.len());
-        while cursor > 0 && !value.is_char_boundary(cursor) {
-            cursor -= 1;
-        }
+        let cursor = clamp_cursor_to_char_boundary(&value, self.input.read(cx).cursor());
         let new_value = format!("{}{}{}", &value[..cursor], trigger, &value[cursor..]);
         let new_cursor = cursor + trigger.len();
         self.input.update(cx, |state, cx| {
@@ -4342,6 +4385,35 @@ mod milestone_3_tests {
             super::chat_empty_filter_message("", crate::model::ChatRoleFilter::All),
             "No chat messages match your filter."
         );
+    }
+
+    #[test]
+    fn utf8_cursor_boundary_helpers_prevent_mid_char_slicing_panics() {
+        // Multi-byte chars: 'é' (2 bytes at 1..3), '🚀' (4 bytes at 7..11), '\n' at 11.
+        let text = "héllo 🚀\nworld — end";
+        assert!(!text.is_char_boundary(2), "byte 2 is inside 'é'");
+        assert!(!text.is_char_boundary(8), "byte 8 is inside '🚀'");
+        assert!(!text.is_char_boundary(9), "byte 9 is inside '🚀'");
+        assert!(!text.is_char_boundary(10), "byte 10 is inside '🚀'");
+
+        // Clamping backs up to the preceding char boundary and saturates at text.len().
+        assert_eq!(super::clamp_cursor_to_char_boundary(text, 2), 1);
+        assert_eq!(super::clamp_cursor_to_char_boundary(text, 9), 7);
+        assert_eq!(super::clamp_cursor_to_char_boundary(text, text.len() + 99), text.len());
+
+        // Mid-character offsets on line 0 and line 1 never panic and accurately detect newlines.
+        assert!(super::is_cursor_on_first_line(text, 2));
+        assert!(super::is_cursor_on_first_line(text, 9));
+        assert!(!super::is_cursor_on_last_line(text, 9));
+        assert!(super::is_cursor_on_last_line(text, 12));
+
+        let mid_em_dash = text.find('—').expect("em-dash present") + 1;
+        assert!(!text.is_char_boundary(mid_em_dash));
+        assert!(!super::is_cursor_on_first_line(text, mid_em_dash));
+        assert!(super::is_cursor_on_last_line(text, mid_em_dash));
+        assert!(super::is_cursor_on_last_line(text, usize::MAX));
+        assert!(super::is_cursor_on_first_line("", 5));
+        assert!(super::is_cursor_on_last_line("", 5));
     }
 }
 

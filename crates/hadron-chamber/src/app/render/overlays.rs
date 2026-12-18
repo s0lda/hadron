@@ -429,6 +429,8 @@ impl super::Chamber {
 
                     h_flex()
                         .id(("toast", toast_id))
+                        .max_w_full()
+                        .overflow_hidden()
                         .items_center()
                         .justify_between()
                         .gap_3()
@@ -440,16 +442,22 @@ impl super::Chamber {
                         .border_color(border_color.opacity(0.4))
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap_2()
                                 .child(
                                     Icon::new(icon)
                                         .size(px(14.0))
+                                        .flex_shrink_0()
                                         .text_color(icon_color),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
+                                        .line_height(gpui::relative(1.35))
                                         .text_color(theme::text())
                                         .child(t.message),
                                 ),
@@ -457,6 +465,7 @@ impl super::Chamber {
                         .child(
                             div()
                                 .id(("toast-dismiss", toast_id))
+                                .flex_shrink_0()
                                 .cursor_pointer()
                                 .p_1()
                                 .rounded_md()

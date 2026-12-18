@@ -737,8 +737,8 @@ impl super::Chamber {
     /// is rebuilt, so every mutation path routes through the same resolve.
     pub(super) fn reproject(&mut self, events: &[Event]) {
         self.events = events.to_vec();
-        let resolved = resolve_team(&self.team, &self.global);
-        self.view = model::project_with_team(events, &resolved, &self.global);
+        self.resolved_team = resolve_team(&self.team, &self.global);
+        self.view = model::project_with_team(events, &self.resolved_team, &self.global);
         self.update_active_plan();
     }
 
@@ -1061,8 +1061,8 @@ impl super::Chamber {
                 if repo_team != self.team || global_team != self.global {
                     self.team = repo_team;
                     self.global = global_team;
-                    self.providers =
-                        configured_providers(&resolve_team(&self.team, &self.global));
+                    self.resolved_team = resolve_team(&self.team, &self.global);
+                    self.providers = configured_providers(&self.resolved_team);
                     team_changed = true;
                     changed = true;
                 }

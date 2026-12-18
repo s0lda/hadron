@@ -371,6 +371,10 @@ struct Chamber {
     /// The **global catalogue** (`~/.hadron/team.json`): every quark's definition. A
     /// repo override names one of these; catalogue quarks not adopted here show greyed.
     global: Team,
+    /// Cached `resolve_team(&self.team, &self.global)` updated whenever `team` or
+    /// `global` changes (via `reproject` / `reload_if_changed`) so render rows never
+    /// clone and re-merge teams per frame.
+    pub(super) resolved_team: Team,
     /// The field file this chamber reads from and steers into.
     path: PathBuf,
     /// Where per-seat secret env-var VALUES are written/read (the Settings API-key
@@ -1067,6 +1071,19 @@ pub(super) struct StartupReadinessInput {
     pub rpc_connected: bool,
 }
 
+impl StartupReadinessInput {
+    /// Initial deferred-startup readiness state shared by WSL and non-WSL launches.
+    pub(super) const fn deferred_initial() -> Self {
+        Self {
+            skills_loaded: false,
+            first_poll_applied: false,
+            workspace_scan_applied: false,
+            gluon_running: true,
+            rpc_connected: false,
+        }
+    }
+}
+
 pub(super) fn compute_startup_readiness(input: StartupReadinessInput) -> StartupReadiness {
     const TOTAL: u8 = 4;
     let skills_ok = input.skills_loaded;
@@ -1182,14 +1199,8 @@ impl Chamber {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let repo_root = crate::vcs::repo_root_of(&path).to_path_buf();
         crate::theme::set_active_workspace(Some(path.clone()));
-        let is_wsl = crate::wsl::is_wsl_unc_path(&repo_root);
-        let files = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            Vec::new()
-        } else {
-            crate::sys::list_workspace_files(&repo_root, &std::collections::HashSet::new())
-        };
+        let files = Vec::new();
         // `@`-mention autocomplete offers gitignored entries too (`d4679265`): a
         // wholly-ignored directory reaches us collapsed to one row (`target/`,
         // `.hadron/`), so the list gains ~16 entries, not the 51k files under them.
@@ -2015,7 +2026,11 @@ impl Chamber {
         let mut last_health_scan: Option<std::time::Instant> = None;
         let mut tick_count: u64 = 0;
         let mut last_poll = std::time::Instant::now();
-        let mut timer_due = last_poll + reload::FIELD_POLL_INTERVAL;
+        let mut timer_due = if workspace_mode == WorkspaceMode::Selector {
+            last_poll + reload::FIELD_POLL_INTERVAL
+        } else {
+            last_poll
+        };
         cx.spawn(async move |this, cx| loop {
             let trigger = reload::wait_for_field_poll(
                 cx.background_executor(),
@@ -2233,9 +2248,9 @@ impl Chamber {
         let stats_scroll = ScrollHandle::new();
         // The Configured Providers list is every ADOPTED quark (resolved), so a
         // migrated repo whose seats are now overrides still lists them.
-        let providers = configured_providers(&resolve_team(&team, &global));
+        let resolved_team = resolve_team(&team, &global);
+        let providers = configured_providers(&resolved_team);
         // Resolved before `team` moves into the struct literal below.
-        let nucleus_index_budget_bytes = hadron_gluon::nucleus_status::resolve_budget_bytes(&team);
         let nucleus_budget_kb = providers::nucleus_budget_kb_for(&team);
 
         // The real secret backend: the OS credential store, via the same
@@ -2245,15 +2260,11 @@ impl Chamber {
         let secret_store: Box<dyn hadron_lattice::secrets::SecretStore> =
             Box::new(hadron_gluon::KeyringStore::new());
 
-        // Load the archived sessions once — the history the wider Stats windows fold in,
-        // and the rows the app menu's `Sessions` submenu offers. Rebuilt by
-        // `Self::reload_archives_in_background` after `/clear` or `/resume` writes a new archive.
-        let sessions_dir = path.parent().map(|p| p.join("sessions")).unwrap_or_default();
-        let (archived_messages, sessions) = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            (Vec::new(), Vec::new())
-        } else {
-            crate::model::load_archives_and_sessions(&sessions_dir)
-        };
+        // Defer disk, git, archive, skill, theme, and daemon scans onto the background
+        // executor for both WSL and non-WSL workspaces so `open_window` paints frame 0
+        // immediately (`reload_archives_in_background`, `refresh_custom_skill_ids_in_background`,
+        // `refresh_custom_themes_in_background`, and the initial `FieldPoll` / `WorkspaceScan`).
+        let (archived_messages, sessions) = (Vec::new(), Vec::new());
         let prompt_history: Vec<String> = view
             .messages
             .iter()
@@ -2268,114 +2279,37 @@ impl Chamber {
 
         set_link_editor_choice(prefs.editor.clone());
         let (cached_skill_ids, cached_skill_corpus) =
-            if workspace_mode == WorkspaceMode::Selector || is_wsl {
-                (Vec::new(), hadron_gluon::skills::builtins())
-            } else {
-                (
-                    crate::text::custom_skill_names(Some(&repo_root)),
-                    actions::resolve_skill_corpus_for_field(&path),
-                )
-            };
-        let cached_custom_themes = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            Vec::new()
-        } else {
-            theme::load_custom_themes_for_field(Some(&path))
-        };
+            (Vec::new(), hadron_gluon::skills::builtins());
+        let cached_custom_themes = Vec::new();
         let (git_ready, git_ready_verified) = if workspace_mode == WorkspaceMode::Selector {
             (false, true)
-        } else if is_wsl {
+        } else {
             (true, false)
-        } else {
-            (
-                crate::vcs::is_git_repo(&repo_root) && crate::vcs::has_commits(&repo_root),
-                true,
-            )
         };
-        let git_base_branch = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            "main".to_string()
-        } else {
-            reload::resolve_base_branch(&repo_root, git_ready)
-        };
+        let git_base_branch = "main".to_string();
         let (
             cached_plan_paths,
             cached_active_plan_content,
             cached_plan_landed_commits,
             cached_nucleus_docs,
             cached_nucleus_fingerprint,
-        ) = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            (
-                Vec::new(),
-                None,
-                std::collections::HashSet::new(),
-                (None, None, None),
-                0,
-            )
-        } else {
-            let nucleus_dir = repo_root.join(".hadron").join("nucleus");
-            let plan_paths = reload::scan_all_plan_paths(&repo_root);
-            let active_plan = reload::resolve_active_plan_with_plans(
-                &repo_root,
-                &view.messages,
-                &plan_paths,
-            );
-            let active_content = active_plan.and_then(|rel| {
-                crate::sys::read_workspace_file(&repo_root, &rel).map(|body| (rel, body))
-            });
-            let landed = active_content
-                .as_ref()
-                .map(|(_, body)| {
-                    reload::collect_plan_landed_commits(&repo_root, body, &git_base_branch)
-                })
-                .unwrap_or_default();
-            (
-                plan_paths,
-                active_content,
-                landed,
-                (
-                    std::fs::read_to_string(nucleus_dir.join("features.md")).ok(),
-                    std::fs::read_to_string(nucleus_dir.join("invariants").join("always.md")).ok(),
-                    std::fs::read_to_string(nucleus_dir.join("index.md")).ok(),
-                ),
-                render::visualizer::compute_nucleus_graph_fingerprint(&repo_root),
-            )
-        };
+        ) = (
+            Vec::new(),
+            None,
+            std::collections::HashSet::new(),
+            (None, None, None),
+            0,
+        );
         let audio_manager = audio::AudioTelemetryManager::new(prefs.audio.clone());
-        let rpc_endpoint = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            None
-        } else {
-            crate::rpc_client::active_endpoint(&path)
-        };
-        let last_prompt_cost = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            None
-        } else {
-            let roster_ids: Vec<String> = view.roster.iter().map(|r| r.id.clone()).collect();
-            let cost_dir = hadron_lattice::prompt_cost::prompt_cost_dir(&path);
-            hadron_lattice::prompt_cost::load_latest(&cost_dir, &roster_ids)
-        };
-        let active_cooldowns = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            std::collections::BTreeMap::new()
-        } else {
-            let quota_dir = hadron_lattice::quota::quota_dir(&path);
-            hadron_lattice::quota::active_cooldowns_map(&quota_dir, chrono::Utc::now())
-        };
-        let schedule_snapshot = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            reload::ScheduleSnapshot::default()
-        } else {
-            reload::gather_schedule_snapshot(&repo_root)
-        };
+        let rpc_endpoint = None;
+        let last_prompt_cost = None;
+        let active_cooldowns = std::collections::BTreeMap::new();
+        let schedule_snapshot = reload::ScheduleSnapshot::default();
         let overdue_schedule_jobs = schedule_snapshot.overdue_jobs;
         let cached_schedule_registry = schedule_snapshot.registry;
         let cached_schedule_due_statuses = schedule_snapshot.due_statuses;
-        let cached_artifacts = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            Vec::new()
-        } else {
-            hadron_lattice::artifacts::list_artifacts(&repo_root).unwrap_or_default()
-        };
-        let cached_dream_summary = if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            None
-        } else {
-            reload::gather_dream_summary(&repo_root)
-        };
+        let cached_artifacts = Vec::new();
+        let cached_dream_summary = None;
 
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -2383,7 +2317,7 @@ impl Chamber {
             }
         });
 
-        let sync_startup_ready = workspace_mode != WorkspaceMode::Selector && !is_wsl;
+        let initial_readiness = StartupReadinessInput::deferred_initial();
         let last_dark_preset = prefs
             .theme_preset
             .filter(|p| p.is_dark())
@@ -2394,6 +2328,7 @@ impl Chamber {
             prefs,
             team,
             global,
+            resolved_team,
             path,
             secret_store,
             input,
@@ -2727,11 +2662,7 @@ impl Chamber {
             file_tree_refresh_seq: 0,
             file_tree_open_seq: 0,
             _lock_file: lock_file,
-            git_statuses: if workspace_mode == WorkspaceMode::Selector || is_wsl {
-                std::collections::HashMap::new()
-            } else {
-                crate::vcs::get_git_statuses(&repo_root)
-            },
+            git_statuses: std::collections::HashMap::new(),
             completion_files,
             file_tree_open: None,
             file_tree_expanded: std::collections::HashSet::new(),
@@ -2764,19 +2695,12 @@ impl Chamber {
             last_prompt_cost,
             active_cooldowns,
             last_live_timer_sec: None,
-            last_gluon_running: true,
+            last_gluon_running: initial_readiness.gluon_running,
             last_gluon_pid: None,
             last_hadron_processes: Vec::new(),
             rpc_endpoint,
             _rpc_subscription: rpc_subscription,
-            nucleus_over_budget: if workspace_mode == WorkspaceMode::Selector || is_wsl {
-                false
-            } else {
-                hadron_gluon::nucleus_status::index_over_budget(
-                    &repo_root,
-                    nucleus_index_budget_bytes,
-                )
-            },
+            nucleus_over_budget: false,
             nucleus_budget_kb,
             gluon_stopped_notice: false,
             update_state: UpdateState::default(),
@@ -2790,9 +2714,9 @@ impl Chamber {
             field_write_queue: reload::FieldWriteQueue::new(),
             cached_skill_ids,
             cached_skill_corpus,
-            startup_skills_loaded: sync_startup_ready,
-            startup_first_poll_applied: sync_startup_ready,
-            startup_workspace_scan_applied: sync_startup_ready,
+            startup_skills_loaded: initial_readiness.skills_loaded,
+            startup_first_poll_applied: initial_readiness.first_poll_applied,
+            startup_workspace_scan_applied: initial_readiness.workspace_scan_applied,
             cached_custom_skills: Vec::new(),
             cached_custom_themes,
             cached_plan_paths,
@@ -2831,22 +2755,16 @@ impl Chamber {
             visualizer_last_tick: None,
             visualizer_hit_nodes: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         };
-        if workspace_mode != WorkspaceMode::Selector && !is_wsl {
+        if workspace_mode != WorkspaceMode::Selector {
             chamber.update_active_plan();
             chamber.fetch_missing_research_titles(cx);
-        }
-        if workspace_mode != WorkspaceMode::Selector
-            && chamber.right_rail_tab == RightRailTab::Visualizer
-        {
-            chamber.warm_visualizer_graphs(cx);
-        }
-        if workspace_mode != WorkspaceMode::Selector && is_wsl {
+            if chamber.right_rail_tab == RightRailTab::Visualizer {
+                chamber.warm_visualizer_graphs(cx);
+            }
             chamber.reload_archives_in_background(cx);
             chamber.refresh_custom_skill_ids_in_background(cx);
         }
-        if workspace_mode == WorkspaceMode::Selector || is_wsl {
-            chamber.refresh_custom_themes_in_background(cx);
-        }
+        chamber.refresh_custom_themes_in_background(cx);
         chamber.refresh_wsl_distros_in_background(cx);
         chamber.check_for_updates(cx);
         chamber
@@ -4174,13 +4092,7 @@ mod tests {
 
     #[test]
     fn startup_readiness_transitions_through_all_stages_to_ready() {
-        let mut input = StartupReadinessInput {
-            skills_loaded: false,
-            first_poll_applied: false,
-            workspace_scan_applied: false,
-            gluon_running: true,
-            rpc_connected: false,
-        };
+        let mut input = StartupReadinessInput::deferred_initial();
         assert_eq!(
             compute_startup_readiness(input),
             StartupReadiness::Loading {
@@ -4230,6 +4142,27 @@ mod tests {
         input.gluon_running = false;
         input.rpc_connected = true;
         assert_eq!(compute_startup_readiness(input), StartupReadiness::Ready);
+    }
+
+    #[test]
+    fn chamber_new_source_uses_unified_deferred_startup_without_wsl_sync_branch() {
+        let mod_src = include_str!("mod.rs");
+        let new_fn = mod_src
+            .split("fn new(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(super) fn refresh_custom_skill_ids_in_background").next())
+            .expect("Chamber::new section in mod.rs");
+        assert!(
+            new_fn.contains("StartupReadinessInput::deferred_initial()"),
+            "Chamber::new must initialize readiness from StartupReadinessInput::deferred_initial()"
+        );
+        assert!(
+            !new_fn.contains("load_archives_and_sessions")
+                && !new_fn.contains("list_workspace_files")
+                && !new_fn.contains("scan_all_plan_paths")
+                && !new_fn.contains("gather_schedule_snapshot"),
+            "Chamber::new must not run synchronous archive/workspace/plan/schedule scans on startup"
+        );
     }
 
     #[test]
