@@ -2615,17 +2615,187 @@ mod draft_tests {
         );
     }
 
-    /// Returns the production portion of a Rust source file before its trailing `#[cfg(test)]`
-    /// test module, preserving top-level `#[cfg(test)]` imports/helpers so subsequent
-    /// production code is still scanned.
-    pub(in crate::app) fn prod_code_slice(src: &str) -> &str {
-        if let Some((head, _)) = src.split_once("\n#[cfg(test)]\nmod ") {
-            return head;
+    /// Returns `true` when `attr` is a `#[cfg(...)]` attribute gating test-only code
+    /// (`#[cfg(test)]`, `#[cfg(all(test, ...))]`, etc.), excluding `not(test)`.
+    fn is_cfg_test_attr(attr: &str) -> bool {
+        let trimmed = attr.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("#[cfg(")
+            .and_then(|s| s.strip_suffix(")]"))
+        else {
+            return false;
+        };
+        let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == "test" {
+            return true;
         }
-        if let Some((head, _)) = src.split_once("\r\n#[cfg(test)]\r\nmod ") {
-            return head;
+        if compact.contains("not(test)") {
+            return false;
         }
-        src
+        // Match `all(test, ...)` / `all(..., test)` / `any(..., test)` without matching
+        // unrelated identifiers like `my_test`.
+        let bytes = compact.as_bytes();
+        let mut i = 0usize;
+        while let Some(pos) = compact[i..].find("test") {
+            let start = i + pos;
+            let end = start + 4;
+            let before_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let after_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            i = end;
+        }
+        false
+    }
+
+    /// Strip leading complete `#[...]` attributes on a single comment/string-stripped line,
+    /// returning `(saw_cfg_test_attr, remainder_after_attrs)`.
+    fn strip_leading_attrs(mut line: &str) -> (bool, &str) {
+        let mut saw_cfg_test = false;
+        loop {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("#[") {
+                return (saw_cfg_test, trimmed);
+            }
+            let mut depth = 0usize;
+            let mut end_idx = None;
+            for (idx, ch) in trimmed.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_idx = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end_idx else {
+                // Unclosed multi-line attribute on this line.
+                return (saw_cfg_test, "");
+            };
+            let attr = &trimmed[..end];
+            if is_cfg_test_attr(attr) {
+                saw_cfg_test = true;
+            }
+            line = &trimmed[end..];
+        }
+    }
+
+    /// Compute a 1:1 per-line mask marking lines belonging to `#[cfg(test)]`-gated items
+    /// (inline `mod tests { ... }`, `fn helper() { ... }`, `use ...;`, and external
+    /// `mod tests;` declarations) while preserving all subsequent production code.
+    ///
+    /// Expects `code_only` to have comments, char literals, and string literals already
+    /// stripped (with newlines preserved) so `{`, `}`, `;`, and `#[cfg(test)]` reflect
+    /// genuine Rust syntax.
+    fn cfg_test_line_mask(code_only: &str) -> Vec<bool> {
+        let mut mask = Vec::new();
+        let mut pending_cfg_test = false;
+        let mut in_cfg_test_block = false;
+        let mut brace_depth = 0usize;
+        let mut attr_bracket_depth = 0usize;
+
+        for line in code_only.lines() {
+            if in_cfg_test_block {
+                mask.push(true);
+                for ch in line.chars() {
+                    match ch {
+                        '{' => brace_depth += 1,
+                        '}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            if brace_depth == 0 {
+                                in_cfg_test_block = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            if pending_cfg_test && attr_bracket_depth > 0 {
+                mask.push(true);
+                for ch in line.chars() {
+                    match ch {
+                        '[' => attr_bracket_depth += 1,
+                        ']' => attr_bracket_depth = attr_bracket_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            let (saw_cfg_test, rest) = strip_leading_attrs(line);
+            if saw_cfg_test {
+                pending_cfg_test = true;
+            }
+
+            if !pending_cfg_test {
+                mask.push(false);
+                continue;
+            }
+
+            mask.push(true);
+            // If an unclosed `#[` started on this line, track its brackets on following lines.
+            if rest.is_empty() {
+                let trimmed = line.trim_start();
+                if trimmed.contains("#[") {
+                    let mut depth = 0usize;
+                    for ch in trimmed.chars() {
+                        match ch {
+                            '[' => depth += 1,
+                            ']' => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    attr_bracket_depth = depth;
+                }
+                continue;
+            }
+
+            let mut opens = 0usize;
+            let mut closes = 0usize;
+            let mut saw_semi_at_zero = false;
+            for ch in rest.chars() {
+                match ch {
+                    '{' => opens += 1,
+                    '}' => closes += 1,
+                    ';' if opens == closes => saw_semi_at_zero = true,
+                    _ => {}
+                }
+            }
+            if opens > 0 {
+                pending_cfg_test = false;
+                let net = opens.saturating_sub(closes);
+                if net > 0 {
+                    in_cfg_test_block = true;
+                    brace_depth = net;
+                }
+            } else if saw_semi_at_zero {
+                pending_cfg_test = false;
+            }
+        }
+
+        mask
+    }
+
+    fn filter_out_cfg_test_lines(code_only: &str, target: &str) -> String {
+        let mask = cfg_test_line_mask(code_only);
+        let mut out = String::with_capacity(target.len());
+        for (idx, line) in target.lines().enumerate() {
+            if !mask.get(idx).copied().unwrap_or(false) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// Strips `//` line comments, `/* ... */` block comments (including nested block comments),
@@ -2758,6 +2928,11 @@ mod draft_tests {
                     }
                     if strip_strings {
                         out.push_str("\"\"");
+                        for &b in &bytes[i..j] {
+                            if b == b'\n' {
+                                out.push('\n');
+                            }
+                        }
                     } else {
                         out.push_str(&src[i..j]);
                     }
@@ -2793,6 +2968,11 @@ mod draft_tests {
                 }
                 if strip_strings {
                     out.push_str("\"\"");
+                    for &b in &bytes[start..i] {
+                        if b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
                 } else {
                     out.push_str(&src[start..i]);
                 }
@@ -2815,11 +2995,14 @@ mod draft_tests {
     }
 
     pub(in crate::app) fn prod_code_only(src: &str) -> String {
-        strip_comments_and_string_literals(prod_code_slice(src), true)
+        let code_only = strip_comments_and_string_literals(src, true);
+        filter_out_cfg_test_lines(&code_only, &code_only)
     }
 
     pub(in crate::app) fn prod_code_with_strings(src: &str) -> String {
-        strip_comments_and_string_literals(prod_code_slice(src), false)
+        let code_only = strip_comments_and_string_literals(src, true);
+        let with_strings = strip_comments_and_string_literals(src, false);
+        filter_out_cfg_test_lines(&code_only, &with_strings)
     }
 
     #[test]
@@ -3294,5 +3477,80 @@ mod draft_tests {
                 search_from = start + "resizable_panel(".len();
             }
         }
+    }
+
+    #[test]
+    fn prod_code_filters_cfg_test_items_without_truncating_early_mod_tests() {
+        let sample = r#"
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(super) use helper::{
+    alpha,
+    beta,
+};
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_only_helper() {
+    let decoy = "test_helper_string";
+    v_resizable("bad_test_call");
+}
+
+#[cfg(not(test))]
+fn prod_not_test_only() {
+    let keep = "kept_not_test_string";
+    real_prod_call_one();
+}
+
+pub fn live_production_fn() {
+    let multi = "line1
+line2
+line3";
+    real_prod_call_two("kept_live_string");
+}
+
+#[cfg(test)]
+mod inline_tests {
+    fn hidden_inline_test() {
+        let secret = "hidden_inline_string";
+        v_resizable("bad_inline_call");
+    }
+}
+
+pub fn trailing_prod_after_inline_tests() {
+    real_prod_call_three();
+}
+"#;
+
+        let code = prod_code_only(sample);
+        assert!(code.contains("real_prod_call_one()"));
+        assert!(code.contains("real_prod_call_two("));
+        assert!(code.contains("real_prod_call_three()"));
+        assert!(!code.contains("mod tests;"));
+        assert!(!code.contains("alpha"));
+        assert!(!code.contains("test_only_helper"));
+        assert!(!code.contains("v_resizable"));
+        assert!(!code.contains("hidden_inline_test"));
+        assert!(!code.contains("kept_live_string"));
+
+        let with_str = prod_code_with_strings(sample);
+        assert!(with_str.contains("kept_not_test_string"));
+        assert!(with_str.contains("kept_live_string"));
+        assert!(with_str.contains("real_prod_call_three()"));
+        assert!(!with_str.contains("test_helper_string"));
+        assert!(!with_str.contains("hidden_inline_string"));
+        assert!(!with_str.contains("bad_inline_call"));
+
+        // Regression check on real `actions/mod.rs` which declares `#[cfg(test)] mod tests;`
+        // near the top of the file: production code below it must still be scanned.
+        let actions_prod = prod_code_only(include_str!("actions/mod.rs"));
+        assert!(
+            actions_prod.len() > 10_000 && actions_prod.contains("fn "),
+            "prod_code_only must not truncate actions/mod.rs at early `#[cfg(test)] mod tests;`"
+        );
     }
 }
