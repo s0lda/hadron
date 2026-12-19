@@ -134,8 +134,8 @@ pub fn swarm_tasks(events: &[Event]) -> Vec<SwarmTask> {
     tasks
 }
 
-/// Merge-gate heartbeats, projected into the same row shape `swarm_tasks` yields so the
-/// Tasks tab can render both through one `task_row`. Unlike the rest of this module,
+/// Merge-gate heartbeats, projected into the same `SwarmTask` shape `swarm_tasks` yields
+/// so live-count badges and `Mission > Timeline` can track both uniformly. Unlike the rest of this module,
 /// NOT pure over `&[Event]`: a gate publishes to `live::gates_dir`, never to the field
 /// (see the Flight Recorder plan's "never write mid-gate progress to `field.jsonl`"),
 /// so `gates_dir` — the directory itself, not the field path — is read directly here.

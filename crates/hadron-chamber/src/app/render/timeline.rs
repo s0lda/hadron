@@ -169,22 +169,27 @@ pub(crate) fn gate_bar_label(
 }
 
 /// Format token telemetry for the Selected-Item Inspector, preserving `Usage`
-/// (`In / Out / Cache`), span fresh-token counts, and legacy token totals.
+/// (`In / Out / Cache`, omitting absent ACP spend fields rather than rendering
+/// zeros), span fresh-token counts, and legacy token totals.
 pub(crate) fn format_usage_telemetry(
     msg: Option<&crate::model::MessageRow>,
     fresh_tokens: Option<u64>,
 ) -> Option<String> {
     if let Some(m) = msg {
         if let Some(ref u) = m.usage {
-            let in_tok = u.spend.input.unwrap_or(0);
-            let out_tok = u.spend.output.unwrap_or(0);
-            let cache_tok = u.spend.cache_read.unwrap_or(0);
-            return Some(format!(
-                "In: {} · Out: {} · Cache: {}",
-                format_num(u64::from(in_tok)),
-                format_num(u64::from(out_tok)),
-                format_num(u64::from(cache_tok))
-            ));
+            let mut parts = Vec::with_capacity(3);
+            if let Some(in_tok) = u.spend.input {
+                parts.push(format!("In: {}", format_num(u64::from(in_tok))));
+            }
+            if let Some(out_tok) = u.spend.output {
+                parts.push(format!("Out: {}", format_num(u64::from(out_tok))));
+            }
+            if let Some(cache_tok) = u.spend.cache_read {
+                parts.push(format!("Cache: {}", format_num(u64::from(cache_tok))));
+            }
+            if !parts.is_empty() {
+                return Some(parts.join(" · "));
+            }
         }
         if let Some(tok) = fresh_tokens {
             return Some(format!("{} fresh tok", format_num(tok)));
@@ -2641,5 +2646,56 @@ mod tests {
             Some("12.5k fresh tok")
         );
         assert_eq!(format_usage_telemetry(None, None), None);
+
+        let absent_usage_msg = crate::model::MessageRow {
+            from: "alpha".into(),
+            to: None,
+            body: String::new(),
+            kind_label: "message",
+            usage: Some(hadron_lattice::Usage {
+                context: None,
+                spend: hadron_lattice::TokenSpend {
+                    input: None,
+                    output: None,
+                    cache_read: None,
+                    cache_write: None,
+                },
+                model: None,
+                quota: Vec::new(),
+            }),
+            ts: t0,
+            legacy_used_tokens: None,
+            turn: None,
+            severity: None,
+            receipt: None,
+        };
+        assert_eq!(
+            format_usage_telemetry(Some(&absent_usage_msg), None),
+            None,
+            "absent ACP spend fields must not render fabricated zeros"
+        );
+        assert_eq!(
+            format_usage_telemetry(Some(&absent_usage_msg), Some(2_400)).as_deref(),
+            Some("2.4k fresh tok")
+        );
+
+        let partial_usage_msg = crate::model::MessageRow {
+            usage: Some(hadron_lattice::Usage {
+                context: None,
+                spend: hadron_lattice::TokenSpend {
+                    input: Some(1_200),
+                    output: None,
+                    cache_read: Some(500),
+                    cache_write: None,
+                },
+                model: None,
+                quota: Vec::new(),
+            }),
+            ..absent_usage_msg
+        };
+        assert_eq!(
+            format_usage_telemetry(Some(&partial_usage_msg), Some(9_999)).as_deref(),
+            Some("In: 1.2k · Cache: 500")
+        );
     }
 }

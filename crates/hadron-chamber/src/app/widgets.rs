@@ -1127,37 +1127,6 @@ pub(super) fn search_clear_button(
         .child(Icon::new(IconName::Close).xsmall())
 }
 
-/// A swarm task's state badge. Mirrors [`mode_tag`]/[`effort_tag`]'s outlined-chip
-/// shape. `Blocked` and `Failed` are the two the projection used to fold into `Done`,
-/// and they are the reason to look at this list at all — they get the warning and
-/// danger tags so a bad outcome cannot read as a green one.
-pub(super) fn task_state_info(state: TaskState) -> (Rgba, &'static str) {
-    match state {
-        TaskState::Working => (theme::info(), "Working"),
-        TaskState::Done => (theme::success(), "Done"),
-        TaskState::Blocked => (theme::warning(), "Blocked"),
-        TaskState::Failed => (theme::error(), "Failed"),
-    }
-}
-
-pub(super) fn task_state_tag(state: TaskState) -> gpui::AnyElement {
-    let (color, label) = task_state_info(state);
-    div()
-        .w(px(64.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .py_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(color)
-        .text_xs()
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(color)
-        .child(label)
-        .into_any_element()
-}
-
 /// A single row in the compact activity Log: time · actor · kind · body, tabular and dense
 /// so the Log reads like a console rather than a second chat. Body truncates to one line —
 /// the Chat tab is where a message is read in full.
@@ -1809,15 +1778,7 @@ mod tests {
     }
 
     #[test]
-    fn test_task_state_and_mode_tokens() {
-        let (done_col, done_lbl) = task_state_info(TaskState::Done);
-        assert_eq!(done_lbl, "Done");
-        assert_eq!(done_col, theme::success());
-
-        let (failed_col, failed_lbl) = task_state_info(TaskState::Failed);
-        assert_eq!(failed_lbl, "Failed");
-        assert_eq!(failed_col, theme::error());
-
+    fn test_mode_tokens() {
         assert_eq!(mode_color(Mode::Write), gpui::Hsla::from(theme::info()));
         assert_eq!(mode_color(Mode::Bypass), gpui::Hsla::from(theme::warning()));
     }
@@ -2193,34 +2154,6 @@ mod draft_tests {
         let roster = vec![row("opus")];
         let blank = |_: &str| Some(Activity::speaking(QuarkId::new("opus"), "  \n\n "));
         assert!(streaming_drafts(&roster, blank).is_empty());
-    }
-
-    #[test]
-    fn four_task_states_have_distinct_labels_and_colors() {
-        use std::collections::HashSet;
-        use crate::model::TaskState;
-
-        let states = [
-            TaskState::Working,
-            TaskState::Done,
-            TaskState::Blocked,
-            TaskState::Failed,
-        ];
-        let labels: HashSet<&str> = states.iter().map(|s| task_state_info(*s).1).collect();
-        assert_eq!(labels.len(), 4, "Every TaskState must have a distinct label");
-
-        let colors: HashSet<(u32, u32, u32)> = states
-            .iter()
-            .map(|s| {
-                let c = task_state_info(*s).0;
-                (
-                    (c.r * 255.0).round() as u32,
-                    (c.g * 255.0).round() as u32,
-                    (c.b * 255.0).round() as u32,
-                )
-            })
-            .collect();
-        assert_eq!(colors.len(), 4, "Every TaskState must have a distinct color");
     }
 
     #[test]

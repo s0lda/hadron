@@ -44,7 +44,7 @@ use hadron_lattice::{
 };
 
 use crate::config::{self, ChamberPrefs, Identity};
-use crate::model::{self, ChamberView, MessageRow, RosterRow, StatsWindow, SwarmTask, TaskState};
+use crate::model::{self, ChamberView, MessageRow, RosterRow, StatsWindow};
 use crate::theme;
 
 #[derive(Clone, Debug, PartialEq)]

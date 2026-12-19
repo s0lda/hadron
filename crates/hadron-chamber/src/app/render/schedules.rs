@@ -86,7 +86,7 @@ fn format_last_run(job: &ScheduledJob) -> String {
 }
 
 impl Chamber {
-    /// Full-pane scrollable `Mission > Schedules` subtab view (wired in Wave 2 Task 4).
+    /// Full-pane scrollable `Mission > Schedules` subtab view.
     pub(super) fn render_schedules_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let jobs = &self.cached_schedule_registry.jobs;
         let total = jobs.len();
