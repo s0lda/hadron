@@ -62,6 +62,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/release` | `/release` | Execute repository release workflow strictly following `.hadron/nucleus/release.md`. | `/release` |
 | `/review` | `/review [@Quark]` | Request peer review on active branch before merge gate. | `/review @Quark` |
 | `/add-skill` | `/add-skill <name>` | Add a custom skill from file (`@path/to/file.md`) or paste content. | `/add-skill @skills/lint.md` |
+| `/template` | `/template [list\|show <slug>\|save [--global] <slug> <body>\|delete [--global] <slug>\|use <slug> [key=val ...]]` | Manage and run reusable prompt templates stored in `.hadron/templates/` (repo override) and `~/.hadron/templates/` (global), supporting YAML front-matter (`description`, `target`, `vars`) and `{{var}}`/`{{var\|default}}` substitution. | `/template use sec-audit branch=main` |
 
 ---
 
