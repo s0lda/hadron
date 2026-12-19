@@ -168,6 +168,9 @@ impl Render for Chamber {
             .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| this.toggle_focus(window, cx)))
             .on_action(cx.listener(|this, _: &FocusChat, window, cx| this.focus_chat_input(window, cx)))
             .on_action(cx.listener(|this, _: &FindInView, window, cx| this.find_in_view(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusWorkspaceSearch, window, cx| {
+                this.focus_workspace_search(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.handle_escape_dismiss(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleProcessManager, _, cx| this.toggle_process_manager(cx)),

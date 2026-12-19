@@ -30,6 +30,41 @@ pub(super) fn right_rail_tab_tooltip(tab: RightRailTab) -> &'static str {
 }
 
 /// Pure metadata badge copy for an open File Tree preview header.
+pub(super) fn format_workspace_search_summary(
+    report: Option<&crate::workspace_io::WorkspaceSearchReport>,
+    loading: bool,
+) -> String {
+    if loading {
+        return "Searching workspace…".to_string();
+    }
+    let Some(report) = report else {
+        return "Search code across workspace (Ctrl+Shift+F)".to_string();
+    };
+    if let Some(err) = &report.error {
+        return err.clone();
+    }
+    if report.query.is_empty() {
+        return "Search code across workspace (Ctrl+Shift+F)".to_string();
+    }
+    let match_noun = if report.total_matches == 1 {
+        "match"
+    } else {
+        "matches"
+    };
+    let file_noun = if report.files.len() == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let cap_suffix = if report.truncated { " (capped)" } else { "" };
+    format!(
+        "{} {match_noun} in {} {file_noun} · {} scanned{cap_suffix}",
+        report.total_matches,
+        report.files.len(),
+        report.files_scanned
+    )
+}
+
 pub(super) fn file_preview_meta_badge(kind: &crate::sys::WorkspaceFilePreviewKind) -> String {
     match kind {
         crate::sys::WorkspaceFilePreviewKind::Text {
@@ -655,6 +690,128 @@ impl super::Chamber {
                                     )
                             });
 
+                            let highlight_context_card =
+                                self.file_tree_open_highlight_line.and_then(|target_line| {
+                                    let ctx_lines = crate::workspace_io::extract_line_context(
+                                        content,
+                                        target_line,
+                                        6,
+                                    );
+                                    if ctx_lines.is_empty() {
+                                        return None;
+                                    }
+                                    let mono_font = cx.theme().mono_font_family.clone();
+                                    let mut card = v_flex()
+                                        .id("file-tree-highlight-context")
+                                        .w_full()
+                                        .mb_3()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme::border_focus())
+                                        .bg(theme::bg_surface_raised())
+                                        .overflow_hidden()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .px_2p5()
+                                                .py_1()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(theme::hairline_border())
+                                                .bg(theme::glass_card())
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            Icon::new(IconName::Search)
+                                                                .xsmall()
+                                                                .text_color(theme::accent()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme::text())
+                                                                .child(format!(
+                                                                    "Match context · Line {target_line}"
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    widgets::chip_button(
+                                                        "file-tree-clear-highlight",
+                                                    )
+                                                    .px_1p5()
+                                                    .child(Icon::new(IconName::Close).xsmall())
+                                                    .child("Dismiss")
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.file_tree_open_highlight_line =
+                                                                None;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                ),
+                                        );
+
+                                    let mut rows = v_flex().w_full().py_1();
+                                    for (line_no, text, is_target) in ctx_lines {
+                                        let row = h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py(px(1.5))
+                                            .gap_2()
+                                            .items_start()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(11.0))
+                                            .border_l_2()
+                                            .border_color(if is_target {
+                                                gpui::Hsla::from(theme::accent())
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(is_target, |r| {
+                                                r.bg(theme::accent().opacity(0.14))
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(42.0))
+                                                    .flex_none()
+                                                    .text_right()
+                                                    .text_color(if is_target {
+                                                        theme::accent()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .font_weight(if is_target {
+                                                        gpui::FontWeight::BOLD
+                                                    } else {
+                                                        gpui::FontWeight::NORMAL
+                                                    })
+                                                    .child(format!("{line_no}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(if is_target {
+                                                        theme::text()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .child(text),
+                                            );
+                                        rows = rows.child(row);
+                                    }
+                                    card = card.child(rows);
+                                    Some(card)
+                                });
+
                             div()
                                 .id("file-tree-open-container")
                                 .flex_1()
@@ -675,6 +832,9 @@ impl super::Chamber {
                                         .bg(theme::input_bg())
                                         .text_color(theme::text())
                                         .when_some(trunc_banner, |this, banner| this.child(banner))
+                                        .when_some(highlight_context_card, |this, card| {
+                                            this.child(card)
+                                        })
                                         // Use a fixed index like usize::MAX for the file tree markdown cache
                                         .child(self.markdown_body(
                                             "file-tree-open",
@@ -870,7 +1030,96 @@ impl super::Chamber {
                         .child(list)
                         .into_any_element()
                 } else {
-                    use crate::sys::{sorted_children, FileTreeNode};
+                    let active_mode = self.file_tree_mode;
+                    let search_badge = self
+                        .workspace_search_report
+                        .as_ref()
+                        .filter(|r| r.error.is_none() && r.total_matches > 0)
+                        .map(|r| {
+                            if r.truncated {
+                                format!("{}+", r.total_matches)
+                            } else {
+                                r.total_matches.to_string()
+                            }
+                        });
+                    let mode_header = h_flex()
+                        .id("file-tree-mode-header")
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(theme::hairline_border())
+                        .bg(theme::bg_surface_raised())
+                        .child(
+                            widgets::capsule_tab_bar("file-tree-mode-tabs")
+                                .p_0p5()
+                                .gap_0p5()
+                                .children(FileTreeMode::ALL.map(|mode| {
+                                    let is_selected = mode == active_mode;
+                                    let badge = (mode == FileTreeMode::Search)
+                                        .then(|| search_badge.clone())
+                                        .flatten();
+                                    widgets::capsule_tab_pill(
+                                        SharedString::from(format!(
+                                            "file-tree-mode-{}",
+                                            mode.label().to_lowercase()
+                                        )),
+                                        is_selected,
+                                    )
+                                    .px_2()
+                                    .py_0p5()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(match mode {
+                                            FileTreeMode::Files => IconName::Folder,
+                                            FileTreeMode::Search => IconName::Search,
+                                        })
+                                        .xsmall(),
+                                    )
+                                    .child(mode.label())
+                                    .when_some(badge, |pill, count| {
+                                        pill.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_full()
+                                                .bg(theme::accent().opacity(0.18))
+                                                .text_size(px(9.5))
+                                                .text_color(theme::accent())
+                                                .child(count),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.file_tree_mode != mode {
+                                            this.file_tree_mode = mode;
+                                            if mode == FileTreeMode::Search {
+                                                window.focus(
+                                                    &this.workspace_search_input.focus_handle(cx),
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                })),
+                        )
+                        .child(widgets::kbd_hint("Ctrl+Shift+F"));
+
+                    if active_mode == FileTreeMode::Search {
+                        v_flex()
+                            .id("file-tree-search-root")
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .size_full()
+                            .child(mode_header)
+                            .child(self.render_workspace_search_panel(cx))
+                            .into_any_element()
+                    } else {
+                        use crate::sys::{sorted_children, FileTreeNode};
 
                     let filter_raw = self.file_tree_filter_input.read(cx).value().trim().to_string();
                     let filter_query = filter_raw.to_lowercase();
@@ -1498,6 +1747,7 @@ impl super::Chamber {
                         .min_h_0()
                         .min_w_0()
                         .size_full()
+                        .child(mode_header)
                         .child(toolbar)
                         .when_some(pending_bar, |v, bar| v.child(bar))
                         .child(
@@ -1524,6 +1774,7 @@ impl super::Chamber {
                                 ),
                         )
                         .into_any_element()
+                    }
                 }
             }
             RightRailTab::Git => self.git_tab_content(cx).into_any_element(),
@@ -2593,11 +2844,381 @@ impl super::Chamber {
             // card's translucent glass and hide the field; the p_2 gutter shows it.
             .child(card)
     }
+
+    /// Display-only Workspace Global Code Search panel (`RightRailTab::FileTree` -> `Search`).
+    /// All filesystem traversal runs strictly off-thread in `workspace_io::search_workspace_files`.
+    fn render_workspace_search_panel(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let query_raw = self.workspace_search_input.read(cx).value().trim().to_string();
+        let path_raw = self
+            .workspace_search_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let case_sensitive = self.workspace_search_case_sensitive;
+        let use_regex = self.workspace_search_use_regex;
+        let report = self.workspace_search_report.as_ref();
+        let summary_text = format_workspace_search_summary(report, self.workspace_search_loading);
+        let has_error = report.and_then(|r| r.error.as_ref()).is_some();
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let search_controls = v_flex()
+            .id("workspace-search-controls")
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_1p5()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(theme::hairline_border())
+            .bg(theme::glass_card())
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.workspace_search_input).xsmall().w_full()),
+                    )
+                    .when(!query_raw.is_empty(), |row| {
+                        row.child(
+                            widgets::chip_button("workspace-search-clear")
+                                .px_1p5()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear search query").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.workspace_search_input.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    this.run_workspace_search_in_background(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        widgets::chip_button("workspace-search-case-toggle")
+                            .px_1p5()
+                            .when(case_sensitive, |b| {
+                                b.bg(theme::accent().opacity(0.18))
+                                    .border_color(theme::border_focus())
+                                    .text_color(theme::accent())
+                            })
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Toggle case-sensitive search").build(window, cx)
+                            })
+                            .child("Aa")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.workspace_search_case_sensitive =
+                                    !this.workspace_search_case_sensitive;
+                                this.run_workspace_search_in_background(cx);
+                            })),
+                    )
+                    .child(
+                        widgets::chip_button("workspace-search-regex-toggle")
+                            .px_1p5()
+                            .when(use_regex, |b| {
+                                b.bg(theme::accent().opacity(0.18))
+                                    .border_color(theme::border_focus())
+                                    .text_color(theme::accent())
+                            })
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Toggle regular expression mode").build(window, cx)
+                            })
+                            .child(".*")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.workspace_search_use_regex = !this.workspace_search_use_regex;
+                                this.run_workspace_search_in_background(cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.workspace_search_path_input)
+                                .xsmall()
+                                .w_full(),
+                        ),
+                    )
+                    .when(!path_raw.is_empty(), |row| {
+                        row.child(
+                            widgets::chip_button("workspace-search-path-clear")
+                                .px_1p5()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Clear path filter").build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Close).xsmall())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.workspace_search_path_input.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    this.run_workspace_search_in_background(cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("workspace-search-summary")
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .text_color(if has_error {
+                        theme::error()
+                    } else if self.workspace_search_loading {
+                        theme::info()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .truncate()
+                    .child(summary_text),
+            );
+
+        let results_body: gpui::AnyElement = if query_raw.is_empty() {
+            widgets::empty_state(
+                Some(IconName::Search),
+                "Workspace Code Search",
+                "Search symbols, strings, or regex across repository files. Click any match to open it with highlighted line context.",
+            )
+            .into_any_element()
+        } else if let Some(err) = report.and_then(|r| r.error.as_ref()) {
+            widgets::empty_state(Some(IconName::CircleX), "Search Error", err.clone())
+                .into_any_element()
+        } else if self.workspace_search_loading && report.is_none() {
+            widgets::empty_state(
+                Some(IconName::Search),
+                "Searching…",
+                format!("Scanning workspace for \"{query_raw}\""),
+            )
+            .into_any_element()
+        } else if let Some(rep) = report {
+            if rep.files.is_empty() {
+                widgets::empty_state(
+                    Some(IconName::Search),
+                    "No matches found",
+                    format!(
+                        "No occurrences of \"{}\" across {} scanned files.",
+                        rep.query, rep.files_scanned
+                    ),
+                )
+                .into_any_element()
+            } else {
+                let mut groups_col = v_flex().w_full().min_w_0().gap_2();
+                for (file_ix, group) in rep.files.iter().enumerate() {
+                    let mut group_card = v_flex()
+                        .id(SharedString::from(format!("ws-search-file-{file_ix}")))
+                        .w_full()
+                        .min_w_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .bg(theme::bg_surface_raised())
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(theme::hairline_border())
+                                .bg(theme::glass_card())
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            gpui::img(crate::symbols::file_icon_path(
+                                                &group.rel_path,
+                                            ))
+                                            .size_3p5()
+                                            .flex_none(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family(mono_font.clone())
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::text())
+                                                .truncate()
+                                                .child(group.rel_path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(theme::bg_elevated())
+                                        .text_size(px(9.5))
+                                        .text_color(theme::text_muted())
+                                        .child(format!("{}", group.matches.len())),
+                                ),
+                        );
+
+                    let mut match_rows = v_flex().w_full().min_w_0().py_0p5();
+                    for (match_ix, m) in group.matches.iter().enumerate() {
+                        let rel_for_click = group.rel_path.clone();
+                        let line_for_click = m.line;
+                        let snippet_el: gpui::AnyElement = match m.match_range {
+                            Some((s, e))
+                                if s < e
+                                    && e <= m.line_text.len()
+                                    && m.line_text.is_char_boundary(s)
+                                    && m.line_text.is_char_boundary(e) =>
+                            {
+                                let before = m.line_text[..s].to_string();
+                                let matched = m.line_text[s..e].to_string();
+                                let after = m.line_text[e..].to_string();
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .items_center()
+                                    .when(!before.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .text_color(theme::text_secondary())
+                                                .child(before),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .px(px(2.0))
+                                            .rounded(px(3.0))
+                                            .bg(theme::accent().opacity(0.22))
+                                            .text_color(theme::accent())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(matched),
+                                    )
+                                    .when(!after.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(theme::text_secondary())
+                                                .child(after),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
+                            _ => div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme::text_secondary())
+                                .child(m.line_text.clone())
+                                .into_any_element(),
+                        };
+
+                        match_rows = match_rows.child(
+                            h_flex()
+                                .id(SharedString::from(format!(
+                                    "ws-search-hit-{file_ix}-{match_ix}"
+                                )))
+                                .w_full()
+                                .min_w_0()
+                                .px_2()
+                                .py(px(3.0))
+                                .gap_2()
+                                .items_center()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .hover(|s| s.bg(theme::surface_hover()))
+                                .font_family(mono_font.clone())
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .flex_none()
+                                        .text_right()
+                                        .text_color(theme::text_muted())
+                                        .child(format!(":{}", m.line)),
+                                )
+                                .child(snippet_el)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.open_workspace_file_at_line_in_background(
+                                        rel_for_click.clone(),
+                                        Some(line_for_click),
+                                        false,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                    group_card = group_card.child(match_rows);
+                    groups_col = groups_col.child(group_card);
+                }
+                groups_col.into_any_element()
+            }
+        } else {
+            widgets::empty_state(
+                Some(IconName::Search),
+                "Workspace Code Search",
+                "Press Enter or type to search across repository files.",
+            )
+            .into_any_element()
+        };
+
+        v_flex()
+            .id("workspace-search-panel")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .child(search_controls)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .relative()
+                    .child(
+                        div()
+                            .id("workspace-search-scroll-content")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.workspace_search_scroll)
+                            .p_2()
+                            .pb_8()
+                            .child(results_body),
+                    )
+                    .child(
+                        div().absolute().top_0().bottom_0().right_0().child(
+                            Scrollbar::vertical(&self.workspace_search_scroll)
+                                .mode(ScrollbarMode::Always),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{file_preview_meta_badge, right_rail_tab_badge, right_rail_tab_tooltip, RightRailTab};
+    use super::{
+        file_preview_meta_badge, format_workspace_search_summary, right_rail_tab_badge,
+        right_rail_tab_tooltip, RightRailTab,
+    };
     use crate::sys::WorkspaceFilePreviewKind;
     use std::path::PathBuf;
 
@@ -2702,5 +3323,61 @@ mod tests {
             right_rail_tab_tooltip(RightRailTab::Terminal),
             right_rail_tab_tooltip(RightRailTab::Git)
         );
+    }
+
+    #[test]
+    fn workspace_search_summary_and_ticket_guard() {
+        use crate::workspace_io::{WorkspaceSearchFileGroup, WorkspaceSearchMatch, WorkspaceSearchReport};
+
+        assert_eq!(
+            format_workspace_search_summary(None, true),
+            "Searching workspace…"
+        );
+        assert!(format_workspace_search_summary(None, false).contains("Ctrl+Shift+F"));
+
+        let err_report = WorkspaceSearchReport {
+            query: "[bad".into(),
+            error: Some("Invalid regex: unclosed".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_workspace_search_summary(Some(&err_report), false),
+            "Invalid regex: unclosed"
+        );
+
+        let ok_report = WorkspaceSearchReport {
+            query: "needle".into(),
+            files: vec![WorkspaceSearchFileGroup {
+                rel_path: "src/lib.rs".into(),
+                matches: vec![WorkspaceSearchMatch {
+                    line: 10,
+                    column: 4,
+                    line_text: "fn needle() {}".into(),
+                    match_range: Some((3, 9)),
+                }],
+            }],
+            total_matches: 1,
+            files_scanned: 12,
+            truncated: false,
+            error: None,
+        };
+        assert_eq!(
+            format_workspace_search_summary(Some(&ok_report), false),
+            "1 match in 1 file · 12 scanned"
+        );
+
+        let mut capped = ok_report;
+        capped.total_matches = 250;
+        capped.truncated = true;
+        assert_eq!(
+            format_workspace_search_summary(Some(&capped), false),
+            "250 matches in 1 file · 12 scanned (capped)"
+        );
+
+        let root_a = std::path::Path::new("/repo/a");
+        let root_b = std::path::Path::new("/repo/b");
+        assert!(crate::app::actions::should_apply_workspace_search(3, 3, root_a, root_a));
+        assert!(!crate::app::actions::should_apply_workspace_search(4, 3, root_a, root_a));
+        assert!(!crate::app::actions::should_apply_workspace_search(3, 3, root_b, root_a));
     }
 }

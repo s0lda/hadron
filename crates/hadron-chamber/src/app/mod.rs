@@ -203,8 +203,8 @@ use identity::{
 
 mod tabs;
 use tabs::{
-    BranchScope, ChatTab, GitSubtab, InfoTab, MissionSubtab, Rail, RightRailTab, RosterTab,
-    VisualizerMode,
+    BranchScope, ChatTab, FileTreeMode, GitSubtab, InfoTab, MissionSubtab, Rail, RightRailTab,
+    RosterTab, VisualizerMode,
 };
 
 mod providers;
@@ -263,6 +263,7 @@ actions!(
         ToggleFocus,
         FocusChat,
         FindInView,
+        FocusWorkspaceSearch,
         Dismiss,
         ToggleProcessManager,
         NewTerminalTab,
@@ -959,12 +960,22 @@ struct Chamber {
     pub(super) update_poll_generation: u64,
     pub(super) last_update_check_at: Option<std::time::Instant>,
     file_tree_open: Option<crate::sys::WorkspaceFilePreview>,
+    pub(super) file_tree_open_highlight_line: Option<usize>,
+    pub(super) file_tree_mode: FileTreeMode,
     file_tree_expanded: std::collections::HashSet<String>,
     pub(super) file_tree_clipboard: Option<FileTreeClipboard>,
     pub(super) file_tree_pending_op: Option<FileTreePendingOp>,
     pub(super) file_tree_op_input: Entity<InputState>,
     pub(super) file_tree_filter_input: Entity<InputState>,
     pub(super) file_tree_hide_ignored: bool,
+    pub(super) workspace_search_input: Entity<InputState>,
+    pub(super) workspace_search_path_input: Entity<InputState>,
+    pub(super) workspace_search_case_sensitive: bool,
+    pub(super) workspace_search_use_regex: bool,
+    pub(super) workspace_search_seq: u64,
+    pub(super) workspace_search_loading: bool,
+    pub(super) workspace_search_report: Option<crate::workspace_io::WorkspaceSearchReport>,
+    workspace_search_scroll: ScrollHandle,
     pub(super) terminals: Vec<TerminalTab>,
     pub(super) active_terminal_index: usize,
     pub(super) terminal_grid_mode: bool,
@@ -1278,6 +1289,16 @@ impl Chamber {
             InputState::new(window, cx)
                 .placeholder("Filter files…")
         });
+        let workspace_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .submit_on_enter(true)
+                .placeholder("Search code across workspace…")
+        });
+        let workspace_search_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .submit_on_enter(true)
+                .placeholder("Path filter (e.g. crates/hadron-gluon)…")
+        });
         let git_branch_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter branches…")
@@ -1481,6 +1502,24 @@ impl Chamber {
             cx.subscribe_in(&file_tree_filter_input, window, |_, _, _: &InputEvent, _, cx| {
                 cx.notify()
             }),
+            cx.subscribe_in(
+                &workspace_search_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                        this.run_workspace_search_in_background(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &workspace_search_path_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                        this.run_workspace_search_in_background(cx);
+                    }
+                },
+            ),
             cx.subscribe_in(&git_branch_filter_input, window, |this, input, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.git_branch_filter_query = input.read(cx).value().to_string();
@@ -2700,12 +2739,22 @@ impl Chamber {
             git_statuses: std::collections::HashMap::new(),
             completion_files,
             file_tree_open: None,
+            file_tree_open_highlight_line: None,
+            file_tree_mode: FileTreeMode::Files,
             file_tree_expanded: std::collections::HashSet::new(),
             file_tree_clipboard: None,
             file_tree_pending_op: None,
             file_tree_op_input,
             file_tree_filter_input,
             file_tree_hide_ignored: false,
+            workspace_search_input,
+            workspace_search_path_input,
+            workspace_search_case_sensitive: false,
+            workspace_search_use_regex: false,
+            workspace_search_seq: 0,
+            workspace_search_loading: false,
+            workspace_search_report: None,
+            workspace_search_scroll: ScrollHandle::new(),
             terminals: Vec::new(),
             active_terminal_index: 0,
             terminal_grid_mode: false,
@@ -3036,6 +3085,8 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Find in the current view: Chat -> `/find ` in the composer, Log -> its search box.
         KeyBinding::new("cmd-f", FindInView, None),
         KeyBinding::new("ctrl-f", FindInView, None),
+        KeyBinding::new("ctrl-shift-f", FocusWorkspaceSearch, None),
+        KeyBinding::new("cmd-shift-f", FocusWorkspaceSearch, None),
         // Quick REPL & Tool Scratchpad overlay (Capability #16)
         KeyBinding::new("cmd-k", ToggleReplOverlay, None),
         KeyBinding::new("ctrl-shift-k", ToggleReplOverlay, None),
@@ -3957,6 +4008,10 @@ mod tests {
         assert!(bindings.iter().any(|b| b.contains("ToggleThemePolarity") && b.contains(r#"key: "l""#)));
         // Find in view: Ctrl+F / Cmd+F -> FindInView
         assert!(bindings.iter().any(|b| b.contains("FindInView") && b.contains(r#"key: "f""#)));
+        // Global workspace code search: Ctrl+Shift+F / Cmd+Shift+F -> FocusWorkspaceSearch
+        assert!(bindings
+            .iter()
+            .any(|b| b.contains("FocusWorkspaceSearch") && b.contains(r#"key: "f""#)));
     }
 
     #[test]

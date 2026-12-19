@@ -1867,6 +1867,338 @@ pub fn matching_modified_features(
     impacted
 }
 
+/// Maximum per-file size inspected by [`search_workspace_files`] (1 MiB).
+pub const WORKSPACE_SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum number of files scanned in a single [`search_workspace_files`] invocation.
+pub const WORKSPACE_SEARCH_MAX_FILES_SCANNED: usize = 5_000;
+/// Default maximum total matches returned by [`search_workspace_files`].
+pub const WORKSPACE_SEARCH_DEFAULT_MAX_MATCHES: usize = 250;
+/// Maximum display characters preserved per matched line snippet.
+pub const WORKSPACE_SEARCH_MAX_LINE_CHARS: usize = 220;
+/// Bounded regex compilation / DFA memory cap (1 MiB, matching `.hadron/rules.json`).
+pub const WORKSPACE_SEARCH_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+
+const WORKSPACE_SEARCH_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hadron",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+];
+
+/// Options controlling an off-thread workspace code search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSearchOptions {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+    pub path_filter: String,
+    pub max_matches: usize,
+}
+
+impl WorkspaceSearchOptions {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            case_sensitive: false,
+            use_regex: false,
+            path_filter: String::new(),
+            max_matches: WORKSPACE_SEARCH_DEFAULT_MAX_MATCHES,
+        }
+    }
+}
+
+/// A single line match returned by [`search_workspace_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSearchMatch {
+    /// 1-indexed line number in the source file.
+    pub line: usize,
+    /// 1-indexed character column of the match start on the original line.
+    pub column: usize,
+    /// Clipped line snippet (UTF-8 char-boundary safe, `\r` stripped).
+    pub line_text: String,
+    /// Valid UTF-8 byte range `(start, end)` of the matched span inside `line_text`.
+    pub match_range: Option<(usize, usize)>,
+}
+
+/// Matches grouped under one workspace-relative file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSearchFileGroup {
+    pub rel_path: String,
+    pub matches: Vec<WorkspaceSearchMatch>,
+}
+
+/// Complete report from an off-thread [`search_workspace_files`] run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceSearchReport {
+    pub query: String,
+    pub files: Vec<WorkspaceSearchFileGroup>,
+    pub total_matches: usize,
+    pub files_scanned: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Clip a potentially long line around `[match_start..match_end]` on valid UTF-8 char
+/// boundaries, returning `(snippet, adjusted_match_range)`.
+pub fn clip_search_line(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    max_chars: usize,
+) -> (String, Option<(usize, usize)>) {
+    let trimmed = line.strip_suffix('\r').unwrap_or(line);
+    let safe_start = match_start.min(trimmed.len());
+    let safe_end = match_end.min(trimmed.len()).max(safe_start);
+    let char_offsets: Vec<usize> = trimmed.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_offsets.len();
+    if total_chars == 0 || max_chars == 0 {
+        return (String::new(), None);
+    }
+
+    if total_chars <= max_chars {
+        let range = (safe_start < safe_end
+            && trimmed.is_char_boundary(safe_start)
+            && trimmed.is_char_boundary(safe_end))
+        .then_some((safe_start, safe_end));
+        return (trimmed.to_string(), range);
+    }
+
+    let match_start_char = char_offsets
+        .binary_search(&safe_start)
+        .unwrap_or_else(|i| i.min(total_chars.saturating_sub(1)));
+    let lead_context = (max_chars / 3).max(16);
+    let win_start_char = match_start_char.saturating_sub(lead_context);
+    let win_end_char = (win_start_char + max_chars).min(total_chars);
+    let win_start_char = win_end_char.saturating_sub(max_chars);
+
+    let byte_start = char_offsets[win_start_char];
+    let byte_end = if win_end_char >= total_chars {
+        trimmed.len()
+    } else {
+        char_offsets[win_end_char]
+    };
+
+    let prefix = if win_start_char > 0 { "…" } else { "" };
+    let suffix = if win_end_char < total_chars { "…" } else { "" };
+    let slice = &trimmed[byte_start..byte_end];
+    let snippet = format!("{prefix}{slice}{suffix}");
+
+    let range = if safe_start >= byte_start && safe_start < byte_end {
+        let adj_start = prefix.len() + (safe_start - byte_start);
+        let clamped_end = safe_end.min(byte_end);
+        let adj_end = prefix.len() + (clamped_end - byte_start);
+        (adj_start < adj_end
+            && snippet.is_char_boundary(adj_start)
+            && snippet.is_char_boundary(adj_end))
+        .then_some((adj_start, adj_end))
+    } else {
+        None
+    };
+
+    (snippet, range)
+}
+
+/// Extract a bounded 1-indexed `(line_number, line_text, is_target)` window around
+/// `target_line` for the Chamber file preview jump card.
+pub fn extract_line_context(
+    content: &str,
+    target_line: usize,
+    radius: usize,
+) -> Vec<(usize, String, bool)> {
+    if target_line == 0 {
+        return Vec::new();
+    }
+    let start_line = target_line.saturating_sub(radius).max(1);
+    let end_line = target_line.saturating_add(radius);
+    content
+        .lines()
+        .enumerate()
+        .filter_map(|(ix, raw)| {
+            let line_no = ix + 1;
+            if line_no < start_line || line_no > end_line {
+                return None;
+            }
+            let text = raw.strip_suffix('\r').unwrap_or(raw).to_string();
+            Some((line_no, text, line_no == target_line))
+        })
+        .collect()
+}
+
+/// Search workspace text files strictly inside `repo_root` (no symlinks, skipping
+/// `.git`/`.hadron`/`target`/`node_modules`, binaries, and files > 1 MiB) using
+/// either literal substring matching or bounded regex (`1 MiB` size/DFA cap).
+pub fn search_workspace_files(
+    repo_root: &std::path::Path,
+    opts: &WorkspaceSearchOptions,
+) -> WorkspaceSearchReport {
+    let query = opts.query.trim();
+    if query.is_empty() {
+        return WorkspaceSearchReport::default();
+    }
+
+    let pattern = if opts.use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+
+    let compiled = match regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!opts.case_sensitive)
+        .size_limit(WORKSPACE_SEARCH_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(WORKSPACE_SEARCH_REGEX_SIZE_LIMIT)
+        .build()
+    {
+        Ok(re) => re,
+        Err(err) => {
+            return WorkspaceSearchReport {
+                query: query.to_string(),
+                error: Some(format!("Invalid regex: {err}")),
+                ..Default::default()
+            };
+        }
+    };
+
+    let canonical_root = match hadron_lattice::sys::paths::canonicalize(repo_root) {
+        Ok(p) => p,
+        Err(err) => {
+            return WorkspaceSearchReport {
+                query: query.to_string(),
+                error: Some(format!("Cannot access workspace root: {err}")),
+                ..Default::default()
+            };
+        }
+    };
+
+    let path_filter_lower = opts.path_filter.trim().to_lowercase();
+    let max_matches = opts.max_matches.max(1);
+    let mut report = WorkspaceSearchReport {
+        query: query.to_string(),
+        ..Default::default()
+    };
+
+    let mut stack: Vec<std::path::PathBuf> = vec![canonical_root.clone()];
+    while let Some(dir) = stack.pop() {
+        if report.total_matches >= max_matches
+            || report.files_scanned >= WORKSPACE_SEARCH_MAX_FILES_SCANNED
+        {
+            report.truncated = true;
+            break;
+        }
+
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        // Push subdirectories in reverse order onto the LIFO stack so traversal
+        // order matches deterministic lexicographical order.
+        let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
+        for entry in entries {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // Never follow symlinks during recursive workspace search (jail invariant).
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if !path.starts_with(&canonical_root) {
+                continue;
+            }
+
+            if file_type.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if WORKSPACE_SEARCH_SKIP_DIRS.contains(&name) {
+                        continue;
+                    }
+                }
+                subdirs.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let rel = match path.strip_prefix(&canonical_root) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            if !path_filter_lower.is_empty() && !rel.to_lowercase().contains(&path_filter_lower) {
+                continue;
+            }
+
+            if report.files_scanned >= WORKSPACE_SEARCH_MAX_FILES_SCANNED {
+                report.truncated = true;
+                break;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > WORKSPACE_SEARCH_MAX_FILE_BYTES {
+                continue;
+            }
+
+            report.files_scanned += 1;
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let Ok(content) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+
+            let mut file_matches: Vec<WorkspaceSearchMatch> = Vec::new();
+            for (ix, raw_line) in content.lines().enumerate() {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                if let Some(m) = compiled.find(line) {
+                    let column = line[..m.start()].chars().count() + 1;
+                    let (line_text, match_range) = clip_search_line(
+                        line,
+                        m.start(),
+                        m.end(),
+                        WORKSPACE_SEARCH_MAX_LINE_CHARS,
+                    );
+                    file_matches.push(WorkspaceSearchMatch {
+                        line: ix + 1,
+                        column,
+                        line_text,
+                        match_range,
+                    });
+                    report.total_matches += 1;
+                    if report.total_matches >= max_matches {
+                        report.truncated = true;
+                        break;
+                    }
+                }
+            }
+            if !file_matches.is_empty() {
+                report.files.push(WorkspaceSearchFileGroup {
+                    rel_path: rel,
+                    matches: file_matches,
+                });
+            }
+            if report.total_matches >= max_matches {
+                break;
+            }
+        }
+
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    report.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2319,5 +2651,116 @@ mod tests {
             reloaded.crate_graph.is_some() && reloaded.nucleus_graph.is_some(),
             "build_and_save must preserve existing crate and nucleus cache entries"
         );
+    }
+
+    #[test]
+    fn workspace_search_literal_case_regex_and_path_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".hadron")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn NeedleFn() {}\nlet needle_val = 42;\n// café needle 🚀\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/guide.md"), "Guide mentions NEEDLE here.\n").unwrap();
+        std::fs::write(root.join(".git/config"), "needle in git\n").unwrap();
+        std::fs::write(root.join(".hadron/field.jsonl"), "needle in hadron\n").unwrap();
+        std::fs::write(root.join("target/out.rs"), "needle in target\n").unwrap();
+        std::fs::write(root.join("src/bin.dat"), b"\x00\x01needle\x00binary").unwrap();
+
+        // Case-insensitive literal skips .git/.hadron/target and binaries.
+        let report = search_workspace_files(root, &WorkspaceSearchOptions::new("needle"));
+        assert!(report.error.is_none());
+        assert_eq!(report.files.len(), 2);
+        assert_eq!(report.files[0].rel_path, "docs/guide.md");
+        assert_eq!(report.files[1].rel_path, "src/main.rs");
+        assert_eq!(report.total_matches, 4);
+        let utf8_match = &report.files[1].matches[2];
+        assert_eq!(utf8_match.line, 3);
+        let (s, e) = utf8_match.match_range.expect("match range on UTF-8 line");
+        assert_eq!(&utf8_match.line_text[s..e], "needle");
+
+        // Case-sensitive literal narrows matches.
+        let mut cs_opts = WorkspaceSearchOptions::new("NeedleFn");
+        cs_opts.case_sensitive = true;
+        let cs_report = search_workspace_files(root, &cs_opts);
+        assert_eq!(cs_report.total_matches, 1);
+        assert_eq!(cs_report.files[0].rel_path, "src/main.rs");
+
+        // Regex search + path filter.
+        let mut re_opts = WorkspaceSearchOptions::new(r"needle_\w+\s*=\s*\d+");
+        re_opts.use_regex = true;
+        re_opts.path_filter = "src/".to_string();
+        let re_report = search_workspace_files(root, &re_opts);
+        assert!(re_report.error.is_none());
+        assert_eq!(re_report.total_matches, 1);
+        assert_eq!(re_report.files[0].matches[0].line, 2);
+
+        // Invalid regex returns structured error without panicking.
+        let mut bad_re = WorkspaceSearchOptions::new("[unclosed");
+        bad_re.use_regex = true;
+        let bad_report = search_workspace_files(root, &bad_re);
+        assert!(bad_report.error.as_deref().is_some_and(|e| e.contains("Invalid regex")));
+        assert_eq!(bad_report.total_matches, 0);
+    }
+
+    #[test]
+    fn workspace_search_truncates_at_max_matches_and_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(outside.path().join("secret.txt"), "secret_token\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), root.join("link.txt"))
+            .unwrap();
+
+        let body = (1..=10)
+            .map(|i| format!("line {i} secret_token"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("a.txt"), body).unwrap();
+
+        let mut opts = WorkspaceSearchOptions::new("secret_token");
+        opts.max_matches = 3;
+        let report = search_workspace_files(root, &opts);
+        assert_eq!(report.total_matches, 3);
+        assert!(report.truncated);
+        assert!(
+            report.files.iter().all(|g| g.rel_path != "link.txt"),
+            "symlinks must never be followed during workspace search"
+        );
+    }
+
+    #[test]
+    fn clip_search_line_and_extract_line_context_are_utf8_safe() {
+        let prefix = "é".repeat(120);
+        let suffix = "🚀".repeat(120);
+        let long_line = format!("{prefix}TARGET_SYM{suffix}");
+        let start = long_line.find("TARGET_SYM").unwrap();
+        let end = start + "TARGET_SYM".len();
+        let (snippet, range) = clip_search_line(&long_line, start, end, 60);
+        let (s, e) = range.expect("clipped snippet must preserve match range");
+        assert_eq!(&snippet[s..e], "TARGET_SYM");
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+
+        let content = "l1\nl2\nl3\nl4\nl5\nl6\nl7\n";
+        let ctx = extract_line_context(content, 4, 2);
+        assert_eq!(
+            ctx,
+            vec![
+                (2, "l2".to_string(), false),
+                (3, "l3".to_string(), false),
+                (4, "l4".to_string(), true),
+                (5, "l5".to_string(), false),
+                (6, "l6".to_string(), false),
+            ]
+        );
+        assert!(extract_line_context(content, 0, 2).is_empty());
     }
 }

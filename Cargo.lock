@@ -2936,6 +2936,7 @@ dependencies = [
  "lsp-types",
  "markdown",
  "portable-pty",
+ "regex",
  "rusqlite",
  "rust-embed",
  "serde",

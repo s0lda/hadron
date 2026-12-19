@@ -292,7 +292,14 @@ impl Chamber {
                 cx.propagate();
             }
             FindTarget::InspectorFileTree => {
-                window.focus(&self.file_tree_filter_input.focus_handle(cx), cx);
+                match self.file_tree_mode {
+                    FileTreeMode::Files => {
+                        window.focus(&self.file_tree_filter_input.focus_handle(cx), cx);
+                    }
+                    FileTreeMode::Search => {
+                        window.focus(&self.workspace_search_input.focus_handle(cx), cx);
+                    }
+                }
                 cx.notify();
             }
             FindTarget::InspectorGitBranches => {
@@ -1453,12 +1460,100 @@ impl Chamber {
         cx.notify();
     }
 
+    /// Open Right Rail -> File Tree -> Workspace Search (`Ctrl+Shift+F` / `Cmd+Shift+F`)
+    /// and focus the code search input.
+    pub(super) fn focus_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.inspector_collapsed {
+            self.prefs.inspector_collapsed = false;
+            self.save_prefs_in_background(cx);
+        }
+        if self.file_tree_open.is_some() {
+            let _ = self.next_file_tree_open_seq();
+            self.parsed_markdown.borrow_mut().remove(&usize::MAX);
+            self.file_tree_open = None;
+            self.file_tree_open_highlight_line = None;
+            self.file_tree_previous_tab = None;
+        }
+        self.right_rail_tab = RightRailTab::FileTree;
+        self.file_tree_mode = FileTreeMode::Search;
+        window.focus(&self.workspace_search_input.focus_handle(cx), cx);
+        if !self.workspace_search_input.read(cx).value().trim().is_empty()
+            && self.workspace_search_report.is_none()
+        {
+            self.run_workspace_search_in_background(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn next_workspace_search_seq(&mut self) -> u64 {
+        self.workspace_search_seq = self.workspace_search_seq.wrapping_add(1);
+        self.workspace_search_seq
+    }
+
+    /// Execute a jailed, bounded full-text/regex code search strictly off the GPUI UI thread
+    /// via `cx.background_executor()`, discarding stale in-flight completions.
+    pub(super) fn run_workspace_search_in_background(&mut self, cx: &mut Context<Self>) {
+        let query = self.workspace_search_input.read(cx).value().trim().to_string();
+        let path_filter = self
+            .workspace_search_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let seq = self.next_workspace_search_seq();
+        if query.is_empty() {
+            self.workspace_search_loading = false;
+            self.workspace_search_report = None;
+            cx.notify();
+            return;
+        }
+
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let opts = crate::workspace_io::WorkspaceSearchOptions {
+            query,
+            case_sensitive: self.workspace_search_case_sensitive,
+            use_regex: self.workspace_search_use_regex,
+            path_filter,
+            max_matches: crate::workspace_io::WORKSPACE_SEARCH_DEFAULT_MAX_MATCHES,
+        };
+        self.workspace_search_loading = true;
+        cx.notify();
+
+        let repo_bg = repo_root.clone();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { crate::workspace_io::search_workspace_files(&repo_bg, &opts) })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                let current_root = crate::vcs::repo_root_of(&chamber.path);
+                if !should_apply_workspace_search(
+                    chamber.workspace_search_seq,
+                    seq,
+                    current_root,
+                    &repo_root,
+                ) {
+                    return;
+                }
+                chamber.workspace_search_loading = false;
+                chamber.workspace_search_report = Some(report);
+                chamber
+                    .workspace_search_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Close the currently open file preview in the File Tree inspector tab,
     /// returning to the previously active tab (e.g. Plans, Changes) if recorded.
     pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
         let _ = self.next_file_tree_open_seq();
         self.parsed_markdown.borrow_mut().remove(&usize::MAX);
         self.file_tree_open = None;
+        self.file_tree_open_highlight_line = None;
         if let Some(prev) = self.file_tree_previous_tab.take() {
             self.right_rail_tab = prev;
         }
@@ -1847,6 +1942,18 @@ impl Chamber {
         switch_to_file_tree: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_workspace_file_at_line_in_background(raw_path, None, switch_to_file_tree, cx);
+    }
+
+    /// Read a workspace file off-thread and optionally highlight a 1-indexed target line
+    /// (used when jumping from Workspace Code Search matches).
+    pub(super) fn open_workspace_file_at_line_in_background(
+        &mut self,
+        raw_path: String,
+        highlight_line: Option<usize>,
+        switch_to_file_tree: bool,
+        cx: &mut Context<Self>,
+    ) {
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let clean_path = normalize_open_file_path(&raw_path);
         let seq = self.next_file_tree_open_seq();
@@ -1881,6 +1988,7 @@ impl Chamber {
                         chamber.save_prefs_in_background(cx);
                     }
                     chamber.file_tree_open = Some(preview);
+                    chamber.file_tree_open_highlight_line = highlight_line;
                     cx.notify();
                 } else {
                     eprintln!(
@@ -2719,6 +2827,15 @@ pub(super) fn normalize_open_file_path(path: &str) -> String {
 }
 
 pub(super) fn should_apply_file_tree_open(
+    current_seq: u64,
+    request_seq: u64,
+    current_repo_root: &std::path::Path,
+    request_repo_root: &std::path::Path,
+) -> bool {
+    current_seq == request_seq && current_repo_root == request_repo_root
+}
+
+pub(super) fn should_apply_workspace_search(
     current_seq: u64,
     request_seq: u64,
     current_repo_root: &std::path::Path,

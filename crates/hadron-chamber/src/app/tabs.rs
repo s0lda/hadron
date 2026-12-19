@@ -217,6 +217,26 @@ impl VisualizerMode {
     }
 }
 
+/// Sub-mode inside [`RightRailTab::FileTree`]: workspace directory browser or
+/// full-text / regex workspace code search (`Ctrl+Shift+F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum FileTreeMode {
+    #[default]
+    Files,
+    Search,
+}
+
+impl FileTreeMode {
+    pub(super) const ALL: [FileTreeMode; 2] = [FileTreeMode::Files, FileTreeMode::Search];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            FileTreeMode::Files => "Files",
+            FileTreeMode::Search => "Search",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RightRailTab {
     Terminal,
