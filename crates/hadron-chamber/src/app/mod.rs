@@ -548,6 +548,7 @@ struct Chamber {
     git_subtab: GitSubtab,
     mission_subtab: MissionSubtab,
     pub(in crate::app) timeline_zoom: crate::model::timeline::TimelineZoom,
+    pub(in crate::app) timeline_status_filter: crate::model::timeline::TimelineStatusFilter,
     pub(in crate::app) timeline_selected: Option<crate::model::timeline::TimelineSelection>,
     pub(in crate::app) timeline_scroll: ScrollHandle,
     pub(in crate::app) gate_streams:
@@ -2514,6 +2515,7 @@ impl Chamber {
             git_subtab: GitSubtab::Branches,
             mission_subtab: MissionSubtab::Plan,
             timeline_zoom: crate::model::timeline::TimelineZoom::All,
+            timeline_status_filter: crate::model::timeline::TimelineStatusFilter::All,
             timeline_selected: None,
             timeline_scroll: ScrollHandle::new(),
             gate_streams: std::collections::BTreeMap::new(),
@@ -3424,27 +3426,27 @@ impl Chamber {
             t.primary = acc.into();
             t.primary_hover = acc.opacity(0.88).into();
             t.primary_active = acc.opacity(0.76).into();
-            t.primary_foreground = contrast_foreground_for_bg(acc);
+            t.primary_foreground = theme::contrast_foreground_for_bg(acc);
 
             t.success = succ.into();
             t.success_hover = succ.opacity(0.88).into();
             t.success_active = succ.opacity(0.76).into();
-            t.success_foreground = contrast_foreground_for_bg(succ);
+            t.success_foreground = theme::contrast_foreground_for_bg(succ);
 
             t.warning = warn.into();
             t.warning_hover = warn.opacity(0.88).into();
             t.warning_active = warn.opacity(0.76).into();
-            t.warning_foreground = contrast_foreground_for_bg(warn);
+            t.warning_foreground = theme::contrast_foreground_for_bg(warn);
 
             t.info = inf.into();
             t.info_hover = inf.opacity(0.88).into();
             t.info_active = inf.opacity(0.76).into();
-            t.info_foreground = contrast_foreground_for_bg(inf);
+            t.info_foreground = theme::contrast_foreground_for_bg(inf);
 
             t.danger = err.into();
             t.danger_hover = err.opacity(0.88).into();
             t.danger_active = err.opacity(0.76).into();
-            t.danger_foreground = contrast_foreground_for_bg(err);
+            t.danger_foreground = theme::contrast_foreground_for_bg(err);
 
             t.button = bg_surf.into();
             t.button_hover = bg_surf_raised.into();
@@ -3542,16 +3544,6 @@ impl Chamber {
             t.font_size = px(ui_size);
             t.mono_font_size = px(mono_size);
         });
-    }
-}
-
-/// Choose a high-contrast foreground color (`#0f0f0f` vs `#ffffff`) for a solid semantic fill.
-fn contrast_foreground_for_bg(bg: Rgba) -> Hsla {
-    let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
-    if lum >= 0.42 {
-        gpui::rgb(0x0f0f0f).into()
-    } else {
-        gpui::rgb(0xffffff).into()
     }
 }
 
@@ -4461,12 +4453,12 @@ mod tests {
             assert_eq!(t.accent, theme::surface_active().into());
             assert_eq!(t.accent_foreground, theme::text().into());
             assert_eq!(t.primary, theme::accent().into());
-            assert_eq!(t.primary_foreground, contrast_foreground_for_bg(theme::accent()));
+            assert_eq!(t.primary_foreground, theme::contrast_foreground_for_bg(theme::accent()));
             assert_eq!(t.success, theme::success().into());
             assert_eq!(t.warning, theme::warning().into());
             assert_eq!(t.info, theme::info().into());
             assert_eq!(t.danger, theme::error().into());
-            assert_eq!(t.danger_foreground, contrast_foreground_for_bg(theme::error()));
+            assert_eq!(t.danger_foreground, theme::contrast_foreground_for_bg(theme::error()));
             assert_eq!(t.colors.list, theme::bg_base().into());
             assert_eq!(t.list_even, theme::bg_surface().into());
             assert_eq!(t.list_head, theme::bg_surface().into());

@@ -51,6 +51,46 @@ impl TimelineZoom {
     }
 }
 
+/// Status filter presets for narrowing visible swimlanes and bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineStatusFilter {
+    #[default]
+    All,
+    Live,
+    Issues,
+}
+
+impl TimelineStatusFilter {
+    pub const ALL: [TimelineStatusFilter; 3] = [Self::All, Self::Live, Self::Issues];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Live => "Live",
+            Self::Issues => "Issues",
+        }
+    }
+
+    pub fn matches_span(self, status: TimelineSpanStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Live => status == TimelineSpanStatus::Running,
+            Self::Issues => matches!(
+                status,
+                TimelineSpanStatus::Blocked | TimelineSpanStatus::Error
+            ),
+        }
+    }
+
+    pub fn matches_gate(self, outcome: GateRunOutcome) -> bool {
+        match self {
+            Self::All => true,
+            Self::Live => outcome == GateRunOutcome::Running,
+            Self::Issues => outcome == GateRunOutcome::Failed,
+        }
+    }
+}
+
 /// Terminal or in-flight status of a quark turn span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineSpanStatus {
@@ -195,6 +235,15 @@ impl TimelineViewport {
         let width = raw_width.clamp(MIN_BAR_FRAC, 1.0);
         let left = raw_left.clamp(0.0, (1.0 - width).max(0.0));
         Some((left, width))
+    }
+
+    /// Project `now` onto `[0.0, 1.0]` when it falls within the visible viewport.
+    pub fn now_fraction(&self, now: DateTime<Utc>) -> Option<f32> {
+        if now < self.start || now > self.end {
+            return None;
+        }
+        let frac = (now - self.start).num_milliseconds().max(0) as f64 / self.duration_ms() as f64;
+        Some((frac as f32).clamp(0.0, 1.0))
     }
 
     /// Produce `count` evenly spaced `(fraction, formatted_clock)` axis ticks.
@@ -1130,5 +1179,41 @@ mod tests {
         let clipped = extract_span_title(&emojis);
         assert!(clipped.ends_with('…'));
         assert_eq!(clipped.chars().count(), SPAN_TITLE_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn status_filter_and_now_fraction_behave_accurately() {
+        assert!(TimelineStatusFilter::All.matches_span(TimelineSpanStatus::Completed));
+        assert!(TimelineStatusFilter::All.matches_span(TimelineSpanStatus::Running));
+        assert!(TimelineStatusFilter::All.matches_span(TimelineSpanStatus::Blocked));
+        assert!(TimelineStatusFilter::All.matches_span(TimelineSpanStatus::Error));
+        assert!(TimelineStatusFilter::All.matches_gate(GateRunOutcome::Passed));
+        assert!(TimelineStatusFilter::All.matches_gate(GateRunOutcome::Running));
+        assert!(TimelineStatusFilter::All.matches_gate(GateRunOutcome::Failed));
+
+        assert!(TimelineStatusFilter::Live.matches_span(TimelineSpanStatus::Running));
+        assert!(!TimelineStatusFilter::Live.matches_span(TimelineSpanStatus::Completed));
+        assert!(!TimelineStatusFilter::Live.matches_span(TimelineSpanStatus::Error));
+        assert!(TimelineStatusFilter::Live.matches_gate(GateRunOutcome::Running));
+        assert!(!TimelineStatusFilter::Live.matches_gate(GateRunOutcome::Passed));
+        assert!(!TimelineStatusFilter::Live.matches_gate(GateRunOutcome::Failed));
+
+        assert!(TimelineStatusFilter::Issues.matches_span(TimelineSpanStatus::Blocked));
+        assert!(TimelineStatusFilter::Issues.matches_span(TimelineSpanStatus::Error));
+        assert!(!TimelineStatusFilter::Issues.matches_span(TimelineSpanStatus::Completed));
+        assert!(!TimelineStatusFilter::Issues.matches_span(TimelineSpanStatus::Running));
+        assert!(TimelineStatusFilter::Issues.matches_gate(GateRunOutcome::Failed));
+        assert!(!TimelineStatusFilter::Issues.matches_gate(GateRunOutcome::Passed));
+        assert!(!TimelineStatusFilter::Issues.matches_gate(GateRunOutcome::Running));
+
+        let vp = TimelineViewport {
+            start: ts(0),
+            end: ts(100),
+        };
+        assert_eq!(vp.now_fraction(ts(0)), Some(0.0));
+        assert_eq!(vp.now_fraction(ts(50)), Some(0.5));
+        assert_eq!(vp.now_fraction(ts(100)), Some(1.0));
+        assert_eq!(vp.now_fraction(ts(-1)), None);
+        assert_eq!(vp.now_fraction(ts(101)), None);
     }
 }

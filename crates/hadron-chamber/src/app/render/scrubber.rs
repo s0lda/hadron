@@ -109,16 +109,20 @@ impl Chamber {
         };
 
         let live_jump_btn = if !is_live {
+            let accent = theme::accent();
+            let fg = theme::contrast_foreground_for_bg(accent);
             Some(
                 widgets::chip_button("tt-jump-live")
                     .py_1()
-                    .bg(theme::accent())
-                    .border_color(theme::accent())
+                    .bg(accent)
+                    .border_color(accent)
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::field_base())
+                    .text_color(fg)
                     .hover(|s| {
-                        s.bg(theme::accent_secondary())
-                            .border_color(theme::accent_secondary())
+                        let hover_bg = theme::accent_secondary();
+                        s.bg(hover_bg)
+                            .border_color(hover_bg)
+                            .text_color(theme::contrast_foreground_for_bg(hover_bg))
                     })
                     .child("Jump to Live")
                     .child(Icon::new(IconName::Play).xsmall())
