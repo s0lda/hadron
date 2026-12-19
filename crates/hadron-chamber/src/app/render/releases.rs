@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.11",
+        date: Some("2026-12-19"),
+        added: &[
+            "Unified Mission > Timeline with Time Travel, Zoom/Pan & Handoffs (hadron-chamber): Folded Time Travel and Swarm Tasks into Mission > Timeline with Swimlanes | Tasks toggle, 5-level zoom (All/30m/10m/5m/2m), pan/step controls, 16-bucket minimap scrubber, @from -> @to handoff links and inspector pills, scrollable Markdown preview, Jump to Message, and off-thread Fork Here",
+            "Dedicated Mission > Schedules Subtab (hadron-chamber): Extracted app/render/schedules.rs as a dedicated display-only Scheduled Tasks view with KPI pills, semantic due/overdue/missing-task badges, SSOT chip_button + vector icons, missed-policy tags, empty-state CTA, and off-thread Run Now / Enable / Disable actions",
+        ],
+        changed: &[
+            "Consolidated Mission Subtabs 6 -> 5 & Repointed /replay (hadron-chamber, docs): Narrowed MissionSubtab to Plan & Waves, Timeline, Schedules, Gate, and Artifacts, moved live task counts to Timeline, added due/active badges to Schedules, repointed /replay to Mission > Timeline, and deleted obsolete render/scrubber.rs",
+        ],
+        fixed: &[
+            "Absent ACP Usage Telemetry (hadron-chamber): Omitted absent Option<u32> ACP spend fields in Timeline inspector telemetry instead of rendering fabricated zeros",
+        ],
+    },
+    Release {
         version: "0.34.10",
         date: Some("2026-12-19"),
         added: &[
