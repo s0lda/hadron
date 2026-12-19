@@ -168,9 +168,6 @@ impl super::Chamber {
                 let badge = right_rail_tab_badge(t, terminal_count, dirty_files, plan_progress);
                 let tip = right_rail_tab_tooltip(t);
                 widgets::capsule_tab_pill(("right-rail-tab-pill", ix), is_selected)
-                    .flex()
-                    .items_center()
-                    .gap_1()
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .child(label)
                     .when_some(badge, |this, count_text| {
@@ -285,9 +282,6 @@ impl super::Chamber {
                                     SharedString::from(format!("terminal-tab-{ix}")),
                                     is_active,
                                 )
-                                .flex()
-                                .items_center()
-                                .gap_1()
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tab_tip.clone()).build(window, cx)
                                 })
@@ -1181,7 +1175,6 @@ impl super::Chamber {
                                     )
                                     .px_2()
                                     .py_0p5()
-                                    .gap_1()
                                     .child(
                                         Icon::new(match mode {
                                             FileTreeMode::Files => IconName::Folder,
@@ -1262,33 +1255,24 @@ impl super::Chamber {
                         .border_color(theme::hairline_border())
                         .bg(theme::glass_card())
                         .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w(px(120.0))
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.file_tree_filter_input).xsmall().w_full()),
-                                )
-                                .when(!filter_query.is_empty(), |row| {
-                                    row.child(
-                                        widgets::chip_button("file-tree-clear-filter")
-                                            .px_1p5()
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new("Clear file filter").build(window, cx)
-                                            })
-                                            .child(Icon::new(IconName::Close).xsmall())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.file_tree_filter_input.update(cx, |s, cx| {
-                                                    s.set_value(String::new(), window, cx);
-                                                });
-                                                cx.notify();
-                                            })),
+                            widgets::compact_search_row(
+                                Input::new(&self.file_tree_filter_input).xsmall().w_full(),
+                                (!filter_query.is_empty()).then(|| {
+                                    widgets::search_clear_button(
+                                        "file-tree-clear-filter",
+                                        "Clear file filter",
                                     )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.file_tree_filter_input.update(cx, |s, cx| {
+                                            s.set_value(String::new(), window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
                                 }),
+                            )
+                            .flex_1()
+                            .min_w(px(120.0)),
                         )
                         .child(
                             h_flex()
@@ -3002,75 +2986,82 @@ impl super::Chamber {
             .bg(theme::glass_card())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.workspace_search_input).xsmall().w_full()),
-                    )
-                    .when(!query_raw.is_empty(), |row| {
-                        row.child(
-                            widgets::chip_button("workspace-search-clear")
-                                .px_1p5()
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Clear search query").build(window, cx)
-                                })
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.workspace_search_input.update(cx, |s, cx| {
-                                        s.set_value(String::new(), window, cx);
-                                    });
-                                    this.run_workspace_search_in_background(cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        widgets::chip_button("workspace-search-case-toggle")
-                            .px_1p5()
-                            .when(case_sensitive, |b| {
-                                b.bg(theme::accent().opacity(0.18))
-                                    .border_color(theme::border_focus())
-                                    .text_color(theme::accent())
+                widgets::compact_search_row(
+                    Input::new(&self.workspace_search_input).xsmall().w_full(),
+                    Some(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(!query_raw.is_empty(), |row| {
+                                row.child(
+                                    widgets::search_clear_button(
+                                        "workspace-search-clear",
+                                        "Clear search query",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workspace_search_input.update(cx, |s, cx| {
+                                            s.set_value(String::new(), window, cx);
+                                        });
+                                        this.run_workspace_search_in_background(cx);
+                                    })),
+                                )
                             })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Toggle case-sensitive search").build(window, cx)
-                            })
-                            .child("Aa")
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.workspace_search_case_sensitive =
-                                    !this.workspace_search_case_sensitive;
-                                this.run_workspace_search_in_background(cx);
-                            })),
-                    )
-                    .child(
-                        widgets::chip_button("workspace-search-regex-toggle")
-                            .px_1p5()
-                            .when(use_regex, |b| {
-                                b.bg(theme::accent().opacity(0.18))
-                                    .border_color(theme::border_focus())
-                                    .text_color(theme::accent())
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Toggle regular expression mode").build(window, cx)
-                            })
-                            .child(".*")
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.workspace_search_use_regex = !this.workspace_search_use_regex;
-                                this.run_workspace_search_in_background(cx);
-                            })),
+                            .child(
+                                widgets::chip_button("workspace-search-case-toggle")
+                                    .px_1p5()
+                                    .when(case_sensitive, |b| {
+                                        b.bg(theme::accent().opacity(0.18))
+                                            .border_color(theme::border_focus())
+                                            .text_color(theme::accent())
+                                    })
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Toggle case-sensitive search")
+                                            .build(window, cx)
+                                    })
+                                    .child("Aa")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.workspace_search_case_sensitive =
+                                            !this.workspace_search_case_sensitive;
+                                        this.run_workspace_search_in_background(cx);
+                                    })),
+                            )
+                            .child(
+                                widgets::chip_button("workspace-search-regex-toggle")
+                                    .px_1p5()
+                                    .when(use_regex, |b| {
+                                        b.bg(theme::accent().opacity(0.18))
+                                            .border_color(theme::border_focus())
+                                            .text_color(theme::accent())
+                                    })
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Toggle regular expression mode")
+                                            .build(window, cx)
+                                    })
+                                    .child(".*")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.workspace_search_use_regex =
+                                            !this.workspace_search_use_regex;
+                                        this.run_workspace_search_in_background(cx);
+                                    })),
+                            )
+                            .into_any_element(),
                     ),
+                )
+                .w_full(),
             )
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(theme::text_muted()),
+                    )
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.workspace_search_path_input)
@@ -3080,18 +3071,16 @@ impl super::Chamber {
                     )
                     .when(!path_raw.is_empty(), |row| {
                         row.child(
-                            widgets::chip_button("workspace-search-path-clear")
-                                .px_1p5()
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Clear path filter").build(window, cx)
-                                })
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.workspace_search_path_input.update(cx, |s, cx| {
-                                        s.set_value(String::new(), window, cx);
-                                    });
-                                    this.run_workspace_search_in_background(cx);
-                                })),
+                            widgets::search_clear_button(
+                                "workspace-search-path-clear",
+                                "Clear path filter",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workspace_search_path_input.update(cx, |s, cx| {
+                                    s.set_value(String::new(), window, cx);
+                                });
+                                this.run_workspace_search_in_background(cx);
+                            })),
                         )
                     }),
             )
@@ -3662,5 +3651,18 @@ mod tests {
         assert!(crate::app::actions::should_apply_workspace_search(3, 3, root_a, root_a));
         assert!(!crate::app::actions::should_apply_workspace_search(4, 3, root_a, root_a));
         assert!(!crate::app::actions::should_apply_workspace_search(3, 3, root_b, root_a));
+    }
+
+    #[test]
+    fn terminal_search_and_tabs_use_ssot_compact_search_row_and_capsule_pill() {
+        let prod = crate::app::widgets::prod_code_only(include_str!("terminal.rs"));
+        assert!(
+            prod.matches("widgets::compact_search_row(").count() >= 2,
+            "terminal.rs must route both File Tree filter and Workspace Code Search through widgets::compact_search_row"
+        );
+        assert!(
+            prod.matches("widgets::search_clear_button(").count() >= 3,
+            "terminal.rs must use widgets::search_clear_button for file-tree, query, and path clear buttons"
+        );
     }
 }
