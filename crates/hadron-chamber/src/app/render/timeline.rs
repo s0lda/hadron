@@ -1148,6 +1148,7 @@ impl Chamber {
                         .into_any_element(),
                 )
             }
+            TimelineSelection::Event(_) => None,
         }
     }
 }
@@ -1229,12 +1230,18 @@ mod tests {
             id: 1,
             quark: "alpha".into(),
             from: "human".into(),
+            reply_to: None,
             title: "Ship timeline polish".into(),
+            raw_body: "Ship timeline polish".into(),
             start: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
             end: chrono::Utc.timestamp_opt(1_700_000_045, 0).unwrap(),
             status: TimelineSpanStatus::Completed,
             fresh_tokens: Some(12_500),
             message_ix: Some(2),
+            dispatch_msg_ix: Some(1),
+            event_id: Some("01TESTEVENT".into()),
+            upstream_span_id: None,
+            downstream_span_id: None,
             gate: Some(crate::model::timeline::GateBadge {
                 outcome: GateRunOutcome::Passed,
                 label: "passed".into(),

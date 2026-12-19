@@ -18,20 +18,71 @@ pub const MIN_BAR_FRAC: f32 = 0.014;
 /// Maximum characters kept in a single-line span title (UTF-8 char boundary safe).
 const SPAN_TITLE_MAX_CHARS: usize = 96;
 
-/// Zoom presets for the horizontal timeline axis (`All` | `30m` | `10m`).
+/// Maximum number of task/event rows rendered simultaneously in `TimelineViewMode::Tasks`
+/// so multi-thousand-event sessions stay O(1) under Lavapipe.
+pub const TIMELINE_LIST_WINDOW_SIZE: usize = 80;
+
+/// Computes a bounded `[start, end)` window of at most `max_rows` items centered
+/// around `active_ix` so `active_ix` always stays inside the rendered slice.
+pub fn compute_list_window(
+    total: usize,
+    active_ix: usize,
+    max_rows: usize,
+) -> std::ops::Range<usize> {
+    if total == 0 || max_rows == 0 {
+        return 0..0;
+    }
+    if total <= max_rows {
+        return 0..total;
+    }
+    let clamped_active = active_ix.min(total - 1);
+    let half = max_rows / 2;
+    let mut start = clamped_active.saturating_sub(half);
+    let mut end = start.saturating_add(max_rows);
+    if end > total {
+        end = total;
+        start = total.saturating_sub(max_rows);
+    }
+    start..end
+}
+
+/// View sub-mode inside `Mission > Timeline` (`Swimlanes` Gantt vs chronological `Tasks` handoff feed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineViewMode {
+    #[default]
+    Swimlanes,
+    Tasks,
+}
+
+impl TimelineViewMode {
+    pub const ALL: [Self; 2] = [Self::Swimlanes, Self::Tasks];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Swimlanes => "Swimlanes",
+            Self::Tasks => "Tasks",
+        }
+    }
+}
+
+/// Zoom presets for the horizontal timeline axis (`All` | `30m` | `10m` | `5m` | `2m`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimelineZoom {
     #[default]
     All,
     Last30m,
     Last10m,
+    Last5m,
+    Last2m,
 }
 
 impl TimelineZoom {
-    pub const ALL: [TimelineZoom; 3] = [
+    pub const ALL: [TimelineZoom; 5] = [
         TimelineZoom::All,
         TimelineZoom::Last30m,
         TimelineZoom::Last10m,
+        TimelineZoom::Last5m,
+        TimelineZoom::Last2m,
     ];
 
     pub fn label(self) -> &'static str {
@@ -39,6 +90,8 @@ impl TimelineZoom {
             TimelineZoom::All => "All",
             TimelineZoom::Last30m => "30m",
             TimelineZoom::Last10m => "10m",
+            TimelineZoom::Last5m => "5m",
+            TimelineZoom::Last2m => "2m",
         }
     }
 
@@ -47,7 +100,35 @@ impl TimelineZoom {
             TimelineZoom::All => None,
             TimelineZoom::Last30m => Some(30 * 60),
             TimelineZoom::Last10m => Some(10 * 60),
+            TimelineZoom::Last5m => Some(5 * 60),
+            TimelineZoom::Last2m => Some(2 * 60),
         }
+    }
+
+    pub fn zoom_in(self) -> Self {
+        match self {
+            Self::All => Self::Last30m,
+            Self::Last30m => Self::Last10m,
+            Self::Last10m => Self::Last5m,
+            Self::Last5m | Self::Last2m => Self::Last2m,
+        }
+    }
+
+    pub fn zoom_out(self) -> Self {
+        match self {
+            Self::Last2m => Self::Last5m,
+            Self::Last5m => Self::Last10m,
+            Self::Last10m => Self::Last30m,
+            Self::Last30m | Self::All => Self::All,
+        }
+    }
+
+    pub fn can_zoom_in(self) -> bool {
+        !matches!(self, Self::Last2m)
+    }
+
+    pub fn can_zoom_out(self) -> bool {
+        !matches!(self, Self::All)
     }
 }
 
@@ -149,7 +230,11 @@ pub struct TimelineSpan {
     pub id: usize,
     pub quark: String,
     pub from: String,
+    /// Target quark addressed by the completing message (e.g., `@Antigravity` replying to `@Agy`).
+    pub reply_to: Option<String>,
     pub title: String,
+    /// Verbatim dispatch body retained for active plan/research retitling.
+    pub raw_body: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     pub status: TimelineSpanStatus,
@@ -157,6 +242,14 @@ pub struct TimelineSpan {
     /// Index into `ChamberView::messages` (completion reply when finished, or
     /// the opening dispatch event while still running).
     pub message_ix: Option<usize>,
+    /// Index into `ChamberView::messages` for the dispatch event that opened this turn.
+    pub dispatch_msg_ix: Option<usize>,
+    /// Event ULID string of `message_ix` for direct `/fork-field` / `Fork Here` invocation.
+    pub event_id: Option<String>,
+    /// Upstream span whose completion triggered this turn (e.g., peer reply or orchestrator dispatch).
+    pub upstream_span_id: Option<usize>,
+    /// First downstream span triggered by this turn's completion.
+    pub downstream_span_id: Option<usize>,
     pub gate: Option<GateBadge>,
 }
 
@@ -197,11 +290,12 @@ pub struct TimelineLane {
     pub total_fresh_tokens: u64,
 }
 
-/// Which bar (if any) the user clicked to inspect.
+/// Which bar or historical event (if any) the user selected to inspect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineSelection {
     Turn(usize),
     Gate(usize),
+    Event(usize),
 }
 
 /// Clamped horizontal time window for a given [`TimelineZoom`].
@@ -237,13 +331,18 @@ impl TimelineViewport {
         Some((left, width))
     }
 
-    /// Project `now` onto `[0.0, 1.0]` when it falls within the visible viewport.
-    pub fn now_fraction(&self, now: DateTime<Utc>) -> Option<f32> {
-        if now < self.start || now > self.end {
+    /// Project any timestamp onto `[0.0, 1.0]` when it falls within the visible viewport.
+    pub fn ts_fraction(&self, ts: DateTime<Utc>) -> Option<f32> {
+        if ts < self.start || ts > self.end {
             return None;
         }
-        let frac = (now - self.start).num_milliseconds().max(0) as f64 / self.duration_ms() as f64;
+        let frac = (ts - self.start).num_milliseconds().max(0) as f64 / self.duration_ms() as f64;
         Some((frac as f32).clamp(0.0, 1.0))
+    }
+
+    /// Project `now` onto `[0.0, 1.0]` when it falls within the visible viewport.
+    pub fn now_fraction(&self, now: DateTime<Utc>) -> Option<f32> {
+        self.ts_fraction(now)
     }
 
     /// Produce `count` evenly spaced `(fraction, formatted_clock)` axis ticks.
@@ -320,30 +419,251 @@ impl SwarmTimeline {
         self.gate_spans.iter().find(|gate| gate.id == id)
     }
 
-    /// Compute the clamped horizontal viewport for `zoom`.
-    pub fn viewport(&self, zoom: TimelineZoom, now: DateTime<Utc>) -> Option<TimelineViewport> {
+    /// Retitle any turn span whose dispatch names a task in `plan_path`, reusing
+    /// [`super::tasks::plan_heading_for`] as the single source of truth.
+    pub fn retitle_from_plan(&mut self, plan_path: &str, plan_headings: &[String]) {
+        for lane in &mut self.lanes {
+            for span in &mut lane.spans {
+                if let Some(heading) =
+                    super::tasks::plan_heading_for(&span.raw_body, plan_path, plan_headings)
+                {
+                    span.title = super::tasks::trim_title(heading);
+                }
+            }
+        }
+    }
+
+    /// Retitle any turn span whose dispatch names `research_path`.
+    pub fn retitle_from_research(&mut self, research_path: &str, research_title: &str) {
+        let clean_title = super::tasks::trim_title(research_title);
+        if clean_title.is_empty() {
+            return;
+        }
+        for lane in &mut self.lanes {
+            for span in &mut lane.spans {
+                if let Some(named) = hadron_gluon::skills::research_ref(&span.raw_body) {
+                    if super::tasks::file_name_of(&named)
+                        == super::tasks::file_name_of(research_path)
+                    {
+                        span.title = clean_title.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clamped `[session_start, session_end]` bounds (guaranteed `>= 10s` wide).
+    pub fn session_bounds(&self, now: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let sess_start = self.session_start?;
         let mut sess_end = self.session_end?;
         if self.running_turns > 0 || self.gate_running > 0 {
             sess_end = sess_end.max(now);
         }
-        // Guarantee at least a 10s span so single-instant events have clean geometry.
         if sess_end <= sess_start {
             sess_end = sess_start + Duration::seconds(10);
         }
+        Some((sess_start, sess_end))
+    }
+
+    /// Compute the clamped horizontal viewport for `zoom` anchored at `pan_end`
+    /// (`None` = pinned to live `session_end`).
+    pub fn viewport_at(
+        &self,
+        zoom: TimelineZoom,
+        pan_end: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<TimelineViewport> {
+        let (sess_start, sess_end) = self.session_bounds(now)?;
         let (start, end) = match zoom.window_secs() {
             None => (sess_start, sess_end),
             Some(secs) => {
-                let win_start = (sess_end - Duration::seconds(secs)).max(sess_start);
-                let win_end = if sess_end <= win_start {
-                    win_start + Duration::seconds(1)
+                let win_dur = Duration::seconds(secs);
+                if sess_end - sess_start <= win_dur {
+                    (sess_start, sess_end)
                 } else {
-                    sess_end
-                };
-                (win_start, win_end)
+                    let min_end = sess_start + win_dur;
+                    let clamped_end = pan_end.unwrap_or(sess_end).clamp(min_end, sess_end);
+                    let win_start = (clamped_end - win_dur).max(sess_start);
+                    (win_start, clamped_end)
+                }
             }
         };
         Some(TimelineViewport { start, end })
+    }
+
+    /// Compute the live-anchored horizontal viewport for `zoom`.
+    pub fn viewport(&self, zoom: TimelineZoom, now: DateTime<Utc>) -> Option<TimelineViewport> {
+        self.viewport_at(zoom, None, now)
+    }
+
+    /// Pan the zoomed viewport backward (`direction < 0`) or forward (`direction > 0`)
+    /// by half of the active window width. Stepping backward from `All` automatically
+    /// zooms into the widest preset smaller than the session; stepping past `sess_end`
+    /// snaps cleanly back to Live (`None`).
+    pub fn pan_step(
+        &self,
+        zoom: TimelineZoom,
+        pan_end: Option<DateTime<Utc>>,
+        direction: i8,
+        now: DateTime<Utc>,
+    ) -> (TimelineZoom, Option<DateTime<Utc>>) {
+        let Some((sess_start, sess_end)) = self.session_bounds(now) else {
+            return (zoom, None);
+        };
+        let eff_zoom = if zoom == TimelineZoom::All {
+            if direction >= 0 {
+                return (TimelineZoom::All, None);
+            }
+            let total_secs = (sess_end - sess_start).num_seconds();
+            TimelineZoom::ALL
+                .into_iter()
+                .skip(1)
+                .find(|z| z.window_secs().is_some_and(|w| w < total_secs))
+                .unwrap_or(TimelineZoom::Last2m)
+        } else {
+            zoom
+        };
+        let Some(secs) = eff_zoom.window_secs() else {
+            return (eff_zoom, None);
+        };
+        let win_dur = Duration::seconds(secs);
+        if sess_end - sess_start <= win_dur {
+            return (eff_zoom, None);
+        }
+        let min_end = sess_start + win_dur;
+        let cur_end = pan_end.unwrap_or(sess_end).clamp(min_end, sess_end);
+        let step_ms = ((secs * 1000) / 2).max(1_000);
+        let delta = if direction < 0 {
+            -Duration::milliseconds(step_ms)
+        } else {
+            Duration::milliseconds(step_ms)
+        };
+        let target_end = cur_end + delta;
+        if target_end >= sess_end {
+            (eff_zoom, None)
+        } else {
+            (eff_zoom, Some(target_end.max(min_end)))
+        }
+    }
+
+    /// Center a zoomed viewport around `target`, returning `None` when the centered
+    /// window reaches `session_end` (Live) or when `zoom == TimelineZoom::All`.
+    pub fn center_on_ts(
+        &self,
+        zoom: TimelineZoom,
+        target: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let (sess_start, sess_end) = self.session_bounds(now)?;
+        let secs = zoom.window_secs()?;
+        let win_dur = Duration::seconds(secs);
+        if sess_end - sess_start <= win_dur {
+            return None;
+        }
+        let desired_end = target + Duration::seconds(secs / 2);
+        if desired_end >= sess_end {
+            None
+        } else {
+            Some(desired_end.max(sess_start + win_dur))
+        }
+    }
+
+    /// Project the active viewport `[vp.start, vp.end]` onto `(left, width)` in `[0.0, 1.0]`
+    /// of the full session bounds for the minimap scrubber bar.
+    pub fn window_slice_fractions(
+        &self,
+        vp: &TimelineViewport,
+        now: DateTime<Utc>,
+    ) -> Option<(f32, f32)> {
+        let (sess_start, sess_end) = self.session_bounds(now)?;
+        let full = TimelineViewport {
+            start: sess_start,
+            end: sess_end,
+        };
+        full.bar_fraction(vp.start, vp.end)
+    }
+
+    /// Convert a `[0.0, 1.0]` minimap click fraction back into a session timestamp.
+    pub fn ts_at_session_fraction(&self, frac: f32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let (sess_start, sess_end) = self.session_bounds(now)?;
+        let total_ms = (sess_end - sess_start).num_milliseconds().max(1);
+        let clamped = frac.clamp(0.0, 1.0) as f64;
+        Some(sess_start + Duration::milliseconds((total_ms as f64 * clamped).round() as i64))
+    }
+
+    /// All turn and gate items ordered chronologically for time-travel stepping.
+    pub fn ordered_items(&self) -> Vec<(DateTime<Utc>, TimelineSelection)> {
+        let mut items: Vec<(DateTime<Utc>, u8, usize, TimelineSelection)> = Vec::new();
+        for lane in &self.lanes {
+            for span in &lane.spans {
+                items.push((span.start, 0, span.id, TimelineSelection::Turn(span.id)));
+            }
+        }
+        for gate in &self.gate_spans {
+            items.push((gate.start, 1, gate.id, TimelineSelection::Gate(gate.id)));
+        }
+        items.sort_by_key(|(ts, kind_rank, id, _)| (*ts, *kind_rank, *id));
+        items.into_iter().map(|(ts, _, _, sel)| (ts, sel)).collect()
+    }
+
+    pub fn first_selection(&self) -> Option<(TimelineSelection, DateTime<Utc>)> {
+        self.ordered_items().first().map(|(ts, sel)| (*sel, *ts))
+    }
+
+    pub fn last_selection(&self) -> Option<(TimelineSelection, DateTime<Utc>)> {
+        self.ordered_items().last().map(|(ts, sel)| (*sel, *ts))
+    }
+
+    /// Step backward (`delta < 0`) or forward (`delta > 0`) through chronological
+    /// turns and merge-gate runs.
+    pub fn step_selection(
+        &self,
+        current: Option<TimelineSelection>,
+        delta: i32,
+    ) -> Option<(TimelineSelection, DateTime<Utc>)> {
+        let items = self.ordered_items();
+        if items.is_empty() {
+            return None;
+        }
+        let target_ix = match current.and_then(|sel| items.iter().position(|(_, s)| *s == sel)) {
+            Some(ix) => {
+                let next = (ix as isize + delta as isize).clamp(0, (items.len() - 1) as isize);
+                next as usize
+            }
+            None => {
+                if delta < 0 {
+                    items.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let (ts, sel) = items[target_ix];
+        Some((sel, ts))
+    }
+
+    /// Resolve a historical event timestamp (e.g. from `/replay <id>`) to the matching
+    /// [`TimelineSelection`] — preferring the owning turn or gate bar and falling back
+    /// to [`TimelineSelection::Event`] when the event is a non-turn message or status.
+    pub fn resolve_event_selection(
+        &self,
+        events: &[Event],
+        target_ts: DateTime<Utc>,
+    ) -> Option<(TimelineSelection, DateTime<Utc>)> {
+        let ev_ix = events
+            .iter()
+            .rposition(|e| e.ts == target_ts)
+            .or_else(|| events.iter().rposition(|e| e.ts <= target_ts))?;
+        let ts = events[ev_ix].ts;
+        if let Some(span) = self.lanes.iter().flat_map(|l| l.spans.iter()).find(|s| {
+            s.message_ix == Some(ev_ix) || s.dispatch_msg_ix == Some(ev_ix)
+        }) {
+            return Some((TimelineSelection::Turn(span.id), ts));
+        }
+        if let Some(gate) = self.gate_spans.iter().find(|g| g.message_ix == Some(ev_ix)) {
+            return Some((TimelineSelection::Gate(gate.id), ts));
+        }
+        Some((TimelineSelection::Event(ev_ix), ts))
     }
 }
 
@@ -351,9 +671,11 @@ struct PendingTurn {
     quark: String,
     from: String,
     title: String,
+    raw_body: String,
     start: DateTime<Utc>,
     req_ix: usize,
     dispatch_msg_ix: usize,
+    trigger_event_ids: Vec<String>,
 }
 
 /// Project in-memory field events, projected message rows, and active gate heartbeats
@@ -382,8 +704,10 @@ pub fn project_swarm_timeline(
             if let Some(ans) = &e.answers {
                 if let Some(&ix) = by_event_and_quark.get(&(ans.to_string(), to_str.clone())) {
                     pending[ix].title = extract_span_title(task);
+                    pending[ix].raw_body = task.clone();
                     pending[ix].start = pending[ix].start.max(e.ts);
                     pending[ix].req_ix = ev_ix;
+                    pending[ix].trigger_event_ids.push(e.id.to_string());
                     by_event_and_quark.insert((e.id.to_string(), to_str), ix);
                     continue;
                 }
@@ -400,9 +724,12 @@ pub fn project_swarm_timeline(
 
         let ix = pending.len();
         by_event_and_quark.insert((e.id.to_string(), to_str.clone()), ix);
+        let mut trigger_event_ids = vec![e.id.to_string()];
         if matches!(e.kind, Kind::Assign { .. }) {
             if let Some(ans) = &e.answers {
-                by_event_and_quark.insert((ans.to_string(), to_str.clone()), ix);
+                let ans_str = ans.to_string();
+                by_event_and_quark.insert((ans_str.clone(), to_str.clone()), ix);
+                trigger_event_ids.push(ans_str);
             }
         }
 
@@ -410,13 +737,21 @@ pub fn project_swarm_timeline(
             quark: to_str,
             from: actor_label(&e.from),
             title,
+            raw_body: raw.to_string(),
             start: e.ts,
             req_ix: ev_ix,
             dispatch_msg_ix: ev_ix,
+            trigger_event_ids,
         });
     }
 
-    let mut raw_spans: Vec<TimelineSpan> = Vec::with_capacity(pending.len());
+    struct BuiltSpan {
+        span: TimelineSpan,
+        trigger_event_ids: Vec<String>,
+        completion_event_id: Option<String>,
+    }
+
+    let mut built_spans: Vec<BuiltSpan> = Vec::with_capacity(pending.len());
     let mut gate_spans: Vec<TimelineGateSpan> = Vec::new();
     let mut covered_completions: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
@@ -426,44 +761,70 @@ pub fn project_swarm_timeline(
         let completion = find_completion_with_index(&events[turn.req_ix + 1..], req, &target)
             .map(|(rel_ix, ev)| (turn.req_ix + 1 + rel_ix, ev));
 
-        let (end, status, fresh_tokens, message_ix, gate_badge) = match completion {
-            Some((comp_ix, comp_ev)) => {
-                covered_completions.insert(comp_ix);
-                let end = comp_ev.ts.max(turn.start);
-                let status = completion_status(&comp_ev.kind);
-                let fresh_tokens = resolve_turn_fresh_tokens(events, messages, turn.req_ix, comp_ix, &turn.quark);
-                let gate_badge = extract_gate_badge(
-                    messages.get(comp_ix),
-                    comp_ev,
-                    &turn.quark,
-                    turn.start,
-                    end,
-                    comp_ix,
-                    &mut gate_spans,
-                );
-                (end, status, fresh_tokens, Some(comp_ix), gate_badge)
-            }
-            None => (
-                now.max(turn.start),
-                TimelineSpanStatus::Running,
-                None,
-                Some(turn.dispatch_msg_ix),
-                None,
-            ),
-        };
+        let (end, status, fresh_tokens, message_ix, reply_to, event_id, completion_event_id, gate_badge) =
+            match completion {
+                Some((comp_ix, comp_ev)) => {
+                    covered_completions.insert(comp_ix);
+                    let end = comp_ev.ts.max(turn.start);
+                    let status = completion_status(&comp_ev.kind);
+                    let fresh_tokens =
+                        resolve_turn_fresh_tokens(events, messages, turn.req_ix, comp_ix, &turn.quark);
+                    let reply_to = comp_ev.to.as_ref().map(|q| q.as_str().to_string());
+                    let comp_id = comp_ev.id.to_string();
+                    let gate_badge = extract_gate_badge(
+                        messages.get(comp_ix),
+                        comp_ev,
+                        &turn.quark,
+                        turn.start,
+                        end,
+                        comp_ix,
+                        &mut gate_spans,
+                    );
+                    (
+                        end,
+                        status,
+                        fresh_tokens,
+                        Some(comp_ix),
+                        reply_to,
+                        Some(comp_id.clone()),
+                        Some(comp_id),
+                        gate_badge,
+                    )
+                }
+                None => (
+                    now.max(turn.start),
+                    TimelineSpanStatus::Running,
+                    None,
+                    Some(turn.dispatch_msg_ix),
+                    None,
+                    events.get(turn.dispatch_msg_ix).map(|e| e.id.to_string()),
+                    None,
+                    None,
+                ),
+            };
 
-        let id = raw_spans.len();
-        raw_spans.push(TimelineSpan {
-            id,
-            quark: turn.quark,
-            from: turn.from,
-            title: turn.title,
-            start: turn.start,
-            end,
-            status,
-            fresh_tokens,
-            message_ix,
-            gate: gate_badge,
+        let id = built_spans.len();
+        built_spans.push(BuiltSpan {
+            span: TimelineSpan {
+                id,
+                quark: turn.quark,
+                from: turn.from,
+                reply_to,
+                title: turn.title,
+                raw_body: turn.raw_body,
+                start: turn.start,
+                end,
+                status,
+                fresh_tokens,
+                message_ix,
+                dispatch_msg_ix: Some(turn.dispatch_msg_ix),
+                event_id,
+                upstream_span_id: None,
+                downstream_span_id: None,
+                gate: gate_badge,
+            },
+            trigger_event_ids: turn.trigger_event_ids,
+            completion_event_id,
         });
     }
 
@@ -475,9 +836,9 @@ pub fn project_swarm_timeline(
             continue;
         };
         let q_str = q.as_str();
-        let already_covered = raw_spans
+        let already_covered = built_spans
             .iter()
-            .any(|s| s.quark == q_str && s.start <= e.ts && e.ts <= s.end);
+            .any(|b| b.span.quark == q_str && b.span.start <= e.ts && e.ts <= b.span.end);
         if already_covered {
             continue;
         }
@@ -492,49 +853,76 @@ pub fn project_swarm_timeline(
             })
             .map(|(rel_ix, ev)| (ev_ix + 1 + rel_ix, ev));
 
-        let (end, status, fresh_tokens, message_ix, title, gate_badge) = match completion {
-            Some((comp_ix, comp_ev)) => {
-                covered_completions.insert(comp_ix);
-                let end = comp_ev.ts.max(e.ts);
-                let status = completion_status(&comp_ev.kind);
-                let fresh_tokens = resolve_turn_fresh_tokens(events, messages, ev_ix, comp_ix, q_str);
-                let title = match &comp_ev.kind {
-                    Kind::Message { body } => extract_span_title(body),
-                    _ => format!("Turn ({})", status.label()),
-                };
-                let gate_badge = extract_gate_badge(
-                    messages.get(comp_ix),
-                    comp_ev,
-                    q_str,
-                    e.ts,
-                    end,
-                    comp_ix,
-                    &mut gate_spans,
-                );
-                (end, status, fresh_tokens, Some(comp_ix), title, gate_badge)
-            }
-            None => (
-                now.max(e.ts),
-                TimelineSpanStatus::Running,
-                None,
-                Some(ev_ix),
-                "Active turn".to_string(),
-                None,
-            ),
-        };
+        let (end, status, fresh_tokens, message_ix, reply_to, event_id, completion_event_id, title, gate_badge) =
+            match completion {
+                Some((comp_ix, comp_ev)) => {
+                    covered_completions.insert(comp_ix);
+                    let end = comp_ev.ts.max(e.ts);
+                    let status = completion_status(&comp_ev.kind);
+                    let fresh_tokens =
+                        resolve_turn_fresh_tokens(events, messages, ev_ix, comp_ix, q_str);
+                    let reply_to = comp_ev.to.as_ref().map(|t| t.as_str().to_string());
+                    let comp_id = comp_ev.id.to_string();
+                    let title = match &comp_ev.kind {
+                        Kind::Message { body } => extract_span_title(body),
+                        _ => format!("Turn ({})", status.label()),
+                    };
+                    let gate_badge = extract_gate_badge(
+                        messages.get(comp_ix),
+                        comp_ev,
+                        q_str,
+                        e.ts,
+                        end,
+                        comp_ix,
+                        &mut gate_spans,
+                    );
+                    (
+                        end,
+                        status,
+                        fresh_tokens,
+                        Some(comp_ix),
+                        reply_to,
+                        Some(comp_id.clone()),
+                        Some(comp_id),
+                        title,
+                        gate_badge,
+                    )
+                }
+                None => (
+                    now.max(e.ts),
+                    TimelineSpanStatus::Running,
+                    None,
+                    Some(ev_ix),
+                    None,
+                    Some(e.id.to_string()),
+                    None,
+                    "Active turn".to_string(),
+                    None,
+                ),
+            };
 
-        let id = raw_spans.len();
-        raw_spans.push(TimelineSpan {
-            id,
-            quark: q_str.to_string(),
-            from: "gluon".to_string(),
-            title,
-            start: e.ts,
-            end,
-            status,
-            fresh_tokens,
-            message_ix,
-            gate: gate_badge,
+        let id = built_spans.len();
+        built_spans.push(BuiltSpan {
+            span: TimelineSpan {
+                id,
+                quark: q_str.to_string(),
+                from: "gluon".to_string(),
+                reply_to,
+                title,
+                raw_body: String::new(),
+                start: e.ts,
+                end,
+                status,
+                fresh_tokens,
+                message_ix,
+                dispatch_msg_ix: Some(ev_ix),
+                event_id,
+                upstream_span_id: None,
+                downstream_span_id: None,
+                gate: gate_badge,
+            },
+            trigger_event_ids: vec![e.id.to_string()],
+            completion_event_id,
         });
     }
 
@@ -557,10 +945,54 @@ pub fn project_swarm_timeline(
     }
 
     // Sort spans chronologically and assign stable sequential IDs.
-    raw_spans.sort_by_key(|s| (s.start, s.end, s.quark.clone()));
-    for (ix, span) in raw_spans.iter_mut().enumerate() {
-        span.id = ix;
+    built_spans.sort_by_key(|b| (b.span.start, b.span.end, b.span.quark.clone()));
+    for (ix, built) in built_spans.iter_mut().enumerate() {
+        built.span.id = ix;
     }
+
+    // Link handoff chains (`@Antigravity` reply -> `@Agy` turn, `@Agy` dispatch -> `@Antigravity` turn).
+    let mut comp_id_to_span: HashMap<String, usize> = HashMap::new();
+    for built in &built_spans {
+        if let Some(cid) = &built.completion_event_id {
+            comp_id_to_span.insert(cid.clone(), built.span.id);
+        }
+    }
+    let mut link_pairs: Vec<(usize, usize)> = Vec::new();
+    for (child_ix, built) in built_spans.iter().enumerate() {
+        let parent_ix = built
+            .trigger_event_ids
+            .iter()
+            .find_map(|tid| comp_id_to_span.get(tid).copied())
+            .filter(|&pid| pid != child_ix)
+            .or_else(|| {
+                let from = &built.span.from;
+                if from == "human" || from == "gluon" {
+                    return None;
+                }
+                built_spans[..child_ix].iter().rev().find_map(|cand| {
+                    let delta = (built.span.start - cand.span.end).num_seconds();
+                    if cand.span.quark == *from
+                        && cand.span.reply_to.as_deref() == Some(built.span.quark.as_str())
+                        && (0..=60).contains(&delta)
+                    {
+                        Some(cand.span.id)
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(pid) = parent_ix {
+            link_pairs.push((pid, child_ix));
+        }
+    }
+    for (parent_ix, child_ix) in link_pairs {
+        built_spans[child_ix].span.upstream_span_id = Some(parent_ix);
+        if built_spans[parent_ix].span.downstream_span_id.is_none() {
+            built_spans[parent_ix].span.downstream_span_id = Some(child_ix);
+        }
+    }
+
+    let raw_spans: Vec<TimelineSpan> = built_spans.into_iter().map(|b| b.span).collect();
     gate_spans.sort_by_key(|g| (g.start, g.end, g.quark.clone()));
     for (ix, gate) in gate_spans.iter_mut().enumerate() {
         gate.id = ix;
@@ -856,7 +1288,9 @@ fn actor_label(a: &Actor) -> String {
 }
 
 fn extract_span_title(raw: &str) -> String {
-    let first_non_empty = raw
+    let stripped = super::tasks::strip_dispatch_scaffolding(raw);
+    let source = if stripped.is_empty() { raw } else { &stripped };
+    let first_non_empty = source
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -1215,5 +1649,145 @@ mod tests {
         assert_eq!(vp.now_fraction(ts(100)), Some(1.0));
         assert_eq!(vp.now_fraction(ts(-1)), None);
         assert_eq!(vp.now_fraction(ts(101)), None);
+        assert_eq!(vp.ts_fraction(ts(25)), Some(0.25));
+    }
+
+    #[test]
+    fn links_peer_handoffs_and_retitles_from_plan() {
+        let plan = ".hadron/docs/plans/2026-12-19-timeline.md";
+        let req_worker = ev_at(
+            0,
+            Actor::Quark(QuarkId::new("cli-agy")),
+            Some("acp-agy"),
+            Kind::Message {
+                body: format!("@Antigravity Execute **Task 2** of `{plan}` — build schedules"),
+            },
+        );
+        let mut reply_to_orch = ev_at(
+            45,
+            Actor::Quark(QuarkId::new("acp-agy")),
+            Some("cli-agy"),
+            Kind::Message {
+                body: "@Agy Task 2 complete and committed.".into(),
+            },
+        );
+        reply_to_orch.answers = Some(req_worker.id);
+        let mut orch_done = ev_at(
+            75,
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::Message {
+                body: "Reviewed and dispatched Wave 2.".into(),
+            },
+        );
+        orch_done.answers = Some(reply_to_orch.id);
+
+        let events = vec![req_worker, reply_to_orch.clone(), orch_done];
+        let view = project(&events);
+        let mut tl = project_swarm_timeline(&events, &view.messages, &[], ts(100));
+        tl.retitle_from_plan(plan, &["Task 2: Dedicated Schedules View".to_string()]);
+
+        let worker_span = tl.turn_by_id(0).unwrap();
+        let orch_span = tl.turn_by_id(1).unwrap();
+        assert_eq!(worker_span.from, "cli-agy");
+        assert_eq!(worker_span.quark, "acp-agy");
+        assert_eq!(worker_span.reply_to.as_deref(), Some("cli-agy"));
+        assert_eq!(worker_span.title, "Task 2: Dedicated Schedules View");
+        assert_eq!(worker_span.downstream_span_id, Some(orch_span.id));
+        assert_eq!(worker_span.event_id.as_deref(), Some(reply_to_orch.id.to_string().as_str()));
+
+        assert_eq!(orch_span.from, "acp-agy");
+        assert_eq!(orch_span.quark, "cli-agy");
+        assert_eq!(orch_span.upstream_span_id, Some(worker_span.id));
+    }
+
+    #[test]
+    fn zoom_pan_center_minimap_and_stepping_work_across_long_session() {
+        assert_eq!(TimelineZoom::All.zoom_in(), TimelineZoom::Last30m);
+        assert_eq!(TimelineZoom::Last30m.zoom_in(), TimelineZoom::Last10m);
+        assert_eq!(TimelineZoom::Last10m.zoom_in(), TimelineZoom::Last5m);
+        assert_eq!(TimelineZoom::Last5m.zoom_in(), TimelineZoom::Last2m);
+        assert_eq!(TimelineZoom::Last2m.zoom_out(), TimelineZoom::Last5m);
+        assert_eq!(TimelineZoom::Last30m.zoom_out(), TimelineZoom::All);
+
+        let req_a = ev_at(
+            0,
+            Actor::Human,
+            Some("alpha"),
+            Kind::Assign {
+                task: "First turn".into(),
+                invariants: vec![],
+            },
+        );
+        let mut done_a = ev_at(
+            60,
+            Actor::Quark(QuarkId::new("alpha")),
+            None,
+            Kind::Message { body: "A done".into() },
+        );
+        done_a.answers = Some(req_a.id);
+
+        let req_b = ev_at(
+            1800,
+            Actor::Human,
+            Some("beta"),
+            Kind::Assign {
+                task: "Second turn".into(),
+                invariants: vec![],
+            },
+        );
+        let mut done_b = ev_at(
+            2400,
+            Actor::Quark(QuarkId::new("beta")),
+            None,
+            Kind::Message { body: "B done".into() },
+        );
+        done_b.answers = Some(req_b.id);
+
+        let events = vec![req_a, done_a.clone(), req_b, done_b];
+        let view = project(&events);
+        let tl = project_swarm_timeline(&events, &view.messages, &[], ts(2500));
+
+        // Panning backward from All zooms in automatically and moves end earlier than 2400.
+        let (zoomed, pan_end) = tl.pan_step(TimelineZoom::All, None, -1, ts(2500));
+        assert_eq!(zoomed, TimelineZoom::Last30m);
+        assert!(pan_end.is_some());
+        let vp = tl.viewport_at(zoomed, pan_end, ts(2500)).unwrap();
+        assert_eq!((vp.end - vp.start).num_seconds(), 1800);
+
+        // Panning forward past session end snaps back to Live (None).
+        let (_, snapped) = tl.pan_step(TimelineZoom::Last10m, Some(ts(2300)), 1, ts(2500));
+        assert_eq!(snapped, None);
+
+        // Centering on early timestamp clamps cleanly to [0, 600].
+        let centered_end = tl.center_on_ts(TimelineZoom::Last10m, ts(60), ts(2500));
+        assert_eq!(centered_end, Some(ts(600)));
+
+        // Minimap slice for [0, 600] over [0, 2400] is (0.0, 0.25).
+        let vp_early = tl.viewport_at(TimelineZoom::Last10m, centered_end, ts(2500)).unwrap();
+        let (m_left, m_width) = tl.window_slice_fractions(&vp_early, ts(2500)).unwrap();
+        assert!(m_left.abs() < 1e-4);
+        assert!((m_width - 0.25).abs() < 1e-4);
+        assert_eq!(tl.ts_at_session_fraction(0.5, ts(2500)), Some(ts(1200)));
+
+        // Stepping & event resolution.
+        let (first_sel, first_ts) = tl.first_selection().unwrap();
+        assert_eq!(first_sel, TimelineSelection::Turn(0));
+        assert_eq!(first_ts, ts(0));
+        let (next_sel, _) = tl.step_selection(Some(first_sel), 1).unwrap();
+        assert_eq!(next_sel, TimelineSelection::Turn(1));
+        let (prev_sel, _) = tl.step_selection(Some(next_sel), -1).unwrap();
+        assert_eq!(prev_sel, TimelineSelection::Turn(0));
+
+        // `/replay` targeting done_a resolves to Turn(0).
+        let (resolved, r_ts) = tl.resolve_event_selection(&events, done_a.ts).unwrap();
+        assert_eq!(resolved, TimelineSelection::Turn(0));
+        assert_eq!(r_ts, ts(60));
+
+        // Bounded list windowing clamps safely around active_ix.
+        assert_eq!(compute_list_window(200, 100, TIMELINE_LIST_WINDOW_SIZE), 60..140);
+        assert_eq!(compute_list_window(200, 5, TIMELINE_LIST_WINDOW_SIZE), 0..80);
+        assert_eq!(compute_list_window(200, 199, TIMELINE_LIST_WINDOW_SIZE), 120..200);
+        assert_eq!(compute_list_window(10, 3, TIMELINE_LIST_WINDOW_SIZE), 0..10);
     }
 }

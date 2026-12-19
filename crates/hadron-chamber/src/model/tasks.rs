@@ -219,7 +219,7 @@ pub fn retitle_from_research(tasks: &mut [SwarmTask], research_path: &str, resea
 }
 
 /// The heading of the plan task `body` dispatches, if it dispatches one of `plan_path`'s.
-fn plan_heading_for<'h>(
+pub(crate) fn plan_heading_for<'h>(
     body: &str,
     plan_path: &str,
     plan_headings: &'h [String],
@@ -238,7 +238,7 @@ fn plan_heading_for<'h>(
         .map(String::as_str)
 }
 
-fn file_name_of(path: &str) -> &str {
+pub(crate) fn file_name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -282,7 +282,7 @@ fn raw_task_text(kind: &Kind) -> Option<&str> {
 /// Drop the parts of a dispatch that say who and where rather than what: the leading
 /// `@mention` the router already turned into the row's `to`, the `Execute`/`Take` verb,
 /// and the `of <plan path>` that the plan column says anyway.
-fn strip_dispatch_scaffolding(raw: &str) -> String {
+pub(crate) fn strip_dispatch_scaffolding(raw: &str) -> String {
     let mut s = raw.trim_start();
     if let Some(rest) = s.strip_prefix('@') {
         s = rest.split_once(char::is_whitespace).map_or("", |(_, tail)| tail).trim_start();
@@ -303,7 +303,7 @@ fn strip_dispatch_scaffolding(raw: &str) -> String {
 }
 
 /// The first sentence of `raw`, trimmed to [`TITLE_MAX_CHARS`] **characters** on a single line.
-fn trim_title(raw: &str) -> String {
+pub(crate) fn trim_title(raw: &str) -> String {
     let first_line = raw
         .lines()
         .map(str::trim)
