@@ -2637,7 +2637,7 @@ mod tests {
     #[test]
     fn changelog_and_switcher_overlays_use_modal_scroll_viewport_helper() {
         let src = include_str!("overlays.rs");
-        let prod = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        let prod = widgets::prod_code_with_strings(src);
         let compact: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
             compact.contains("modal_scroll_viewport(\"changelog-list\","),
@@ -2725,29 +2725,17 @@ mod tests {
         vcx.refresh().expect("refresh ChromeWidgetsHarness");
 
         // Verify production wiring across upgraded chrome sites.
-        let overlays_prod = include_str!("overlays.rs")
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or("");
+        let overlays_prod = widgets::prod_code_only(include_str!("overlays.rs"));
         assert!(overlays_prod.contains("gpui_component::kbd::Kbd::label("));
         assert!(overlays_prod.contains("gpui_component::empty::Empty::new()"));
 
-        let roster_prod = include_str!("roster.rs")
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or("");
+        let roster_prod = widgets::prod_code_only(include_str!("roster.rs"));
         assert!(roster_prod.contains("gpui_component::empty::Empty::new()"));
 
-        let selector_prod = include_str!("selector.rs")
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or("");
+        let selector_prod = widgets::prod_code_only(include_str!("selector.rs"));
         assert!(selector_prod.contains("gpui_component::empty::Empty::new()"));
 
-        let crates_prod = include_str!("crates_graph.rs")
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or("");
+        let crates_prod = widgets::prod_code_only(include_str!("crates_graph.rs"));
         assert!(crates_prod.contains("gpui_component::clipboard::Clipboard::new("));
     }
 }

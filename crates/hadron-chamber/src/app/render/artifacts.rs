@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn test_artifacts_empty_state_is_top_aligned_without_centering_wrapper() {
         let src = include_str!("artifacts.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let prod = widgets::prod_code_only(src);
         let rail_fn = prod
             .split("fn render_artifacts_rail(")
             .nth(1)
@@ -1182,10 +1182,7 @@ diff --git a/crates/demo/src/main.rs b/crates/demo/src/main.rs
         assert_eq!(cx.read_entity(&state, |s, _| s.mode()), DiffMode::Split);
 
         // Verify production wiring in artifacts.rs.
-        let prod = include_str!("artifacts.rs")
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or("");
+        let prod = widgets::prod_code_only(include_str!("artifacts.rs"));
         assert!(prod.contains("ArtifactNativeDiffPreview::new("));
         assert!(prod.contains("gpui_component::clipboard::Clipboard::new("));
         assert!(prod.contains("widgets::empty_state("));

@@ -3228,10 +3228,7 @@ mod tests {
     #[test]
     fn warm_visualizer_graphs_and_refresh_feature_graph_use_disk_cache() {
         let src = include_str!("visualizer.rs");
-        let prod = src
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let prod = widgets::prod_code_only(src);
 
         let warm_fn = prod
             .split("pub(crate) fn warm_visualizer_graphs(")
@@ -3308,7 +3305,7 @@ mod tests {
 
         // Source-level SSOT & glyph guards for visualizer.rs (production code only).
         let src = include_str!("visualizer.rs");
-        let prod_src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let prod_src = widgets::prod_code_only(src);
         assert!(prod_src.contains("widgets::capsule_tab_bar("));
         assert!(prod_src.contains("widgets::capsule_tab_pill("));
         assert!(prod_src.contains("widgets::chip_button("));
@@ -3777,7 +3774,7 @@ mod tests {
         // Canvas `had_canvas_mouse_down` gating and `static AtomicBool` prohibition across
         // `app/render/` are structurally enforced by `InvariantLinter` at the merge gate.
         let vis_src = include_str!("visualizer.rs");
-        let vis_prod = vis_src.split("#[cfg(test)]\nmod tests").next().unwrap_or(vis_src);
+        let vis_prod = widgets::prod_code_only(vis_src);
         let legend_idx = vis_prod
             .find("fn swarm_3d_legend_pill()")
             .expect("swarm_3d_legend_pill must exist");

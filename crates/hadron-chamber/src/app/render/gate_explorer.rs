@@ -1011,19 +1011,13 @@ mod tests {
         vcx.refresh().expect("refresh GateUiHarness");
 
         // Verify production wiring in gate_explorer.rs and widgets.rs.
-        let gate_prod = include_str!("gate_explorer.rs")
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or("");
+        let gate_prod = widgets::prod_code_only(include_str!("gate_explorer.rs"));
         assert!(gate_prod.contains("gpui_component::clipboard::Clipboard::new("));
         assert!(gate_prod.contains("widgets::session_card()"));
         assert!(gate_prod.contains("widgets::kbd_hint("));
         assert!(gate_prod.contains("widgets::empty_state("));
 
-        let widgets_prod = include_str!("../widgets.rs")
-            .split("\n#[cfg(test)]\nmod ")
-            .next()
-            .unwrap_or("");
+        let widgets_prod = widgets::prod_code_only(include_str!("../widgets.rs"));
         assert!(widgets_prod.contains("gpui_component::empty::Empty::new()"));
         assert!(widgets_prod.contains("gpui_component::kbd::Kbd::label("));
     }

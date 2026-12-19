@@ -1859,3 +1859,167 @@ fn swarm_eval_tiles_and_boxes_fit_within_narrow_inspector_bounds(
         }
     }
 }
+
+#[test]
+fn eval_trend_ui_helpers_sparkline_table_delta_cache_and_theme_polarity() {
+    use super::{
+        eval_trend_delta_summary_pills, eval_trend_gate_tone, eval_trend_short_label,
+        eval_trend_spark_bars, eval_trend_table_rows, eval_trend_tone_color, CachedEvalTrend,
+        EvalTrendTone,
+    };
+    use crate::theme;
+    use hadron_gluon::eval::{
+        GateSummary, LatencySummary, RuntimeReliabilitySummary, SpendTotals,
+        TrajectoryEvalReport, TrajectoryTrendReport, TrendDelta, TrendSessionSummary,
+        EVAL_SCHEMA_VERSION,
+    };
+
+    assert_eq!(eval_trend_short_label("20261219_152816", true), "active");
+    assert_eq!(eval_trend_short_label("active", false), "active");
+    assert_eq!(eval_trend_short_label("20261219_152816", false), "12-19 15:28");
+    assert_eq!(eval_trend_short_label("short", false), "short");
+    assert_eq!(eval_trend_short_label("verylongsessionname", false), "verylongses…");
+
+    assert_eq!(eval_trend_gate_tone(Some(0.95)), EvalTrendTone::Improved);
+    assert_eq!(eval_trend_gate_tone(Some(0.75)), EvalTrendTone::Warning);
+    assert_eq!(eval_trend_gate_tone(Some(0.40)), EvalTrendTone::Regressed);
+    assert_eq!(eval_trend_gate_tone(None), EvalTrendTone::Neutral);
+    assert_eq!(eval_trend_gate_tone(Some(f64::NAN)), EvalTrendTone::Neutral);
+
+    let make_report = |turns: usize,
+                       passed: usize,
+                       blocked: usize,
+                       errs: usize,
+                       liveness: usize,
+                       evidence: usize,
+                       gate_p50: Option<f64>| {
+        let total = passed + blocked;
+        TrajectoryEvalReport {
+            schema_version: EVAL_SCHEMA_VERSION,
+            total_events: turns * 2,
+            total_turns: turns,
+            human_messages: 1,
+            broadcast_count: 0,
+            double_wake_incidents: vec![],
+            skill_histogram: std::collections::BTreeMap::new(),
+            turns_without_skill: 0,
+            skill_misfires: vec![],
+            selector_version_drift: vec![],
+            legacy_misfires_prevented: 0,
+            spend: SpendTotals::default(),
+            cache_hit_ratio: None,
+            gate: GateSummary {
+                passed,
+                blocked,
+                pass_rate: (total > 0).then(|| passed as f64 / total as f64),
+                ..Default::default()
+            },
+            reliability: RuntimeReliabilitySummary {
+                turn_errors: errs,
+                liveness_advisories: liveness,
+                evidence_claim_advisories: evidence,
+                ..Default::default()
+            },
+            turn_latency: LatencySummary::default(),
+            gate_latency: LatencySummary {
+                samples: usize::from(gate_p50.is_some()),
+                p50_secs: gate_p50,
+                p90_secs: gate_p50,
+                max_secs: gate_p50,
+            },
+            per_quark: std::collections::BTreeMap::new(),
+        }
+    };
+
+    let s1 = make_report(10, 5, 5, 2, 1, 2, Some(70.0));
+    let s2 = make_report(12, 10, 0, 0, 0, 1, Some(55.0));
+    let s3 = make_report(2, 0, 0, 0, 0, 0, None);
+    let delta = TrendDelta::diff("20261217_100000", &s1, "20261218_110000", &s2);
+    let trend = TrajectoryTrendReport {
+        schema_version: EVAL_SCHEMA_VERSION,
+        requested_sessions: 8,
+        sessions: vec![
+            TrendSessionSummary {
+                session_id: "20261217_100000".into(),
+                field_path: "/tmp/s1.jsonl".into(),
+                is_active: false,
+                report: s1,
+            },
+            TrendSessionSummary {
+                session_id: "20261218_110000".into(),
+                field_path: "/tmp/s2.jsonl".into(),
+                is_active: false,
+                report: s2,
+            },
+            TrendSessionSummary {
+                session_id: "active".into(),
+                field_path: "/tmp/active.jsonl".into(),
+                is_active: true,
+                report: s3,
+            },
+        ],
+        latest_vs_previous: Some(delta.clone()),
+    };
+
+    // Sparkline bars stay oldest -> newest with bounded pixel heights.
+    let bars = eval_trend_spark_bars(&trend);
+    assert_eq!(bars.len(), 3);
+    assert_eq!(bars[0].session_id, "20261217_100000");
+    assert_eq!(bars[0].tone, EvalTrendTone::Regressed);
+    assert!((bars[0].bar_height_px - 16.0).abs() < 0.01);
+    assert!(bars[0].tooltip.contains("gate 5/10 (50%)"));
+    assert_eq!(bars[1].tone, EvalTrendTone::Improved);
+    assert!((bars[1].bar_height_px - 28.0).abs() < 0.01);
+    assert_eq!(bars[2].short_label, "active");
+    assert_eq!(bars[2].tone, EvalTrendTone::Neutral);
+    assert!((bars[2].bar_height_px - 3.0).abs() < 0.01);
+
+    // Table rows are newest -> oldest.
+    let rows = eval_trend_table_rows(&trend);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].is_active);
+    assert_eq!(rows[0].gate_label, "n/a (0/0)");
+    assert_eq!(rows[1].session_id, "20261218_110000");
+    assert_eq!(rows[1].gate_p50_label, "55.0s");
+    assert_eq!(rows[1].advisories, 1);
+    assert_eq!(rows[2].session_id, "20261217_100000");
+    assert_eq!(rows[2].turn_errors, 2);
+    assert_eq!(rows[2].advisories, 3);
+
+    // Delta pills summarize rate, gate p50, and error count.
+    let pills = eval_trend_delta_summary_pills(&delta);
+    assert_eq!(pills.len(), 3);
+    assert_eq!(pills[0].label, "Gate +50.0 pp");
+    assert_eq!(pills[0].tone, EvalTrendTone::Improved);
+    assert_eq!(pills[1].label, "Gate p50 -15.0s");
+    assert_eq!(pills[1].tone, EvalTrendTone::Improved);
+    assert_eq!(pills[2].label, "Err -2");
+    assert_eq!(pills[2].tone, EvalTrendTone::Improved);
+
+    // Cache invalidation check.
+    let fp_path = std::path::PathBuf::from("/tmp/field.jsonl");
+    let cached = CachedEvalTrend {
+        field_path: fp_path.clone(),
+        sessions_fingerprint: 11,
+        roster_fingerprint: 22,
+        trend: Some(trend),
+    };
+    assert!(cached.matches(&fp_path, 11, 22));
+    assert!(!cached.matches(&std::path::PathBuf::from("/tmp/other.jsonl"), 11, 22));
+    assert!(!cached.matches(&fp_path, 99, 22));
+    assert!(!cached.matches(&fp_path, 11, 99));
+
+    // Theme polarity check across dark and light presets.
+    let _guard = theme::lock_obsidian_theme();
+    let dark_ok = eval_trend_tone_color(EvalTrendTone::Improved);
+    let dark_warn = eval_trend_tone_color(EvalTrendTone::Warning);
+    let dark_bad = eval_trend_tone_color(EvalTrendTone::Regressed);
+    assert_eq!(dark_ok, theme::success());
+    assert_eq!(dark_warn, theme::warning());
+    assert_eq!(dark_bad, theme::error());
+
+    theme::set_active_preset(crate::config::ThemePreset::Daylight);
+    assert_ne!(eval_trend_tone_color(EvalTrendTone::Improved), dark_ok);
+    assert_ne!(eval_trend_tone_color(EvalTrendTone::Warning), dark_warn);
+    assert_ne!(eval_trend_tone_color(EvalTrendTone::Regressed), dark_bad);
+}

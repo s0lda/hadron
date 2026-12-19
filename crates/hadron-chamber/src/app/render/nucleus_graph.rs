@@ -2767,7 +2767,7 @@ mod tests {
     #[test]
     fn test_nucleus_graph_production_source_ssot_and_no_hardcoded_white() {
         let full = include_str!("nucleus_graph.rs");
-        let prod = full.split("#[cfg(test)]\nmod tests").next().unwrap_or(full);
+        let prod = widgets::prod_code_only(full);
         assert!(
             !prod.contains("0xffffff"),
             "nucleus_graph.rs must derive specular highlights from theme tokens, not hardcoded 0xffffff"
@@ -3297,7 +3297,7 @@ mod tests {
         // Canvas `had_canvas_mouse_down` deselection gating is structurally enforced by
         // `InvariantLinter` at the merge gate.
         let src = include_str!("nucleus_graph.rs");
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let prod = widgets::prod_code_with_strings(src);
         let controls_idx = prod
             .find(".id(\"nucleus-canvas-controls\")")
             .expect("#nucleus-canvas-controls must exist");

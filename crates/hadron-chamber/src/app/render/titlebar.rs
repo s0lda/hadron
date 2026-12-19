@@ -997,7 +997,7 @@ mod tests {
     #[test]
     fn titlebar_pills_share_base_helper_small_icons_and_preserve_workspace_surface() {
         let src = include_str!("titlebar.rs");
-        let prod = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let prod = widgets::prod_code_with_strings(src);
 
         for pill_id in [
             "titlebar-workspace-pill",

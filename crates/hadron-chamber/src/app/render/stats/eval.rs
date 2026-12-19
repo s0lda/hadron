@@ -1,5 +1,88 @@
 use super::*;
 
+const EVAL_TREND_UI_SESSIONS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CachedEvalTrend {
+    pub(super) field_path: std::path::PathBuf,
+    pub(super) sessions_fingerprint: u64,
+    pub(super) roster_fingerprint: u64,
+    pub(super) trend: Option<hadron_gluon::eval::TrajectoryTrendReport>,
+}
+
+impl CachedEvalTrend {
+    pub(super) fn matches(
+        &self,
+        field_path: &std::path::Path,
+        sessions_fp: u64,
+        roster_fp: u64,
+    ) -> bool {
+        self.field_path == field_path
+            && self.sessions_fingerprint == sessions_fp
+            && self.roster_fingerprint == roster_fp
+    }
+}
+
+thread_local! {
+    /// Cached multi-session trend report stored inside `stats/eval.rs` so `app/mod.rs`
+    /// remains untouched. Keyed by `gpui::EntityId` (UI-thread-only GPUI state).
+    static CACHED_EVAL_TREND: std::cell::RefCell<
+        std::collections::HashMap<gpui::EntityId, CachedEvalTrend>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static EVAL_TREND_COMPUTING: std::cell::RefCell<std::collections::HashSet<gpui::EntityId>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn cached_trend_for(
+    entity_id: gpui::EntityId,
+    field_path: &std::path::Path,
+) -> Option<hadron_gluon::eval::TrajectoryTrendReport> {
+    CACHED_EVAL_TREND.with(|cell| {
+        cell.borrow()
+            .get(&entity_id)
+            .filter(|c| c.field_path == field_path)
+            .and_then(|c| c.trend.clone())
+    })
+}
+
+fn is_trend_cached(
+    entity_id: gpui::EntityId,
+    field_path: &std::path::Path,
+    sessions_fp: u64,
+    roster_fp: u64,
+) -> bool {
+    CACHED_EVAL_TREND.with(|cell| {
+        cell.borrow()
+            .get(&entity_id)
+            .is_some_and(|c| c.matches(field_path, sessions_fp, roster_fp))
+    })
+}
+
+fn is_trend_computing(entity_id: gpui::EntityId) -> bool {
+    EVAL_TREND_COMPUTING.with(|cell| cell.borrow().contains(&entity_id))
+}
+
+fn set_trend_computing(entity_id: gpui::EntityId, active: bool) {
+    EVAL_TREND_COMPUTING.with(|cell| {
+        let mut set = cell.borrow_mut();
+        if active {
+            set.insert(entity_id);
+        } else {
+            set.remove(&entity_id);
+        }
+    });
+}
+
+fn store_cached_trend(entity_id: gpui::EntityId, entry: CachedEvalTrend) {
+    CACHED_EVAL_TREND.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= 16 && !map.contains_key(&entity_id) {
+            map.clear();
+        }
+        map.insert(entity_id, entry);
+    });
+}
+
 impl Chamber {
     /// Compact scope filter pills (`Current` / `Last 5` / `Last 10`) for Swarm Eval & Health.
     fn eval_scope_tabs(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -41,80 +124,135 @@ impl Chamber {
         let resolved_team = resolve_team(&self.team, &self.global);
         let roster_fp = eval_roster_fingerprint(&resolved_team);
 
+        let entity_id = cx.entity_id();
+        let sessions_fp = eval_scope_fingerprint(
+            &self.events,
+            &self.sessions,
+            self.archived_messages.len(),
+            EvalScope::Recent10,
+        );
         let is_cached = self
             .cached_eval_report
             .borrow()
             .as_ref()
             .is_some_and(|c| c.matches(scope, events_fp, roster_fp));
-        if is_cached || self.eval_computing.borrow().contains(&scope) {
+        let need_report = !is_cached && !self.eval_computing.borrow().contains(&scope);
+        let need_trend = !is_trend_cached(entity_id, &self.path, sessions_fp, roster_fp)
+            && !is_trend_computing(entity_id);
+        if !need_report && !need_trend {
             return;
         }
 
-        self.eval_computing.borrow_mut().insert(scope);
+        if need_report {
+            self.eval_computing.borrow_mut().insert(scope);
+        }
+        if need_trend {
+            set_trend_computing(entity_id, true);
+        }
         let events = self.events.clone();
         let field_path = self.path.clone();
 
         cx.spawn(async move |this, cx| {
-            let (report, baseline_delta) = cx
+            let trend_field_path = field_path.clone();
+            let (report_result, trend_result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let recent = scope.recent_archives();
-                    if recent == 0 {
-                        let skills = actions::resolve_skill_corpus_for_field(&field_path);
-                        let roster = actions::roster_cards_from_team(&resolved_team);
-                        let report =
-                            hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
-                        let baseline_delta = if report.total_turns > 0 {
-                            hadron_gluon::eval::evaluate_recent_archives_only(
+                    let report_pair = if need_report {
+                        let recent = scope.recent_archives();
+                        if recent == 0 {
+                            let skills = actions::resolve_skill_corpus_for_field(&field_path);
+                            let roster = actions::roster_cards_from_team(&resolved_team);
+                            let report =
+                                hadron_gluon::eval::evaluate_field_events(&events, &roster, &skills);
+                            let baseline_delta = if report.total_turns > 0 {
+                                hadron_gluon::eval::evaluate_recent_archives_only(
+                                    &field_path,
+                                    None,
+                                    EvalScope::Recent5.recent_archives(),
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(|(archived_sessions, archives_report)| {
+                                    eval_current_vs_archive_baseline(
+                                        archived_sessions,
+                                        &archives_report,
+                                        &report,
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            Some((report, baseline_delta))
+                        } else {
+                            let report = match hadron_gluon::eval::evaluate_field_with_recent(
                                 &field_path,
                                 None,
-                                EvalScope::Recent5.recent_archives(),
-                            )
-                            .ok()
-                            .flatten()
-                            .and_then(|(archived_sessions, archives_report)| {
-                                eval_current_vs_archive_baseline(
-                                    archived_sessions,
-                                    &archives_report,
-                                    &report,
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        (report, baseline_delta)
+                                recent,
+                            ) {
+                                Ok(report) => report,
+                                Err(_) => {
+                                    let skills =
+                                        actions::resolve_skill_corpus_for_field(&field_path);
+                                    let roster =
+                                        actions::roster_cards_from_team(&resolved_team);
+                                    hadron_gluon::eval::evaluate_field_events(
+                                        &events, &roster, &skills,
+                                    )
+                                }
+                            };
+                            Some((report, None))
+                        }
                     } else {
-                        let report = match hadron_gluon::eval::evaluate_field_with_recent(
-                            &field_path,
-                            None,
-                            recent,
-                        ) {
-                            Ok(report) => report,
-                            Err(_) => {
-                                let skills =
-                                    actions::resolve_skill_corpus_for_field(&field_path);
-                                let roster =
-                                    actions::roster_cards_from_team(&resolved_team);
-                                hadron_gluon::eval::evaluate_field_events(
-                                    &events, &roster, &skills,
-                                )
-                            }
-                        };
-                        (report, None)
-                    }
+                        None
+                    };
+
+                    let trend_opt = if need_trend {
+                        Some(
+                            hadron_gluon::eval::evaluate_field_trend(
+                                &trend_field_path,
+                                None,
+                                EVAL_TREND_UI_SESSIONS,
+                            )
+                            .ok(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    (report_pair, trend_opt)
                 })
                 .await;
 
+            if need_trend {
+                set_trend_computing(entity_id, false);
+            }
             let _ = this.update(cx, |chamber, cx| {
-                chamber.eval_computing.borrow_mut().remove(&scope);
-                if chamber.eval_scope == scope {
-                    *chamber.cached_eval_report.borrow_mut() = Some(CachedEvalReport {
-                        scope,
-                        events_fingerprint: events_fp,
-                        roster_fingerprint: roster_fp,
-                        report,
-                        baseline_delta,
-                    });
+                if need_report {
+                    chamber.eval_computing.borrow_mut().remove(&scope);
+                    if let Some((report, baseline_delta)) = report_result {
+                        if chamber.eval_scope == scope {
+                            *chamber.cached_eval_report.borrow_mut() = Some(CachedEvalReport {
+                                scope,
+                                events_fingerprint: events_fp,
+                                roster_fingerprint: roster_fp,
+                                report,
+                                baseline_delta,
+                            });
+                        }
+                    }
+                }
+                if need_trend {
+                    if let Some(trend) = trend_result {
+                        store_cached_trend(
+                            entity_id,
+                            CachedEvalTrend {
+                                field_path: chamber.path.clone(),
+                                sessions_fingerprint: sessions_fp,
+                                roster_fingerprint: roster_fp,
+                                trend,
+                            },
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -368,7 +506,11 @@ impl Chamber {
             );
         }
 
-        card.child(swarm_eval_dream_box(dream_summary))
+        let entity_id = cx.entity_id();
+        let trend_report = cached_trend_for(entity_id, &self.path);
+        let trend_loading = is_trend_computing(entity_id);
+        card.child(swarm_eval_trend_box(trend_report.as_ref(), trend_loading))
+            .child(swarm_eval_dream_box(dream_summary))
     }
 }
 
@@ -661,6 +803,432 @@ pub(super) fn swarm_eval_reliability_box(incident_lines: Vec<(EvalHealthLevel, S
         );
     }
     reliability_box
+}
+
+/// Compact multi-session trend history table + gate pass-rate sparkline bar strip.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TrendSparkBar {
+    pub(super) session_id: String,
+    pub(super) short_label: String,
+    pub(super) pass_rate: Option<f64>,
+    pub(super) bar_height_px: f32,
+    pub(super) tone: EvalTrendTone,
+    pub(super) tooltip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TrendTableRow {
+    pub(super) session_id: String,
+    pub(super) is_active: bool,
+    pub(super) turns: usize,
+    pub(super) turn_errors: usize,
+    pub(super) turn_p50_label: String,
+    pub(super) gate_label: String,
+    pub(super) gate_p50_label: String,
+    pub(super) double_wakes: usize,
+    pub(super) misfires: usize,
+    pub(super) advisories: usize,
+    pub(super) gate_tone: EvalTrendTone,
+}
+
+pub(super) fn eval_trend_short_label(session_id: &str, is_active: bool) -> String {
+    if is_active || session_id == "active" {
+        return "active".to_string();
+    }
+    let bytes = session_id.as_bytes();
+    if bytes.len() >= 13
+        && bytes[8] == b'_'
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..13].iter().all(u8::is_ascii_digit)
+    {
+        return format!(
+            "{}-{} {}:{}",
+            &session_id[4..6],
+            &session_id[6..8],
+            &session_id[9..11],
+            &session_id[11..13]
+        );
+    }
+    let char_count = session_id.chars().count();
+    if char_count <= 12 {
+        session_id.to_string()
+    } else {
+        session_id.chars().take(11).collect::<String>() + "…"
+    }
+}
+
+pub(super) fn eval_trend_gate_tone(pass_rate: Option<f64>) -> EvalTrendTone {
+    match pass_rate {
+        Some(r) if r.is_finite() => {
+            if r >= 0.90 {
+                EvalTrendTone::Improved
+            } else if r >= 0.60 {
+                EvalTrendTone::Warning
+            } else {
+                EvalTrendTone::Regressed
+            }
+        }
+        _ => EvalTrendTone::Neutral,
+    }
+}
+
+pub(super) fn eval_trend_spark_bars(
+    trend: &hadron_gluon::eval::TrajectoryTrendReport,
+) -> Vec<TrendSparkBar> {
+    trend
+        .sessions
+        .iter()
+        .map(|entry| {
+            let r = &entry.report;
+            let pass_rate = r.gate.pass_rate.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+            let bar_height_px = match pass_rate {
+                Some(rate) => 4.0 + (rate as f32 * 24.0),
+                None => 3.0,
+            };
+            let tone = eval_trend_gate_tone(pass_rate);
+            let total_gate = r.gate.passed + r.gate.blocked;
+            let rate_str = pass_rate
+                .map(|v| format!("{:.0}%", v * 100.0))
+                .unwrap_or_else(|| "n/a".to_string());
+            let short_label = eval_trend_short_label(&entry.session_id, entry.is_active);
+            let tooltip = format!(
+                "{} — gate {}/{} ({rate_str}), {} turn(s), {} err",
+                entry.session_id, r.gate.passed, total_gate, r.total_turns, r.reliability.turn_errors
+            );
+            TrendSparkBar {
+                session_id: entry.session_id.clone(),
+                short_label,
+                pass_rate,
+                bar_height_px,
+                tone,
+                tooltip,
+            }
+        })
+        .collect()
+}
+
+/// Newest-first history rows for the compact `Multi-Session Trend` table.
+pub(super) fn eval_trend_table_rows(
+    trend: &hadron_gluon::eval::TrajectoryTrendReport,
+) -> Vec<TrendTableRow> {
+    trend
+        .sessions
+        .iter()
+        .rev()
+        .map(|entry| {
+            let r = &entry.report;
+            let pass_rate = r.gate.pass_rate.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+            let gate_label = eval_gate_pass_rate_label(&r.gate);
+            TrendTableRow {
+                session_id: entry.session_id.clone(),
+                is_active: entry.is_active,
+                turns: r.total_turns,
+                turn_errors: r.reliability.turn_errors,
+                turn_p50_label: eval_latency_p50_label(&r.turn_latency),
+                gate_label,
+                gate_p50_label: eval_latency_p50_label(&r.gate_latency),
+                double_wakes: r.double_wake_incidents.len(),
+                misfires: r.skill_misfires.len(),
+                advisories: r.reliability.liveness_advisories
+                    + r.reliability.evidence_claim_advisories,
+                gate_tone: eval_trend_gate_tone(pass_rate),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn eval_trend_delta_summary_pills(
+    delta: &hadron_gluon::eval::TrendDelta,
+) -> Vec<EvalTrendPill> {
+    let mut pills = Vec::with_capacity(3);
+    if let Some(rate_d) = delta.gate_pass_rate_delta {
+        if let Some(pill) = format_rate_trend_pill("Gate", rate_d) {
+            pills.push(pill);
+        }
+    }
+    if let Some(lat_d) = delta.gate_latency_p50_delta {
+        if let Some(pill) = format_latency_trend_pill("Gate p50", lat_d) {
+            pills.push(pill);
+        }
+    }
+    if delta.turn_errors_delta != 0 {
+        pills.push(EvalTrendPill {
+            label: format!("Err {:+}", delta.turn_errors_delta),
+            tone: if delta.turn_errors_delta < 0 {
+                EvalTrendTone::Improved
+            } else {
+                EvalTrendTone::Regressed
+            },
+        });
+    }
+    pills
+}
+
+pub(super) fn swarm_eval_trend_box(
+    trend: Option<&hadron_gluon::eval::TrajectoryTrendReport>,
+    is_loading: bool,
+) -> gpui::Div {
+    let mut box_el = v_flex()
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_2()
+        .rounded_md()
+        .bg(theme::glass_card())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .when(cfg!(test), |this| {
+            this.debug_selector(|| "swarm-eval-trend-box".into())
+        });
+
+    let header_count = trend.map_or(0, |t| t.sessions.len());
+    let mut header_right = h_flex().min_w_0().items_center().flex_wrap().gap_1p5();
+    if let Some(delta) = trend.and_then(|t| t.latest_vs_previous.as_ref()) {
+        for pill in eval_trend_delta_summary_pills(delta) {
+            let color = eval_trend_tone_color(pill.tone);
+            header_right = header_right.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(color.opacity(0.14))
+                    .border_1()
+                    .border_color(color.opacity(0.45))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(pill.label),
+            );
+        }
+    }
+    header_right = header_right.child(
+        div()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(format!("{header_count} session(s)")),
+    );
+
+    box_el = box_el.child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::text_secondary())
+                    .child("Multi-Session Trend"),
+            )
+            .child(header_right),
+    );
+
+    let Some(trend) = trend else {
+        let msg = if is_loading {
+            "Loading multi-session trend history off-thread…"
+        } else {
+            "No archived session history yet — complete a session to populate trends."
+        };
+        return box_el.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(msg),
+        );
+    };
+
+    let bars = eval_trend_spark_bars(trend);
+    if bars.is_empty() {
+        return box_el.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("No sessions available for trend history."),
+        );
+    }
+
+    // Gate pass-rate sparkline bar strip (oldest -> newest).
+    let first_label = bars.first().map(|b| b.short_label.clone()).unwrap_or_default();
+    let last_label = bars.last().map(|b| b.short_label.clone()).unwrap_or_default();
+    let mut strip = h_flex()
+        .w_full()
+        .min_w_0()
+        .h(px(36.0))
+        .px_1p5()
+        .pt_1()
+        .pb_0p5()
+        .gap_1()
+        .items_end()
+        .rounded_sm()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::hairline_border());
+    for (ix, bar) in bars.into_iter().enumerate() {
+        let bar_color = eval_trend_tone_color(bar.tone);
+        let tip = bar.tooltip;
+        let fill_opacity = if bar.pass_rate.is_some() { 0.82 } else { 0.35 };
+        strip = strip.child(
+            div()
+                .id(("stats-eval-trend-bar", ix))
+                .flex_1()
+                .min_w(px(6.0))
+                .h(px(bar.bar_height_px))
+                .rounded_t_sm()
+                .bg(bar_color.opacity(fill_opacity))
+                .border_1()
+                .border_color(bar_color.opacity(0.45))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                }),
+        );
+    }
+
+    box_el = box_el.child(
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Gate pass-rate sparkline (oldest -> newest)")
+                    .child(format!("{first_label}  …  {last_label}")),
+            )
+            .child(strip),
+    );
+
+    // Compact history table (newest first).
+    let rows = eval_trend_table_rows(trend);
+    let mut table = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(div().flex_1().min_w_0().child("Session"))
+                .child(div().w(px(40.0)).flex_shrink_0().child("Turns"))
+                .child(div().w(px(32.0)).flex_shrink_0().child("Err"))
+                .child(div().w(px(86.0)).flex_shrink_0().child("Gate"))
+                .child(div().w(px(54.0)).flex_shrink_0().child("Gate p50"))
+                .child(div().w(px(62.0)).flex_shrink_0().child("DW/Mis/Adv")),
+        );
+
+    for (ix, row) in rows.into_iter().enumerate() {
+        let gate_color = eval_trend_tone_color(row.gate_tone);
+        let err_color = if row.turn_errors > 0 {
+            theme::error()
+        } else {
+            theme::text_muted()
+        };
+        let session_label = eval_trend_short_label(&row.session_id, row.is_active);
+        let full_session_tip = row.session_id.clone();
+        let adv_color = if row.double_wakes > 0 {
+            theme::error()
+        } else if row.misfires > 0 || row.advisories > 0 {
+            theme::warning()
+        } else {
+            theme::text_muted()
+        };
+        table = table.child(
+            h_flex()
+                .id(("stats-eval-trend-row", ix))
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::hairline_border())
+                .text_xs()
+                .child(
+                    div()
+                        .id(("stats-eval-trend-session", ix))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(if row.is_active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if row.is_active {
+                            theme::accent()
+                        } else {
+                            theme::text()
+                        })
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(full_session_tip.clone()))
+                                .build(window, cx)
+                        })
+                        .child(session_label),
+                )
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .flex_shrink_0()
+                        .text_color(theme::text_secondary())
+                        .child(row.turns.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(32.0))
+                        .flex_shrink_0()
+                        .text_color(err_color)
+                        .child(row.turn_errors.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(86.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_color(gate_color)
+                        .child(row.gate_label),
+                )
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .flex_shrink_0()
+                        .text_color(theme::text_secondary())
+                        .child(row.gate_p50_label),
+                )
+                .child(
+                    div()
+                        .w(px(62.0))
+                        .flex_shrink_0()
+                        .text_color(adv_color)
+                        .child(format!(
+                            "{}/{}/{}",
+                            row.double_wakes, row.misfires, row.advisories
+                        )),
+                ),
+        );
+    }
+
+    box_el.child(table)
 }
 
 /// Nucleus / Dream health summary box inside `Swarm Eval & Health`.
