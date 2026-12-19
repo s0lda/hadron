@@ -262,6 +262,10 @@ pub struct EvalDelta {
 /// Default number of sessions inspected by `hadron-gluon eval --trend`.
 pub const DEFAULT_TREND_SESSIONS: usize = 5;
 
+/// Minimum turn count required for an in-progress `active` session to participate
+/// in `latest_vs_previous` trend deltas (smaller active sessions are still listed).
+pub const MIN_SUBSTANTIVE_TREND_TURNS: usize = 5;
+
 /// Per-session summary entry inside a [`TrajectoryTrendReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendSessionSummary {
@@ -284,6 +288,10 @@ pub struct TrendDelta {
     pub liveness_advisories_delta: isize,
     pub evidence_claim_advisories_delta: isize,
     pub total_advisories_delta: isize,
+    #[serde(default)]
+    pub turn_errors_delta: isize,
+    #[serde(default)]
+    pub turn_latency_p50_delta: Option<f64>,
 }
 
 impl TrendDelta {
@@ -328,8 +336,66 @@ impl TrendDelta {
             evidence_claim_advisories_delta: latest.reliability.evidence_claim_advisories as isize
                 - previous.reliability.evidence_claim_advisories as isize,
             total_advisories_delta: latest_advisories as isize - prev_advisories as isize,
+            turn_errors_delta: latest.reliability.turn_errors as isize
+                - previous.reliability.turn_errors as isize,
+            turn_latency_p50_delta: match (
+                previous.turn_latency.p50_secs,
+                latest.turn_latency.p50_secs,
+            ) {
+                (Some(p), Some(l)) => Some(l - p),
+                _ => None,
+            },
         }
     }
+}
+
+/// Regression check thresholds evaluated by `hadron-gluon eval --check`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EvalThresholds {
+    pub max_double_wakes: Option<usize>,
+    pub max_skill_misfires: Option<usize>,
+    pub min_gate_pass_pct: Option<f64>,
+}
+
+impl EvalThresholds {
+    /// Evaluate `report` against configured thresholds, returning human-readable breaches.
+    pub fn check(&self, report: &TrajectoryEvalReport) -> Vec<String> {
+        let mut breaches = Vec::new();
+        if let Some(max_dw) = self.max_double_wakes {
+            let actual = report.double_wake_incidents.len();
+            if actual > max_dw {
+                breaches.push(format!(
+                    "double_wake_incidents {actual} exceeds --max-double-wakes {max_dw}"
+                ));
+            }
+        }
+        if let Some(max_sm) = self.max_skill_misfires {
+            let actual = report.skill_misfires.len();
+            if actual > max_sm {
+                breaches.push(format!(
+                    "skill_misfires {actual} exceeds --max-skill-misfires {max_sm}"
+                ));
+            }
+        }
+        if let Some(min_pct) = self.min_gate_pass_pct {
+            if let Some(rate) = report.gate.pass_rate {
+                let actual_pct = rate * 100.0;
+                if actual_pct + 1e-9 < min_pct {
+                    breaches.push(format!(
+                        "gate_pass_rate {actual_pct:.1}% is below --min-gate-pass-pct {min_pct:.1}%"
+                    ));
+                }
+            }
+        }
+        breaches
+    }
+}
+
+/// Returns whether a trend entry is substantive enough for delta comparison and `--check`.
+/// Archived sessions are always eligible; an active in-progress session must have at
+/// least [`MIN_SUBSTANTIVE_TREND_TURNS`] turns.
+pub fn is_substantive_trend_session(entry: &TrendSessionSummary) -> bool {
+    !(entry.is_active && entry.report.total_turns < MIN_SUBSTANTIVE_TREND_TURNS)
 }
 
 /// Multi-session trajectory trend report ordered oldest-to-newest.
@@ -356,11 +422,16 @@ impl TrajectoryTrendReport {
             self.sessions.len()
         );
         out.push_str(
-            "| Session | Events | Turns | Gate (P / B / Rate) | Gate p50 / p90 | Double-Wakes | Misfires | Advisories (L / E) |\n",
+            "| Session | Events | Turns | Turn Errors | Turn p50 | Gate (P / B / Rate) | Gate p50 / p90 | Double-Wakes | Misfires | Advisories (L / E) |\n",
         );
-        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
         for entry in &self.sessions {
             let r = &entry.report;
+            let turn_p50 = r
+                .turn_latency
+                .p50_secs
+                .map(|v| format!("{v:.1}s"))
+                .unwrap_or_else(|| "n/a".to_string());
             let rate = r
                 .gate
                 .pass_rate
@@ -377,10 +448,12 @@ impl TrajectoryTrendReport {
                 .map(|v| format!("{v:.1}s"))
                 .unwrap_or_else(|| "n/a".to_string());
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} / {} / {} | {} / {} | {} | {} | {} / {} |\n",
+                "| `{}` | {} | {} | {} | {} | {} / {} / {} | {} / {} | {} | {} | {} / {} |\n",
                 entry.session_id,
                 r.total_events,
                 r.total_turns,
+                r.reliability.turn_errors,
+                turn_p50,
                 r.gate.passed,
                 r.gate.blocked,
                 rate,
@@ -398,6 +471,10 @@ impl TrajectoryTrendReport {
                 delta.previous_session, delta.latest_session
             ));
             out.push_str("| Metric | Delta |\n|---|---|\n");
+            let turn_p50_str = delta
+                .turn_latency_p50_delta
+                .map(|d| format!("{:+.1}s", d))
+                .unwrap_or_else(|| "n/a".to_string());
             let rate_str = delta
                 .gate_pass_rate_delta
                 .map(|d| format!("{:+.1} pp", d * 100.0))
@@ -410,6 +487,8 @@ impl TrajectoryTrendReport {
                 .gate_latency_p90_delta
                 .map(|d| format!("{:+.1}s", d))
                 .unwrap_or_else(|| "n/a".to_string());
+            out.push_str(&format!("| Turn errors | {:+} |\n", delta.turn_errors_delta));
+            out.push_str(&format!("| Turn latency p50 | {turn_p50_str} |\n"));
             out.push_str(&format!("| Gate pass rate | {rate_str} |\n"));
             out.push_str(&format!("| Gate latency p50 | {p50_str} |\n"));
             out.push_str(&format!("| Gate latency p90 | {p90_str} |\n"));
@@ -1159,9 +1238,15 @@ pub fn evaluate_field_trend(
             report: evaluate_field_events(events, &roster, &skills),
         })
         .collect();
-    let latest_vs_previous = if sessions.len() >= 2 {
-        let prev = &sessions[sessions.len() - 2];
-        let latest = &sessions[sessions.len() - 1];
+    // Avoid diffing against a tiny in-progress active session (< MIN_SUBSTANTIVE_TREND_TURNS);
+    // keep listing it in `sessions` while comparing the two newest substantive sessions.
+    let substantive: Vec<&TrendSessionSummary> = sessions
+        .iter()
+        .filter(|s| is_substantive_trend_session(s))
+        .collect();
+    let latest_vs_previous = if substantive.len() >= 2 {
+        let prev = substantive[substantive.len() - 2];
+        let latest = substantive[substantive.len() - 1];
         Some(TrendDelta::diff(
             &prev.session_id,
             &prev.report,
@@ -2696,8 +2781,9 @@ mod trend_tests {
         for ev in mk_session_events(base, 1, 1, &[20.0, 40.0], 1, 1, 1, 1) {
             hadron_lattice::io::append_event(&s2_path, &ev).unwrap();
         }
-        // Active (latest): 2 passed, 0 blocked -> 100.0% pass rate; gate_secs [10.0, 20.0] -> p50=15.0, p90=19.0; 0 double-wake, 0 misfire, 0 liveness + 1 evidence adv.
-        for ev in mk_session_events(base, 2, 0, &[10.0, 20.0], 0, 0, 0, 1) {
+        // Active (latest, substantive >= 5 turns): 5 passed, 0 blocked -> 100.0% pass rate;
+        // gate_secs [10.0, 20.0, 15.0, 15.0, 15.0] -> p50=15.0, p90=18.0; 0 double-wake, 0 misfire, 0 liveness + 1 evidence adv.
+        for ev in mk_session_events(base, 5, 0, &[10.0, 20.0, 15.0, 15.0, 15.0], 0, 0, 0, 1) {
             hadron_lattice::io::append_event(&active_path, &ev).unwrap();
         }
 
@@ -2712,21 +2798,24 @@ mod trend_tests {
         assert_eq!(delta.latest_session, "active");
         assert!((delta.gate_pass_rate_delta.unwrap() - 0.5).abs() < 1e-6);
         assert!((delta.gate_latency_p50_delta.unwrap() - (-15.0)).abs() < 1e-6);
-        assert!((delta.gate_latency_p90_delta.unwrap() - (-19.0)).abs() < 1e-6);
+        assert!((delta.gate_latency_p90_delta.unwrap() - (-20.0)).abs() < 1e-6);
         assert_eq!(delta.double_wake_delta, -1);
         assert_eq!(delta.skill_misfires_delta, -1);
         assert_eq!(delta.liveness_advisories_delta, -1);
         assert_eq!(delta.evidence_claim_advisories_delta, 0);
         assert_eq!(delta.total_advisories_delta, -1);
+        assert_eq!(delta.turn_errors_delta, 0);
 
         let md = trend.to_markdown();
         assert!(md.contains("Trajectory Trend Report"), "{md}");
+        assert!(md.contains("| Session | Events | Turns | Turn Errors | Turn p50 |"), "{md}");
         assert!(md.contains("| `20261217_100000` |"), "{md}");
         assert!(md.contains("| `active` |"), "{md}");
         assert!(md.contains("Latest vs Previous Delta (`20261217_100000` -> `active`)"), "{md}");
+        assert!(md.contains("| Turn errors | +0 |"), "{md}");
         assert!(md.contains("| Gate pass rate | +50.0 pp |"), "{md}");
         assert!(md.contains("| Gate latency p50 | -15.0s |"), "{md}");
-        assert!(md.contains("| Gate latency p90 | -19.0s |"), "{md}");
+        assert!(md.contains("| Gate latency p90 | -20.0s |"), "{md}");
         assert!(md.contains("| Double-wake incidents | -1 |"), "{md}");
         assert!(md.contains("| Skill misfires | -1 |"), "{md}");
         assert!(md.contains("| Advisories (total / liveness / evidence) | -1 (-1 / +0) |"), "{md}");
@@ -2734,6 +2823,48 @@ mod trend_tests {
         let json_str = trend.to_json_pretty().unwrap();
         let roundtrip: TrajectoryTrendReport = serde_json::from_str(&json_str).unwrap();
         assert_eq!(roundtrip, trend);
+    }
+
+    #[test]
+    fn evaluate_field_trend_skips_tiny_active_session_in_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let s1_dir = hadron_dir.join("sessions").join("20261217_100000");
+        let s2_dir = hadron_dir.join("sessions").join("20261218_100000");
+        std::fs::create_dir_all(&s1_dir).unwrap();
+        std::fs::create_dir_all(&s2_dir).unwrap();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        for ev in mk_session_events(base, 1, 1, &[20.0, 40.0], 0, 0, 0, 0) {
+            hadron_lattice::io::append_event(&s1_dir.join("field.jsonl"), &ev).unwrap();
+        }
+        for ev in mk_session_events(base, 2, 0, &[10.0, 20.0], 0, 0, 0, 0) {
+            hadron_lattice::io::append_event(&s2_dir.join("field.jsonl"), &ev).unwrap();
+        }
+        let active_path = hadron_dir.join("field.jsonl");
+        // Tiny in-progress active session (1 turn < MIN_SUBSTANTIVE_TREND_TURNS).
+        for ev in mk_session_events(base, 1, 0, &[5.0], 0, 0, 0, 0) {
+            hadron_lattice::io::append_event(&active_path, &ev).unwrap();
+        }
+
+        let trend = evaluate_field_trend(&active_path, None, 5).unwrap();
+        assert_eq!(trend.sessions.len(), 3);
+        assert_eq!(trend.sessions[2].session_id, "active");
+        let delta = trend.latest_vs_previous.as_ref().expect("delta over archived sessions");
+        assert_eq!(delta.previous_session, "20261217_100000");
+        assert_eq!(delta.latest_session, "20261218_100000");
+        assert!((delta.gate_pass_rate_delta.unwrap() - 0.5).abs() < 1e-6);
+
+        let breaches = EvalThresholds {
+            max_double_wakes: Some(trend.sessions[0].report.double_wake_incidents.len()),
+            max_skill_misfires: Some(0),
+            min_gate_pass_pct: Some(90.0),
+        }
+        .check(&trend.sessions[0].report);
+        assert_eq!(breaches.len(), 1, "{breaches:?}");
+        assert!(breaches[0].contains("50.0%"), "{breaches:?}");
     }
 
     #[test]

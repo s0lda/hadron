@@ -168,17 +168,58 @@ pub fn detect_runner(worktree_path: &Path) -> (&'static str, &'static [&'static 
     }
 }
 
+/// Whether the gate test runner scoped execution to specific crates or fell back workspace-wide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AffectedScope {
+    Specific(Vec<String>),
+    WorkspaceWide(String),
+}
+
+impl AffectedScope {
+    /// Concise single-token summary for gate timing notices (e.g. `specific(hadron-gluon)`).
+    pub fn compact_label(&self) -> String {
+        match self {
+            Self::Specific(crates) => format!("specific({})", crates.join(",")),
+            Self::WorkspaceWide(reason) => {
+                if reason.is_empty() {
+                    "workspace-wide".to_string()
+                } else {
+                    format!("workspace-wide({reason})")
+                }
+            }
+        }
+    }
+}
+
 /// Slices the test command down to the transitive closure of affected workspace
 /// crates (`direct ∪ downstream` via zero-subprocess manifest parsing), failing
 /// closed to `cargo test --workspace` on root/member manifest edits, lockfile,
 /// CI/cargo config, non-member files, or when every member is affected.
 pub fn detect_affected_runner(worktree_path: &Path, base: &str) -> (&'static str, Vec<String>) {
+    let (program, args, _) = detect_affected_runner_with_scope(worktree_path, base);
+    (program, args)
+}
+
+/// Same as [`detect_affected_runner`], also returning the [`AffectedScope`] reason
+/// for gate timing telemetry.
+pub fn detect_affected_runner_with_scope(
+    worktree_path: &Path,
+    base: &str,
+) -> (&'static str, Vec<String>, AffectedScope) {
     if !worktree_path.join("Cargo.toml").is_file() {
         let (p, args) = detect_runner(worktree_path);
-        return (p, args.iter().map(|s| s.to_string()).collect());
+        return (
+            p,
+            args.iter().map(|s| s.to_string()).collect(),
+            AffectedScope::WorkspaceWide("non-cargo".to_string()),
+        );
     }
     if !hadron_gatekeeper::is_safe_git_ref(base) {
-        return ("cargo", vec!["test".to_string(), "--workspace".to_string()]);
+        return (
+            "cargo",
+            vec!["test".to_string(), "--workspace".to_string()],
+            AffectedScope::WorkspaceWide("unsafe-base-ref".to_string()),
+        );
     }
     let diff_files = match git_ok(
         worktree_path,
@@ -195,15 +236,17 @@ pub fn detect_affected_runner(worktree_path: &Path, base: &str) -> (&'static str
     match hadron_forge::ast_blast_radius::resolve_affected_workspace_crates(worktree_path, &file_refs) {
         hadron_forge::ast_blast_radius::AffectedCratesResult::Specific(crates) => {
             let mut args = vec!["test".to_string()];
-            for c in crates {
+            for c in &crates {
                 args.push("-p".to_string());
-                args.push(c);
+                args.push(c.clone());
             }
-            ("cargo", args)
+            ("cargo", args, AffectedScope::Specific(crates))
         }
-        hadron_forge::ast_blast_radius::AffectedCratesResult::WorkspaceWide(_) => {
-            ("cargo", vec!["test".to_string(), "--workspace".to_string()])
-        }
+        hadron_forge::ast_blast_radius::AffectedCratesResult::WorkspaceWide(reason) => (
+            "cargo",
+            vec!["test".to_string(), "--workspace".to_string()],
+            AffectedScope::WorkspaceWide(reason),
+        ),
     }
 }
 
@@ -475,6 +518,43 @@ fn combine_output_tails(stdout: &str, stderr: &str) -> String {
     }
 
     tail(&preserved)
+}
+
+/// Formats completed gate runner output, running [`hadron_gatekeeper::TestFailureMinimizer`]
+/// over the FULL untruncated output when `!passed` so clustered root causes survive
+/// `TAIL_BYTES` truncation, while preserving raw tail fallback when 0 clusters are found.
+pub(crate) fn format_gate_output(passed: bool, stdout: &str, stderr: &str) -> String {
+    let raw_tail = combine_output_tails(stdout, stderr);
+    if passed {
+        return raw_tail;
+    }
+    let mut full = String::with_capacity(stdout.len() + stderr.len() + 1);
+    full.push_str(stdout);
+    if !stdout.is_empty() && !stderr.is_empty() && !stdout.ends_with('\n') {
+        full.push('\n');
+    }
+    full.push_str(stderr);
+    let (clusters, minimized_md) = hadron_gatekeeper::TestFailureMinimizer::minimize(&full);
+    if clusters.is_empty() {
+        return raw_tail;
+    }
+    let minimized = minimized_md.trim();
+    // Reserve up to ~half the budget for the minimized root-cause summary so
+    // both clustered failures and the raw tail remain visible.
+    let min_cap = TAIL_BYTES / 2;
+    let min_slice = if minimized.len() > min_cap {
+        let cut = floor_char_boundary(minimized, min_cap);
+        &minimized[..cut]
+    } else {
+        minimized
+    };
+    let tail_budget = TAIL_BYTES.saturating_sub(min_slice.len() + 2);
+    if tail_budget > 64 && !raw_tail.is_empty() {
+        let kept_tail = tail_str(&raw_tail, tail_budget);
+        format!("{min_slice}\n\n{kept_tail}")
+    } else {
+        min_slice.to_string()
+    }
 }
 
 /// How long the gate will wait for a project's test suite before cutting it off.
@@ -981,7 +1061,7 @@ async fn run_tests_once_streaming(
         }
     };
 
-    Ok((status.success(), combine_output_tails(&stdout, &stderr)))
+    Ok((status.success(), format_gate_output(status.success(), &stdout, &stderr)))
 }
 
 /// SIGKILL the whole process group led by `pid` — the launcher *and* everything it
@@ -3177,6 +3257,50 @@ mod tests {
             ),
             StructuredDiffAudit::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn format_gate_output_prepends_minimizer_clusters_before_truncation_and_falls_back() {
+        let noise = "test ok_case ... ok\n".repeat(400);
+        let stdout = format!(
+            "---- tests::early_fail stdout ----\n\
+             thread 'tests::early_fail' panicked at crates/foo/src/lib.rs:12:5:\n\
+             assertion `left == right` failed\n\
+             left: 1\n\
+             right: 2\n\
+             {noise}\
+             test result: FAILED. 400 passed; 1 failed; 0 ignored\n"
+        );
+        let formatted = format_gate_output(false, &stdout, "");
+        assert!(formatted.contains("Test Failure Minimizer (1 failed)"), "{formatted}");
+        assert!(formatted.contains("crates/foo/src/lib.rs:12:5"), "{formatted}");
+        assert!(formatted.len() <= TAIL_BYTES, "len={}", formatted.len());
+
+        // Passing output skips minimizer completely.
+        assert!(!format_gate_output(true, &stdout, "").contains("Test Failure Minimizer"));
+
+        // Unrecognized failure output falls back cleanly to raw tail.
+        let fallback = format_gate_output(false, "custom runner exploded\n", "boom");
+        assert!(fallback.contains("custom runner exploded"), "{fallback}");
+        assert!(fallback.contains("boom"), "{fallback}");
+        assert!(!fallback.contains("Test Failure Minimizer"), "{fallback}");
+    }
+
+    #[test]
+    fn affected_scope_compact_label_formats_specific_and_workspace_wide() {
+        assert_eq!(
+            AffectedScope::Specific(vec!["hadron-gluon".into(), "hadron-gatekeeper".into()])
+                .compact_label(),
+            "specific(hadron-gluon,hadron-gatekeeper)"
+        );
+        assert_eq!(
+            AffectedScope::WorkspaceWide("Cargo.lock changed".into()).compact_label(),
+            "workspace-wide(Cargo.lock changed)"
+        );
+        assert_eq!(
+            AffectedScope::WorkspaceWide(String::new()).compact_label(),
+            "workspace-wide"
+        );
     }
 }
 

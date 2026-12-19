@@ -298,7 +298,7 @@ pub fn extract_structured_diagnostics(output: &str) -> StructuredDiagnostics {
     }
 
     let mut minimized_summary = None;
-    if output.contains("FAILED") || output.contains("---- ") {
+    if output.contains("FAILED") || output.contains("---- ") || output.contains("error[E") {
         let (minimized_failures, minimized_md) = hadron_gatekeeper::TestFailureMinimizer::minimize(output);
         if !minimized_failures.is_empty() {
             if primary_kind == DiagnosticErrorKind::Unknown {
@@ -306,6 +306,9 @@ pub fn extract_structured_diagnostics(output: &str) -> StructuredDiagnostics {
             }
             minimized_summary = Some(minimized_md.trim().to_string());
             for f in minimized_failures {
+                if f.test_name.starts_with("error[E") && primary_kind == DiagnosticErrorKind::CompilerError {
+                    continue;
+                }
                 let f_clean_loc = f.panic_location.trim().trim_end_matches(':');
                 if !items.iter().any(|it| {
                     it.location.as_deref().unwrap_or("").trim_end_matches(':') == f_clean_loc
@@ -973,7 +976,10 @@ impl super::Engine {
             state
         } else {
             heartbeat.set_stage(&format!("syncing branch onto {}", t.base));
-            match runner.sync(&t.wt, &t.base) {
+            let rebase_started = std::time::Instant::now();
+            let synced = runner.sync(&t.wt, &t.base);
+            heartbeat.record_rebase_ms(rebase_started.elapsed().as_millis() as u64);
+            match synced {
                 crate::merge::Synced::Conflicted(err) => {
                     return Ok(PreGateOutcome::Conflicted {
                         err,
@@ -996,7 +1002,10 @@ impl super::Engine {
         // Fail fast: the static diff audit takes milliseconds, the suite takes minutes.
         // `land` audits again (Rule 4) in case `base` moves before landing.
         heartbeat.set_stage("auditing branch diff");
-        let rule_warnings = match crate::merge::audit_branch_diff(&t.wt.path, &t.base, &t.wt.branch) {
+        let audit_started = std::time::Instant::now();
+        let audit_result = crate::merge::audit_branch_diff(&t.wt.path, &t.base, &t.wt.branch);
+        heartbeat.record_audit_ms(audit_started.elapsed().as_millis() as u64);
+        let rule_warnings = match audit_result {
             crate::merge::DiffAudit::Clean => Vec::new(),
             crate::merge::DiffAudit::CleanWithWarnings(warnings) => warnings,
             other => {
@@ -1012,6 +1021,9 @@ impl super::Engine {
             }
         };
 
+        let (_, _, affected_scope) = crate::merge::detect_affected_runner_with_scope(&t.wt.path, &t.base);
+        heartbeat.record_scope(affected_scope.compact_label());
+
         let head_sha = crate::worktree::head(&t.wt.path).unwrap_or_default();
         let cached_result = {
             let gate = shadow_gate.lock().await;
@@ -1021,6 +1033,8 @@ impl super::Engine {
         // Defence in depth (Rule 4): only short-circuit on cached green results (`spec.passed`).
         let (passed, tail, tally) = if let Some(spec) = cached_result.filter(|s| s.passed) {
             heartbeat.set_stage("using cached speculative test result");
+            heartbeat.record_test_ms(0);
+            heartbeat.record_scope("cached".to_string());
             (spec.passed, spec.tail, spec.tally)
         } else if fast_path_docs_only
             && matches!(
@@ -1029,6 +1043,8 @@ impl super::Engine {
             )
         {
             heartbeat.set_stage("fast-path: docs/asset verification");
+            heartbeat.record_test_ms(0);
+            heartbeat.record_scope("docs-fast-path".to_string());
             (
                 true,
                 "fast-path: documentation/asset-only changes verified without full test suite"
@@ -1042,7 +1058,9 @@ impl super::Engine {
                 .map(|disp| build_gate_line_sink(t.wt.quark.as_str().to_string(), Arc::clone(disp)));
             let streamed = Arc::new(std::sync::Mutex::new(crate::merge::GateTestTally::default()));
             let sink = tallying_gate_sink(Arc::clone(&streamed), rpc_sink);
+            let test_started = std::time::Instant::now();
             let (passed, tail) = runner.tests_streaming(&t.wt, Some(sink)).await?;
+            heartbeat.record_test_ms(test_started.elapsed().as_millis() as u64);
             let tally = Some(streamed.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .filter(|t| t.totals().is_some());
             if let Some(ref disp) = rpc_dispatcher {
@@ -1123,7 +1141,9 @@ impl super::Engine {
                 self.hand_back_to_quark(
                     target,
                     t.assignment,
-                    &crate::merge::Landed::AuditRejected(reason).describe(&t.wt.branch, &t.base),
+                    &heartbeat.append_timing_note(
+                        crate::merge::Landed::AuditRejected(reason).describe(&t.wt.branch, &t.base),
+                    ),
                     None,
                 )
                 .await?;
@@ -1146,7 +1166,9 @@ impl super::Engine {
                 self.hand_back_to_quark(
                     target,
                     t.assignment,
-                    &crate::merge::Landed::Conflicted(err).describe(&t.wt.branch, &t.base),
+                    &heartbeat.append_timing_note(
+                        crate::merge::Landed::Conflicted(err).describe(&t.wt.branch, &t.base),
+                    ),
                     None,
                 )
                 .await?;
@@ -1175,8 +1197,10 @@ impl super::Engine {
                         Actor::Gluon,
                         None,
                         Kind::Message {
-                            body: crate::merge::Landed::AlreadyLanded
-                                .describe(&t.wt.branch, &t.base),
+                            body: heartbeat.append_timing_note(
+                                crate::merge::Landed::AlreadyLanded
+                                    .describe(&t.wt.branch, &t.base),
+                            ),
                         },
                     )
                     .with_severity(hadron_lattice::Severity::Info),
@@ -1529,7 +1553,7 @@ impl super::Engine {
                     return Ok(true);
                 }
 
-                let body = landed.describe(&t.wt.branch, &t.base);
+                let body = heartbeat.append_timing_note(landed.describe(&t.wt.branch, &t.base));
                 let landed_head = crate::worktree::head(root)
                     .or_else(|| crate::worktree::head(&t.wt.path));
                 record_quark_turn_outcome(
@@ -1795,12 +1819,12 @@ impl super::Engine {
                 .await;
                 // Red tests / a dirty tree / a branch that is somehow the default one.
                 // The branch STAYS. Nothing is deleted — the work is evidence.
-                let why = format!(
+                let why = heartbeat.append_timing_note(format!(
                     "merge of `{}` blocked: {}. The branch is preserved at `{}`.\n\n{tail}",
                     t.wt.branch,
                     reason.describe(),
                     t.wt.path.display()
-                );
+                ));
                 match reason {
                     // Both live entirely inside the quark's own worktree: red tests are
                     // its code, and an uncommitted tree is its uncommitted work. It is
@@ -1881,7 +1905,50 @@ impl super::Engine {
             quark,
             started,
             stage,
+            timing: Arc::new(std::sync::Mutex::new(GateStageTiming::default())),
             handle,
+        }
+    }
+}
+
+/// Per-stage wall-clock timing breakdown collected during a single merge gate run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct GateStageTiming {
+    pub rebase_ms: Option<u64>,
+    pub audit_ms: Option<u64>,
+    pub test_ms: Option<u64>,
+    pub scope: Option<String>,
+}
+
+impl GateStageTiming {
+    fn format_ms(ms: u64) -> String {
+        if ms >= 1000 {
+            format!("{:.1}s", ms as f64 / 1000.0)
+        } else {
+            format!("{ms}ms")
+        }
+    }
+
+    pub(super) fn format_compact(&self) -> Option<String> {
+        let mut parts = Vec::with_capacity(4);
+        if let Some(ms) = self.rebase_ms {
+            parts.push(format!("rebase {}", Self::format_ms(ms)));
+        }
+        if let Some(ms) = self.audit_ms {
+            parts.push(format!("audit {}", Self::format_ms(ms)));
+        }
+        if let Some(ms) = self.test_ms {
+            parts.push(format!("test {}", Self::format_ms(ms)));
+        }
+        if let Some(ref scope) = self.scope {
+            if !scope.is_empty() {
+                parts.push(format!("scope: {scope}"));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
         }
     }
 }
@@ -1901,10 +1968,41 @@ pub(super) struct GateHeartbeat {
     quark: QuarkId,
     started: chrono::DateTime<chrono::Utc>,
     stage: Arc<std::sync::Mutex<String>>,
+    timing: Arc<std::sync::Mutex<GateStageTiming>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl GateHeartbeat {
+    pub fn record_rebase_ms(&self, ms: u64) {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).rebase_ms = Some(ms);
+    }
+
+    pub fn record_audit_ms(&self, ms: u64) {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).audit_ms = Some(ms);
+    }
+
+    pub fn record_test_ms(&self, ms: u64) {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).test_ms = Some(ms);
+    }
+
+    pub fn record_scope(&self, scope: String) {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).scope = Some(scope);
+    }
+
+    pub fn timing_snapshot(&self) -> GateStageTiming {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Append a concise italic timing footer without altering leading verdict text.
+    pub fn append_timing_note(&self, mut body: String) -> String {
+        if let Some(compact) = self.timing_snapshot().format_compact() {
+            body.push_str("\n\n_Gate timing: ");
+            body.push_str(&compact);
+            body.push('_');
+        }
+        body
+    }
+
     pub fn set_stage(&self, stage_text: &str) {
         *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage_text.to_string();
         let detail = if stage_text.is_empty() {
@@ -2418,6 +2516,7 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             quark: q.clone(),
             started: chrono::Utc::now(),
             stage: Arc::new(std::sync::Mutex::new(String::new())),
+            timing: Arc::new(std::sync::Mutex::new(GateStageTiming::default())),
             handle: tokio::spawn(async {}),
         };
 
@@ -2456,6 +2555,7 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             quark: wt.quark.clone(),
             started: chrono::Utc::now(),
             stage: Arc::new(std::sync::Mutex::new(String::new())),
+            timing: Arc::new(std::sync::Mutex::new(GateStageTiming::default())),
             handle: tokio::spawn(async {}),
         }
     }
@@ -3025,6 +3125,40 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
         assert!(
             handback_body.contains(&format!("`{expected_gate_cmd}`")),
             "expected full failing gate command `{expected_gate_cmd}` in hand-back: {handback_body}"
+        );
+    }
+
+    #[test]
+    fn gate_stage_timing_formats_compact_footer_and_preserves_leading_line() {
+        let empty = GateStageTiming::default();
+        assert_eq!(empty.format_compact(), None);
+
+        let timing = GateStageTiming {
+            rebase_ms: Some(12),
+            audit_ms: Some(38),
+            test_ms: Some(84_230),
+            scope: Some("specific(hadron-gluon)".to_string()),
+        };
+        assert_eq!(
+            timing.format_compact().as_deref(),
+            Some("rebase 12ms · audit 38ms · test 84.2s · scope: specific(hadron-gluon)")
+        );
+
+        let diag = extract_structured_diagnostics(
+            "error[E0308]: mismatched types\n  --> src/lib.rs:4:5\n",
+        );
+        assert_eq!(diag.primary_kind, DiagnosticErrorKind::CompilerError);
+        assert!(
+            diag.minimized_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("error[E0308]")),
+            "expected compiler error in minimized summary: {:?}",
+            diag.minimized_summary
+        );
+        assert!(
+            !diag.items.iter().any(|it| it.kind == DiagnosticErrorKind::TestFailure),
+            "compiler error must not be duplicated as TestFailure: {:?}",
+            diag.items
         );
     }
 }

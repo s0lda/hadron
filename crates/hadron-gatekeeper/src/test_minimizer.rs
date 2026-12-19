@@ -3,7 +3,7 @@
 //! Parses noisy test runner output, strips passing test lines, isolates exact assertion diffs
 //! and panic messages, and clusters failures by root-cause source locations.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,7 +16,8 @@ pub struct ClusteredFailure {
 pub struct TestFailureMinimizer;
 
 impl TestFailureMinimizer {
-    /// Minimizes raw cargo test output into clustered failures and a concise markdown summary.
+    /// Minimizes raw cargo test / rustc output into clustered failures and a
+    /// deterministic concise markdown summary.
     pub fn minimize(raw: &str) -> (Vec<ClusteredFailure>, String) {
         let mut failures = Vec::new();
         let lines: Vec<&str> = raw.lines().collect();
@@ -37,18 +38,24 @@ impl TestFailureMinimizer {
                 let mut assertion_diff = String::new();
 
                 i += 1;
-                while i < lines.len() && !lines[i].starts_with("---- ") && !lines[i].starts_with("failures:") {
-                    let sub_line = lines[i].trim();
-                    if sub_line.contains("panicked at") {
-                        if let Some(pos) = sub_line.find("panicked at ") {
-                            panic_loc = sub_line[pos + 12..].to_string();
-                        }
-                    } else if sub_line.starts_with("assertion `left == right` failed")
-                        || sub_line.starts_with("left:")
-                        || sub_line.starts_with("right:")
-                        || sub_line.starts_with("Diff < left / right > :")
+                while i < lines.len() {
+                    let next_trimmed = lines[i].trim();
+                    if (next_trimmed.starts_with("---- ") && next_trimmed.ends_with(" stdout ----"))
+                        || next_trimmed == "failures:"
+                        || next_trimmed.starts_with("test result:")
                     {
-                        assertion_diff.push_str(sub_line);
+                        break;
+                    }
+                    if let Some((_, loc)) = next_trimmed.split_once("panicked at ") {
+                        panic_loc = loc.trim().to_string();
+                    } else if next_trimmed.starts_with("assertion `left == right` failed")
+                        || next_trimmed.starts_with("assertion `left != right` failed")
+                        || next_trimmed.starts_with("assertion failed:")
+                        || next_trimmed.starts_with("left:")
+                        || next_trimmed.starts_with("right:")
+                        || next_trimmed.starts_with("Diff < left / right > :")
+                    {
+                        assertion_diff.push_str(next_trimmed);
                         assertion_diff.push('\n');
                     }
                     i += 1;
@@ -61,18 +68,58 @@ impl TestFailureMinimizer {
                 });
                 continue;
             }
+
+            // Rust compiler error block: "error[E0308]: ..." with optional "--> file:line:col"
+            // Match strictly at trimmed line start so quoted/bulleted summary lines are never re-parsed.
+            if line.starts_with("error[E") {
+                let err_header = line;
+                let code = err_header
+                    .split_once(']')
+                    .map(|(head, _)| format!("{head}]"))
+                    .unwrap_or_else(|| "error".to_string());
+                let mut loc = "unknown".to_string();
+                let mut j = i + 1;
+                while j < lines.len() && j < i + 8 {
+                    let next_trimmed = lines[j].trim();
+                    if let Some(arrow_loc) = next_trimmed.strip_prefix("--> ") {
+                        loc = arrow_loc.trim().to_string();
+                        break;
+                    }
+                    if next_trimmed.starts_with("error[E")
+                        || (next_trimmed.starts_with("---- ")
+                            && next_trimmed.ends_with(" stdout ----"))
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                failures.push(ClusteredFailure {
+                    test_name: code,
+                    panic_location: loc,
+                    assertion_diff: err_header.to_string(),
+                });
+                i = if j > i + 1 && j < lines.len() && lines[j].trim().starts_with("--> ") {
+                    j + 1
+                } else {
+                    i + 1
+                };
+                continue;
+            }
             i += 1;
         }
 
-        // Format concise summary
+        // Format deterministic concise summary
         let mut summary = String::new();
         if failures.is_empty() {
             summary.push_str("All tests passed cleanly. Zero failures.");
         } else {
-            summary.push_str(&format!("### Test Failure Minimizer ({} failed):\n\n", failures.len()));
+            summary.push_str(&format!(
+                "### Test Failure Minimizer ({} failed):\n\n",
+                failures.len()
+            ));
 
-            // Cluster by panic location
-            let mut clusters: HashMap<String, Vec<&ClusteredFailure>> = HashMap::new();
+            // Cluster by root-cause location in deterministic lexicographical order.
+            let mut clusters: BTreeMap<String, Vec<&ClusteredFailure>> = BTreeMap::new();
             for f in &failures {
                 clusters.entry(f.panic_location.clone()).or_default().push(f);
             }
@@ -123,5 +170,59 @@ failures:\n\
         assert!(summary.contains("Root Cause: `src/parser.rs:42:10:`"));
         assert!(summary.contains("tests::test_parse"));
         assert!(summary.contains("tests::test_lex"));
+    }
+
+    #[test]
+    fn test_minimize_utf8_panic_and_deterministic_order() {
+        let sample = "\
+---- tests::z_utf8 stdout ----\n\
+thread 'tests::z_utf8 — café' panicked at src/ü.rs:9:3:\n\
+assertion failed: ok\n\
+---- tests::a_first stdout ----\n\
+thread 'tests::a_first' panicked at src/a.rs:1:1:\n\
+assertion `left != right` failed\n\
+left: 5\n\
+right: 5\n";
+
+        let (failures, summary) = TestFailureMinimizer::minimize(sample);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].panic_location, "src/ü.rs:9:3:");
+        assert_eq!(failures[1].panic_location, "src/a.rs:1:1:");
+        // BTreeMap ordering puts `src/a.rs:1:1:` before `src/ü.rs:9:3:`.
+        let a_pos = summary.find("src/a.rs:1:1:").expect("a.rs cluster");
+        let u_pos = summary.find("src/ü.rs:9:3:").expect("ü.rs cluster");
+        assert!(a_pos < u_pos, "expected deterministic BTreeMap order:\n{summary}");
+        assert!(summary.contains("assertion failed: ok"));
+        assert!(summary.contains("assertion `left != right` failed"));
+    }
+
+    #[test]
+    fn test_minimize_compiler_errors_and_test_panics_together() {
+        let sample = "\
+error[E0308]: mismatched types\n\
+  --> crates/foo/src/lib.rs:12:5\n\
+   |\n\
+12 |     \"bad\"\n\
+   |     ^^^^^ expected `u32`, found `&str`\n\
+error[E0425]: cannot find value `missing` in this scope\n\
+  --> crates/foo/src/lib.rs:20:9\n\
+---- tests::smoke stdout ----\n\
+thread 'tests::smoke' panicked at crates/foo/src/tests.rs:5:9:\n\
+assertion `left == right` failed\n\
+left: 1\n\
+right: 2\n\
+test result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+
+        let (failures, summary) = TestFailureMinimizer::minimize(sample);
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures[0].test_name, "error[E0308]");
+        assert_eq!(failures[0].panic_location, "crates/foo/src/lib.rs:12:5");
+        assert!(failures[0].assertion_diff.contains("mismatched types"));
+        assert_eq!(failures[1].test_name, "error[E0425]");
+        assert_eq!(failures[1].panic_location, "crates/foo/src/lib.rs:20:9");
+        assert_eq!(failures[2].test_name, "tests::smoke");
+        assert!(summary.contains("### Test Failure Minimizer (3 failed):"));
+        assert!(summary.contains("crates/foo/src/lib.rs:12:5"));
+        assert!(summary.contains("crates/foo/src/tests.rs:5:9:"));
     }
 }
