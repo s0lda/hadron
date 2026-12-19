@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.10",
+        date: Some("2026-12-19"),
+        added: &[
+            "Mission > Timeline Visual Craft, Filters & Tooltips (hadron-chamber): Added All | Live | Issues status filter pills, hairline vertical axis gridlines, live Now playhead line and axis dot, rich hover tooltips on every turn and merge-gate bar, contrast-adaptive wide gate micro-labels, and per-lane compact duration and token subtitles",
+            "SSOT Adaptive Contrast & Unified Compact Search Chrome (hadron-chamber): Promoted theme::contrast_foreground_for_bg across Chamber theme tokens, Timeline (with blend_rgba track compositing), and Time Travel, and unified compact_search_row and search_clear_button across File Tree, Code Search, Mission, Chat, Log, Git, and Visualizer",
+        ],
+        changed: &[],
+        fixed: &[
+            "Workspace Code Search Multi-Character Staleness & Preview Polish (hadron-chamber): Added 160ms typing debounce, atomic cooperative walk cancellation, binary-extension pre-filtering, honest stale-query loading state, Escape dismissal, clickable/collapsible file groups with muted directory prefixes, single-line prefix clipping, and Match context query highlighting",
+            "Inline File Tree Sub-Tabs & Slim Active Search Borders (hadron-chamber): Made widgets::capsule_tab_pill inline flex so Files/Search icon, label, and match badge stay on one row, disabled gpui-component's 3px focus_ring halo to leave a crisp 1px active ring across dark and Daylight Paper themes, and right-aligned Stats > Swarm Eval trend numeric columns",
+        ],
+    },
+    Release {
         version: "0.34.9",
         date: Some("2026-12-19"),
         added: &[
