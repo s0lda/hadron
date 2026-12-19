@@ -25,6 +25,7 @@ pub(crate) mod pty_grid;
 mod flamechart;
 pub(super) mod diff_inspector;
 mod scrubber;
+pub(super) mod schedules;
 mod artifacts;
 pub mod split_canvas;
 pub mod diff_steering;
