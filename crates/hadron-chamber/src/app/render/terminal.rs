@@ -33,9 +33,14 @@ pub(super) fn right_rail_tab_tooltip(tab: RightRailTab) -> &'static str {
 pub(super) fn format_workspace_search_summary(
     report: Option<&crate::workspace_io::WorkspaceSearchReport>,
     loading: bool,
+    query_raw: &str,
 ) -> String {
     if loading {
-        return "Searching workspace…".to_string();
+        let q = query_raw.trim();
+        if q.is_empty() {
+            return "Searching workspace…".to_string();
+        }
+        return format!("Searching for \"{q}\"…");
     }
     let Some(report) = report else {
         return "Search code across workspace (Ctrl+Shift+F)".to_string();
@@ -63,6 +68,45 @@ pub(super) fn format_workspace_search_summary(
         report.files.len(),
         report.files_scanned
     )
+}
+
+/// Show the full loading state whenever a search is in flight and either no report
+/// exists yet or the existing report belongs to an older query (prevents freezing
+/// stale `"p"` results while scanning for `"plan"`).
+pub(super) fn should_show_workspace_search_loading(
+    loading: bool,
+    query_raw: &str,
+    report: Option<&crate::workspace_io::WorkspaceSearchReport>,
+) -> bool {
+    let q = query_raw.trim();
+    loading && !q.is_empty() && report.is_none_or(|r| r.query != q)
+}
+
+/// Split a workspace-relative path into `(optional_dir_prefix_with_slash, filename)`.
+pub(super) fn split_search_rel_path(rel_path: &str) -> (Option<&str>, &str) {
+    match rel_path.rfind('/') {
+        Some(ix) => (Some(&rel_path[..=ix]), &rel_path[ix + 1..]),
+        None => (None, rel_path),
+    }
+}
+
+/// UTF-8 char-boundary safe left-trim for the `before` segment of a matched snippet so
+/// long leading context stays single-line and never pushes the match pill off-screen.
+pub(super) fn trim_search_before_prefix(before: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = before.chars().count();
+    if total <= max_chars {
+        return before.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let start_byte = before
+        .char_indices()
+        .nth(total.saturating_sub(keep))
+        .map(|(idx, _)| idx)
+        .unwrap_or(before.len());
+    format!("…{}", &before[start_byte..])
 }
 
 pub(super) fn file_preview_meta_badge(kind: &crate::sys::WorkspaceFilePreviewKind) -> String {
@@ -758,8 +802,83 @@ impl super::Chamber {
                                                 ),
                                         );
 
+                                    let active_search_query = self
+                                        .workspace_search_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let active_search_case = self.workspace_search_case_sensitive;
+                                    let active_search_regex = self.workspace_search_use_regex;
+
                                     let mut rows = v_flex().w_full().py_1();
                                     for (line_no, text, is_target) in ctx_lines {
+                                        let match_span = if is_target {
+                                            crate::workspace_io::find_query_match_range(
+                                                &text,
+                                                &active_search_query,
+                                                active_search_case,
+                                                active_search_regex,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        let line_el: gpui::AnyElement = match match_span {
+                                            Some((s, e)) => {
+                                                let before =
+                                                    trim_search_before_prefix(&text[..s], 48);
+                                                let matched = text[s..e].to_string();
+                                                let after = text[e..].to_string();
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .items_center()
+                                                    .when(!before.is_empty(), |r| {
+                                                        r.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .whitespace_nowrap()
+                                                                .text_color(theme::text())
+                                                                .child(before),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .whitespace_nowrap()
+                                                            .px(px(2.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(theme::accent().opacity(0.24))
+                                                            .text_color(theme::accent())
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .child(matched),
+                                                    )
+                                                    .when(!after.is_empty(), |r| {
+                                                        r.child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .whitespace_nowrap()
+                                                                .text_color(theme::text())
+                                                                .child(after),
+                                                        )
+                                                    })
+                                                    .into_any_element()
+                                            }
+                                            None => div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(if is_target {
+                                                    theme::text()
+                                                } else {
+                                                    theme::text_secondary()
+                                                })
+                                                .child(text)
+                                                .into_any_element(),
+                                        };
+
                                         let row = h_flex()
                                             .w_full()
                                             .min_w_0()
@@ -795,17 +914,7 @@ impl super::Chamber {
                                                     })
                                                     .child(format!("{line_no}")),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_color(if is_target {
-                                                        theme::text()
-                                                    } else {
-                                                        theme::text_secondary()
-                                                    })
-                                                    .child(text),
-                                            );
+                                            .child(line_el);
                                         rows = rows.child(row);
                                     }
                                     card = card.child(rows);
@@ -2859,8 +2968,26 @@ impl super::Chamber {
         let case_sensitive = self.workspace_search_case_sensitive;
         let use_regex = self.workspace_search_use_regex;
         let report = self.workspace_search_report.as_ref();
-        let summary_text = format_workspace_search_summary(report, self.workspace_search_loading);
-        let has_error = report.and_then(|r| r.error.as_ref()).is_some();
+        let show_loading = should_show_workspace_search_loading(
+            self.workspace_search_loading,
+            &query_raw,
+            report,
+        );
+        let summary_text = format_workspace_search_summary(
+            report,
+            self.workspace_search_loading,
+            &query_raw,
+        );
+        let has_error = !show_loading && report.and_then(|r| r.error.as_ref()).is_some();
+        let can_toggle_all_groups = !show_loading
+            && !query_raw.is_empty()
+            && report.is_some_and(|r| r.error.is_none() && r.files.len() >= 2);
+        let all_groups_collapsed = can_toggle_all_groups
+            && report.is_some_and(|r| {
+                r.files
+                    .iter()
+                    .all(|g| self.workspace_search_collapsed_files.contains(&g.rel_path))
+            });
         let mono_font = cx.theme().mono_font_family.clone();
 
         let search_controls = v_flex()
@@ -2873,6 +3000,7 @@ impl super::Chamber {
             .border_b_1()
             .border_color(theme::hairline_border())
             .bg(theme::glass_card())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
                     .w_full()
@@ -2968,20 +3096,61 @@ impl super::Chamber {
                     }),
             )
             .child(
-                div()
-                    .id("workspace-search-summary")
+                h_flex()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(10.5))
-                    .text_color(if has_error {
-                        theme::error()
-                    } else if self.workspace_search_loading {
-                        theme::info()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .truncate()
-                    .child(summary_text),
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("workspace-search-summary")
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(10.5))
+                            .text_color(if has_error {
+                                theme::error()
+                            } else if self.workspace_search_loading {
+                                theme::info()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .truncate()
+                            .child(summary_text),
+                    )
+                    .when(can_toggle_all_groups, |row| {
+                        row.child(
+                            widgets::chip_button("workspace-search-toggle-all-groups")
+                                .px_1p5()
+                                .py(px(1.0))
+                                .text_size(px(10.0))
+                                .child(
+                                    Icon::new(if all_groups_collapsed {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronUp
+                                    })
+                                    .xsmall(),
+                                )
+                                .child(if all_groups_collapsed {
+                                    "Expand all"
+                                } else {
+                                    "Collapse all"
+                                })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    if all_groups_collapsed {
+                                        this.workspace_search_collapsed_files.clear();
+                                    } else if let Some(rep) = &this.workspace_search_report {
+                                        this.workspace_search_collapsed_files = rep
+                                            .files
+                                            .iter()
+                                            .map(|g| g.rel_path.clone())
+                                            .collect();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
 
         let results_body: gpui::AnyElement = if query_raw.is_empty() {
@@ -2991,16 +3160,16 @@ impl super::Chamber {
                 "Search symbols, strings, or regex across repository files. Click any match to open it with highlighted line context.",
             )
             .into_any_element()
-        } else if let Some(err) = report.and_then(|r| r.error.as_ref()) {
-            widgets::empty_state(Some(IconName::CircleX), "Search Error", err.clone())
-                .into_any_element()
-        } else if self.workspace_search_loading && report.is_none() {
+        } else if show_loading {
             widgets::empty_state(
                 Some(IconName::Search),
                 "Searching…",
                 format!("Scanning workspace for \"{query_raw}\""),
             )
             .into_any_element()
+        } else if let Some(err) = report.and_then(|r| r.error.as_ref()) {
+            widgets::empty_state(Some(IconName::CircleX), "Search Error", err.clone())
+                .into_any_element()
         } else if let Some(rep) = report {
             if rep.files.is_empty() {
                 widgets::empty_state(
@@ -3015,6 +3184,13 @@ impl super::Chamber {
             } else {
                 let mut groups_col = v_flex().w_full().min_w_0().gap_2();
                 for (file_ix, group) in rep.files.iter().enumerate() {
+                    let is_collapsed =
+                        self.workspace_search_collapsed_files.contains(&group.rel_path);
+                    let (dir_prefix, file_name) = split_search_rel_path(&group.rel_path);
+                    let rel_for_toggle = group.rel_path.clone();
+                    let rel_for_header_open = group.rel_path.clone();
+                    let first_match_line = group.matches.first().map(|m| m.line);
+
                     let mut group_card = v_flex()
                         .id(SharedString::from(format!("ws-search-file-{file_ix}")))
                         .w_full()
@@ -3028,20 +3204,65 @@ impl super::Chamber {
                             h_flex()
                                 .w_full()
                                 .min_w_0()
-                                .px_2()
+                                .px_1p5()
                                 .py_1()
-                                .gap_1p5()
+                                .gap_1()
                                 .items_center()
                                 .justify_between()
-                                .border_b_1()
-                                .border_color(theme::hairline_border())
+                                .when(!is_collapsed, |h| {
+                                    h.border_b_1().border_color(theme::hairline_border())
+                                })
                                 .bg(theme::glass_card())
                                 .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "ws-search-toggle-{file_ix}"
+                                        )))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size_4()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_color(theme::text_muted())
+                                        .hover(|s| {
+                                            s.bg(theme::surface_hover())
+                                                .text_color(theme::text())
+                                        })
+                                        .child(
+                                            Icon::new(if is_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .xsmall(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            if !this
+                                                .workspace_search_collapsed_files
+                                                .remove(&rel_for_toggle)
+                                            {
+                                                this.workspace_search_collapsed_files
+                                                    .insert(rel_for_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     h_flex()
+                                        .id(SharedString::from(format!(
+                                            "ws-search-open-file-{file_ix}"
+                                        )))
                                         .flex_1()
                                         .min_w_0()
+                                        .px_1()
+                                        .py(px(1.0))
+                                        .rounded_sm()
                                         .items_center()
                                         .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::surface_hover()))
                                         .child(
                                             gpui::img(crate::symbols::file_icon_path(
                                                 &group.rel_path,
@@ -3050,16 +3271,39 @@ impl super::Chamber {
                                             .flex_none(),
                                         )
                                         .child(
-                                            div()
+                                            h_flex()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .overflow_hidden()
+                                                .items_center()
                                                 .font_family(mono_font.clone())
                                                 .text_size(px(11.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::text())
-                                                .truncate()
-                                                .child(group.rel_path.clone()),
-                                        ),
+                                                .when_some(dir_prefix, |r, dir| {
+                                                    r.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(theme::text_muted())
+                                                            .child(dir.to_string()),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .whitespace_nowrap()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme::text())
+                                                        .child(file_name.to_string()),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.open_workspace_file_at_line_in_background(
+                                                rel_for_header_open.clone(),
+                                                first_match_line,
+                                                false,
+                                                cx,
+                                            );
+                                        })),
                                 )
                                 .child(
                                     div()
@@ -3074,99 +3318,108 @@ impl super::Chamber {
                                 ),
                         );
 
-                    let mut match_rows = v_flex().w_full().min_w_0().py_0p5();
-                    for (match_ix, m) in group.matches.iter().enumerate() {
-                        let rel_for_click = group.rel_path.clone();
-                        let line_for_click = m.line;
-                        let snippet_el: gpui::AnyElement = match m.match_range {
-                            Some((s, e))
-                                if s < e
-                                    && e <= m.line_text.len()
-                                    && m.line_text.is_char_boundary(s)
-                                    && m.line_text.is_char_boundary(e) =>
-                            {
-                                let before = m.line_text[..s].to_string();
-                                let matched = m.line_text[s..e].to_string();
-                                let after = m.line_text[e..].to_string();
-                                h_flex()
+                    if !is_collapsed {
+                        let mut match_rows = v_flex().w_full().min_w_0().py_0p5();
+                        for (match_ix, m) in group.matches.iter().enumerate() {
+                            let rel_for_click = group.rel_path.clone();
+                            let line_for_click = m.line;
+                            let snippet_el: gpui::AnyElement = match m.match_range {
+                                Some((s, e))
+                                    if s < e
+                                        && e <= m.line_text.len()
+                                        && m.line_text.is_char_boundary(s)
+                                        && m.line_text.is_char_boundary(e) =>
+                                {
+                                    let before =
+                                        trim_search_before_prefix(&m.line_text[..s], 24);
+                                    let matched = m.line_text[s..e].to_string();
+                                    let after = m.line_text[e..].to_string();
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .items_center()
+                                        .when(!before.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(before),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .px(px(2.0))
+                                                .rounded(px(3.0))
+                                                .bg(theme::accent().opacity(0.22))
+                                                .text_color(theme::accent())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(matched),
+                                        )
+                                        .when(!after.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .whitespace_nowrap()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(after),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                                _ => div()
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_color(theme::text_secondary())
+                                    .child(m.line_text.clone())
+                                    .into_any_element(),
+                            };
+
+                            match_rows = match_rows.child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "ws-search-hit-{file_ix}-{match_ix}"
+                                    )))
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .gap_2()
                                     .items_center()
-                                    .when(!before.is_empty(), |r| {
-                                        r.child(
-                                            div()
-                                                .text_color(theme::text_secondary())
-                                                .child(before),
-                                        )
-                                    })
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .hover(|s| s.bg(theme::surface_hover()))
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(11.0))
                                     .child(
                                         div()
-                                            .px(px(2.0))
-                                            .rounded(px(3.0))
-                                            .bg(theme::accent().opacity(0.22))
-                                            .text_color(theme::accent())
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(matched),
+                                            .w(px(36.0))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_color(theme::text_muted())
+                                            .child(format!(":{}", m.line)),
                                     )
-                                    .when(!after.is_empty(), |r| {
-                                        r.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(theme::text_secondary())
-                                                .child(after),
-                                        )
-                                    })
-                                    .into_any_element()
-                            }
-                            _ => div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(theme::text_secondary())
-                                .child(m.line_text.clone())
-                                .into_any_element(),
-                        };
-
-                        match_rows = match_rows.child(
-                            h_flex()
-                                .id(SharedString::from(format!(
-                                    "ws-search-hit-{file_ix}-{match_ix}"
-                                )))
-                                .w_full()
-                                .min_w_0()
-                                .px_2()
-                                .py(px(3.0))
-                                .gap_2()
-                                .items_center()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(gpui::transparent_black())
-                                .hover(|s| s.bg(theme::surface_hover()))
-                                .font_family(mono_font.clone())
-                                .text_size(px(11.0))
-                                .child(
-                                    div()
-                                        .w(px(36.0))
-                                        .flex_none()
-                                        .text_right()
-                                        .text_color(theme::text_muted())
-                                        .child(format!(":{}", m.line)),
-                                )
-                                .child(snippet_el)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.open_workspace_file_at_line_in_background(
-                                        rel_for_click.clone(),
-                                        Some(line_for_click),
-                                        false,
-                                        cx,
-                                    );
-                                })),
-                        );
+                                    .child(snippet_el)
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.open_workspace_file_at_line_in_background(
+                                            rel_for_click.clone(),
+                                            Some(line_for_click),
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
+                        group_card = group_card.child(match_rows);
                     }
-                    group_card = group_card.child(match_rows);
                     groups_col = groups_col.child(group_card);
                 }
                 groups_col.into_any_element()
@@ -3218,7 +3471,8 @@ impl super::Chamber {
 mod tests {
     use super::{
         file_preview_meta_badge, format_workspace_search_summary, right_rail_tab_badge,
-        right_rail_tab_tooltip, RightRailTab,
+        right_rail_tab_tooltip, should_show_workspace_search_loading, split_search_rel_path,
+        trim_search_before_prefix, RightRailTab,
     };
     use crate::sys::WorkspaceFilePreviewKind;
     use std::path::PathBuf;
@@ -3331,10 +3585,14 @@ mod tests {
         use crate::workspace_io::{WorkspaceSearchFileGroup, WorkspaceSearchMatch, WorkspaceSearchReport};
 
         assert_eq!(
-            format_workspace_search_summary(None, true),
+            format_workspace_search_summary(None, true, ""),
             "Searching workspace…"
         );
-        assert!(format_workspace_search_summary(None, false).contains("Ctrl+Shift+F"));
+        assert_eq!(
+            format_workspace_search_summary(None, true, "plan"),
+            "Searching for \"plan\"…"
+        );
+        assert!(format_workspace_search_summary(None, false, "").contains("Ctrl+Shift+F"));
 
         let err_report = WorkspaceSearchReport {
             query: "[bad".into(),
@@ -3342,7 +3600,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_workspace_search_summary(Some(&err_report), false),
+            format_workspace_search_summary(Some(&err_report), false, "[bad"),
             "Invalid regex: unclosed"
         );
 
@@ -3363,15 +3621,39 @@ mod tests {
             error: None,
         };
         assert_eq!(
-            format_workspace_search_summary(Some(&ok_report), false),
+            format_workspace_search_summary(Some(&ok_report), false, "needle"),
             "1 match in 1 file · 12 scanned"
         );
+
+        // Stale-query loading guard: typing "plan" while stale "p" report is present must
+        // show the loading state rather than freezing stale "p" results on screen.
+        let stale_p = WorkspaceSearchReport {
+            query: "p".into(),
+            ..ok_report.clone()
+        };
+        assert!(should_show_workspace_search_loading(true, "plan", None));
+        assert!(should_show_workspace_search_loading(true, "plan", Some(&stale_p)));
+        assert!(!should_show_workspace_search_loading(true, "p", Some(&stale_p)));
+        assert!(!should_show_workspace_search_loading(false, "plan", Some(&stale_p)));
+        assert!(!should_show_workspace_search_loading(true, "   ", None));
+
+        // Path split + UTF-8 safe prefix trimming helpers.
+        assert_eq!(
+            split_search_rel_path("crates/hadron-chamber/src/app/mod.rs"),
+            (Some("crates/hadron-chamber/src/app/"), "mod.rs")
+        );
+        assert_eq!(split_search_rel_path("Cargo.toml"), (None, "Cargo.toml"));
+        assert_eq!(trim_search_before_prefix("short ", 24), "short ");
+        let long_utf8 = format!("{}café🚀prefix ", "x".repeat(30));
+        let trimmed = trim_search_before_prefix(&long_utf8, 12);
+        assert!(trimmed.starts_with('…'));
+        assert!(trimmed.ends_with("café🚀prefix ") || trimmed.chars().count() == 12);
 
         let mut capped = ok_report;
         capped.total_matches = 250;
         capped.truncated = true;
         assert_eq!(
-            format_workspace_search_summary(Some(&capped), false),
+            format_workspace_search_summary(Some(&capped), false, "needle"),
             "250 matches in 1 file · 12 scanned (capped)"
         );
 

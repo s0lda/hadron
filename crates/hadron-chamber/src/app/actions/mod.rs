@@ -386,6 +386,33 @@ impl Chamber {
             cx.notify();
             return true;
         }
+        if self.workspace_search_input.focus_handle(cx).is_focused(window) {
+            if !self.workspace_search_input.read(cx).value().is_empty()
+                || self.workspace_search_report.is_some()
+                || self.workspace_search_loading
+            {
+                self.workspace_search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.run_workspace_search_in_background(cx);
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self
+            .workspace_search_path_input
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            if !self.workspace_search_path_input.read(cx).value().is_empty() {
+                self.workspace_search_path_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.run_workspace_search_in_background(cx);
+            }
+            window.focus(&self.inspector_focus, cx);
+            cx.notify();
+            return true;
+        }
         if self.git_branch_filter_input.focus_handle(cx).is_focused(window) {
             if !self.git_branch_filter_input.read(cx).value().is_empty()
                 || !self.git_branch_filter_query.is_empty()
@@ -1489,12 +1516,30 @@ impl Chamber {
 
     pub(super) fn next_workspace_search_seq(&mut self) -> u64 {
         self.workspace_search_seq = self.workspace_search_seq.wrapping_add(1);
+        self.workspace_search_cancel_seq
+            .store(self.workspace_search_seq, std::sync::atomic::Ordering::Release);
         self.workspace_search_seq
     }
 
-    /// Execute a jailed, bounded full-text/regex code search strictly off the GPUI UI thread
-    /// via `cx.background_executor()`, discarding stale in-flight completions.
+    /// Debounced variant used on `InputEvent::Change` so rapid typing (`p` -> `pl` -> `pla` -> `plan`)
+    /// cancels intermediate keystrokes before starting a filesystem walk.
+    pub(super) fn run_workspace_search_debounced(&mut self, cx: &mut Context<Self>) {
+        self.run_workspace_search_with_delay(workspace_search_delay(false), cx);
+    }
+
+    /// Immediate variant used on `PressEnter`, option toggles (`Aa` / `.*`), and Clear buttons.
     pub(super) fn run_workspace_search_in_background(&mut self, cx: &mut Context<Self>) {
+        self.run_workspace_search_with_delay(workspace_search_delay(true), cx);
+    }
+
+    /// Execute a jailed, bounded, cooperatively cancellable full-text/regex code search
+    /// strictly off the GPUI UI thread via `cx.background_executor()`, discarding stale
+    /// in-flight completions.
+    fn run_workspace_search_with_delay(
+        &mut self,
+        delay: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.workspace_search_input.read(cx).value().trim().to_string();
         let path_filter = self
             .workspace_search_path_input
@@ -1506,6 +1551,7 @@ impl Chamber {
         if query.is_empty() {
             self.workspace_search_loading = false;
             self.workspace_search_report = None;
+            self.workspace_search_collapsed_files.clear();
             cx.notify();
             return;
         }
@@ -1522,11 +1568,28 @@ impl Chamber {
         cx.notify();
 
         let repo_bg = repo_root.clone();
+        let cancel_bg = self.workspace_search_cancel_seq.clone();
         cx.spawn(async move |this, cx| {
-            let report = cx
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) != seq {
+                    return;
+                }
+            }
+            let maybe_report = cx
                 .background_executor()
-                .spawn(async move { crate::workspace_io::search_workspace_files(&repo_bg, &opts) })
+                .spawn(async move {
+                    crate::workspace_io::search_workspace_files_cancellable(
+                        &repo_bg,
+                        &opts,
+                        &cancel_bg,
+                        seq,
+                    )
+                })
                 .await;
+            let Some(report) = maybe_report else {
+                return;
+            };
             let _ = this.update(cx, |chamber, cx| {
                 let current_root = crate::vcs::repo_root_of(&chamber.path);
                 if !should_apply_workspace_search(
@@ -1536,6 +1599,14 @@ impl Chamber {
                     &repo_root,
                 ) {
                     return;
+                }
+                if chamber
+                    .workspace_search_report
+                    .as_ref()
+                    .map(|prev| prev.query.as_str())
+                    != Some(report.query.as_str())
+                {
+                    chamber.workspace_search_collapsed_files.clear();
                 }
                 chamber.workspace_search_loading = false;
                 chamber.workspace_search_report = Some(report);
@@ -2836,6 +2907,19 @@ pub(super) fn should_apply_file_tree_open(
     current_seq == request_seq && current_repo_root == request_repo_root
 }
 
+/// Debounce interval for `InputEvent::Change` on Workspace Code Search inputs.
+pub(super) const WORKSPACE_SEARCH_DEBOUNCE_MS: u64 = 160;
+
+/// Pure delay helper separating debounced typing (`false`) from immediate triggers (`true`:
+/// `PressEnter`, `Aa`, `.*`, Clear).
+pub(super) fn workspace_search_delay(immediate: bool) -> std::time::Duration {
+    if immediate {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(WORKSPACE_SEARCH_DEBOUNCE_MS)
+    }
+}
+
 pub(super) fn should_apply_workspace_search(
     current_seq: u64,
     request_seq: u64,
@@ -3090,6 +3174,38 @@ pub(super) fn next_theme_polarity_preset(
         last_dark_preset
     } else {
         crate::config::ThemePreset::Obsidian
+    }
+}
+
+#[cfg(test)]
+mod workspace_search_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_search_delay_distinguishes_debounced_typing_from_immediate_triggers() {
+        assert_eq!(
+            workspace_search_delay(false),
+            std::time::Duration::from_millis(WORKSPACE_SEARCH_DEBOUNCE_MS)
+        );
+        assert_eq!(workspace_search_delay(true), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn dismiss_focused_inspector_search_handles_workspace_search_inputs() {
+        let src = crate::app::widgets::prod_code_only(include_str!("mod.rs"));
+        let dismiss_fn = src
+            .split("fn dismiss_focused_inspector_search(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(super) fn has_active_chat_find(").next())
+            .expect("dismiss_focused_inspector_search in actions/mod.rs");
+        assert!(
+            dismiss_fn.contains("workspace_search_input"),
+            "Escape dismiss must clear/defocus workspace_search_input"
+        );
+        assert!(
+            dismiss_fn.contains("workspace_search_path_input"),
+            "Escape dismiss must clear/defocus workspace_search_path_input"
+        );
     }
 }
 

@@ -1890,6 +1890,53 @@ const WORKSPACE_SEARCH_SKIP_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+const WORKSPACE_SEARCH_BINARY_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "ttf", "otf", "woff", "woff2", "exe",
+    "dll", "so", "dylib", "rlib", "rmeta", "o", "obj", "pdb", "wasm", "zip", "tar", "gz", "zst",
+    "7z", "pdf", "mp3", "mp4", "wav", "ogg", "sqlite", "db",
+];
+
+/// Fast extension-based filter to skip known binary assets before `metadata`/`read`
+/// syscalls (the NUL-byte check in [`search_workspace_files_cancellable`] remains as
+/// defence in depth for unrecognized binary formats).
+pub fn is_likely_binary_extension(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    WORKSPACE_SEARCH_BINARY_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Find the first valid UTF-8 byte range `(start, end)` matching `query` inside `line`
+/// using the same bounded literal/regex rules as [`search_workspace_files_cancellable`].
+pub fn find_query_match_range(
+    line: &str,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Option<(usize, usize)> {
+    let query = query.trim();
+    if query.is_empty() || line.is_empty() {
+        return None;
+    }
+    let pattern = if use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let compiled = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(WORKSPACE_SEARCH_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(WORKSPACE_SEARCH_REGEX_SIZE_LIMIT)
+        .build()
+        .ok()?;
+    let m = compiled.find(line)?;
+    let (s, e) = (m.start(), m.end());
+    (s < e && e <= line.len() && line.is_char_boundary(s) && line.is_char_boundary(e))
+        .then_some((s, e))
+}
+
 /// Options controlling an off-thread workspace code search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSearchOptions {
@@ -2032,13 +2079,25 @@ pub fn extract_line_context(
 /// Search workspace text files strictly inside `repo_root` (no symlinks, skipping
 /// `.git`/`.hadron`/`target`/`node_modules`, binaries, and files > 1 MiB) using
 /// either literal substring matching or bounded regex (`1 MiB` size/DFA cap).
-pub fn search_workspace_files(
+///
+/// Cooperatively checks `cancel_seq.load(Ordering::Relaxed) != my_seq` on every
+/// directory and file entry, returning `None` promptly when superseded by a newer
+/// search keystroke.
+pub fn search_workspace_files_cancellable(
     repo_root: &std::path::Path,
     opts: &WorkspaceSearchOptions,
-) -> WorkspaceSearchReport {
+    cancel_seq: &std::sync::atomic::AtomicU64,
+    my_seq: u64,
+) -> Option<WorkspaceSearchReport> {
+    use std::sync::atomic::Ordering;
+
+    if cancel_seq.load(Ordering::Relaxed) != my_seq {
+        return None;
+    }
+
     let query = opts.query.trim();
     if query.is_empty() {
-        return WorkspaceSearchReport::default();
+        return Some(WorkspaceSearchReport::default());
     }
 
     let pattern = if opts.use_regex {
@@ -2055,22 +2114,22 @@ pub fn search_workspace_files(
     {
         Ok(re) => re,
         Err(err) => {
-            return WorkspaceSearchReport {
+            return Some(WorkspaceSearchReport {
                 query: query.to_string(),
                 error: Some(format!("Invalid regex: {err}")),
                 ..Default::default()
-            };
+            });
         }
     };
 
     let canonical_root = match hadron_lattice::sys::paths::canonicalize(repo_root) {
         Ok(p) => p,
         Err(err) => {
-            return WorkspaceSearchReport {
+            return Some(WorkspaceSearchReport {
                 query: query.to_string(),
                 error: Some(format!("Cannot access workspace root: {err}")),
                 ..Default::default()
-            };
+            });
         }
     };
 
@@ -2083,6 +2142,9 @@ pub fn search_workspace_files(
 
     let mut stack: Vec<std::path::PathBuf> = vec![canonical_root.clone()];
     while let Some(dir) = stack.pop() {
+        if cancel_seq.load(Ordering::Relaxed) != my_seq {
+            return None;
+        }
         if report.total_matches >= max_matches
             || report.files_scanned >= WORKSPACE_SEARCH_MAX_FILES_SCANNED
         {
@@ -2100,6 +2162,9 @@ pub fn search_workspace_files(
         // order matches deterministic lexicographical order.
         let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
         for entry in entries {
+            if cancel_seq.load(Ordering::Relaxed) != my_seq {
+                return None;
+            }
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -2122,6 +2187,9 @@ pub fn search_workspace_files(
                 continue;
             }
             if !file_type.is_file() {
+                continue;
+            }
+            if is_likely_binary_extension(&path) {
                 continue;
             }
 
@@ -2148,6 +2216,7 @@ pub fn search_workspace_files(
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
+            // Defence-in-depth NUL-byte check for binary files without a known extension.
             if bytes.contains(&0) {
                 continue;
             }
@@ -2196,7 +2265,16 @@ pub fn search_workspace_files(
     }
 
     report.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    report
+    Some(report)
+}
+
+/// Non-cancellable convenience wrapper around [`search_workspace_files_cancellable`].
+pub fn search_workspace_files(
+    repo_root: &std::path::Path,
+    opts: &WorkspaceSearchOptions,
+) -> WorkspaceSearchReport {
+    let seq = std::sync::atomic::AtomicU64::new(1);
+    search_workspace_files_cancellable(repo_root, opts, &seq, 1).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2762,5 +2840,60 @@ mod tests {
             ]
         );
         assert!(extract_line_context(content, 0, 2).is_empty());
+    }
+
+    #[test]
+    fn workspace_search_cancellable_aborts_when_seq_changes_and_skips_binary_extensions() {
+        use std::sync::atomic::AtomicU64;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("code.rs"), "fn plan_wave() {}\n").unwrap();
+        // Plain UTF-8 text disguised with binary extensions must still be skipped
+        // before metadata/read syscalls.
+        std::fs::write(root.join("icon.PNG"), "plan_wave inside png\n").unwrap();
+        std::fs::write(root.join("module.wasm"), "plan_wave inside wasm\n").unwrap();
+        std::fs::write(root.join("cache.sqlite"), "plan_wave inside sqlite\n").unwrap();
+        // Unrecognized extension containing NUL byte is caught by defence-in-depth check.
+        std::fs::write(root.join("blob.custom"), b"plan_wave\x00binary").unwrap();
+
+        assert!(is_likely_binary_extension(std::path::Path::new("logo.PNG")));
+        assert!(is_likely_binary_extension(std::path::Path::new("lib.rlib")));
+        assert!(!is_likely_binary_extension(std::path::Path::new("src/main.rs")));
+        assert!(!is_likely_binary_extension(std::path::Path::new("Makefile")));
+
+        let opts = WorkspaceSearchOptions::new("plan_wave");
+        let stale_seq = AtomicU64::new(9);
+        assert!(
+            search_workspace_files_cancellable(root, &opts, &stale_seq, 8).is_none(),
+            "superseded seq must cancel before scanning"
+        );
+
+        let live_seq = AtomicU64::new(9);
+        let report = search_workspace_files_cancellable(root, &opts, &live_seq, 9)
+            .expect("matching seq must complete scan");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].rel_path, "code.rs");
+        // Only code.rs + blob.custom should be counted as scanned (3 binary extensions skipped before stat/read).
+        assert_eq!(report.files_scanned, 2);
+    }
+
+    #[test]
+    fn find_query_match_range_is_utf8_safe_for_literal_and_regex() {
+        let line = "  // café 🚀 plan_search(42)";
+        let (s, e) = find_query_match_range(line, "PLAN_SEARCH", false, false)
+            .expect("case-insensitive literal match");
+        assert_eq!(&line[s..e], "plan_search");
+
+        assert!(find_query_match_range(line, "PLAN_SEARCH", true, false).is_none());
+
+        let (rs, re) = find_query_match_range(line, r"plan_\w+\(\d+\)", false, true)
+            .expect("regex match");
+        assert_eq!(&line[rs..re], "plan_search(42)");
+
+        assert!(find_query_match_range(line, "", false, false).is_none());
+        assert!(find_query_match_range(line, "   ", false, false).is_none());
+        assert!(find_query_match_range(line, "[unclosed", false, true).is_none());
+        assert!(find_query_match_range(line, "^", false, true).is_none());
     }
 }

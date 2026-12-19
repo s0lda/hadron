@@ -976,8 +976,10 @@ struct Chamber {
     pub(super) workspace_search_case_sensitive: bool,
     pub(super) workspace_search_use_regex: bool,
     pub(super) workspace_search_seq: u64,
+    pub(super) workspace_search_cancel_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) workspace_search_loading: bool,
     pub(super) workspace_search_report: Option<crate::workspace_io::WorkspaceSearchReport>,
+    pub(super) workspace_search_collapsed_files: std::collections::HashSet<String>,
     workspace_search_scroll: ScrollHandle,
     pub(super) terminals: Vec<TerminalTab>,
     pub(super) active_terminal_index: usize,
@@ -1508,19 +1510,19 @@ impl Chamber {
             cx.subscribe_in(
                 &workspace_search_input,
                 window,
-                |this, _, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                        this.run_workspace_search_in_background(cx);
-                    }
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.run_workspace_search_debounced(cx),
+                    InputEvent::PressEnter { .. } => this.run_workspace_search_in_background(cx),
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
                 &workspace_search_path_input,
                 window,
-                |this, _, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                        this.run_workspace_search_in_background(cx);
-                    }
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.run_workspace_search_debounced(cx),
+                    InputEvent::PressEnter { .. } => this.run_workspace_search_in_background(cx),
+                    _ => {}
                 },
             ),
             cx.subscribe_in(&git_branch_filter_input, window, |this, input, event: &InputEvent, _, cx| {
@@ -2758,8 +2760,10 @@ impl Chamber {
             workspace_search_case_sensitive: false,
             workspace_search_use_regex: false,
             workspace_search_seq: 0,
+            workspace_search_cancel_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             workspace_search_loading: false,
             workspace_search_report: None,
+            workspace_search_collapsed_files: std::collections::HashSet::new(),
             workspace_search_scroll: ScrollHandle::new(),
             terminals: Vec::new(),
             active_terminal_index: 0,
@@ -3381,7 +3385,13 @@ impl Chamber {
 
             t.border = brd.into();
             t.input = in_bg.into();
-            t.ring = acc.opacity(0.6).into();
+            // Keep focused inputs slim (`1px` `t.ring` border only) instead of painting
+            // gpui-component's external `3px` focus-ring halo (which creates a 4px border
+            // and gets clipped by `overflow_hidden()` rail containers).
+            t.focus_ring = false;
+            t.ring = acc
+                .opacity(if theme::is_dark() { 0.55 } else { 0.65 })
+                .into();
             t.caret = theme::caret().into();
             t.drag_border = acc.into();
             t.drop_target = acc.opacity(0.2).into();
@@ -4431,6 +4441,16 @@ mod tests {
         let verify_tokens = |cx: &gpui::App, expected_mode: ThemeMode| {
             let t = gpui_component::Theme::global(cx);
             assert_eq!(t.mode, expected_mode);
+            assert!(
+                !t.focus_ring,
+                "Theme::focus_ring must stay false so focused search/filter inputs paint a slim 1px ring border"
+            );
+            let expected_ring_opacity = if expected_mode == ThemeMode::Dark {
+                0.55
+            } else {
+                0.65
+            };
+            assert_eq!(t.ring, theme::accent().opacity(expected_ring_opacity).into());
             assert_eq!(t.background, theme::canvas_base());
             assert_eq!(t.foreground, theme::text().into());
             assert_eq!(t.muted, theme::bg_elevated().into());
