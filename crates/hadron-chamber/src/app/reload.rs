@@ -21,8 +21,8 @@ pub(super) struct WorkspaceScan {
     pub(super) git_branches: Option<Vec<crate::vcs::BranchInfo>>,
     pub(super) git_remote_branches: Option<Vec<crate::vcs::BranchInfo>>,
     pub(super) git_worktrees: Option<Vec<crate::vcs::WorktreeInfo>>,
-    /// A fresh `git log --graph` walk, tagged with the query it was walked for.
-    pub(super) git_log_graph: Option<(crate::vcs::GraphQuery, String)>,
+    /// A fresh `git log --graph` walk, tagged with the load ticket it was walked for.
+    pub(super) git_log_graph: Option<(crate::app::GraphLoadTicket, String)>,
     pub(super) selected_branch_diff: Option<(String, Option<Vec<crate::vcs::FileDiff>>)>,
     pub(super) repo_health: Option<hadron_gatekeeper::RepoHealthReport>,
     pub(super) remote_tracking: Option<crate::vcs::RemoteTrackingInfo>,
@@ -129,7 +129,7 @@ impl WorkspaceScan {
         active_plan_hint: Option<&str>,
         selected_branch: Option<&str>,
         selected_worktree_path: Option<&str>,
-        graph_query: crate::vcs::GraphQuery,
+        graph_ticket: crate::app::GraphLoadTicket,
     ) -> Option<Self> {
         let files = crate::sys::list_workspace_files(repo_root, file_tree_expanded);
         let git_ready = if verified_git_ready && repo_root.join(".git").exists() {
@@ -154,7 +154,7 @@ impl WorkspaceScan {
                     let remote_branches =
                         Some(crate::vcs::list_remote_branches(repo_root, &base_branch));
                     let worktrees = Some(crate::vcs::list_worktrees(repo_root));
-                    let graph = graph_query.load(repo_root).map(|g| (graph_query, g));
+                    let graph = graph_ticket.load(repo_root).map(|g| (graph_ticket, g));
                     (Some(fp), branches, remote_branches, worktrees, graph)
                 } else {
                     (Some(fp), None, None, None, None)
@@ -606,7 +606,7 @@ impl FieldPoll {
         git_working_diff_seq: u64,
         git_worktrees_refresh_seq: u64,
         mission_plan_refresh_seq: u64,
-        graph_query: crate::vcs::GraphQuery,
+        graph_ticket: crate::app::GraphLoadTicket,
     ) -> Self {
         let (events, field_epoch) = field_write_queue.read_events_if_quiescent(path);
         let read_strict = |p: &std::path::Path| -> Option<Team> {
@@ -652,7 +652,7 @@ impl FieldPoll {
                 active_plan_hint,
                 selected_branch,
                 selected_worktree_path,
-                graph_query,
+                graph_ticket,
             )
         } else {
             None
@@ -1303,8 +1303,8 @@ impl super::Chamber {
                     if let Some(worktrees) = scan.git_worktrees {
                         self.git_worktrees = Some(worktrees);
                     }
-                    if let Some((query, graph)) = scan.git_log_graph {
-                        self.apply_graph_load(query, Some(graph));
+                    if let Some((ticket, graph)) = scan.git_log_graph {
+                        self.apply_graph_load(ticket, Some(graph));
                     }
                     changed = true;
                 }
@@ -2770,7 +2770,7 @@ mod tests {
             None,
             Some("feat/unmerged"),
             None,
-            crate::vcs::GraphQuery::default(),
+            crate::app::GraphLoadTicket::default(),
         )
         .expect("workspace scan should succeed");
 
@@ -3013,7 +3013,7 @@ mod tests {
             None,
             None,
             None,
-            crate::vcs::GraphQuery::default(),
+            crate::app::GraphLoadTicket::default(),
         )
         .expect("WorkspaceScan::gather should return Some");
         let mut report = scan.repo_health.expect("scan_health=true should gather RepoHealthReport");
@@ -3082,7 +3082,7 @@ mod tests {
             None,
             None,
             None,
-            crate::vcs::GraphQuery::default(),
+            crate::app::GraphLoadTicket::default(),
         )
         .expect("WorkspaceScan::gather should return Some");
         assert!(!scan.display_env.server.is_empty());

@@ -134,7 +134,7 @@ impl Chamber {
                                     }
                                     this.git_initializing = true;
                                     let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                                    let graph_query = this.git_graph_query;
+                                    let graph_ticket = this.current_graph_load_ticket();
                                     cx.spawn(async move |this, cx| {
                                         let outcome = cx
                                             .background_executor()
@@ -148,7 +148,7 @@ impl Chamber {
                                                 let remote_branches =
                                                     crate::vcs::list_remote_branches(&root, &base);
                                                 let worktrees = crate::vcs::list_worktrees(&root);
-                                                let graph = graph_query.load(&root);
+                                                let graph = graph_ticket.load(&root);
                                                 Ok::<_, String>((
                                                     msg,
                                                     base,
@@ -177,7 +177,7 @@ impl Chamber {
                                                     chamber.git_branches = Some(branches);
                                                     chamber.git_remote_branches = Some(remote_branches);
                                                     chamber.git_worktrees = Some(worktrees);
-                                                    chamber.apply_graph_load(graph_query, graph);
+                                                    chamber.apply_graph_load(graph_ticket, graph);
                                                 }
                                                 Err(e) => {
                                                     chamber.post_chat_message(
@@ -780,7 +780,7 @@ impl Chamber {
                 let worktrees_seq = this.git_worktrees_refresh_seq;
                 cx.notify();
                 let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
-                let graph_query = this.git_graph_query;
+                let graph_ticket = this.current_graph_load_ticket();
                 cx.spawn(async move |this, cx| {
                     let (fetch_res, fp, base, branches, remote_branches, worktrees, graph, remote_info) = cx
                         .background_executor()
@@ -791,7 +791,7 @@ impl Chamber {
                             let branches = crate::vcs::list_branches(&root, &base);
                             let remote_branches = crate::vcs::list_remote_branches(&root, &base);
                             let worktrees = crate::vcs::list_worktrees(&root);
-                            let graph = graph_query.load(&root);
+                            let graph = graph_ticket.load(&root);
                             let remote_info = crate::vcs::get_remote_tracking_info(&root);
                             (fetch_res, fp, base, branches, remote_branches, worktrees, graph, remote_info)
                         })
@@ -805,7 +805,7 @@ impl Chamber {
                             chamber.git_remote_branches = Some(remote_branches);
                             chamber.git_worktrees = Some(worktrees);
                             chamber.git_remote_info = Some(remote_info);
-                            chamber.apply_graph_load(graph_query, graph);
+                            chamber.apply_graph_load(graph_ticket, graph);
                         }
                         match fetch_res {
                             Ok(msg) => {

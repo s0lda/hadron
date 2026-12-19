@@ -1276,3 +1276,146 @@ index 111..222 100644
         assert!(crate::app::widgets::prod_code_only(real_code).contains("IconName::Copy"));
         assert!(crate::app::widgets::prod_code_with_strings(real_code).contains("Kbd::label(\"j\")"));
     }
+
+    #[test]
+    fn graph_row_layout_drops_author_then_date_then_refs_before_the_subject() {
+        use super::graph::{graph_row_layout, GraphMetaColumns as Meta, GraphRefPills as Refs};
+        let lanes = |n: usize| n as f32 * 14.0;
+
+        // Wide pane: every column, pills capped at the 190px chip maximum.
+        let wide = graph_row_layout(900.0, lanes(3), 5);
+        assert_eq!(wide.meta, Meta::AuthorAndDate);
+        assert_eq!(wide.refs, Refs::Pills { count: 2, max_w: 190.0 });
+        assert_eq!(wide.subject_min_w, 96.0);
+        assert_eq!(graph_row_layout(900.0, lanes(3), 0).refs, Refs::Hidden);
+
+        // 500px pane, 10-lane burst: author goes first, date and one pill stay.
+        let burst = graph_row_layout(500.0, lanes(10), 1);
+        assert_eq!(burst.meta, Meta::DateOnly);
+        assert_eq!(burst.refs, Refs::Pills { count: 1, max_w: 106.0 });
+
+        // 380px pane, 10 lanes: date goes too, refs collapse to the `+N` chip.
+        let narrow = graph_row_layout(380.0, lanes(10), 1);
+        assert_eq!(narrow.meta, Meta::None);
+        assert_eq!(narrow.refs, Refs::OverflowOnly);
+        assert_eq!(narrow.subject_min_w, 96.0);
+
+        // 380px pane, 15 lanes: no room even for the chip; the subject keeps what is left.
+        let worst = graph_row_layout(380.0, lanes(15), 2);
+        assert_eq!(worst.meta, Meta::None);
+        assert_eq!(worst.refs, Refs::Hidden);
+        assert_eq!(worst.subject_min_w, 62.0);
+
+        // Default 300px inspector, 3 lanes: one compact pill instead of none.
+        assert_eq!(graph_row_layout(300.0, lanes(3), 1).refs, Refs::Pills { count: 1, max_w: 46.0 });
+
+        // Metadata never comes back as the pane narrows (author strictly before date).
+        let rank = |m: Meta| match m {
+            Meta::AuthorAndDate => 2,
+            Meta::DateOnly => 1,
+            Meta::None => 0,
+        };
+        let mut last = 2;
+        for w in (200..=1000).rev().step_by(5) {
+            let r = rank(graph_row_layout(w as f32, lanes(4), 1).meta);
+            assert!(r <= last, "metadata reappeared at {w}px");
+            last = r;
+        }
+    }
+
+    #[test]
+    fn graph_row_layout_never_squeezes_the_subject_in_narrow_branch_heavy_panes() {
+        use super::graph::{graph_row_layout, GraphMetaColumns as Meta, GraphRefPills as Refs};
+        for w in (380..=500).step_by(10) {
+            for lanes in 10..=15usize {
+                for refs in 0..=4usize {
+                    let w = w as f32;
+                    let gutter = lanes as f32 * 14.0;
+                    let layout = graph_row_layout(w, gutter, refs);
+                    assert_ne!(layout.meta, Meta::AuthorAndDate, "{w}px/{lanes} lanes keeps author");
+                    let after_hash = w - 34.0 - gutter - 66.0 - 8.0;
+                    assert_eq!(layout.subject_min_w, after_hash.clamp(0.0, 96.0));
+                    let meta_w = match layout.meta {
+                        Meta::AuthorAndDate => 146.0,
+                        Meta::DateOnly => 42.0,
+                        Meta::None => 0.0,
+                    };
+                    let refs_w = match layout.refs {
+                        Refs::Hidden => 0.0,
+                        Refs::OverflowOnly => 36.0,
+                        Refs::Pills { count, max_w } => {
+                            assert!(max_w >= 44.0 && count <= refs);
+                            count as f32 * (8.0 + max_w) + if refs > count { 36.0 } else { 0.0 }
+                        }
+                    };
+                    assert!(
+                        after_hash - meta_w - refs_w >= layout.subject_min_w - 0.01,
+                        "{w}px/{lanes} lanes/{refs} refs squeezes the subject: {layout:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_load_ticket_rejects_an_older_walk_after_a_to_b_to_a() {
+        use crate::app::GraphLoadTicket;
+        use crate::vcs::{GraphQuery, GraphScope};
+        let a = GraphQuery::default();
+        let b = GraphQuery { scope: GraphScope::Current, ..a };
+
+        // Showing A; a refresh walk for A is in flight (non-superseding ticket).
+        let mut current = GraphLoadTicket::default();
+        let older_a = current;
+        // A → B → A: each scope switch supersedes every earlier ticket.
+        current = current.superseding(b);
+        let load_b = current;
+        current = current.superseding(a);
+        let load_a = current;
+
+        assert_eq!(older_a.query, current.query, "a query-only guard would have applied it");
+        assert_ne!(older_a, current, "older A walk must not apply or clear loading");
+        assert_ne!(load_b, current);
+        assert_eq!(load_a, current);
+        // The next scope switch supersedes the live ticket in turn.
+        assert_eq!(current.superseding(a).seq, load_a.seq + 1);
+    }
+
+    #[test]
+    fn graph_loads_are_ticketed_and_only_scope_switches_supersede() {
+        let set_query_src = crate::app::widgets::prod_code_only(include_str!("graph.rs"));
+        let loaders = [
+            ("render/git/mod.rs", include_str!("mod.rs")),
+            ("render/terminal.rs", include_str!("../terminal.rs")),
+            ("actions/mod.rs", include_str!("../../actions/mod.rs")),
+            ("actions/commands.rs", include_str!("../../actions/commands.rs")),
+            ("app/mod.rs", include_str!("../../mod.rs")),
+        ];
+        let mut supersede_calls = set_query_src.matches("next_graph_load_ticket()").count();
+        for (name, src) in loaders {
+            // Not `prod_code_only`: it cuts at the first `#[cfg(test)]\nmod `, and
+            // `actions/mod.rs` declares `mod tests;` on line 17, which would leave nothing.
+            let prod = crate::app::widgets::strip_comments_and_string_literals(src, true);
+            assert!(prod.contains("current_graph_load_ticket()"), "{name} must load with a ticket");
+            assert!(!prod.contains("graph_query.load("), "{name} walks without a ticket");
+            supersede_calls += prod.matches("next_graph_load_ticket()").count();
+        }
+        assert_eq!(supersede_calls, 1, "only set_graph_query may supersede graph loads");
+        let set_query = set_query_src
+            .split("fn set_graph_query(")
+            .nth(1)
+            .expect("set_graph_query exists");
+        assert!(set_query[..set_query.find("cx.spawn").unwrap()].contains("next_graph_load_ticket()"));
+    }
+
+    #[test]
+    fn expanded_commit_panel_shares_the_row_gap_so_the_diff_aligns_with_the_hash() {
+        let prod = crate::app::widgets::prod_code_only(include_str!("graph.rs"));
+        let start = prod.find("let expanded_panel = h_flex()").expect("expanded_panel");
+        let end = start + prod[start..].find(".child(continuation_rail)").expect("rail child");
+        assert!(
+            prod[start..end].contains(".gap_2()"),
+            "expanded_panel must use the commit line's gap_2: {}",
+            &prod[start..end]
+        );
+    }

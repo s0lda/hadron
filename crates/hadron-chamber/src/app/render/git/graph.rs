@@ -24,6 +24,100 @@ const DECO_CHIP_MAX_W: f32 = 190.0;
 const HASH_W: f32 = 58.0;
 const AUTHOR_W: f32 = 96.0;
 const DATE_W: f32 = 34.0;
+/// `gap_2` between a graph row's children.
+const ROW_GAP_W: f32 = 8.0;
+/// Horizontal chrome around a graph row inside the inspector: the Graph subtab's `px_3`
+/// (24) + the row's `px_1` (8) + its transparent `border_1` (2).
+const ROW_CHROME_W: f32 = 34.0;
+/// Breathing room the subject keeps before refs and metadata columns give way.
+const SUBJECT_MIN_W: f32 = 96.0;
+/// Narrowest useful ref pill (an elided seat name or `main` plus padding).
+const REF_PILL_MIN_W: f32 = 44.0;
+/// Width of the `+N` overflow chip.
+const REF_OVERFLOW_W: f32 = 28.0;
+/// Most ref pills a row shows before the `+N` chip.
+const MAX_REF_PILLS: usize = 2;
+
+/// Which trailing metadata columns a graph row shows. Author is dropped before date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GraphMetaColumns {
+    AuthorAndDate,
+    DateOnly,
+    None,
+}
+
+/// How a graph row renders its ref decorations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum GraphRefPills {
+    /// No room even for the `+N` chip (or the row has no refs).
+    Hidden,
+    /// Only the `+N` chip; every ref lives in its tooltip.
+    OverflowOnly,
+    /// Up to `count` pills, each capped at `max_w`, then `+N` for the rest.
+    Pills { count: usize, max_w: f32 },
+}
+
+/// Responsive layout for one commit row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct GraphRowLayout {
+    pub(super) meta: GraphMetaColumns,
+    pub(super) refs: GraphRefPills,
+    /// `min_w` for the subject, so refs/metadata are clipped before it collapses to 0px.
+    pub(super) subject_min_w: f32,
+}
+
+/// Rail gutter width in px.
+pub(super) fn gutter_px(gutter: crate::vcs::GraphGutter) -> f32 {
+    (gutter.lanes() as f32) * LANE_W
+}
+
+/// Lay out one commit row for an inspector `inspector_width` px wide whose rail gutter is
+/// `gutter_w` px and which carries `ref_count` distinct refs. Space is given up in order:
+/// author, then date, then ref pills (2 → 1 → `+N` only → hidden); the subject keeps
+/// [`SUBJECT_MIN_W`] throughout. Metadata columns depend only on width and gutter, never on
+/// the row's refs, so neighbouring rows keep aligned columns.
+pub(super) fn graph_row_layout(inspector_width: f32, gutter_w: f32, ref_count: usize) -> GraphRowLayout {
+    // Space after the gutter, the hash column and the subject's own gap.
+    let after_hash = inspector_width - ROW_CHROME_W - gutter_w - (ROW_GAP_W + HASH_W) - ROW_GAP_W;
+    let spare = after_hash - SUBJECT_MIN_W;
+    let date_w = ROW_GAP_W + DATE_W;
+    let author_w = ROW_GAP_W + AUTHOR_W;
+    // Metadata columns only show while one compact pill and the `+N` chip still fit.
+    let ref_reserve = ROW_GAP_W + REF_PILL_MIN_W + ROW_GAP_W + REF_OVERFLOW_W;
+    let (meta, meta_w) = if spare >= ref_reserve + date_w + author_w {
+        (GraphMetaColumns::AuthorAndDate, date_w + author_w)
+    } else if spare >= ref_reserve + date_w {
+        (GraphMetaColumns::DateOnly, date_w)
+    } else {
+        (GraphMetaColumns::None, 0.0)
+    };
+    let budget = (spare - meta_w).max(0.0);
+    let overflow_w = ROW_GAP_W + REF_OVERFLOW_W;
+    let refs = if ref_count == 0 {
+        GraphRefPills::Hidden
+    } else {
+        (1..=ref_count.min(MAX_REF_PILLS))
+            .rev()
+            .find_map(|count| {
+                let chip = if ref_count > count { overflow_w } else { 0.0 };
+                let per = (budget - chip) / count as f32 - ROW_GAP_W;
+                (per >= REF_PILL_MIN_W).then(|| GraphRefPills::Pills {
+                    count,
+                    max_w: per.min(DECO_CHIP_MAX_W),
+                })
+            })
+            .unwrap_or(if budget >= overflow_w {
+                GraphRefPills::OverflowOnly
+            } else {
+                GraphRefPills::Hidden
+            })
+    };
+    GraphRowLayout {
+        meta,
+        refs,
+        subject_min_w: after_hash.clamp(0.0, SUBJECT_MIN_W),
+    }
+}
 
 /// Shorten git's `%ar` relative date for the fixed-width date column:
 /// `"3 days ago"` → `"3d"`, `"2 hours ago"` → `"2h"`, `"1 year, 2 months ago"` → `"1y"`.
@@ -136,15 +230,36 @@ impl Chamber {
         self.git_graph_list.reset(self.git_graph_rows.len());
     }
 
+    /// Start a scope/snapshot graph load (the only path that sets `git_graph_loading`):
+    /// bump [`Chamber::git_graph_load_seq`] so every earlier ticket is superseded, and
+    /// return the ticket the walk must hand back to [`Chamber::apply_graph_load`].
+    pub(in crate::app) fn next_graph_load_ticket(&mut self) -> crate::app::GraphLoadTicket {
+        let ticket = self.current_graph_load_ticket().superseding(self.git_graph_query);
+        self.git_graph_load_seq = ticket.seq;
+        ticket
+    }
+
+    /// Ticket for a refresh walk (poll, fetch, init, tab switch) that must not supersede a
+    /// scope load in flight: it applies only if no newer scope load starts meanwhile.
+    /// Refreshes may skip applying (failed init, stale worktree seq), so they must never
+    /// own `git_graph_loading`.
+    pub(in crate::app) fn current_graph_load_ticket(&self) -> crate::app::GraphLoadTicket {
+        crate::app::GraphLoadTicket {
+            seq: self.git_graph_load_seq,
+            query: self.git_graph_query,
+        }
+    }
+
     /// Apply a background `git log --graph` walk — only if it was walked for the query
-    /// the Graph tab shows *now*, so a slow walk for a previous scope never lands over
-    /// the current one. Returns whether it was applied.
+    /// the Graph tab shows *now* and no newer load has started since it was issued, so a
+    /// slow walk for a previous scope (or an older walk for the same scope) never lands
+    /// over the current one. Returns whether it was applied.
     pub(in crate::app) fn apply_graph_load(
         &mut self,
-        query: crate::vcs::GraphQuery,
+        ticket: crate::app::GraphLoadTicket,
         graph: Option<String>,
     ) -> bool {
-        if query != self.git_graph_query {
+        if ticket != self.current_graph_load_ticket() {
             return false;
         }
         self.git_graph_loading = false;
@@ -164,16 +279,17 @@ impl Chamber {
         // Re-apply the snapshot row filter to what is loaded while the walk runs.
         self.rebuild_graph_rows();
         self.git_graph_loading = true;
+        let ticket = self.next_graph_load_ticket();
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         cx.spawn(async move |this, cx| {
             let bg_root = root.clone();
             let graph = cx
                 .background_executor()
-                .spawn(async move { query.load(&bg_root) })
+                .spawn(async move { ticket.load(&bg_root) })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
                 if crate::vcs::repo_root_of(&chamber.path) == root.as_path()
-                    && chamber.apply_graph_load(query, graph)
+                    && chamber.apply_graph_load(ticket, graph)
                 {
                     cx.notify();
                 }
@@ -441,18 +557,22 @@ impl Chamber {
                 .child(hash.clone()),
         );
 
-        // Cap displayed ref pills to max 2 + overflow count chip
         let refs = Self::distinct_refs(&row.decorations);
-        let (display_decos, overflow_count) = if refs.len() > 2 {
-            (&refs[..2], refs.len() - 2)
-        } else {
-            (&refs[..], 0)
+        let layout = graph_row_layout(self.prefs.inspector_width, gutter_px(gutter), refs.len());
+        let (shown_refs, hidden_refs, pill_max_w): (&[_], &[_], f32) = match layout.refs {
+            GraphRefPills::Hidden => (&[], &[], 0.0),
+            GraphRefPills::OverflowOnly => (&[], &refs[..], 0.0),
+            GraphRefPills::Pills { count, max_w } => {
+                let n = count.min(refs.len());
+                (&refs[..n], &refs[n..], max_w)
+            }
         };
-        for dec in display_decos {
-            line = line.child(Self::ref_pill(dec));
+        for dec in shown_refs {
+            line = line.child(Self::ref_pill(dec, pill_max_w));
         }
+        let overflow_count = hidden_refs.len();
         if overflow_count > 0 {
-            let overflow_decos: Vec<crate::vcs::RefDecoration> = refs[2..].to_vec();
+            let overflow_decos: Vec<crate::vcs::RefDecoration> = hidden_refs.to_vec();
             let elem_id = SharedString::from(format!("overflow-tags-{}", row.hash.as_deref().unwrap_or("")));
             line = line.child(
                 div()
@@ -482,12 +602,14 @@ impl Chamber {
         line = line.child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(layout.subject_min_w))
                 .truncate()
                 .text_color(theme::text())
                 .child(row.subject.clone()),
         );
-        if let Some(author) = &row.author {
+        let show_author = layout.meta == GraphMetaColumns::AuthorAndDate;
+        let show_date = layout.meta != GraphMetaColumns::None;
+        if let Some(author) = row.author.as_ref().filter(|_| show_author) {
             line = line.child(
                 div()
                     .flex_none()
@@ -499,7 +621,7 @@ impl Chamber {
                     .child(author.clone()),
             );
         }
-        if let Some(date) = &row.relative_date {
+        if let Some(date) = row.relative_date.as_ref().filter(|_| show_date) {
             let full_date = date.clone();
             line = line.child(
                 div()
@@ -617,8 +739,10 @@ impl Chamber {
         let mut entry = v_flex().w_full().child(line_el);
         if is_selected {
             let continuation_rail = Self::render_rail_continuation_canvas(row, gutter);
+            // `gap_2` matches the commit line, so the diff panel starts under the hash column.
             let expanded_panel = h_flex()
                 .w_full()
+                .gap_2()
                 .px_1()
                 .border_1()
                 .border_color(gpui::transparent_black())
@@ -641,7 +765,7 @@ impl Chamber {
         row: &crate::vcs::GraphRow,
         gutter: crate::vcs::GraphGutter,
     ) -> impl IntoElement {
-        let gutter_w = (gutter.lanes() as f32) * LANE_W;
+        let gutter_w = gutter_px(gutter);
         let is_dark = theme::is_dark();
         let mut active_cols = Vec::new();
         if matches!(gutter, crate::vcs::GraphGutter::Rails { .. }) {
@@ -694,7 +818,7 @@ impl Chamber {
             .decorations
             .iter()
             .any(|d| d.kind == crate::vcs::RefKind::Head);
-        let gutter_w = (gutter.lanes() as f32) * LANE_W;
+        let gutter_w = gutter_px(gutter);
         let is_dark = theme::is_dark();
 
         div()
@@ -872,11 +996,11 @@ impl Chamber {
     }
 
     /// A styled ref pill badge depending on decoration kind (HEAD, Local, Remote, Tag).
-    fn ref_pill(dec: &crate::vcs::RefDecoration) -> impl IntoElement {
+    fn ref_pill(dec: &crate::vcs::RefDecoration, max_w: f32) -> impl IntoElement {
         let full_name = dec.name.clone();
         Self::ref_badge(dec, false)
             .id(SharedString::from(format!("ref-pill-{}", dec.name)))
-            .max_w(px(DECO_CHIP_MAX_W))
+            .max_w(px(max_w))
             .truncate()
             .tooltip(move |window, cx| Tooltip::new(full_name.clone()).build(window, cx))
     }

@@ -361,6 +361,29 @@ pub(super) struct TerminalTab {
     pub error: Option<String>,
 }
 
+/// One background `git log --graph` walk: the query it walks and the load id it was
+/// issued under. [`Chamber::apply_graph_load`] applies it only while both still match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GraphLoadTicket {
+    seq: u64,
+    query: crate::vcs::GraphQuery,
+}
+
+impl GraphLoadTicket {
+    /// Walk the graph for this ticket's query (blocking — background executors only).
+    fn load(self, repo_root: &std::path::Path) -> Option<String> {
+        self.query.load(repo_root)
+    }
+
+    /// The next ticket for `query`, superseding `self` and every ticket issued before it.
+    fn superseding(self, query: crate::vcs::GraphQuery) -> Self {
+        Self {
+            seq: self.seq.wrapping_add(1),
+            query,
+        }
+    }
+}
+
 struct Chamber {
     view: ChamberView,
     prefs: ChamberPrefs,
@@ -574,6 +597,11 @@ struct Chamber {
     pub(super) git_graph_query: crate::vcs::GraphQuery,
     /// A scope/snapshot reload is in flight.
     pub(super) git_graph_loading: bool,
+    /// Monotonic id of the newest scope/snapshot graph load
+    /// ([`Chamber::next_graph_load_ticket`]). A load issued under an older id never
+    /// applies, so after `A → B → A` an older `A` walk can neither clear
+    /// `git_graph_loading` nor overwrite the newer result.
+    pub(super) git_graph_load_seq: u64,
     /// The Graph subtab's rows, already parsed, snapshot-filtered and connector-collapsed,
     /// each paired with its adaptive rail gutter. Derived state, rebuilt by
     /// [`Chamber::rebuild_graph_rows`] only when `git_log_graph`, the query, or the search
@@ -2109,7 +2137,7 @@ impl Chamber {
                     chamber.git_working_diff_seq,
                     chamber.git_worktrees_refresh_seq,
                     chamber.mission_plan_refresh_seq,
-                    chamber.git_graph_query,
+                    chamber.current_graph_load_ticket(),
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -2483,6 +2511,7 @@ impl Chamber {
             quarks_auto_detecting: false,
             git_graph_query: crate::vcs::GraphQuery::default(),
             git_graph_loading: false,
+            git_graph_load_seq: 0,
             git_graph_rows: Vec::new(),
             git_graph_list,
             plan_scroll: ScrollHandle::new(),

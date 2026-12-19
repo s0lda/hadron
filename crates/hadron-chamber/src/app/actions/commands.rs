@@ -1781,7 +1781,7 @@ impl Chamber {
             }
             "git-init" => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
-                let graph_query = self.git_graph_query;
+                let graph_ticket = self.current_graph_load_ticket();
                 cx.spawn(async move |this, cx| {
                     let bg_repo = repo_root.clone();
                     let outcome = cx
@@ -1794,7 +1794,7 @@ impl Chamber {
                                     let remote_branches =
                                         crate::vcs::list_remote_branches(&bg_repo, &base);
                                     let worktrees = crate::vcs::list_worktrees(&bg_repo);
-                                    let graph = graph_query.load(&bg_repo);
+                                    let graph = graph_ticket.load(&bg_repo);
                                     Ok((msg, base, branches, remote_branches, worktrees, graph))
                                 }
                                 Err(e) => Err(format!("Failed to initialize git repository: {e}")),
@@ -1808,7 +1808,7 @@ impl Chamber {
                                 chamber.git_branches = Some(branches);
                                 chamber.git_remote_branches = Some(remote_branches);
                                 chamber.git_worktrees = Some(worktrees);
-                                chamber.apply_graph_load(graph_query, graph);
+                                chamber.apply_graph_load(graph_ticket, graph);
                             }
                             chamber.post_chat_message(Actor::Gluon, msg, cx);
                         }

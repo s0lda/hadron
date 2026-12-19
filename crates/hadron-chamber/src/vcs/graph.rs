@@ -85,7 +85,19 @@ pub fn commit_graph_scoped(
     scope: GraphScope,
     include_snapshots: bool,
 ) -> Option<String> {
-    run_git_stdout_bounded(repo_root, &build_commit_graph_args(scope, include_snapshots))
+    let graph = run_git_stdout_bounded(repo_root, &build_commit_graph_args(scope, include_snapshots));
+    // Before the first commit `git log HEAD` fails (`bad revision 'HEAD'`) while `--all`
+    // exits 0 with no output: report an unborn repo as an empty graph ("No commits."),
+    // not a failed load. Only probed on failure, so a normal walk costs no extra git call.
+    if graph.is_none() && scope != GraphScope::All && is_unborn_repo(repo_root) {
+        return Some(String::new());
+    }
+    graph
+}
+
+/// A git work tree whose `HEAD` does not resolve to a commit yet.
+fn is_unborn_repo(repo_root: &Path) -> bool {
+    super::is_git_repo(repo_root) && !super::has_commits(repo_root)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,4 +339,51 @@ pub fn parse_graph(raw: &str) -> Vec<GraphRow> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "hadron-test")
+            .env("GIT_AUTHOR_EMAIL", "hadron-test@localhost")
+            .env("GIT_COMMITTER_NAME", "hadron-test")
+            .env("GIT_COMMITTER_EMAIL", "hadron-test@localhost")
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn unborn_repo_walks_as_empty_graph_in_every_scope_but_non_repo_still_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        for scope in GraphScope::ALL {
+            assert_eq!(
+                commit_graph_scoped(&repo, scope, false).as_deref(),
+                Some(""),
+                "{scope:?}: a repo with no commits must load as an empty graph, not fail"
+            );
+        }
+
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        for scope in GraphScope::ALL {
+            let graph = commit_graph_scoped(&repo, scope, false).expect("walk after first commit");
+            assert_eq!(parse_graph(&graph).len(), 1, "{scope:?}: {graph:?}");
+        }
+
+        let not_a_repo = tmp.path().join("plain");
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+        assert_eq!(
+            commit_graph_scoped(&not_a_repo, GraphScope::Current, false),
+            None,
+            "a real git failure must still surface as a failed load"
+        );
+    }
 }
