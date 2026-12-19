@@ -104,36 +104,60 @@ fn is_test_path(path: &str) -> bool {
 /// New `pub` items in the `+` lines of production `.rs` files of a unified diff.
 ///
 /// Items whose `(kind, symbol)` already appeared as a `pub` definition on a `-`
-/// line in the same file are treated as in-file refactors (signature edits or
-/// reorders) rather than newly introduced public symbols, whereas private-to-`pub`
-/// (`-fn foo` → `+pub fn foo`) and `pub(crate)`-to-`pub` promotions still enter
-/// the candidate list.
+/// line in a production `.rs` file of the same diff (whether an in-file refactor/
+/// reorder or a cross-file module split, including deleted source files) are
+/// treated as existing public symbols rather than newly introduced ones, whereas
+/// private-to-`pub` (`-fn foo` → `+pub fn foo`), `pub(crate)`-to-`pub` promotions,
+/// item-kind changes, and moves out of `#[cfg(test)]` still enter the candidate
+/// list (both in-file and cross-file). Count-matched per `(kind, symbol)` so one
+/// removal cancels at most one addition.
 fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
-    let mut removed_pub_by_file: std::collections::HashMap<String, std::collections::HashSet<(String, String)>> =
+    let mut removed_pub_counts: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
     let mut file: Option<String> = None;
+    let mut old_file_is_prod = false;
     let mut file_lines: Vec<String> = Vec::new();
     let mut file_cfg_mask: Vec<bool> = Vec::new();
     let mut new_line = 0usize;
     let mut diff_cfg_test = CfgTestTracker::new();
     let mut old_cfg_test = CfgTestTracker::new();
     for raw in diff.lines() {
+        if raw.starts_with("diff ") {
+            file = None;
+            old_file_is_prod = false;
+            file_lines.clear();
+            file_cfg_mask.clear();
+            diff_cfg_test.reset();
+            old_cfg_test.reset();
+            continue;
+        }
+        if let Some(path) = raw.strip_prefix("--- ") {
+            let path = path.trim().trim_start_matches("a/");
+            old_file_is_prod =
+                path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path);
+            old_cfg_test.reset();
+            continue;
+        }
         if let Some(path) = raw.strip_prefix("+++ ") {
             let path = path.trim().trim_start_matches("b/");
-            file = (path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path)).then(|| path.to_string());
+            file = (path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path))
+                .then(|| path.to_string());
             file_lines = file
                 .as_ref()
                 .and_then(|f| std::fs::read_to_string(workspace_root.join(f)).ok())
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default();
             let refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
-            file_cfg_mask = if refs.is_empty() { Vec::new() } else { CfgTestTracker::cfg_test_line_mask(&refs) };
+            file_cfg_mask = if refs.is_empty() {
+                Vec::new()
+            } else {
+                CfgTestTracker::cfg_test_line_mask(&refs)
+            };
             diff_cfg_test.reset();
-            old_cfg_test.reset();
             continue;
         }
-        if raw.starts_with("--- ") || raw.starts_with("diff ") || raw.starts_with("index ") {
+        if raw.starts_with("index ") {
             continue;
         }
         if let Some(hunk) = raw.strip_prefix("@@ ") {
@@ -148,27 +172,30 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
             old_cfg_test.enter_hunk_context(ctx);
             continue;
         }
-        let Some(f) = file.as_ref() else { continue };
         let (is_added, text) = match raw.chars().next() {
             Some('+') => (true, &raw[1..]),
             Some(' ') => {
-                old_cfg_test.step_line(&raw[1..]);
+                if old_file_is_prod || file.is_some() {
+                    old_cfg_test.step_line(&raw[1..]);
+                }
                 (false, &raw[1..])
             }
             Some('-') => {
-                let in_old_test = old_cfg_test.step_line(&raw[1..]);
-                if !in_old_test {
-                    if let Some(cap) = def_re().captures(&raw[1..]) {
-                        removed_pub_by_file
-                            .entry(f.clone())
-                            .or_default()
-                            .insert((cap[1].to_string(), cap[2].to_string()));
+                if old_file_is_prod {
+                    let in_old_test = old_cfg_test.step_line(&raw[1..]);
+                    if !in_old_test {
+                        if let Some(cap) = def_re().captures(&raw[1..]) {
+                            *removed_pub_counts
+                                .entry((cap[1].to_string(), cap[2].to_string()))
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
                 continue;
             }
             _ => continue,
         };
+        let Some(f) = file.as_ref() else { continue };
         let in_diff_test = diff_cfg_test.step_line(text);
         let line_number = new_line;
         new_line += 1;
@@ -184,12 +211,22 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
         if has_dispatching_attribute(&file_lines, line_number) {
             continue;
         }
-        out.push(Candidate { symbol: cap[2].to_string(), kind: cap[1].to_string(), file_path: f.clone(), line_number });
+        out.push(Candidate {
+            symbol: cap[2].to_string(),
+            kind: cap[1].to_string(),
+            file_path: f.clone(),
+            line_number,
+        });
     }
     out.retain(|c| {
-        !removed_pub_by_file
-            .get(&c.file_path)
-            .is_some_and(|removed| removed.contains(&(c.kind.clone(), c.symbol.clone())))
+        let key = (c.kind.clone(), c.symbol.clone());
+        if let Some(count) = removed_pub_counts.get_mut(&key) {
+            if *count > 0 {
+                *count -= 1;
+                return false;
+            }
+        }
+        true
     });
     out
 }
@@ -787,9 +824,89 @@ diff --git a/crates/a/src/y.rs b/crates/a/src/y.rs
                 ("crates/a/src/x.rs", "crate_to_pub"),
                 ("crates/a/src/x.rs", "KindChanged"),
                 ("crates/a/src/x.rs", "brand_new_pub"),
-                ("crates/a/src/y.rs", "cross_file_name"),
             ],
-            "refactored_sig and MovedPub must be skipped, while promotions, kind changes, cross-file moves, and new pub items must still be audited: {report:?}"
+            "refactored_sig, MovedPub, and cross-file moved pub items must be skipped, while promotions, kind changes, and new pub items must still be audited: {report:?}"
+        );
+        assert_eq!(report.checked_symbols, 4);
+    }
+
+    #[test]
+    fn skips_cross_file_module_splits_across_all_item_kinds_including_deleted_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mod_rs = "\
+pub mod sub;
+pub use sub::{
+    moved_fn,
+    MovedEnum,
+    MovedStruct,
+    MovedTrait,
+};
+";
+        let sub_rs = "\
+pub fn moved_fn() {}
+pub struct MovedStruct;
+pub enum MovedEnum { A }
+pub trait MovedTrait {}
+pub fn cross_file_promoted_private() {}
+pub fn cross_file_promoted_crate() {}
+pub enum CrossFileKindChanged { A }
+pub fn brand_new_split_fn() {}
+";
+        let dup_rs = "pub fn moved_fn() {}\n";
+        write(root, "crates/a/src/vcs/mod.rs", mod_rs);
+        write(root, "crates/a/src/vcs/sub.rs", sub_rs);
+        write(root, "crates/a/src/vcs/dup.rs", dup_rs);
+
+        let diff = "\
+diff --git a/crates/a/src/vcs.rs b/crates/a/src/vcs.rs
+deleted file mode 100644
+--- a/crates/a/src/vcs.rs
++++ /dev/null
+@@ -1,7 +0,0 @@
+-pub fn moved_fn() {}
+-pub struct MovedStruct;
+-pub enum MovedEnum { A }
+-pub trait MovedTrait {}
+-fn cross_file_promoted_private() {}
+-pub(crate) fn cross_file_promoted_crate() {}
+-pub struct CrossFileKindChanged;
+diff --git a/crates/a/src/vcs/sub.rs b/crates/a/src/vcs/sub.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/a/src/vcs/sub.rs
+@@ -0,0 +1,8 @@
++pub fn moved_fn() {}
++pub struct MovedStruct;
++pub enum MovedEnum { A }
++pub trait MovedTrait {}
++pub fn cross_file_promoted_private() {}
++pub fn cross_file_promoted_crate() {}
++pub enum CrossFileKindChanged { A }
++pub fn brand_new_split_fn() {}
+diff --git a/crates/a/src/vcs/dup.rs b/crates/a/src/vcs/dup.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/a/src/vcs/dup.rs
+@@ -0,0 +1,1 @@
++pub fn moved_fn() {}
+";
+        let report = audit_diff_liveness(root, diff, None);
+        let unwired: Vec<(&str, &str)> = report
+            .unwired
+            .iter()
+            .map(|u| (u.file_path.as_str(), u.symbol.as_str()))
+            .collect();
+        assert_eq!(
+            unwired,
+            vec![
+                ("crates/a/src/vcs/sub.rs", "cross_file_promoted_private"),
+                ("crates/a/src/vcs/sub.rs", "cross_file_promoted_crate"),
+                ("crates/a/src/vcs/sub.rs", "CrossFileKindChanged"),
+                ("crates/a/src/vcs/sub.rs", "brand_new_split_fn"),
+                ("crates/a/src/vcs/dup.rs", "moved_fn"),
+            ],
+            "cross-file split pub items from deleted source must skip (count-matched), while promotions, kind changes, new items, and excess duplicates are audited: {report:?}"
         );
         assert_eq!(report.checked_symbols, 5);
     }
@@ -805,7 +922,9 @@ pub fn moved_from_mod_tests() {}
 #[cfg(test)]
 mod tests {}
 ";
+        let y_rs = "pub fn moved_from_other_file_test() {}\n";
         write(root, "crates/a/src/x.rs", x_rs);
+        write(root, "crates/a/src/y.rs", y_rs);
 
         let diff = "\
 diff --git a/crates/a/src/x.rs b/crates/a/src/x.rs
@@ -818,14 +937,24 @@ diff --git a/crates/a/src/x.rs b/crates/a/src/x.rs
 -pub fn moved_from_inline_test() {}
 @@ -20,3 +17,1 @@ mod tests {
 -    pub fn moved_from_mod_tests() {}
+-    pub fn moved_from_other_file_test() {}
+diff --git a/crates/a/src/y.rs b/crates/a/src/y.rs
+--- /dev/null
++++ b/crates/a/src/y.rs
+@@ -0,0 +1,1 @@
++pub fn moved_from_other_file_test() {}
 ";
         let report = audit_diff_liveness(root, diff, None);
         let unwired: Vec<&str> = report.unwired.iter().map(|u| u.symbol.as_str()).collect();
         assert_eq!(
             unwired,
-            vec!["moved_from_inline_test", "moved_from_mod_tests"],
-            "pub items deleted from #[cfg(test)] and added in production must still be audited: {report:?}"
+            vec![
+                "moved_from_inline_test",
+                "moved_from_mod_tests",
+                "moved_from_other_file_test",
+            ],
+            "pub items deleted from #[cfg(test)] and added in production (in-file or cross-file) must still be audited: {report:?}"
         );
-        assert_eq!(report.checked_symbols, 2);
+        assert_eq!(report.checked_symbols, 3);
     }
 }

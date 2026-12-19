@@ -259,6 +259,173 @@ pub struct EvalDelta {
     pub skill_histogram_delta: BTreeMap<String, isize>,
 }
 
+/// Default number of sessions inspected by `hadron-gluon eval --trend`.
+pub const DEFAULT_TREND_SESSIONS: usize = 5;
+
+/// Per-session summary entry inside a [`TrajectoryTrendReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrendSessionSummary {
+    pub session_id: String,
+    pub field_path: String,
+    pub is_active: bool,
+    pub report: TrajectoryEvalReport,
+}
+
+/// Latest-vs-previous session delta inside a [`TrajectoryTrendReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrendDelta {
+    pub previous_session: String,
+    pub latest_session: String,
+    pub gate_pass_rate_delta: Option<f64>,
+    pub gate_latency_p50_delta: Option<f64>,
+    pub gate_latency_p90_delta: Option<f64>,
+    pub double_wake_delta: isize,
+    pub skill_misfires_delta: isize,
+    pub liveness_advisories_delta: isize,
+    pub evidence_claim_advisories_delta: isize,
+    pub total_advisories_delta: isize,
+}
+
+impl TrendDelta {
+    /// Compute signed delta (`latest - previous`) across key trend metrics.
+    pub fn diff(
+        previous_session: impl Into<String>,
+        previous: &TrajectoryEvalReport,
+        latest_session: impl Into<String>,
+        latest: &TrajectoryEvalReport,
+    ) -> Self {
+        let prev_advisories = previous.reliability.liveness_advisories
+            + previous.reliability.evidence_claim_advisories;
+        let latest_advisories = latest.reliability.liveness_advisories
+            + latest.reliability.evidence_claim_advisories;
+        Self {
+            previous_session: previous_session.into(),
+            latest_session: latest_session.into(),
+            gate_pass_rate_delta: match (previous.gate.pass_rate, latest.gate.pass_rate) {
+                (Some(p), Some(l)) => Some(l - p),
+                _ => None,
+            },
+            gate_latency_p50_delta: match (
+                previous.gate_latency.p50_secs,
+                latest.gate_latency.p50_secs,
+            ) {
+                (Some(p), Some(l)) => Some(l - p),
+                _ => None,
+            },
+            gate_latency_p90_delta: match (
+                previous.gate_latency.p90_secs,
+                latest.gate_latency.p90_secs,
+            ) {
+                (Some(p), Some(l)) => Some(l - p),
+                _ => None,
+            },
+            double_wake_delta: latest.double_wake_incidents.len() as isize
+                - previous.double_wake_incidents.len() as isize,
+            skill_misfires_delta: latest.skill_misfires.len() as isize
+                - previous.skill_misfires.len() as isize,
+            liveness_advisories_delta: latest.reliability.liveness_advisories as isize
+                - previous.reliability.liveness_advisories as isize,
+            evidence_claim_advisories_delta: latest.reliability.evidence_claim_advisories as isize
+                - previous.reliability.evidence_claim_advisories as isize,
+            total_advisories_delta: latest_advisories as isize - prev_advisories as isize,
+        }
+    }
+}
+
+/// Multi-session trajectory trend report ordered oldest-to-newest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrajectoryTrendReport {
+    pub schema_version: u32,
+    pub requested_sessions: usize,
+    pub sessions: Vec<TrendSessionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_vs_previous: Option<TrendDelta>,
+}
+
+impl TrajectoryTrendReport {
+    /// Serialize this trend report to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> anyhow::Result<String> {
+        serde_json::to_string_pretty(self).context("serializing TrajectoryTrendReport")
+    }
+
+    /// Format this trend report as a concise Markdown table + latest-vs-previous delta.
+    pub fn to_markdown(&self) -> String {
+        let mut out = format!(
+            "# Trajectory Trend Report ({}) — {} session(s)\n\n",
+            crate::adapter::prompt::daemon_build_stamp(),
+            self.sessions.len()
+        );
+        out.push_str(
+            "| Session | Events | Turns | Gate (P / B / Rate) | Gate p50 / p90 | Double-Wakes | Misfires | Advisories (L / E) |\n",
+        );
+        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        for entry in &self.sessions {
+            let r = &entry.report;
+            let rate = r
+                .gate
+                .pass_rate
+                .map(|v| format!("{:.1}%", v * 100.0))
+                .unwrap_or_else(|| "n/a".to_string());
+            let p50 = r
+                .gate_latency
+                .p50_secs
+                .map(|v| format!("{v:.1}s"))
+                .unwrap_or_else(|| "n/a".to_string());
+            let p90 = r
+                .gate_latency
+                .p90_secs
+                .map(|v| format!("{v:.1}s"))
+                .unwrap_or_else(|| "n/a".to_string());
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} / {} / {} | {} / {} | {} | {} | {} / {} |\n",
+                entry.session_id,
+                r.total_events,
+                r.total_turns,
+                r.gate.passed,
+                r.gate.blocked,
+                rate,
+                p50,
+                p90,
+                r.double_wake_incidents.len(),
+                r.skill_misfires.len(),
+                r.reliability.liveness_advisories,
+                r.reliability.evidence_claim_advisories,
+            ));
+        }
+        if let Some(delta) = &self.latest_vs_previous {
+            out.push_str(&format!(
+                "\n## Latest vs Previous Delta (`{}` -> `{}`)\n\n",
+                delta.previous_session, delta.latest_session
+            ));
+            out.push_str("| Metric | Delta |\n|---|---|\n");
+            let rate_str = delta
+                .gate_pass_rate_delta
+                .map(|d| format!("{:+.1} pp", d * 100.0))
+                .unwrap_or_else(|| "n/a".to_string());
+            let p50_str = delta
+                .gate_latency_p50_delta
+                .map(|d| format!("{:+.1}s", d))
+                .unwrap_or_else(|| "n/a".to_string());
+            let p90_str = delta
+                .gate_latency_p90_delta
+                .map(|d| format!("{:+.1}s", d))
+                .unwrap_or_else(|| "n/a".to_string());
+            out.push_str(&format!("| Gate pass rate | {rate_str} |\n"));
+            out.push_str(&format!("| Gate latency p50 | {p50_str} |\n"));
+            out.push_str(&format!("| Gate latency p90 | {p90_str} |\n"));
+            out.push_str(&format!("| Double-wake incidents | {:+} |\n", delta.double_wake_delta));
+            out.push_str(&format!("| Skill misfires | {:+} |\n", delta.skill_misfires_delta));
+            out.push_str(&format!(
+                "| Advisories (total / liveness / evidence) | {:+} ({:+} / {:+}) |\n",
+                delta.total_advisories_delta,
+                delta.liveness_advisories_delta,
+                delta.evidence_claim_advisories_delta,
+            ));
+        }
+        out
+    }
+}
+
 /// Combined JSON output when `--baseline` and `--json` are both supplied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalComparisonOutput {
@@ -811,8 +978,48 @@ pub fn evaluate_recent_archives_only(
     Ok(Some((count, report)))
 }
 
-/// Discover up to `recent_archives` newest `.hadron/sessions/*/field.jsonl` files
-/// (ordered oldest-to-newest), strictly excluding `field_path` itself.
+/// Discover archived sessions (`<hadron>/sessions/<id>/field.jsonl` or
+/// `<hadron>/sessions/<id>.jsonl`) ordered oldest-to-newest, excluding `field_path`.
+fn collect_archived_session_entries(field_path: &Path) -> Vec<(String, PathBuf)> {
+    let active_canon = std::fs::canonicalize(field_path).ok();
+    let hadron_dir = hadron_lattice::hadron_dir_of(field_path);
+    let sessions_dir = hadron_dir.join("sessions");
+    let mut archived: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let (name, candidate) = if path.is_dir() {
+                let candidate = path.join("field.jsonl");
+                if !candidate.is_file() {
+                    continue;
+                }
+                (entry.file_name().to_string_lossy().into_owned(), candidate)
+            } else if path.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.is_empty() {
+                    continue;
+                }
+                (stem.to_string(), path)
+            } else {
+                continue;
+            };
+            let is_active = candidate == field_path
+                || (active_canon.is_some()
+                    && std::fs::canonicalize(&candidate).ok() == active_canon);
+            if is_active {
+                continue;
+            }
+            archived.push((name, candidate));
+        }
+    }
+    archived.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    archived
+}
+
+/// Discover up to `recent_archives` newest `.hadron/sessions/*/field.jsonl` (or
+/// `.hadron/sessions/*.jsonl`) files (ordered oldest-to-newest), strictly excluding `field_path`.
 pub(crate) fn collect_recent_archive_paths(
     field_path: &Path,
     recent_archives: usize,
@@ -820,33 +1027,11 @@ pub(crate) fn collect_recent_archive_paths(
     if recent_archives == 0 {
         return Vec::new();
     }
-    let active_canon = std::fs::canonicalize(field_path).ok();
-    let hadron_dir = hadron_lattice::hadron_dir_of(field_path);
-    let sessions_dir = hadron_dir.join("sessions");
-    let mut archived: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let archived_field = dir.join("field.jsonl");
-            if !archived_field.is_file() {
-                continue;
-            }
-            let is_active = archived_field == field_path
-                || (active_canon.is_some()
-                    && std::fs::canonicalize(&archived_field).ok() == active_canon);
-            if is_active {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            archived.push((name, archived_field));
-        }
+    let mut archived = collect_archived_session_entries(field_path);
+    if archived.len() > recent_archives {
+        let drop_count = archived.len() - recent_archives;
+        archived.drain(..drop_count);
     }
-    archived.sort_by(|a, b| b.0.cmp(&a.0));
-    archived.truncate(recent_archives);
-    archived.reverse();
     archived.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -863,18 +1048,49 @@ pub(crate) fn collect_recent_field_paths(
     paths
 }
 
-fn evaluate_field_files(
-    field_paths: &[PathBuf],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredTrendSession {
+    pub(crate) session_id: String,
+    pub(crate) field_path: PathBuf,
+    pub(crate) is_active: bool,
+}
+
+/// Discover up to `max_sessions` latest sessions across `.hadron/sessions/` and active
+/// `field_path`, ordered oldest-to-newest (with active `field_path` last when present).
+pub(crate) fn collect_trend_sessions(
+    field_path: &Path,
+    max_sessions: usize,
+) -> Vec<DiscoveredTrendSession> {
+    if max_sessions == 0 {
+        return Vec::new();
+    }
+    let mut sessions: Vec<DiscoveredTrendSession> = collect_archived_session_entries(field_path)
+        .into_iter()
+        .map(|(session_id, path)| DiscoveredTrendSession {
+            session_id,
+            field_path: path,
+            is_active: false,
+        })
+        .collect();
+    if field_path.is_file() {
+        sessions.push(DiscoveredTrendSession {
+            session_id: "active".to_string(),
+            field_path: field_path.to_path_buf(),
+            is_active: true,
+        });
+    }
+    if sessions.len() > max_sessions {
+        let drop_count = sessions.len() - max_sessions;
+        sessions.drain(..drop_count);
+    }
+    sessions
+}
+
+fn load_eval_context(
     anchor_field_path: &Path,
     explicit_team: Option<&Path>,
-) -> anyhow::Result<TrajectoryEvalReport> {
-    let mut session_events: Vec<Vec<Event>> = Vec::with_capacity(field_paths.len());
-    for path in field_paths {
-        let events = crate::field::read_events(path)
-            .with_context(|| format!("reading field events from {}", path.display()))?;
-        session_events.push(events);
-    }
-
+    session_events: &[Vec<Event>],
+) -> (Vec<QuarkCard>, Vec<ResolvedSkill>) {
     let team_path = explicit_team
         .map(PathBuf::from)
         .or_else(|| hadron_lattice::repo_team_for_field(anchor_field_path))
@@ -908,6 +1124,73 @@ fn evaluate_field_files(
     let repo_skills_dir = workspace_root.join(".hadron").join("skills");
     let global_skills_dir = hadron_lattice::user_hadron_dir().map(|d| d.join("skills"));
     let skills = load_skills(global_skills_dir.as_deref(), Some(&repo_skills_dir));
+    (roster, skills)
+}
+
+/// Evaluate up to `max_sessions` latest sessions across `.hadron/sessions/` and active
+/// `field_path` individually (oldest-to-newest) and compute the latest-vs-previous delta.
+pub fn evaluate_field_trend(
+    field_path: &Path,
+    explicit_team: Option<&Path>,
+    max_sessions: usize,
+) -> anyhow::Result<TrajectoryTrendReport> {
+    if max_sessions == 0 {
+        anyhow::bail!("trend session count must be positive");
+    }
+    let discovered = collect_trend_sessions(field_path, max_sessions);
+    if discovered.is_empty() {
+        anyhow::bail!("no sessions found for {}", field_path.display());
+    }
+    let mut session_events: Vec<Vec<Event>> = Vec::with_capacity(discovered.len());
+    for entry in &discovered {
+        let events = crate::field::read_events(&entry.field_path).with_context(|| {
+            format!("reading field events from {}", entry.field_path.display())
+        })?;
+        session_events.push(events);
+    }
+    let (roster, skills) = load_eval_context(field_path, explicit_team, &session_events);
+    let sessions: Vec<TrendSessionSummary> = discovered
+        .into_iter()
+        .zip(session_events.iter())
+        .map(|(entry, events)| TrendSessionSummary {
+            session_id: entry.session_id,
+            field_path: entry.field_path.display().to_string(),
+            is_active: entry.is_active,
+            report: evaluate_field_events(events, &roster, &skills),
+        })
+        .collect();
+    let latest_vs_previous = if sessions.len() >= 2 {
+        let prev = &sessions[sessions.len() - 2];
+        let latest = &sessions[sessions.len() - 1];
+        Some(TrendDelta::diff(
+            &prev.session_id,
+            &prev.report,
+            &latest.session_id,
+            &latest.report,
+        ))
+    } else {
+        None
+    };
+    Ok(TrajectoryTrendReport {
+        schema_version: EVAL_SCHEMA_VERSION,
+        requested_sessions: max_sessions,
+        sessions,
+        latest_vs_previous,
+    })
+}
+
+fn evaluate_field_files(
+    field_paths: &[PathBuf],
+    anchor_field_path: &Path,
+    explicit_team: Option<&Path>,
+) -> anyhow::Result<TrajectoryEvalReport> {
+    let mut session_events: Vec<Vec<Event>> = Vec::with_capacity(field_paths.len());
+    for path in field_paths {
+        let events = crate::field::read_events(path)
+            .with_context(|| format!("reading field events from {}", path.display()))?;
+        session_events.push(events);
+    }
+    let (roster, skills) = load_eval_context(anchor_field_path, explicit_team, &session_events);
 
     let reports: Vec<TrajectoryEvalReport> = session_events
         .iter()
@@ -2224,3 +2507,232 @@ fn evaluate_reliability(events: &[Event]) -> RuntimeReliabilitySummary {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod trend_tests {
+    use super::*;
+    use hadron_lattice::{GateVerdict, WorkerReceipt};
+
+    fn mk_session_events(
+        base: chrono::DateTime<chrono::Utc>,
+        gate_passed: usize,
+        gate_blocked: usize,
+        gate_secs: &[f64],
+        double_wakes: usize,
+        misfires: usize,
+        liveness_adv: usize,
+        evidence_adv: usize,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let human = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message {
+                body: "@opus check status".to_string(),
+            },
+        );
+        events.push(human.clone());
+
+        for i in 0..(gate_passed + gate_blocked) {
+            let tid = Ulid::new();
+            let mut msg = Event::new(
+                Actor::Quark(QuarkId::new("opus")),
+                None,
+                Kind::Message {
+                    body: format!("done {i}"),
+                },
+            )
+            .with_turn(tid)
+            .answering(Some(human.id));
+            msg.receipt = Some(WorkerReceipt {
+                branch: format!("quark/opus/{tid}"),
+                head: Some("deadbeef".into()),
+                files: vec!["src/lib.rs".into()],
+                extra_files: 0,
+                gate: if i < gate_passed {
+                    GateVerdict::Passed
+                } else {
+                    GateVerdict::Red
+                },
+                gate_secs: gate_secs.get(i).copied(),
+            });
+            msg.ts = base + chrono::Duration::seconds(i as i64 * 10);
+            events.push(msg);
+        }
+
+        if double_wakes > 0 {
+            let root = Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@opus wake".to_string(),
+                },
+            );
+            events.push(root.clone());
+            for _ in 0..=double_wakes {
+                let mut assign = Event::new(
+                    Actor::Gluon,
+                    Some(QuarkId::new("opus")),
+                    Kind::Assign {
+                        task: "do work".to_string(),
+                        invariants: vec![],
+                    },
+                )
+                .answering(Some(root.id));
+                assign.ts = base + chrono::Duration::seconds(100);
+                events.push(assign);
+            }
+        }
+
+        for _ in 0..misfires {
+            let broadcast = Event::new(
+                Actor::Human,
+                None,
+                Kind::Message {
+                    body: "@team check everything".to_string(),
+                },
+            );
+            events.push(broadcast.clone());
+            let mut assign = Event::new(
+                Actor::Gluon,
+                Some(QuarkId::new("opus")),
+                Kind::Assign {
+                    task: "@team check everything\n\n# Skill for this turn: brainstorming\n"
+                        .to_string(),
+                    invariants: vec![],
+                },
+            )
+            .with_answers(broadcast.id);
+            assign.ts = base + chrono::Duration::seconds(120);
+            events.push(assign);
+        }
+
+        for _ in 0..liveness_adv {
+            events.push(Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Merge-gate advisory for `@opus`:\n- **Rule 1 Liveness Advisory**: 1/1 new `pub` symbol(s) have no detected production caller: `dead_fn` (fn at `src/lib.rs:1`).".to_string(),
+                },
+            ));
+        }
+
+        for _ in 0..evidence_adv {
+            events.push(Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Merge-gate advisory for `@opus`:\n- **Evidence Claim Advisory**: report claims a pass but the gate FAILED.".to_string(),
+                },
+            ));
+        }
+
+        events
+    }
+
+    #[test]
+    fn collect_trend_sessions_discovers_dir_and_flat_jsonl_orders_and_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let sessions_dir = hadron_dir.join("sessions");
+        std::fs::create_dir_all(sessions_dir.join("20261215_090000")).unwrap();
+        std::fs::create_dir_all(sessions_dir.join("20261217_090000")).unwrap();
+        std::fs::write(
+            sessions_dir.join("20261215_090000").join("field.jsonl"),
+            "",
+        )
+        .unwrap();
+        std::fs::write(sessions_dir.join("20261216_090000.jsonl"), "").unwrap();
+        std::fs::write(
+            sessions_dir.join("20261217_090000").join("field.jsonl"),
+            "",
+        )
+        .unwrap();
+        std::fs::write(sessions_dir.join("notes.txt"), "ignored").unwrap();
+        let active = hadron_dir.join("field.jsonl");
+        std::fs::write(&active, "").unwrap();
+
+        let all = collect_trend_sessions(&active, 10);
+        let ids: Vec<(&str, bool)> = all
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.is_active))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("20261215_090000", false),
+                ("20261216_090000", false),
+                ("20261217_090000", false),
+                ("active", true),
+            ]
+        );
+
+        let latest_two = collect_trend_sessions(&active, 2);
+        let latest_ids: Vec<&str> = latest_two.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(latest_ids, vec!["20261217_090000", "active"]);
+    }
+
+    #[test]
+    fn evaluate_field_trend_computes_deltas_and_formats_table_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let s1_dir = hadron_dir.join("sessions").join("20261216_100000");
+        let s2_dir = hadron_dir.join("sessions").join("20261217_100000");
+        std::fs::create_dir_all(&s1_dir).unwrap();
+        std::fs::create_dir_all(&s2_dir).unwrap();
+        let s1_path = s1_dir.join("field.jsonl");
+        let s2_path = s2_dir.join("field.jsonl");
+        let active_path = hadron_dir.join("field.jsonl");
+
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-16T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Session 1 (oldest, dropped by limit=2)
+        for ev in mk_session_events(base, 1, 0, &[10.0], 0, 0, 0, 0) {
+            hadron_lattice::io::append_event(&s1_path, &ev).unwrap();
+        }
+        // Session 2 (previous): 1 passed, 1 blocked -> 50.0% pass rate; gate_secs [20.0, 40.0] -> p50=30.0, p90=38.0; 1 double-wake, 1 misfire, 1 liveness + 1 evidence adv.
+        for ev in mk_session_events(base, 1, 1, &[20.0, 40.0], 1, 1, 1, 1) {
+            hadron_lattice::io::append_event(&s2_path, &ev).unwrap();
+        }
+        // Active (latest): 2 passed, 0 blocked -> 100.0% pass rate; gate_secs [10.0, 20.0] -> p50=15.0, p90=19.0; 0 double-wake, 0 misfire, 0 liveness + 1 evidence adv.
+        for ev in mk_session_events(base, 2, 0, &[10.0, 20.0], 0, 0, 0, 1) {
+            hadron_lattice::io::append_event(&active_path, &ev).unwrap();
+        }
+
+        let trend = evaluate_field_trend(&active_path, None, 2).unwrap();
+        assert_eq!(trend.requested_sessions, 2);
+        assert_eq!(trend.sessions.len(), 2);
+        assert_eq!(trend.sessions[0].session_id, "20261217_100000");
+        assert_eq!(trend.sessions[1].session_id, "active");
+
+        let delta = trend.latest_vs_previous.as_ref().expect("latest_vs_previous");
+        assert_eq!(delta.previous_session, "20261217_100000");
+        assert_eq!(delta.latest_session, "active");
+        assert!((delta.gate_pass_rate_delta.unwrap() - 0.5).abs() < 1e-6);
+        assert!((delta.gate_latency_p50_delta.unwrap() - (-15.0)).abs() < 1e-6);
+        assert!((delta.gate_latency_p90_delta.unwrap() - (-19.0)).abs() < 1e-6);
+        assert_eq!(delta.double_wake_delta, -1);
+        assert_eq!(delta.skill_misfires_delta, -1);
+        assert_eq!(delta.liveness_advisories_delta, -1);
+        assert_eq!(delta.evidence_claim_advisories_delta, 0);
+        assert_eq!(delta.total_advisories_delta, -1);
+
+        let md = trend.to_markdown();
+        assert!(md.contains("Trajectory Trend Report"), "{md}");
+        assert!(md.contains("| `20261217_100000` |"), "{md}");
+        assert!(md.contains("| `active` |"), "{md}");
+        assert!(md.contains("Latest vs Previous Delta (`20261217_100000` -> `active`)"), "{md}");
+        assert!(md.contains("| Gate pass rate | +50.0 pp |"), "{md}");
+        assert!(md.contains("| Gate latency p50 | -15.0s |"), "{md}");
+        assert!(md.contains("| Gate latency p90 | -19.0s |"), "{md}");
+        assert!(md.contains("| Double-wake incidents | -1 |"), "{md}");
+        assert!(md.contains("| Skill misfires | -1 |"), "{md}");
+        assert!(md.contains("| Advisories (total / liveness / evidence) | -1 (-1 / +0) |"), "{md}");
+
+        let json_str = trend.to_json_pretty().unwrap();
+        let roundtrip: TrajectoryTrendReport = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(roundtrip, trend);
+    }
+}
