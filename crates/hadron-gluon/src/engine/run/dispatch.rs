@@ -210,8 +210,8 @@ const BUDGET_WARNING_PREFIX: &str = "Session cost budget warning:";
 const BUDGET_CAP_PREFIX: &str = "Session cost budget reached:";
 
 /// Slice `events` to the active budget-notification window: strictly after both the most
-/// recent `/clear` command and any subsequent mutating `/budget` command (excluding
-/// read-only `/budget` / `/budget status`).
+/// recent `/clear` command and any subsequent mutating `/budget` command or Chamber
+/// `/budget` mutation confirmation (excluding read-only `/budget` / `/budget status`).
 pub(in crate::engine) fn budget_notice_window(events: &[Event]) -> &[Event] {
     let active = hadron_lattice::active_session_events(events);
     match active.iter().rposition(|e| {
@@ -220,6 +220,13 @@ pub(in crate::engine) fn budget_notice_window(events: &[Event]) -> &[Event] {
             if let Some(rest) = trimmed.strip_prefix("/budget") {
                 let arg = rest.trim();
                 return !arg.is_empty() && !arg.eq_ignore_ascii_case("status");
+            }
+        }
+        if e.from == Actor::Gluon {
+            if let Kind::Message { body } = &e.kind {
+                return body.starts_with("Session cost budget cap set to ")
+                    || body.starts_with("Session cost budget warning threshold set to ")
+                    || body.starts_with("Session cost budget cap cleared");
             }
         }
         false
@@ -524,5 +531,53 @@ mod budget_tests {
 
         engine.run_until_quiesce().await.unwrap();
         assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn budget_notice_window_resets_after_chamber_budget_mutation_notice() {
+        let mut warn = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: format_budget_warning_notice(4.20, 5.00, 80, 84.0),
+            },
+        );
+        warn.severity = Some(hadron_lattice::Severity::Warning);
+        let events_before = vec![warn.clone()];
+        assert!(budget_warning_already_emitted(&events_before, 5.00, 80));
+
+        // Chamber `/budget 10` / `/budget 5` posts an Actor::Gluon confirmation message
+        // (not a Kind::Command event); reverting to $5.00 must re-allow the alert.
+        let mut events_after = vec![
+            warn,
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: "Session cost budget cap set to `$5.00`.\nActive session spend: `$4.20`."
+                        .into(),
+                },
+            ),
+        ];
+        assert!(!budget_warning_already_emitted(&events_after, 5.00, 80));
+
+        // Read-only status notices must NOT reset the dedup window.
+        let mut warn2 = Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: format_budget_warning_notice(4.20, 5.00, 80, 84.0),
+            },
+        );
+        warn2.severity = Some(hadron_lattice::Severity::Warning);
+        events_after.push(warn2);
+        events_after.push(Event::new(
+            Actor::Gluon,
+            None,
+            Kind::Message {
+                body: "Session cost budget: `$4.20` / `$5.00` (`84%`, warn at `80%`).".into(),
+            },
+        ));
+        assert!(budget_warning_already_emitted(&events_after, 5.00, 80));
     }
 }
