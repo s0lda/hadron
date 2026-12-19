@@ -2121,51 +2121,55 @@ impl super::Chamber {
             .border_1()
             .border_color(theme::hairline_border())
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(IconName::Search).xsmall().text_color(theme::text_muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                                this.clear_chat_filter(window, cx);
-                                window.focus(&this.input.focus_handle(cx), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(Input::new(&self.chat_search_input).xsmall()),
-                    )
-                    .child(
-                        div()
+                widgets::compact_search_row(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            this.clear_chat_filter(window, cx);
+                            window.focus(&this.input.focus_handle(cx), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(Input::new(&self.chat_search_input).xsmall().w_full()),
+                    Some(
+                        h_flex()
                             .flex_none()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(format!("{shown} / {total}")),
-                    )
-                    .when(has_active_filter, |el| {
-                        el.child(
-                            widgets::chip_button("chat-search-clear")
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Clear search query & role filter").build(window, cx)
-                                })
-                                .child("Clear")
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{shown} / {total}")),
+                            )
+                            .when(has_active_filter, |el| {
+                                el.child(
+                                    widgets::chip_button("chat-search-clear")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Clear search query & role filter")
+                                                .build(window, cx)
+                                        })
+                                        .child("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_chat_search_query_keep_open(window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                widgets::search_clear_button(
+                                    "chat-search-close",
+                                    "Close search (Esc)",
+                                )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_chat_search_query_keep_open(window, cx);
+                                    this.clear_chat_filter(window, cx);
+                                    window.focus(&this.input.focus_handle(cx), cx);
                                 })),
-                        )
-                    })
-                    .child(
-                        widgets::chip_button("chat-search-close")
-                            .px_1p5()
-                            .tooltip(|window, cx| Tooltip::new("Close search (Esc)").build(window, cx))
-                            .child(Icon::new(IconName::Close).xsmall())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clear_chat_filter(window, cx);
-                                window.focus(&this.input.focus_handle(cx), cx);
-                            })),
+                            )
+                            .into_any_element(),
                     ),
+                )
+                .w_full(),
             )
             .child(
                 h_flex()
@@ -2466,53 +2470,45 @@ impl super::Chamber {
             .gap_1p5()
             .pb_2()
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                                if this.has_active_log_filter(cx) {
-                                    this.clear_log_filter(window, cx);
-                                } else {
-                                    window.focus(&this.input.focus_handle(cx), cx);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                            }))
-                            .child(Input::new(&self.log_search_input).xsmall()),
-                    )
-                    .child(
-                        div()
+                widgets::compact_search_row(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            if this.has_active_log_filter(cx) {
+                                this.clear_log_filter(window, cx);
+                            } else {
+                                window.focus(&this.input.focus_handle(cx), cx);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(Input::new(&self.log_search_input).xsmall().w_full()),
+                    Some(
+                        h_flex()
                             .flex_none()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(format!("{shown} / {total}")),
-                    )
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .id("log-filter-clear")
-                                .flex_none()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(theme::bg_surface())
-                                .border_1()
-                                .border_color(theme::glass_highlight())
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .hover(|s| s.text_color(theme::text()))
-                                .child("Clear")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_log_filter(window, cx);
-                                })),
-                        )
-                    }),
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{shown} / {total}")),
+                            )
+                            .when(active, |el| {
+                                el.child(
+                                    widgets::chip_button("log-filter-clear")
+                                        .child("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_log_filter(window, cx);
+                                        })),
+                                )
+                            })
+                            .into_any_element(),
+                    ),
+                )
+                .w_full(),
             )
             .child(
                 h_flex()

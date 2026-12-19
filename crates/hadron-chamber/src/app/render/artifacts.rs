@@ -389,41 +389,21 @@ impl Chamber {
                     .child(count_text),
             );
 
-        let search_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1p5()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.artifact_filter_input).xsmall().w_full()),
-            )
-            .when(has_query, |row| {
-                row.child(
-                    widgets::chip_button("artifact-filter-clear")
-                        .px_1p5()
-                        .py_0p5()
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Clear artifact search").build(window, cx)
-                        })
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.artifact_filter_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.artifact_filter_query.clear();
-                            cx.notify();
-                        })),
-                )
-            });
+        let search_bar = widgets::compact_search_row(
+            Input::new(&self.artifact_filter_input).xsmall().w_full(),
+            has_query.then(|| {
+                widgets::search_clear_button("artifact-filter-clear", "Clear artifact search")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.artifact_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.artifact_filter_query.clear();
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }),
+        )
+        .w_full()
+        .flex_shrink_0();
 
         let mut filter_bar = h_flex().w_full().flex_shrink_0().gap_1().flex_wrap();
         for (ix, (label, kind_opt)) in ARTIFACT_KIND_FILTERS.iter().enumerate() {

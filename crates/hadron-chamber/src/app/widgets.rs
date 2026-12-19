@@ -1060,12 +1060,18 @@ pub(super) fn capsule_tab_bar(id: impl Into<gpui::ElementId>) -> gpui::Stateful<
 }
 
 /// Shared capsule tab pill with stable 1px border geometry, elevated active state, and hover wash.
+/// Always lays out multi-child contents (e.g. icon + label + badge) inline on a single horizontal row.
 pub(super) fn capsule_tab_pill(
     id: impl Into<gpui::ElementId>,
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1()
         .flex_shrink_0()
         .px_3()
         .py_1()
@@ -1084,6 +1090,41 @@ pub(super) fn capsule_tab_pill(
                 .text_color(theme::text_muted())
                 .hover(|h| h.text_color(theme::text()).bg(theme::surface_hover()))
         })
+}
+
+/// Shared compact search/filter input row: leading muted search icon, `flex_1().min_w_0()`
+/// input slot, click `stop_propagation()` so enclosing panels don't steal focus, and an
+/// optional trailing slot (clear button, match count, or action cluster). Callers chain
+/// container sizing (`w_full()`, `flex_1()`, `min_w(...)`, `max_w(...)`, `pb_*()`).
+pub(super) fn compact_search_row(
+    input: impl gpui::IntoElement,
+    trailing: Option<gpui::AnyElement>,
+) -> gpui::Div {
+    h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Icon::new(IconName::Search)
+                .xsmall()
+                .flex_shrink_0()
+                .text_color(theme::text_muted()),
+        )
+        .child(div().flex_1().min_w_0().child(input))
+        .when_some(trailing, |row, el| row.child(el))
+}
+
+/// Shared compact clear button (`×`) for `compact_search_row` trailing slots.
+pub(super) fn search_clear_button(
+    id: impl Into<gpui::ElementId>,
+    tooltip_text: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    chip_button(id)
+        .px_1p5()
+        .py_0p5()
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+        .child(Icon::new(IconName::Close).xsmall())
 }
 
 /// A swarm task's state badge. Mirrors [`mode_tag`]/[`effort_tag`]'s outlined-chip
@@ -3329,7 +3370,8 @@ mod draft_tests {
                 && fg_code.contains("IconName::Plus")
                 && (fg_code.contains("IconName::Copy") || fg_code.contains("Clipboard::new"))
                 && fg_code.contains("IconName::File")
-                && fg_code.contains("IconName::Search"),
+                && (fg_code.contains("IconName::Search")
+                    || fg_code.contains("widgets::compact_search_row(")),
             "features_graph.rs must route widgets and icons through SSOT primitives"
         );
         assert!(
@@ -3342,8 +3384,10 @@ mod draft_tests {
                 && chat_code.contains("widgets::capsule_tab_pill(")
                 && chat_code.contains("widgets::chip_button(")
                 && chat_code.contains("widgets::empty_state(")
-                && chat_code.contains("IconName::Close")
-                && chat_code.contains("IconName::Search")
+                && (chat_code.contains("IconName::Close")
+                    || chat_code.contains("widgets::search_clear_button("))
+                && (chat_code.contains("IconName::Search")
+                    || chat_code.contains("widgets::compact_search_row("))
                 && (chat_code.contains("IconName::Copy") || chat_code.contains("Clipboard::new"))
                 && chat_code.contains("IconName::ArrowDown"),
             "chat.rs must route tabs, actions, and icons through SSOT primitives"
@@ -3552,5 +3596,50 @@ pub fn trailing_prod_after_inline_tests() {
             actions_prod.len() > 10_000 && actions_prod.contains("fn "),
             "prod_code_only must not truncate actions/mod.rs at early `#[cfg(test)] mod tests;`"
         );
+    }
+
+    #[test]
+    fn capsule_tab_pill_keeps_multi_child_contents_inline_and_compact_search_row_is_shared() {
+        let src = prod_code_only(include_str!("widgets.rs"));
+        let pill_start = src
+            .find("fn capsule_tab_pill(")
+            .expect("capsule_tab_pill must exist in widgets.rs");
+        let pill_end = src[pill_start..]
+            .find("\npub(super) fn ")
+            .map(|rel| pill_start + rel)
+            .unwrap_or(src.len());
+        let pill_body = &src[pill_start..pill_end];
+        for required in [
+            ".flex()",
+            ".flex_row()",
+            ".items_center()",
+            ".justify_center()",
+            ".gap_1()",
+        ] {
+            assert!(
+                pill_body.contains(required),
+                "widgets::capsule_tab_pill must call `{required}` so icon + label + badge stay inline"
+            );
+        }
+
+        let search_start = src
+            .find("fn compact_search_row(")
+            .expect("compact_search_row must exist in widgets.rs");
+        let search_end = src[search_start..]
+            .find("\npub(super) fn ")
+            .map(|rel| search_start + rel)
+            .unwrap_or(src.len());
+        let search_body = &src[search_start..search_end];
+        for required in [
+            "IconName::Search",
+            "stop_propagation()",
+            ".flex_1()",
+            ".min_w_0()",
+        ] {
+            assert!(
+                search_body.contains(required),
+                "widgets::compact_search_row must include `{required}`"
+            );
+        }
     }
 }

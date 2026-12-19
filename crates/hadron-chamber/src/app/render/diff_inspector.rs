@@ -1247,43 +1247,23 @@ impl Chamber {
             .w_full()
             .gap_1p5()
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1p5()
-                    // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
-                    // and stealing focus back to `this.git_focus`.
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Icon::new(IconName::Search)
-                            .xsmall()
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.diff3way_filter_input).xsmall().w_full()),
-                    )
-                    .when(has_query, |row| {
-                        row.child(
-                            widgets::chip_button("diff3way-filter-clear")
-                                .px_1p5()
-                                .py_0p5()
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Clear file filter").build(window, cx)
-                                })
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.diff3way_filter_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.diff3way_filter_query.clear();
-                                    this.rebuild_diff3way_rows();
-                                    cx.notify();
-                                })),
-                        )
+                // Click `stop_propagation` inside `compact_search_row` prevents `git-tab-panel`
+                // from stealing focus back to `this.git_focus`.
+                widgets::compact_search_row(
+                    Input::new(&self.diff3way_filter_input).xsmall().w_full(),
+                    has_query.then(|| {
+                        widgets::search_clear_button("diff3way-filter-clear", "Clear file filter")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.diff3way_filter_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.diff3way_filter_query.clear();
+                                this.rebuild_diff3way_rows();
+                                cx.notify();
+                            }))
+                            .into_any_element()
                     }),
+                )
+                .w_full(),
             )
             .child(
                 h_flex()

@@ -1127,11 +1127,23 @@ pub(super) fn swarm_eval_trend_box(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::text_muted())
                 .child(div().flex_1().min_w_0().child("Session"))
-                .child(div().w(px(40.0)).flex_shrink_0().child("Turns"))
-                .child(div().w(px(32.0)).flex_shrink_0().child("Err"))
+                .child(div().w(px(40.0)).flex_shrink_0().text_right().child("Turns"))
+                .child(div().w(px(32.0)).flex_shrink_0().text_right().child("Err"))
                 .child(div().w(px(86.0)).flex_shrink_0().child("Gate"))
-                .child(div().w(px(54.0)).flex_shrink_0().child("Gate p50"))
-                .child(div().w(px(62.0)).flex_shrink_0().child("DW/Mis/Adv")),
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("Gate p50"),
+                )
+                .child(
+                    div()
+                        .w(px(68.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("DW/Mis/Adv"),
+                ),
         );
 
     for (ix, row) in rows.into_iter().enumerate() {
@@ -1162,7 +1174,12 @@ pub(super) fn swarm_eval_trend_box(
                 .rounded_sm()
                 .bg(theme::bg_elevated())
                 .border_1()
-                .border_color(theme::hairline_border())
+                .border_color(if row.is_active {
+                    theme::accent().opacity(0.35).into()
+                } else {
+                    theme::hairline_border()
+                })
+                .hover(|s| s.bg(theme::surface_hover()).border_color(theme::border()))
                 .text_xs()
                 .child(
                     div()
@@ -1190,6 +1207,7 @@ pub(super) fn swarm_eval_trend_box(
                     div()
                         .w(px(40.0))
                         .flex_shrink_0()
+                        .text_right()
                         .text_color(theme::text_secondary())
                         .child(row.turns.to_string()),
                 )
@@ -1197,6 +1215,7 @@ pub(super) fn swarm_eval_trend_box(
                     div()
                         .w(px(32.0))
                         .flex_shrink_0()
+                        .text_right()
                         .text_color(err_color)
                         .child(row.turn_errors.to_string()),
                 )
@@ -1212,13 +1231,15 @@ pub(super) fn swarm_eval_trend_box(
                     div()
                         .w(px(54.0))
                         .flex_shrink_0()
+                        .text_right()
                         .text_color(theme::text_secondary())
                         .child(row.gate_p50_label),
                 )
                 .child(
                     div()
-                        .w(px(62.0))
+                        .w(px(68.0))
                         .flex_shrink_0()
+                        .text_right()
                         .text_color(adv_color)
                         .child(format!(
                             "{}/{}/{}",

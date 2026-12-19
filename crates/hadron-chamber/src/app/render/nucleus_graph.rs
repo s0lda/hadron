@@ -1744,41 +1744,22 @@ impl super::Chamber {
                     ),
             )
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w(px(150.0))
-                    .max_w(px(260.0))
-                    .items_center()
-                    .gap_1p5()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Icon::new(IconName::Search)
-                            .xsmall()
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.nucleus_search_input).xsmall().w_full()),
-                    )
-                    .when(has_query, |row| {
-                        row.child(
-                            widgets::chip_button("nucleus-search-clear")
-                                .px_1p5()
-                                .py_0p5()
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Clear note search").build(window, cx)
-                                })
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.nucleus_search_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.visualizer_nucleus_query.clear();
-                                    cx.notify();
-                                })),
-                        )
+                widgets::compact_search_row(
+                    Input::new(&self.nucleus_search_input).xsmall().w_full(),
+                    has_query.then(|| {
+                        widgets::search_clear_button("nucleus-search-clear", "Clear note search")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.nucleus_search_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.visualizer_nucleus_query.clear();
+                                cx.notify();
+                            }))
+                            .into_any_element()
                     }),
+                )
+                .flex_1()
+                .min_w(px(150.0))
+                .max_w(px(260.0)),
             )
             .when(is_orphan_filter && !orphans_for_bulk.is_empty(), |bar| {
                 let orphans_to_index = orphans_for_bulk.clone();

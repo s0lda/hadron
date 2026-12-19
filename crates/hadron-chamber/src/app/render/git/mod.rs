@@ -842,42 +842,24 @@ impl Chamber {
             )
             .child(fetch_btn);
 
-        let search_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_1p5()
-            .pb_2()
-            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
-            // and stealing focus back to `this.git_focus`.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.git_branch_filter_input).xsmall().w_full()),
-            )
-            .when(has_query, |row| {
-                row.child(
-                    widgets::chip_button("git-branch-filter-clear")
-                        .px_1p5()
-                        .py_0p5()
-                        .tooltip(|window, cx| Tooltip::new("Clear branch filter").build(window, cx))
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.git_branch_filter_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.git_branch_filter_query.clear();
-                            this.git_cursor_branch = None;
-                            cx.notify();
-                        })),
-                )
-            });
+        // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
+        // and stealing focus back to `this.git_focus` (handled by `compact_search_row`).
+        let search_bar = widgets::compact_search_row(
+            Input::new(&self.git_branch_filter_input).xsmall().w_full(),
+            has_query.then(|| {
+                widgets::search_clear_button("git-branch-filter-clear", "Clear branch filter")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.git_branch_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.git_branch_filter_query.clear();
+                        this.git_cursor_branch = None;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }),
+        )
+        .w_full()
+        .pb_2();
 
         let rows: gpui::AnyElement = if self.git_branches.is_none() && self.git_remote_branches.is_none() {
             Self::muted("Loading branches...").into_any_element()

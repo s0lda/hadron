@@ -1279,6 +1279,16 @@ pub fn actor_hue(actor: &str) -> Rgba {
     }
 }
 
+/// Choose a high-contrast foreground color (`#0f0f0f` vs `#ffffff`) for a solid semantic fill.
+pub fn contrast_foreground_for_bg(bg: Rgba) -> Hsla {
+    let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+    if lum >= 0.42 {
+        rgb(0x0f0f0f).into()
+    } else {
+        rgb(0xffffff).into()
+    }
+}
+
 #[cfg(test)]
 static THEME_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2388,6 +2398,30 @@ mod tests {
         set_active_custom_theme(Some(crate::config::ThemeDefinition::preset_daylight()));
         assert_eq!(caret(), text());
         assert!(contrast_ratio(caret(), input_bg()) >= 7.0);
+    }
+
+    #[test]
+    fn contrast_foreground_for_bg_switches_at_luminance_threshold() {
+        let dark_ink: Hsla = rgb(0x0f0f0f).into();
+        let light_ink: Hsla = rgb(0xffffff).into();
+
+        // Dark fills (Obsidian canvas, deep violet, dark red) pick white ink.
+        assert_eq!(contrast_foreground_for_bg(rgb(0x0f0f0f)), light_ink);
+        assert_eq!(contrast_foreground_for_bg(rgb(0x1f2328)), light_ink);
+        assert_eq!(contrast_foreground_for_bg(rgb(0x7c3aed)), light_ink);
+        assert_eq!(contrast_foreground_for_bg(rgb(0xcf222e)), light_ink);
+
+        // Light/bright fills (pure white, amber, bright green, Daylight paper) pick dark ink.
+        assert_eq!(contrast_foreground_for_bg(rgb(0xffffff)), dark_ink);
+        assert_eq!(contrast_foreground_for_bg(rgb(0xf8fafc)), dark_ink);
+        assert_eq!(contrast_foreground_for_bg(rgb(0xe5c07b)), dark_ink);
+        assert_eq!(contrast_foreground_for_bg(rgb(0x62c073)), dark_ink);
+
+        // Boundary check around 0.42 relative channel sum.
+        let just_below = Rgba { r: 0.41, g: 0.41, b: 0.41, a: 1.0 };
+        let at_threshold = Rgba { r: 0.42, g: 0.42, b: 0.42, a: 1.0 };
+        assert_eq!(contrast_foreground_for_bg(just_below), light_ink);
+        assert_eq!(contrast_foreground_for_bg(at_threshold), dark_ink);
     }
 }
 

@@ -409,45 +409,25 @@ impl Chamber {
                     .child(snapshot_toggle),
             );
 
-        let search_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_1p5()
-            .pb_1()
-            // Prevent clicks inside the filter input from bubbling up to `git-tab-panel`
-            // and stealing focus back to `this.git_focus`.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.git_graph_filter_input).xsmall().w_full()),
-            )
-            .when(has_query, |row| {
-                row.child(
-                    widgets::chip_button("git-graph-filter-clear")
-                        .px_1p5()
-                        .py_0p5()
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Clear commit filter").build(window, cx)
-                        })
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.git_graph_filter_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.git_graph_filter_query.clear();
-                            this.git_cursor_graph = None;
-                            this.rebuild_graph_rows();
-                            cx.notify();
-                        })),
-                )
-            });
+        // Click `stop_propagation` inside `compact_search_row` prevents `git-tab-panel`
+        // from stealing focus back to `this.git_focus`.
+        let search_bar = widgets::compact_search_row(
+            Input::new(&self.git_graph_filter_input).xsmall().w_full(),
+            has_query.then(|| {
+                widgets::search_clear_button("git-graph-filter-clear", "Clear commit filter")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.git_graph_filter_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.git_graph_filter_query.clear();
+                        this.git_cursor_graph = None;
+                        this.rebuild_graph_rows();
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }),
+        )
+        .w_full()
+        .pb_1();
 
         // Rows come from `git_graph_rows` (rebuilt on load, query change, and search),
         // never re-parsed here: this function runs on every hover transition.
