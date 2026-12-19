@@ -1621,6 +1621,22 @@ mod tests {
         );
     }
 
+    fn line_aligned_window(src: &str, anchor_idx: usize, max_bytes: usize) -> &str {
+        let start = src[..anchor_idx].rfind('\n').map_or(0, |n| n + 1);
+        let mut end = src.len().min(start.saturating_add(max_bytes));
+        while end < src.len() && !src.is_char_boundary(end) {
+            end += 1;
+        }
+        if end < src.len() {
+            if let Some(rel_nl) = src[end..].find('\n') {
+                end += rel_nl + 1;
+            } else {
+                end = src.len();
+            }
+        }
+        &src[start..end]
+    }
+
     fn verify_crates_canvas_overlay_guards(src: &str) -> Result<(), &'static str> {
         let prod_with_str = crate::app::widgets::prod_code_with_strings(src);
 
@@ -1628,11 +1644,8 @@ mod tests {
         let card_idx = prod_with_str
             .find("crate-node-card-")
             .ok_or("crate-node-card element must exist")?;
-        let card_start = prod_with_str[..card_idx]
-            .rfind('\n')
-            .map_or(0, |n| n + 1);
         let card_window = crate::app::widgets::strip_comments_and_string_literals(
-            &prod_with_str[card_start..prod_with_str.len().min(card_start + 4500)],
+            line_aligned_window(&prod_with_str, card_idx, 4500),
             true,
         );
         if !card_window.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
@@ -1646,7 +1659,7 @@ mod tests {
         let legend_idx = prod_with_str
             .find(".id(\"crates-canvas-legend\")")
             .ok_or("#crates-canvas-legend must exist")?;
-        let legend_raw = &prod_with_str[legend_idx..prod_with_str.len().min(legend_idx + 2400)];
+        let legend_raw = line_aligned_window(&prod_with_str, legend_idx, 2400);
         let legend_code = crate::app::widgets::strip_comments_and_string_literals(legend_raw, true);
         if !legend_code.contains(".on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())")
             || !legend_code.contains(".on_mouse_up(")
@@ -1665,7 +1678,7 @@ mod tests {
             .find(".id(\"crates-canvas-container\")")
             .ok_or("#crates-canvas-container must exist")?;
         let canvas_code = crate::app::widgets::strip_comments_and_string_literals(
-            &prod_with_str[canvas_idx..prod_with_str.len().min(canvas_idx + 3500)],
+            line_aligned_window(&prod_with_str, canvas_idx, 3500),
             true,
         );
         if !canvas_code.contains("ev.click_count >= 2")
@@ -1702,5 +1715,28 @@ mod tests {
             verify_crates_canvas_overlay_guards(spoofed_in_strings_and_comments).is_err(),
             "commented or string-literal handlers must not satisfy crates_graph overlay guard"
         );
+    }
+
+    #[test]
+    fn crates_canvas_overlay_guards_handle_multibyte_utf8_near_window_boundaries() {
+        let pad = "─".repeat(900); // 2700 UTF-8 bytes of 3-byte `─` chars
+        let synthetic = format!(
+            "fn demo() {{\n\
+             let _a = \"crate-node-card-\"; // {pad}\n\
+             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             .id(\"crates-canvas-legend\") // {pad}\n\
+             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())\n\
+             let _z = (\"crates-zoom-out\", \"crates-zoom-in\", \"crates-canvas-reset\");\n\
+             .id(\"crates-canvas-container\") // {pad}\n\
+             let _ev = ev.click_count >= 2;\n\
+             .on_mouse_move(|_, _, _| {{}})\n\
+             .on_mouse_up_out(MouseButton::Left, |_, _, _| {{}})\n\
+             .on_scroll(|_, _, _| {{}})\n\
+             }}\n"
+        );
+        verify_crates_canvas_overlay_guards(&synthetic)
+            .unwrap_or_else(|err| panic!("unexpected failure with multi-byte padding: {err}"));
     }
 }

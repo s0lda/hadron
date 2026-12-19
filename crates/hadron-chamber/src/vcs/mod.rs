@@ -42,7 +42,7 @@ pub use github::{
     remediated_dependabot_alert_numbers,
 };
 #[cfg(test)]
-pub(super) use github::parse_dependabot_alerts_json;
+use github::parse_dependabot_alerts_json;
 #[cfg(feature = "gui")]
 pub(crate) use github::truncate_utf8_bytes;
 pub use graph::{

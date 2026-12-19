@@ -338,7 +338,7 @@ pub struct TrajectoryTrendReport {
     pub schema_version: u32,
     pub requested_sessions: usize,
     pub sessions: Vec<TrendSessionSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub latest_vs_previous: Option<TrendDelta>,
 }
 
@@ -2732,6 +2732,33 @@ mod trend_tests {
         assert!(md.contains("| Advisories (total / liveness / evidence) | -1 (-1 / +0) |"), "{md}");
 
         let json_str = trend.to_json_pretty().unwrap();
+        let roundtrip: TrajectoryTrendReport = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(roundtrip, trend);
+    }
+
+    #[test]
+    fn evaluate_field_trend_single_session_serializes_null_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        let active_path = hadron_dir.join("field.jsonl");
+
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for ev in mk_session_events(base, 1, 0, &[12.0], 0, 0, 0, 0) {
+            hadron_lattice::io::append_event(&active_path, &ev).unwrap();
+        }
+
+        let trend = evaluate_field_trend(&active_path, None, 5).unwrap();
+        assert_eq!(trend.sessions.len(), 1);
+        assert!(trend.latest_vs_previous.is_none());
+
+        let json_str = trend.to_json_pretty().unwrap();
+        assert!(
+            json_str.contains("\"latest_vs_previous\": null"),
+            "single-session JSON report must explicitly emit null delta: {json_str}"
+        );
         let roundtrip: TrajectoryTrendReport = serde_json::from_str(&json_str).unwrap();
         assert_eq!(roundtrip, trend);
     }

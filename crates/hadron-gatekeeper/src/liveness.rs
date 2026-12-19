@@ -101,92 +101,169 @@ fn is_test_path(path: &str) -> bool {
     ["/benches/", "/examples/"].iter().any(|d| p.contains(d))
 }
 
+/// Resolve the crate root bucket for a workspace-relative path so cross-file
+/// module-split matching is scoped within the same crate (e.g. `crates/<name>`).
+fn crate_bucket(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if let Some(rest) = norm.strip_prefix("crates/") {
+        if let Some(crate_name) = rest.split('/').find(|s| !s.is_empty()) {
+            return format!("crates/{crate_name}");
+        }
+    }
+    if let Some((prefix, _)) = norm.split_once("/src/") {
+        return prefix.to_string();
+    }
+    if norm.starts_with("src/") || !norm.contains('/') {
+        return String::new();
+    }
+    norm.split('/').next().unwrap_or("").to_string()
+}
+
+/// Parse `@@ -old[,old_count] +new[,new_count] @@ ...` (with `hunk` already
+/// stripped of `"@@ "`), returning `(old_count, new_start, new_count)`.
+fn parse_hunk_header(hunk: &str) -> (usize, usize, usize) {
+    let mut old_count = 0usize;
+    let mut new_start = 0usize;
+    let mut new_count = 0usize;
+    for tok in hunk.split_whitespace() {
+        if tok == "@@" {
+            break;
+        }
+        if let Some(old) = tok.strip_prefix('-') {
+            old_count = match old.split_once(',') {
+                Some((_, c)) => c.parse().unwrap_or(0),
+                None => {
+                    let start: usize = old.parse().unwrap_or(0);
+                    usize::from(start > 0)
+                }
+            };
+        } else if let Some(new_tok) = tok.strip_prefix('+') {
+            match new_tok.split_once(',') {
+                Some((s, c)) => {
+                    new_start = s.parse().unwrap_or(0);
+                    new_count = c.parse().unwrap_or(0);
+                }
+                None => {
+                    new_start = new_tok.parse().unwrap_or(0);
+                    new_count = usize::from(new_start > 0);
+                }
+            }
+        }
+    }
+    (old_count, new_start, new_count)
+}
+
 /// New `pub` items in the `+` lines of production `.rs` files of a unified diff.
 ///
-/// Items whose `(kind, symbol)` already appeared as a `pub` definition on a `-`
-/// line in a production `.rs` file of the same diff (whether an in-file refactor/
-/// reorder or a cross-file module split, including deleted source files) are
-/// treated as existing public symbols rather than newly introduced ones, whereas
-/// private-to-`pub` (`-fn foo` → `+pub fn foo`), `pub(crate)`-to-`pub` promotions,
-/// item-kind changes, and moves out of `#[cfg(test)]` still enter the candidate
-/// list (both in-file and cross-file). Count-matched per `(kind, symbol)` so one
-/// removal cancels at most one addition.
+/// Items whose `(crate_bucket, kind, symbol)` already appeared as a `pub` definition
+/// on a `-` line in a production `.rs` file of the same crate in the same diff
+/// (whether an in-file refactor/reorder or an intra-crate module split, including
+/// deleted source files) are treated as existing public symbols rather than newly
+/// introduced ones, whereas cross-crate additions, private-to-`pub` (`-fn foo` →
+/// `+pub fn foo`), `pub(crate)`-to-`pub` promotions, item-kind changes, and moves
+/// out of `#[cfg(test)]` still enter the candidate list. Count-matched per
+/// `(crate_bucket, kind, symbol)` so one removal cancels at most one addition.
 fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
-    let mut removed_pub_counts: std::collections::HashMap<(String, String), usize> =
+    let mut removed_pub_counts: std::collections::HashMap<(String, String, String), usize> =
         std::collections::HashMap::new();
     let mut file: Option<String> = None;
-    let mut old_file_is_prod = false;
+    let mut old_crate_bucket: Option<String> = None;
     let mut file_lines: Vec<String> = Vec::new();
     let mut file_cfg_mask: Vec<bool> = Vec::new();
     let mut new_line = 0usize;
+    let mut in_hunk = false;
+    let mut saw_diff_git = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
     let mut diff_cfg_test = CfgTestTracker::new();
     let mut old_cfg_test = CfgTestTracker::new();
     for raw in diff.lines() {
         if raw.starts_with("diff ") {
+            saw_diff_git = true;
+            in_hunk = false;
+            old_rem = 0;
+            new_rem = 0;
             file = None;
-            old_file_is_prod = false;
+            old_crate_bucket = None;
             file_lines.clear();
             file_cfg_mask.clear();
             diff_cfg_test.reset();
             old_cfg_test.reset();
             continue;
         }
-        if let Some(path) = raw.strip_prefix("--- ") {
-            let path = path.trim().trim_start_matches("a/");
-            old_file_is_prod =
-                path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path);
-            old_cfg_test.reset();
-            continue;
-        }
-        if let Some(path) = raw.strip_prefix("+++ ") {
-            let path = path.trim().trim_start_matches("b/");
-            file = (path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path))
-                .then(|| path.to_string());
-            file_lines = file
-                .as_ref()
-                .and_then(|f| std::fs::read_to_string(workspace_root.join(f)).ok())
-                .map(|s| s.lines().map(str::to_string).collect())
-                .unwrap_or_default();
-            let refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
-            file_cfg_mask = if refs.is_empty() {
-                Vec::new()
-            } else {
-                CfgTestTracker::cfg_test_line_mask(&refs)
-            };
-            diff_cfg_test.reset();
-            continue;
-        }
-        if raw.starts_with("index ") {
-            continue;
+        let hunk_exhausted = !saw_diff_git && old_rem == 0 && new_rem == 0;
+        if !in_hunk || hunk_exhausted {
+            if let Some(path) = raw.strip_prefix("--- ") {
+                in_hunk = false;
+                let path = path.trim();
+                let path = path.strip_prefix("a/").unwrap_or(path);
+                old_crate_bucket = (path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path))
+                    .then(|| crate_bucket(path));
+                old_cfg_test.reset();
+                continue;
+            }
+            if let Some(path) = raw.strip_prefix("+++ ") {
+                in_hunk = false;
+                let path = path.trim();
+                let path = path.strip_prefix("b/").unwrap_or(path);
+                file = (path.ends_with(".rs") && path != "/dev/null" && !is_test_path(path))
+                    .then(|| path.to_string());
+                file_lines = file
+                    .as_ref()
+                    .and_then(|f| std::fs::read_to_string(workspace_root.join(f)).ok())
+                    .map(|s| s.lines().map(str::to_string).collect())
+                    .unwrap_or_default();
+                let refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
+                file_cfg_mask = if refs.is_empty() {
+                    Vec::new()
+                } else {
+                    CfgTestTracker::cfg_test_line_mask(&refs)
+                };
+                diff_cfg_test.reset();
+                continue;
+            }
+            if raw.starts_with("index ") {
+                continue;
+            }
         }
         if let Some(hunk) = raw.strip_prefix("@@ ") {
             // `@@ -a,b +c,d @@` → next new-file line is c.
-            new_line = hunk
-                .split_whitespace()
-                .find_map(|t| t.strip_prefix('+'))
-                .and_then(|t| t.split(',').next()?.parse().ok())
-                .unwrap_or(0);
+            let (parsed_old_rem, parsed_new_line, parsed_new_rem) = parse_hunk_header(hunk);
+            new_line = parsed_new_line;
+            old_rem = parsed_old_rem;
+            new_rem = parsed_new_rem;
+            in_hunk = true;
             let ctx = hunk_context_after_at(raw);
             diff_cfg_test.enter_hunk_context(ctx);
             old_cfg_test.enter_hunk_context(ctx);
             continue;
         }
+        if !in_hunk {
+            continue;
+        }
         let (is_added, text) = match raw.chars().next() {
-            Some('+') => (true, &raw[1..]),
+            Some('+') => {
+                new_rem = new_rem.saturating_sub(1);
+                (true, &raw[1..])
+            }
             Some(' ') => {
-                if old_file_is_prod || file.is_some() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                if old_crate_bucket.is_some() || file.is_some() {
                     old_cfg_test.step_line(&raw[1..]);
                 }
                 (false, &raw[1..])
             }
             Some('-') => {
-                if old_file_is_prod {
+                old_rem = old_rem.saturating_sub(1);
+                if let Some(old_bucket) = old_crate_bucket.as_ref() {
                     let in_old_test = old_cfg_test.step_line(&raw[1..]);
                     if !in_old_test {
                         if let Some(cap) = def_re().captures(&raw[1..]) {
                             *removed_pub_counts
-                                .entry((cap[1].to_string(), cap[2].to_string()))
+                                .entry((old_bucket.clone(), cap[1].to_string(), cap[2].to_string()))
                                 .or_insert(0) += 1;
                         }
                     }
@@ -219,7 +296,7 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
         });
     }
     out.retain(|c| {
-        let key = (c.kind.clone(), c.symbol.clone());
+        let key = (crate_bucket(&c.file_path), c.kind.clone(), c.symbol.clone());
         if let Some(count) = removed_pub_counts.get_mut(&key) {
             if *count > 0 {
                 *count -= 1;
@@ -956,5 +1033,96 @@ diff --git a/crates/a/src/y.rs b/crates/a/src/y.rs
             "pub items deleted from #[cfg(test)] and added in production (in-file or cross-file) must still be audited: {report:?}"
         );
         assert_eq!(report.checked_symbols, 3);
+    }
+
+    #[test]
+    fn cross_crate_removal_does_not_mask_new_unwired_symbol_in_other_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "crates/alpha/src/old.rs", "// old.rs\n");
+        write(root, "crates/alpha/src/split.rs", "pub fn same_crate_split() {}\n");
+        write(root, "crates/beta/src/new_mod.rs", "pub fn new() {}\n");
+
+        let diff = "\
+diff --git a/crates/alpha/src/old.rs b/crates/alpha/src/old.rs
+--- a/crates/alpha/src/old.rs
++++ b/crates/alpha/src/old.rs
+@@ -1,2 +1,1 @@
+-pub fn new() {}
+-pub fn same_crate_split() {}
++// old.rs
+diff --git a/crates/alpha/src/split.rs b/crates/alpha/src/split.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alpha/src/split.rs
+@@ -0,0 +1,1 @@
++pub fn same_crate_split() {}
+diff --git a/crates/beta/src/new_mod.rs b/crates/beta/src/new_mod.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/beta/src/new_mod.rs
+@@ -0,0 +1,1 @@
++pub fn new() {}
+";
+        let report = audit_diff_liveness(root, diff, None);
+        let unwired: Vec<(&str, &str)> = report
+            .unwired
+            .iter()
+            .map(|u| (u.file_path.as_str(), u.symbol.as_str()))
+            .collect();
+        assert_eq!(
+            unwired,
+            vec![("crates/beta/src/new_mod.rs", "new")],
+            "removing `pub fn new` in alpha must not mask new unwired `pub fn new` in beta, while intra-crate split stays skipped: {report:?}"
+        );
+        assert_eq!(report.checked_symbols, 1);
+    }
+
+    #[test]
+    fn hunk_lines_starting_with_triple_dash_or_plus_are_not_misread_as_file_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sql_rs = "\
+pub const SQL: &str = r#\"
+++ added comment
+\"#;
+pub fn after_triple_plus() {}
+";
+        let split_rs = "pub fn moved_after_triple_dash() {}\n";
+        write(root, "crates/a/src/sql.rs", sql_rs);
+        write(root, "crates/a/src/split.rs", split_rs);
+
+        let diff = "\
+diff --git a/crates/a/src/sql.rs b/crates/a/src/sql.rs
+--- a/crates/a/src/sql.rs
++++ b/crates/a/src/sql.rs
+@@ -1,5 +1,4 @@
+ pub const SQL: &str = r#\"
+--- a/crates/other/src/fake.rs
++++ b/crates/other/src/fake.rs
++-- removed sql comment
++++ added comment
+ \"#;
+-pub fn moved_after_triple_dash() {}
++pub fn after_triple_plus() {}
+diff --git a/crates/a/src/split.rs b/crates/a/src/split.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/a/src/split.rs
+@@ -0,0 +1,1 @@
++pub fn moved_after_triple_dash() {}
+";
+        let report = audit_diff_liveness(root, diff, None);
+        let unwired: Vec<(&str, &str)> = report
+            .unwired
+            .iter()
+            .map(|u| (u.file_path.as_str(), u.symbol.as_str()))
+            .collect();
+        assert_eq!(
+            unwired,
+            vec![("crates/a/src/sql.rs", "after_triple_plus")],
+            "hunk lines yielding `--- ` / `+++ ` must not reset file context or drop subsequent `-pub` removals: {report:?}"
+        );
+        assert_eq!(report.checked_symbols, 1);
     }
 }
