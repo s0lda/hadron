@@ -1,6 +1,6 @@
     use super::{
-        apply_diff_expand_collapse, compute_hunk_line_numbers, lane_color_rgb,
-        parse_hunk_start_lines, Chamber, LANE_COLORS, LANE_COLORS_LIGHT,
+        apply_diff_expand_collapse, compact_relative_date, compute_hunk_line_numbers,
+        lane_color_rgb, parse_hunk_start_lines, Chamber, LANE_COLORS, LANE_COLORS_LIGHT,
     };
     use crate::vcs::{RefDecoration, RefKind, WorktreeFileCollision, WorktreeInfo};
 
@@ -217,7 +217,11 @@
             ..Default::default()
         };
         // Verify continuation canvas helper constructs without panicking for multiple lanes
-        let _elem = Chamber::render_rail_continuation_canvas(&row, 2);
+        let _elem = Chamber::render_rail_continuation_canvas(
+            &row,
+            crate::vcs::GraphGutter::Rails { lanes: 2 },
+        );
+        let _dot = Chamber::render_rail_continuation_canvas(&row, crate::vcs::GraphGutter::DotOnly);
     }
 
     #[test]
@@ -231,7 +235,44 @@
             node_col: Some(0),
             ..Default::default()
         };
-        let _elem = Chamber::render_rail_canvas(&row, 2, 24.0);
+        let _elem = Chamber::render_rail_canvas(&row, crate::vcs::GraphGutter::Rails { lanes: 2 }, 24.0);
+        let _dot = Chamber::render_rail_canvas(&row, crate::vcs::GraphGutter::DotOnly, 24.0);
+    }
+
+    #[test]
+    fn compact_relative_date_shortens_git_relative_dates() {
+        assert_eq!(compact_relative_date("45 seconds ago"), "45s");
+        assert_eq!(compact_relative_date("1 minute ago"), "1m");
+        assert_eq!(compact_relative_date("2 hours ago"), "2h");
+        assert_eq!(compact_relative_date("3 days ago"), "3d");
+        assert_eq!(compact_relative_date("5 weeks ago"), "5w");
+        assert_eq!(compact_relative_date("11 months ago"), "11mo");
+        assert_eq!(compact_relative_date("1 year, 2 months ago"), "1y");
+        assert_eq!(compact_relative_date("  4 years ago "), "4y");
+        // Unrecognised shapes pass through (trimmed) rather than being mangled.
+        assert_eq!(compact_relative_date("in the future"), "in the future");
+        assert_eq!(compact_relative_date("2h ago"), "2h ago");
+        assert_eq!(compact_relative_date(""), "");
+    }
+
+    #[test]
+    fn rebuild_graph_rows_pairs_every_row_with_a_gutter_and_dots_search_results() {
+        // `layout_graph_rows` is the pure core; this pins how `build_graph_rows` output
+        // feeds it — search results go dot-only, unfiltered rows keep rails.
+        let raw_graph = "\
+* 1111111|1111111111111111||Alice|1h ago|HEAD -> main|feat(ui): graph search
+| * 2222222|2222222222222222|1111111|Bob|2h ago||fix: side lane
+|/
+* 3333333|3333333333333333||Bob|3h ago|tag: v1.0|fix(gate): race guard
+";
+        let unfiltered = Chamber::build_graph_rows(raw_graph, false, "");
+        let laid = crate::vcs::layout_graph_rows(unfiltered, false);
+        assert!(laid.iter().all(|d| d.gutter() == crate::vcs::GraphGutter::Rails { lanes: 2 }));
+
+        let searched = Chamber::build_graph_rows(raw_graph, false, "bob");
+        let laid = crate::vcs::layout_graph_rows(searched, true);
+        assert_eq!(laid.len(), 2);
+        assert!(laid.iter().all(|d| d.gutter() == crate::vcs::GraphGutter::DotOnly));
     }
 
     #[test]

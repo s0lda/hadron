@@ -1537,3 +1537,139 @@ fn checkout_branch_switches_local_branch_and_rejects_unsafe_ref() {
     let branches = list_branches(&repo, "main");
     assert!(branches.iter().any(|b| b.name == "feat/demo" && b.is_current));
 }
+
+#[test]
+fn git_graph_args_exclude_internal_refs_before_all_unless_snapshots_shown() {
+    let pretty = "--pretty=format:%h|%H|%p|%an|%ar|%D|%s";
+    assert_eq!(
+        build_commit_graph_args(GraphScope::All, false),
+        vec![
+            "log",
+            "--graph",
+            pretty,
+            "--exclude=refs/hadron/*",
+            "--exclude=refs/reaped/*",
+            "--exclude=refs/tags/archive/*",
+            "--all",
+            "--",
+        ]
+    );
+    assert_eq!(
+        build_commit_graph_args(GraphScope::All, true),
+        vec!["log", "--graph", pretty, "--all", "--"]
+    );
+    // `--exclude` only binds to the *next* `--all`: every exclusion must precede it.
+    let args = build_commit_graph_args(GraphScope::All, false);
+    let all_ix = args.iter().position(|a| *a == "--all").unwrap();
+    assert!(args.iter().enumerate().all(|(i, a)| !a.starts_with("--exclude") || i < all_ix));
+    // HEAD-scoped walks ignore the snapshot toggle (snapshot refs are not ancestors).
+    for snapshots in [false, true] {
+        assert_eq!(
+            build_commit_graph_args(GraphScope::Current, snapshots),
+            vec!["log", "--graph", pretty, "HEAD", "--"]
+        );
+        assert_eq!(
+            build_commit_graph_args(GraphScope::FirstParent, snapshots),
+            vec!["log", "--graph", pretty, "--first-parent", "HEAD", "--"]
+        );
+    }
+}
+
+fn graph_row_with_lanes(cols: usize) -> GraphRow {
+    GraphRow {
+        hash: Some("abc1234".into()),
+        lanes: (0..cols).map(|c| LaneSeg { from_col: c, to_col: c }).collect(),
+        node_col: Some(0),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn git_graph_gutter_covers_own_lanes_and_stays_narrow_far_from_a_burst() {
+    // 200 rows of 1–2 lanes with one 10-lane burst at row 100.
+    let rows: Vec<GraphRow> = (0..200)
+        .map(|i| graph_row_with_lanes(if i == 100 { 10 } else { 1 + i % 2 }))
+        .collect();
+    let laid = layout_graph_rows(rows.clone(), false);
+    assert_eq!(laid.len(), rows.len());
+    for (i, d) in laid.iter().enumerate() {
+        let GraphGutter::Rails { lanes } = d.gutter() else {
+            panic!("row {i}: unfiltered rows must keep rails");
+        };
+        // Never narrower than the row itself (the row clips with `overflow_hidden`).
+        assert!(lanes >= own_lanes(&d.row), "row {i}: {lanes} < own");
+        let near_burst = i.abs_diff(100) <= GUTTER_WINDOW;
+        if near_burst {
+            assert_eq!(lanes, 10, "row {i} is inside the burst's window");
+        } else {
+            assert_eq!(lanes, 2, "row {i} must not be padded by a distant burst");
+        }
+    }
+}
+
+#[test]
+fn git_graph_gutter_matches_brute_force_window_max_and_handles_edges() {
+    assert!(layout_graph_rows(Vec::new(), false).is_empty());
+    let one = layout_graph_rows(vec![GraphRow::default()], false);
+    assert_eq!(one[0].gutter(), GraphGutter::Rails { lanes: 1 });
+
+    let widths = [3usize, 1, 1, 7, 1, 2, 1, 1, 1, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5];
+    let rows: Vec<GraphRow> = widths.iter().map(|&w| graph_row_with_lanes(w)).collect();
+    let laid = layout_graph_rows(rows, false);
+    for (i, d) in laid.iter().enumerate() {
+        let lo = i.saturating_sub(GUTTER_WINDOW);
+        let hi = (i + GUTTER_WINDOW).min(widths.len() - 1);
+        let expected = *widths[lo..=hi].iter().max().unwrap();
+        assert_eq!(d.gutter(), GraphGutter::Rails { lanes: expected }, "row {i}");
+    }
+}
+
+#[test]
+fn git_graph_gutter_is_dot_only_in_search_mode() {
+    let rows = vec![graph_row_with_lanes(10), graph_row_with_lanes(1)];
+    let laid = layout_graph_rows(rows, true);
+    assert!(laid.iter().all(|d| d.gutter() == GraphGutter::DotOnly));
+    assert_eq!(GraphGutter::DotOnly.lanes(), 1);
+    assert_eq!(own_lanes(&laid[0].row), 10, "the row itself is untouched");
+}
+
+/// Rule 1: run the scoped walk against a REAL repo, not just the arg builder.
+#[test]
+fn git_graph_scoped_walk_hides_internal_refs_until_snapshots_are_shown() {
+    use std::process::Command;
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "hadron-test")
+            .env("GIT_AUTHOR_EMAIL", "hadron-test@localhost")
+            .env("GIT_COMMITTER_NAME", "hadron-test")
+            .env("GIT_COMMITTER_EMAIL", "hadron-test@localhost")
+            .args(args)
+            .output()
+            .expect("git must run");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("f.txt"), "x\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    // A dangling commit pinned only by a daemon snapshot ref.
+    let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+    let snap = git(root, &["commit-tree", &tree, "-p", "HEAD", "-m", "before acp-test"]);
+    git(root, &["update-ref", "refs/hadron/snapshots/01TEST", &snap]);
+
+    let hidden = commit_graph_scoped(root, GraphScope::All, false).expect("graph walk");
+    assert!(hidden.contains("|init"), "{hidden}");
+    assert!(!hidden.contains("before acp-test"), "{hidden}");
+
+    let shown = commit_graph_scoped(root, GraphScope::All, true).expect("graph walk");
+    assert!(shown.contains("before acp-test"), "{shown}");
+
+    let current = GraphQuery { scope: GraphScope::Current, include_snapshots: true }
+        .load(root)
+        .expect("graph walk");
+    assert!(!current.contains("before acp-test"), "{current}");
+}

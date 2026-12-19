@@ -122,6 +122,7 @@ impl super::Chamber {
                         }
                         if this.right_rail_tab == RightRailTab::Git {
                             let root = crate::vcs::repo_root_of(&this.path).to_path_buf();
+                            let graph_query = this.git_graph_query;
                             cx.spawn(async move |this, cx| {
                                 let (fp, base, branches, remote_branches, worktrees, graph, diff) = cx
                                     .background_executor()
@@ -132,7 +133,7 @@ impl super::Chamber {
                                         let remote_branches =
                                             crate::vcs::list_remote_branches(&root, &base);
                                         let worktrees = crate::vcs::list_worktrees(&root);
-                                        let graph = crate::vcs::commit_graph(&root);
+                                        let graph = graph_query.load(&root);
                                         let diff = crate::vcs::working_diff(&root);
                                         (fp, base, branches, remote_branches, worktrees, graph, diff)
                                     })
@@ -143,9 +144,8 @@ impl super::Chamber {
                                     chamber.git_branches = Some(branches);
                                     chamber.git_remote_branches = Some(remote_branches);
                                     chamber.git_worktrees = Some(worktrees);
-                                    chamber.git_log_graph = graph;
                                     chamber.working_diff = diff;
-                                    chamber.rebuild_graph_rows();
+                                    chamber.apply_graph_load(graph_query, graph);
                                     cx.notify();
                                 });
                             })

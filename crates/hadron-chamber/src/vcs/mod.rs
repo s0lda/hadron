@@ -45,7 +45,9 @@ pub use github::{
 #[cfg(feature = "gui")]
 pub(crate) use github::truncate_utf8_bytes;
 pub use graph::{
-    GraphRow, LaneSeg, RefDecoration, RefKind, commit_graph, parse_graph, parse_rail_lanes,
+    GUTTER_WINDOW, GraphDisplayRow, GraphGutter, GraphQuery, GraphRow, GraphScope, LaneSeg,
+    RefDecoration, RefKind, build_commit_graph_args, commit_graph_scoped, layout_graph_rows,
+    own_lanes, parse_graph, parse_rail_lanes,
 };
 
 const GIT_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);

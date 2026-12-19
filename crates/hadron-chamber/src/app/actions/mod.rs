@@ -1241,7 +1241,7 @@ impl Chamber {
             }
             GitSubtab::Graph => {
                 if let Some(ix) = self.git_cursor_graph {
-                    if let Some(row) = self.git_graph_rows.get(ix) {
+                    if let Some(row) = self.git_graph_rows.get(ix).map(|d| &d.row) {
                         if let Some(hash) = &row.hash {
                             let full_hash = row.full_hash.clone().unwrap_or_else(|| hash.clone());
                             self.select_commit(full_hash, cx);
@@ -2564,6 +2564,7 @@ impl Chamber {
         self.git_initializing = true;
         let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         let expected_root = repo_root.clone();
+        let graph_query = self.git_graph_query;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -2573,7 +2574,7 @@ impl Chamber {
                     let branches = crate::vcs::list_branches(&repo_root, &base);
                     let remote_branches = crate::vcs::list_remote_branches(&repo_root, &base);
                     let worktrees = crate::vcs::list_worktrees(&repo_root);
-                    let graph = crate::vcs::commit_graph(&repo_root);
+                    let graph = graph_query.load(&repo_root);
                     Ok::<_, String>((msg, base, branches, remote_branches, worktrees, graph))
                 })
                 .await;
@@ -2591,8 +2592,7 @@ impl Chamber {
                         chamber.git_branches = Some(branches);
                         chamber.git_remote_branches = Some(remote_branches);
                         chamber.git_worktrees = Some(worktrees);
-                        chamber.git_log_graph = graph;
-                        chamber.rebuild_graph_rows();
+                        chamber.apply_graph_load(graph_query, graph);
                         chamber.show_toast(ToastKind::Success, msg, Some(4), cx);
                     }
                     Err(e) => {

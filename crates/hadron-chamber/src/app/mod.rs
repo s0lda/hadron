@@ -568,14 +568,18 @@ struct Chamber {
     pub(super) git_remote_issues_open: bool,
     git_initializing: bool,
     quarks_auto_detecting: bool,
-    pub git_show_snapshots: bool,
+    /// Scope + snapshot toggle the Graph subtab walks with. Every `git log --graph` load
+    /// captures it and is applied only while it still matches
+    /// ([`Chamber::apply_graph_load`]).
+    pub(super) git_graph_query: crate::vcs::GraphQuery,
+    /// A scope/snapshot reload is in flight.
+    pub(super) git_graph_loading: bool,
     /// The Graph subtab's rows, already parsed, snapshot-filtered and connector-collapsed,
-    /// plus the lane count their rail gutter is sized from. Derived state, rebuilt by
-    /// [`Chamber::rebuild_graph_rows`] only when `git_log_graph` or `git_show_snapshots`
-    /// changes — GPUI re-renders on every hover, and re-parsing the whole `git log` there
-    /// is what made the tab lag.
-    pub(super) git_graph_rows: Vec<crate::vcs::GraphRow>,
-    pub(super) git_graph_max_lanes: usize,
+    /// each paired with its adaptive rail gutter. Derived state, rebuilt by
+    /// [`Chamber::rebuild_graph_rows`] only when `git_log_graph`, the query, or the search
+    /// filter changes — GPUI re-renders on every hover, and re-parsing the whole `git log`
+    /// there is what made the tab lag.
+    pub(super) git_graph_rows: Vec<crate::vcs::GraphDisplayRow>,
     /// Virtual list state for the Graph subtab: without it every commit builds an element
     /// and a lane `canvas` on every frame, so an uncapped walk would be unaffordable.
     pub(super) git_graph_list: gpui::ListState,
@@ -2105,6 +2109,7 @@ impl Chamber {
                     chamber.git_working_diff_seq,
                     chamber.git_worktrees_refresh_seq,
                     chamber.mission_plan_refresh_seq,
+                    chamber.git_graph_query,
                 ))
             }) {
                 Ok(Some(s)) => s,
@@ -2154,6 +2159,7 @@ impl Chamber {
                         state.20,
                         state.21,
                         state.22,
+                        state.23,
                     )
                 })
                 .await;
@@ -2475,9 +2481,9 @@ impl Chamber {
             git_remote_issues_open: true,
             git_initializing: false,
             quarks_auto_detecting: false,
-            git_show_snapshots: false,
+            git_graph_query: crate::vcs::GraphQuery::default(),
+            git_graph_loading: false,
             git_graph_rows: Vec::new(),
-            git_graph_max_lanes: 1,
             git_graph_list,
             plan_scroll: ScrollHandle::new(),
             dag_waves_scroll: ScrollHandle::new(),
