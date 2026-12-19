@@ -413,7 +413,7 @@ impl Chamber {
     }
 
     /// Branch a new archived session from a historical event via `/fork-field`.
-    pub(super) fn handle_fork_field_command(&mut self, args: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn handle_fork_field_command(&mut self, args: &str, cx: &mut Context<Self>) {
         let target_event = args.trim().to_string();
         if target_event.is_empty() {
             self.post_chat_message(

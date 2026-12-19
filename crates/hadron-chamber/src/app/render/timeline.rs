@@ -1,17 +1,25 @@
-//! Interactive, display-only Swarm Execution Timeline (Parallel Swimlane Gantt)
-//! rendered inside `Mission > Timeline`.
+//! Interactive, display-only Swarm Execution Timeline (Parallel Swimlane Gantt,
+//! Chronological Handoff Tasks Feed, and Time-Travel Scrubber) rendered inside
+//! `Mission > Timeline`.
 //!
 //! Reads strictly from in-memory `Chamber` fields (`self.events`, `self.view.messages`,
-//! `self.last_gate_activities`) — zero disk I/O, zero subprocesses, zero static state.
+//! `self.last_gate_activities`, `self.cached_active_plan_content`,
+//! `self.cached_research_titles`) — zero disk I/O, zero subprocesses, zero static state.
 
 use super::*;
 use crate::model::timeline::{
-    project_swarm_timeline, GateRunOutcome, SwarmTimeline, TimelineGateSpan, TimelineSelection,
-    TimelineSpan, TimelineSpanStatus, TimelineStatusFilter, TimelineViewport, TimelineZoom,
+    compute_list_window, project_swarm_timeline, GateRunOutcome, SwarmTimeline, TimelineGateSpan,
+    TimelineSelection, TimelineSpan, TimelineSpanStatus, TimelineStatusFilter, TimelineViewMode,
+    TimelineViewport, TimelineZoom, TIMELINE_LIST_WINDOW_SIZE,
 };
+use gpui_component::ActiveTheme;
 
 /// Fixed width of the left swimlane label column (shared by axis row, quark lanes, and gate lane).
 const LANE_LABEL_WIDTH_PX: f32 = 140.0;
+
+/// Fixed number of clickable activity buckets rendered in the full-session minimap track
+/// so minimap cost stays O(1) regardless of session length.
+pub(crate) const MINIMAP_SEGMENTS: usize = 16;
 
 /// Composite a translucent semantic bar fill over its track background so contrast
 /// resolution matches the rendered pixel color across dark and `Daylight Paper` themes.
@@ -23,6 +31,26 @@ pub(crate) fn blend_rgba(fg: gpui::Rgba, bg: gpui::Rgba, alpha: f32) -> gpui::Rg
         g: fg.g * a + bg.g * inv,
         b: fg.b * a + bg.b * inv,
         a: 1.0,
+    }
+}
+
+/// Format a human-readable handoff route such as `@Agy → @Antigravity ↪ @Agy`
+/// or `@human → @Agy`.
+pub(crate) fn format_handoff_route(
+    from_name: &str,
+    quark_name: &str,
+    reply_to_name: Option<&str>,
+) -> String {
+    let fmt = |name: &str| {
+        if name.starts_with('@') {
+            name.to_string()
+        } else {
+            format!("@{name}")
+        }
+    };
+    match reply_to_name.filter(|r| !r.is_empty()) {
+        Some(reply) => format!("{} → {} ↪ {}", fmt(from_name), fmt(quark_name), fmt(reply)),
+        None => format!("{} → {}", fmt(from_name), fmt(quark_name)),
     }
 }
 
@@ -46,8 +74,33 @@ pub(crate) fn format_lane_subtitle(
     }
 }
 
+/// Choose the concise in-bar label for a turn span, surfacing a `→ Target` handoff cue
+/// when the bar is wide enough and the turn replied to another quark.
+pub(crate) fn turn_bar_label(
+    duration_secs: f64,
+    reply_to_name: Option<&str>,
+    width_frac: f32,
+) -> Option<String> {
+    if width_frac < 0.09 {
+        return None;
+    }
+    let dur = format_span_duration(duration_secs);
+    if width_frac >= 0.16 {
+        if let Some(target) = reply_to_name.filter(|t| !t.is_empty()) {
+            let clean = target.trim_start_matches('@');
+            return Some(format!("{dur} → {clean}"));
+        }
+    }
+    Some(dur)
+}
+
 /// Build a rich multiline tooltip for any turn bar (including narrow sub-second slivers).
-pub(crate) fn format_turn_tooltip(quark_name: &str, span: &TimelineSpan) -> String {
+pub(crate) fn format_turn_tooltip(
+    from_name: &str,
+    quark_name: &str,
+    reply_to_name: Option<&str>,
+    span: &TimelineSpan,
+) -> String {
     let mut header = format!(
         "{quark_name} · {} · {}",
         span.status.label(),
@@ -56,7 +109,13 @@ pub(crate) fn format_turn_tooltip(quark_name: &str, span: &TimelineSpan) -> Stri
     if let Some(tok) = span.fresh_tokens {
         header.push_str(&format!(" · {} fresh tok", format_num(tok)));
     }
-    let mut lines = vec![header];
+    let mut lines = vec![
+        header,
+        format!(
+            "Handoff: {}",
+            format_handoff_route(from_name, quark_name, reply_to_name)
+        ),
+    ];
     if !span.title.is_empty() {
         lines.push(span.title.clone());
     }
@@ -93,7 +152,11 @@ pub(crate) fn format_gate_tooltip(quark_name: &str, gate: &TimelineGateSpan) -> 
 }
 
 /// Choose the concise in-bar label for a merge-gate span (`width >= 0.12`).
-pub(crate) fn gate_bar_label(quark_name: &str, duration_secs: f64, width_frac: f32) -> Option<String> {
+pub(crate) fn gate_bar_label(
+    quark_name: &str,
+    duration_secs: f64,
+    width_frac: f32,
+) -> Option<String> {
     if width_frac < 0.12 {
         return None;
     }
@@ -103,6 +166,67 @@ pub(crate) fn gate_bar_label(quark_name: &str, duration_secs: f64, width_frac: f
     } else {
         Some(dur)
     }
+}
+
+/// Format token telemetry for the Selected-Item Inspector, preserving `Usage`
+/// (`In / Out / Cache`), span fresh-token counts, and legacy token totals.
+pub(crate) fn format_usage_telemetry(
+    msg: Option<&crate::model::MessageRow>,
+    fresh_tokens: Option<u64>,
+) -> Option<String> {
+    if let Some(m) = msg {
+        if let Some(ref u) = m.usage {
+            let in_tok = u.spend.input.unwrap_or(0);
+            let out_tok = u.spend.output.unwrap_or(0);
+            let cache_tok = u.spend.cache_read.unwrap_or(0);
+            return Some(format!(
+                "In: {} · Out: {} · Cache: {}",
+                format_num(u64::from(in_tok)),
+                format_num(u64::from(out_tok)),
+                format_num(u64::from(cache_tok))
+            ));
+        }
+        if let Some(tok) = fresh_tokens {
+            return Some(format!("{} fresh tok", format_num(tok)));
+        }
+        if let Some(tok) = m.legacy_used_tokens {
+            return Some(format!("{} tok", format_num(u64::from(tok))));
+        }
+    }
+    fresh_tokens.map(|tok| format!("{} fresh tok", format_num(tok)))
+}
+
+/// Bucket span activity into `buckets` fixed bins across `[sess_start, sess_end]`
+/// so the full-session minimap renders density bars in O(1) DOM nodes.
+pub(crate) fn minimap_bucket_counts(
+    timeline: &SwarmTimeline,
+    now: chrono::DateTime<chrono::Utc>,
+    buckets: usize,
+) -> Vec<usize> {
+    if buckets == 0 {
+        return Vec::new();
+    }
+    let mut counts = vec![0usize; buckets];
+    let Some((sess_start, sess_end)) = timeline.session_bounds(now) else {
+        return counts;
+    };
+    let full = TimelineViewport {
+        start: sess_start,
+        end: sess_end,
+    };
+    for lane in &timeline.lanes {
+        for span in &lane.spans {
+            if let Some((left, width)) = full.bar_fraction(span.start, span.end) {
+                let start_bin = ((left * buckets as f32).floor() as usize).min(buckets - 1);
+                let end_bin =
+                    (((left + width) * buckets as f32).floor() as usize).min(buckets - 1);
+                for count in counts.iter_mut().take(end_bin + 1).skip(start_bin) {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    counts
 }
 
 /// Theme-tokenized semantic color for a turn span status.
@@ -136,8 +260,47 @@ pub(crate) fn format_span_duration(secs: f64) -> String {
 }
 
 impl Chamber {
-    /// Jump from a selected timeline span or merge-gate run directly to its
-    /// underlying message in Chat (or Event Log for non-chat status/assign rows).
+    /// Project the timeline strictly from in-memory Chamber state and apply
+    /// active plan / research retitling (zero disk I/O).
+    fn build_enriched_timeline(&self, now: chrono::DateTime<chrono::Utc>) -> SwarmTimeline {
+        let mut timeline = project_swarm_timeline(
+            &self.events,
+            &self.view.messages,
+            &self.last_gate_activities,
+            now,
+        );
+        if let Some((plan_path, content)) = &self.cached_active_plan_content {
+            let headings: Vec<String> = crate::app::mentions::parse_plan_tasks(content)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            timeline.retitle_from_plan(plan_path, &headings);
+        }
+        for (named, title_opt) in &self.cached_research_titles {
+            if let Some(title) = title_opt {
+                timeline.retitle_from_research(named, title);
+            }
+        }
+        timeline
+    }
+
+    /// Select a timeline item, place the scrub cursor at `ts`, and center a zoomed viewport on `ts`.
+    fn focus_timeline_selection(
+        &mut self,
+        selection: TimelineSelection,
+        ts: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+        cx: &mut Context<Self>,
+    ) {
+        let timeline = self.build_enriched_timeline(now);
+        self.timeline_selected = Some(selection);
+        self.timeline_scrub = Some(ts);
+        self.timeline_pan_end = timeline.center_on_ts(self.timeline_zoom, ts, now);
+        cx.notify();
+    }
+
+    /// Jump from a selected timeline span, merge-gate run, or historical event directly
+    /// to its underlying message in Chat (or Event Log for non-chat status/assign rows).
     pub(super) fn jump_to_timeline_message(&mut self, msg_ix: usize, cx: &mut Context<Self>) {
         let Some(row) = self.view.messages.get(msg_ix) else {
             return;
@@ -192,21 +355,31 @@ impl Chamber {
         cx.notify();
     }
 
-    /// Render the `Mission > Timeline` horizontal swimlane Gantt view.
+    /// Render the unified `Mission > Timeline` view (Swimlanes Gantt + Tasks Handoff Feed + Time Travel).
     pub(super) fn render_swarm_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Utc::now();
-        let timeline = project_swarm_timeline(
-            &self.events,
-            &self.view.messages,
-            &self.last_gate_activities,
-            now,
-        );
+        let timeline = self.build_enriched_timeline(now);
         let zoom = self.timeline_zoom;
+        let view_mode = self.timeline_view_mode;
         let status_filter = self.timeline_status_filter;
         let is_live = timeline.running_turns > 0 || timeline.gate_running > 0;
 
-        let header = self.timeline_toolbar(&timeline, zoom, status_filter, cx);
+        let viewport = timeline
+            .viewport_at(zoom, self.timeline_pan_end, now)
+            .unwrap_or(TimelineViewport {
+                start: now,
+                end: now,
+            });
+        let header = self.timeline_command_deck(
+            &timeline,
+            view_mode,
+            zoom,
+            status_filter,
+            &viewport,
+            cx,
+        );
         let kpi_strip = self.timeline_kpi_strip(&timeline);
+        let inspector = self.timeline_inspector_card(&timeline, cx);
 
         if timeline.is_empty() {
             return v_flex()
@@ -242,10 +415,11 @@ impl Chamber {
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .child(
-                                    "Dispatch quarks to visualize parallel waves, turn durations, and merge-gate runs.",
+                                    "Dispatch quarks to visualize parallel waves, @from → @to handoffs, merge gates, and time travel.",
                                 ),
                         ),
                 )
+                .when_some(inspector, |this, card| this.child(card))
                 .into_any_element();
         }
 
@@ -308,80 +482,107 @@ impl Chamber {
                                 })),
                         ),
                 )
+                .when_some(inspector, |this, card| this.child(card))
                 .into_any_element();
         }
 
-        let viewport = timeline
-            .viewport(zoom, now)
-            .unwrap_or(TimelineViewport { start: now, end: now });
-        let ticks = viewport.tick_labels(4, &chrono::Local);
-        let grid_fracs: Vec<f32> = ticks
-            .iter()
-            .map(|(f, _)| *f)
-            .filter(|f| *f > 0.01 && *f < 0.99)
-            .collect();
-        let now_frac = is_live.then(|| viewport.now_fraction(now)).flatten();
-        let axis_row = self.timeline_axis_row(&ticks, now_frac);
+        let show_minimap = zoom != TimelineZoom::All || self.timeline_scrub.is_some();
+        let minimap = show_minimap.then(|| self.timeline_minimap(&timeline, &viewport, now, cx));
 
-        let mut lanes_col = v_flex().w_full().gap_1p5().pr_2();
-        for (lane_ix, (lane, spans)) in filtered_lanes.iter().enumerate() {
-            lanes_col = lanes_col.child(self.timeline_quark_lane(
-                lane_ix,
-                &lane.quark,
-                lane.total_turns,
-                lane.active_turns,
-                lane.total_duration_secs,
-                lane.total_fresh_tokens,
-                spans,
-                &viewport,
-                &grid_fracs,
-                now_frac,
-                cx,
-            ));
-        }
+        let (linked_upstream, linked_downstream) = match self.timeline_selected {
+            Some(TimelineSelection::Turn(sel_id)) => timeline
+                .turn_by_id(sel_id)
+                .map(|s| (s.upstream_span_id, s.downstream_span_id))
+                .unwrap_or((None, None)),
+            _ => (None, None),
+        };
 
-        if !filtered_gates.is_empty() {
-            lanes_col = lanes_col.child(self.timeline_gate_lane(
-                &filtered_gates,
-                &viewport,
-                &grid_fracs,
-                now_frac,
-                cx,
-            ));
-        }
+        let body: gpui::AnyElement = match view_mode {
+            TimelineViewMode::Swimlanes => {
+                let ticks = viewport.tick_labels(4, &chrono::Local);
+                let grid_fracs: Vec<f32> = ticks
+                    .iter()
+                    .map(|(f, _)| *f)
+                    .filter(|f| *f > 0.01 && *f < 0.99)
+                    .collect();
+                let now_frac = is_live.then(|| viewport.now_fraction(now)).flatten();
+                let scrub_frac = self
+                    .timeline_scrub
+                    .and_then(|ts| viewport.ts_fraction(ts));
+                let axis_row = self.timeline_axis_row(&ticks, now_frac, scrub_frac);
 
-        let scroll_area = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .max_h(px(420.0))
-            .rounded_lg()
-            .bg(theme::bg_surface())
-            .border_1()
-            .border_color(theme::border())
-            .p_2()
-            .child(
+                let mut lanes_col = v_flex().w_full().gap_1p5().pr_2();
+                for (lane_ix, (lane, spans)) in filtered_lanes.iter().enumerate() {
+                    lanes_col = lanes_col.child(self.timeline_quark_lane(
+                        lane_ix,
+                        &lane.quark,
+                        lane.total_turns,
+                        lane.active_turns,
+                        lane.total_duration_secs,
+                        lane.total_fresh_tokens,
+                        spans,
+                        &viewport,
+                        &grid_fracs,
+                        now_frac,
+                        scrub_frac,
+                        linked_upstream,
+                        linked_downstream,
+                        cx,
+                    ));
+                }
+
+                if !filtered_gates.is_empty() {
+                    lanes_col = lanes_col.child(self.timeline_gate_lane(
+                        &filtered_gates,
+                        &viewport,
+                        &grid_fracs,
+                        now_frac,
+                        scrub_frac,
+                        cx,
+                    ));
+                }
+
                 div()
-                    .id("swarm-timeline-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.timeline_scroll)
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .max_h(px(420.0))
+                    .rounded_lg()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .p_2()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .child(axis_row)
-                            .child(lanes_col),
-                    ),
-            )
-            .child(
-                div().absolute().top_0().bottom_0().right_0().child(
-                    Scrollbar::vertical(&self.timeline_scroll).mode(ScrollbarMode::Always),
-                ),
-            );
-
-        let inspector = self.timeline_inspector_card(&timeline, cx);
+                        div()
+                            .id("swarm-timeline-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.timeline_scroll)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(axis_row)
+                                    .child(lanes_col),
+                            ),
+                    )
+                    .child(
+                        div().absolute().top_0().bottom_0().right_0().child(
+                            Scrollbar::vertical(&self.timeline_scroll).mode(ScrollbarMode::Always),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            TimelineViewMode::Tasks => self
+                .timeline_tasks_feed(
+                    &filtered_lanes,
+                    linked_upstream,
+                    linked_downstream,
+                    cx,
+                )
+                .into_any_element(),
+        };
 
         v_flex()
             .id("swarm-timeline-root")
@@ -393,46 +594,78 @@ impl Chamber {
             .gap_2()
             .child(header)
             .child(kpi_strip)
-            .child(scroll_area)
+            .when_some(minimap, |this, bar| this.child(bar))
+            .child(body)
             .when_some(inspector, |this, card| this.child(card))
             .into_any_element()
     }
 
-    fn timeline_toolbar(
+    /// Two-row compact command deck:
+    /// - Row 1: `Swimlanes | Tasks` mode toggle + `LIVE`/`REWOUND` status pill (+ `Jump to Live`) + `All | Live | Issues` filters
+    /// - Row 2: Event stepper (`First` / `Prev` / `Next`) + Pan (`←`/`→`) + Zoom (`−`, presets, `+`) + `Live` snap + viewport clock range
+    fn timeline_command_deck(
         &self,
         timeline: &SwarmTimeline,
+        view_mode: TimelineViewMode,
         zoom: TimelineZoom,
         status_filter: TimelineStatusFilter,
+        viewport: &TimelineViewport,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let filter_bar = widgets::capsule_tab_bar("timeline-filter-bar").children(
-            TimelineStatusFilter::ALL
+        let is_rewound = self.timeline_pan_end.is_some() || self.timeline_scrub.is_some();
+        let active_count = timeline.running_turns + timeline.gate_running;
+
+        let mode_bar = widgets::capsule_tab_bar("timeline-mode-bar").children(
+            TimelineViewMode::ALL
                 .into_iter()
                 .enumerate()
-                .map(|(ix, preset)| {
-                    let selected = preset == status_filter;
-                    widgets::capsule_tab_pill(("timeline-filter-pill", ix), selected)
-                        .child(preset.label())
+                .map(|(ix, mode)| {
+                    let selected = mode == view_mode;
+                    widgets::capsule_tab_pill(("timeline-mode-pill", ix), selected)
+                        .child(mode.label())
                         .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.timeline_status_filter = preset;
+                            this.timeline_view_mode = mode;
                             cx.notify();
                         }))
                 }),
         );
 
-        let zoom_bar = widgets::capsule_tab_bar("timeline-zoom-bar").children(
-            TimelineZoom::ALL.into_iter().enumerate().map(|(ix, preset)| {
-                let selected = preset == zoom;
-                widgets::capsule_tab_pill(("timeline-zoom-pill", ix), selected)
-                    .child(preset.label())
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.timeline_zoom = preset;
-                        cx.notify();
-                    }))
-            }),
-        );
-
-        let live_badge = (timeline.running_turns > 0 || timeline.gate_running > 0).then(|| {
+        let status_pill = if is_rewound {
+            let label = match self.timeline_scrub {
+                Some(ts) => format!(
+                    "REWOUND · {}",
+                    ts.with_timezone(&chrono::Local).format("%H:%M:%S")
+                ),
+                None => "PANNED".to_string(),
+            };
+            h_flex()
+                .gap_1()
+                .items_center()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::halo_reasoning())
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme::halo_reasoning()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::halo_reasoning())
+                        .child(label),
+                )
+        } else {
+            let label = if active_count > 0 {
+                format!("LIVE · {active_count} active")
+            } else {
+                "LIVE".to_string()
+            };
             h_flex()
                 .gap_1()
                 .items_center()
@@ -448,12 +681,50 @@ impl Chamber {
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text())
-                        .child(format!("{} live", timeline.running_turns + timeline.gate_running)),
+                        .child(label),
                 )
+        };
+
+        let jump_live_btn = is_rewound.then(|| {
+            let accent = theme::accent();
+            let fg = theme::contrast_foreground_for_bg(accent);
+            widgets::chip_button("timeline-jump-live")
+                .bg(accent)
+                .border_color(accent)
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(fg)
+                .hover(|s| {
+                    let hover_bg = theme::accent_secondary();
+                    s.bg(hover_bg)
+                        .border_color(hover_bg)
+                        .text_color(theme::contrast_foreground_for_bg(hover_bg))
+                })
+                .child("Jump to Live")
+                .child(Icon::new(IconName::Play).xsmall())
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.timeline_pan_end = None;
+                    this.timeline_scrub = None;
+                    this.timeline_selected = None;
+                    cx.notify();
+                }))
         });
 
-        h_flex()
-            .flex_none()
+        let filter_bar = widgets::capsule_tab_bar("timeline-filter-bar").children(
+            TimelineStatusFilter::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(ix, preset)| {
+                    let selected = preset == status_filter;
+                    widgets::capsule_tab_pill(("timeline-filter-pill", ix), selected)
+                        .child(preset.label())
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.timeline_status_filter = preset;
+                            cx.notify();
+                        }))
+                }),
+        );
+
+        let row_1 = h_flex()
             .w_full()
             .items_center()
             .justify_between()
@@ -462,25 +733,382 @@ impl Chamber {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child("Swarm Execution Swimlanes"),
-                    )
-                    .when_some(live_badge, |row, badge| row.child(badge)),
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(mode_bar)
+                    .child(status_pill)
+                    .when_some(jump_live_btn, |row, btn| row.child(btn)),
             )
+            .child(filter_bar);
+
+        // Row 2: Time-travel stepper + Pan + Zoom + Viewport clock range
+        let has_items = !timeline.is_empty();
+        let stepper = h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                widgets::chip_button("timeline-nav-first")
+                    .when(!has_items, |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Jump to first span").build(window, cx))
+                    .child(Icon::new(IconName::ArrowLeft).xsmall())
+                    .child("First")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        let now = chrono::Utc::now();
+                        let tl = this.build_enriched_timeline(now);
+                        if let Some((sel, ts)) = tl.first_selection() {
+                            this.focus_timeline_selection(sel, ts, now, cx);
+                        }
+                    })),
+            )
+            .child(
+                widgets::chip_button("timeline-nav-prev")
+                    .when(!has_items, |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Previous span").build(window, cx))
+                    .child(Icon::new(IconName::ChevronLeft).xsmall())
+                    .child("Prev")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        let now = chrono::Utc::now();
+                        let tl = this.build_enriched_timeline(now);
+                        if let Some((sel, ts)) = tl.step_selection(this.timeline_selected, -1) {
+                            this.focus_timeline_selection(sel, ts, now, cx);
+                        }
+                    })),
+            )
+            .child(
+                widgets::chip_button("timeline-nav-next")
+                    .when(!has_items, |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Next span").build(window, cx))
+                    .child("Next")
+                    .child(Icon::new(IconName::ChevronRight).xsmall())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        let now = chrono::Utc::now();
+                        let tl = this.build_enriched_timeline(now);
+                        let at_last = tl
+                            .last_selection()
+                            .is_some_and(|(last, _)| this.timeline_selected == Some(last));
+                        if at_last {
+                            this.timeline_pan_end = None;
+                            this.timeline_scrub = None;
+                            cx.notify();
+                        } else if let Some((sel, ts)) = tl.step_selection(this.timeline_selected, 1)
+                        {
+                            this.focus_timeline_selection(sel, ts, now, cx);
+                        }
+                    })),
+            );
+
+        let can_pan_right = self.timeline_pan_end.is_some();
+        let zoom_bar = widgets::capsule_tab_bar("timeline-zoom-bar").children(
+            TimelineZoom::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(ix, preset)| {
+                    let selected = preset == zoom;
+                    widgets::capsule_tab_pill(("timeline-zoom-pill", ix), selected)
+                        .child(preset.label())
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            let now = chrono::Utc::now();
+                            this.timeline_zoom = preset;
+                            if preset == TimelineZoom::All {
+                                this.timeline_pan_end = None;
+                            } else if let Some(scrub) = this.timeline_scrub {
+                                let tl = this.build_enriched_timeline(now);
+                                this.timeline_pan_end = tl.center_on_ts(preset, scrub, now);
+                            }
+                            cx.notify();
+                        }))
+                }),
+        );
+
+        let pan_zoom = h_flex()
+            .items_center()
+            .gap_1()
+            .flex_wrap()
+            .child(
+                widgets::chip_button("timeline-pan-left")
+                    .when(!has_items, |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Pan earlier in time").build(window, cx))
+                    .child(Icon::new(IconName::ChevronLeft).xsmall())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        let now = chrono::Utc::now();
+                        let tl = this.build_enriched_timeline(now);
+                        let (next_zoom, next_end) =
+                            tl.pan_step(this.timeline_zoom, this.timeline_pan_end, -1, now);
+                        this.timeline_zoom = next_zoom;
+                        this.timeline_pan_end = next_end;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("timeline-pan-right")
+                    .when(!can_pan_right, |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Pan later in time").build(window, cx))
+                    .child(Icon::new(IconName::ChevronRight).xsmall())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        let now = chrono::Utc::now();
+                        let tl = this.build_enriched_timeline(now);
+                        let (next_zoom, next_end) =
+                            tl.pan_step(this.timeline_zoom, this.timeline_pan_end, 1, now);
+                        this.timeline_zoom = next_zoom;
+                        this.timeline_pan_end = next_end;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("timeline-zoom-out")
+                    .when(!zoom.can_zoom_out(), |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
+                    .child(Icon::new(IconName::Minus).xsmall())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        if !this.timeline_zoom.can_zoom_out() {
+                            return;
+                        }
+                        let now = chrono::Utc::now();
+                        let next_zoom = this.timeline_zoom.zoom_out();
+                        this.timeline_zoom = next_zoom;
+                        if next_zoom == TimelineZoom::All {
+                            this.timeline_pan_end = None;
+                        } else if let Some(scrub) = this.timeline_scrub {
+                            let tl = this.build_enriched_timeline(now);
+                            this.timeline_pan_end = tl.center_on_ts(next_zoom, scrub, now);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(zoom_bar)
+            .child(
+                widgets::chip_button("timeline-zoom-in")
+                    .when(!zoom.can_zoom_in(), |b| b.opacity(0.45))
+                    .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
+                    .child(Icon::new(IconName::Plus).xsmall())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        if !this.timeline_zoom.can_zoom_in() {
+                            return;
+                        }
+                        let now = chrono::Utc::now();
+                        let next_zoom = this.timeline_zoom.zoom_in();
+                        this.timeline_zoom = next_zoom;
+                        if let Some(scrub) = this.timeline_scrub {
+                            let tl = this.build_enriched_timeline(now);
+                            this.timeline_pan_end = tl.center_on_ts(next_zoom, scrub, now);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::chip_button("timeline-snap-live")
+                    .when(!is_rewound, |b| b.opacity(0.55))
+                    .tooltip(|window, cx| Tooltip::new("Snap viewport to Live").build(window, cx))
+                    .child(Icon::new(IconName::Play).xsmall())
+                    .child("Live")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.timeline_pan_end = None;
+                        this.timeline_scrub = None;
+                        cx.notify();
+                    })),
+            );
+
+        let range_label = format!(
+            "{} – {}",
+            viewport.start.with_timezone(&chrono::Local).format("%H:%M:%S"),
+            viewport.end.with_timezone(&chrono::Local).format("%H:%M:%S"),
+        );
+
+        let row_2 = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .flex_wrap()
             .child(
                 h_flex()
                     .items_center()
                     .gap_1p5()
                     .flex_wrap()
-                    .child(filter_bar)
-                    .child(zoom_bar),
+                    .child(stepper)
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(theme::border()))
+                    .child(pan_zoom),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(theme::text_muted())
+                    .child(range_label),
+            );
+
+        v_flex()
+            .flex_none()
+            .w_full()
+            .gap_1p5()
+            .child(row_1)
+            .child(row_2)
+    }
+
+    /// Full-session viewport minimap & clickable scrubber track shown when zoomed or scrubbed.
+    fn timeline_minimap(
+        &self,
+        timeline: &SwarmTimeline,
+        viewport: &TimelineViewport,
+        now: chrono::DateTime<chrono::Utc>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((sess_start, sess_end)) = timeline.session_bounds(now) else {
+            return div().into_any_element();
+        };
+        let full_vp = TimelineViewport {
+            start: sess_start,
+            end: sess_end,
+        };
+        let slice = timeline
+            .window_slice_fractions(viewport, now)
+            .unwrap_or((0.0, 1.0));
+        let scrub_frac = self.timeline_scrub.and_then(|ts| full_vp.ts_fraction(ts));
+        let buckets = minimap_bucket_counts(timeline, now, MINIMAP_SEGMENTS);
+        let max_bucket = buckets.iter().copied().max().unwrap_or(0).max(1);
+
+        let start_str = sess_start
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string();
+        let end_str = if timeline.running_turns > 0 || timeline.gate_running > 0 {
+            "Now".to_string()
+        } else {
+            sess_end
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+        };
+
+        // Background activity density bars (O(1) fixed MINIMAP_SEGMENTS count)
+        let density_row = h_flex()
+            .absolute()
+            .inset_0()
+            .items_end()
+            .gap_0p5()
+            .px_0p5()
+            .py_0p5()
+            .children(buckets.iter().map(|&count| {
+                let height_frac = if count == 0 {
+                    0.0
+                } else {
+                    (count as f32 / max_bucket as f32).clamp(0.22, 1.0)
+                };
+                div().flex_1().h_full().flex().items_end().child(
+                    div()
+                        .w_full()
+                        .h(gpui::relative(height_frac))
+                        .rounded_xs()
+                        .bg(theme::text_muted().opacity(0.32)),
+                )
+            }));
+
+        // Active viewport window thumb
+        let viewport_thumb = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(gpui::relative(slice.0))
+            .w(gpui::relative(slice.1))
+            .rounded_sm()
+            .bg(theme::accent().opacity(0.22))
+            .border_1()
+            .border_color(theme::accent());
+
+        // Clickable jump overlay segments (on top for pointer hit-testing)
+        let jump_segments = h_flex()
+            .absolute()
+            .inset_0()
+            .children((0..MINIMAP_SEGMENTS).map(|ix| {
+                let frac = (ix as f32 + 0.5) / MINIMAP_SEGMENTS as f32;
+                let seg_ts = timeline.ts_at_session_fraction(frac, now);
+                let tip = seg_ts
+                    .map(|ts| {
+                        format!(
+                            "Jump to {}",
+                            ts.with_timezone(&chrono::Local).format("%H:%M:%S")
+                        )
+                    })
+                    .unwrap_or_else(|| "Jump in session".to_string());
+                div()
+                    .id(("timeline-minimap-seg", ix))
+                    .flex_1()
+                    .h_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::accent().opacity(0.14)))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let click_now = chrono::Utc::now();
+                        let tl = this.build_enriched_timeline(click_now);
+                        if let Some(target_ts) = tl.ts_at_session_fraction(frac, click_now) {
+                            this.timeline_scrub = Some(target_ts);
+                            this.timeline_pan_end =
+                                tl.center_on_ts(this.timeline_zoom, target_ts, click_now);
+                            if let Some((sel, _)) =
+                                tl.resolve_event_selection(&this.events, target_ts)
+                            {
+                                this.timeline_selected = Some(sel);
+                            }
+                            cx.notify();
+                        }
+                    }))
+            }));
+
+        h_flex()
+            .id("timeline-minimap-bar")
+            .flex_none()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(theme::text_muted())
+                    .child(start_str),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(18.0))
+                    .rounded_sm()
+                    .bg(theme::bg_surface_raised())
+                    .border_1()
+                    .border_color(theme::hairline_border())
+                    .overflow_hidden()
+                    .child(density_row)
+                    .child(viewport_thumb)
+                    .when_some(scrub_frac, |track, frac| {
+                        track.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(gpui::relative(frac.min(0.992)))
+                                .w(px(2.0))
+                                .bg(theme::halo_reasoning()),
+                        )
+                    })
+                    .child(jump_segments),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(theme::text_muted())
+                    .child(end_str),
+            )
+            .into_any_element()
     }
 
     fn timeline_kpi_strip(&self, timeline: &SwarmTimeline) -> impl IntoElement {
@@ -552,7 +1180,12 @@ impl Chamber {
             .child(kpi("Gate Pass", gate_rate, gate_tone))
     }
 
-    fn timeline_axis_row(&self, ticks: &[(f32, String)], now_frac: Option<f32>) -> impl IntoElement {
+    fn timeline_axis_row(
+        &self,
+        ticks: &[(f32, String)],
+        now_frac: Option<f32>,
+        scrub_frac: Option<f32>,
+    ) -> impl IntoElement {
         h_flex()
             .w_full()
             .items_center()
@@ -596,6 +1229,19 @@ impl Chamber {
                                 .rounded_full()
                                 .bg(theme::accent()),
                         )
+                    })
+                    .when_some(scrub_frac, |axis, frac| {
+                        axis.child(
+                            div()
+                                .absolute()
+                                .bottom(px(-6.0))
+                                .left(gpui::relative(frac.min(0.992)))
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .ml(px(-3.0))
+                                .rounded_xs()
+                                .bg(theme::halo_reasoning()),
+                        )
                     }),
             )
     }
@@ -604,6 +1250,7 @@ impl Chamber {
         mut track: gpui::Div,
         grid_fracs: &[f32],
         now_frac: Option<f32>,
+        scrub_frac: Option<f32>,
     ) -> gpui::Div {
         for &frac in grid_fracs {
             track = track.child(
@@ -627,6 +1274,17 @@ impl Chamber {
                     .bg(theme::accent().opacity(0.85)),
             );
         }
+        if let Some(frac) = scrub_frac {
+            track = track.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative(frac.min(0.992)))
+                    .w(px(2.0))
+                    .bg(theme::halo_reasoning()),
+            );
+        }
         track
     }
 
@@ -643,6 +1301,9 @@ impl Chamber {
         viewport: &TimelineViewport,
         grid_fracs: &[f32],
         now_frac: Option<f32>,
+        scrub_frac: Option<f32>,
+        linked_upstream: Option<usize>,
+        linked_downstream: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ident = self.resolve_identity(quark);
@@ -663,6 +1324,7 @@ impl Chamber {
                 .overflow_hidden(),
             grid_fracs,
             now_frac,
+            scrub_frac,
         );
 
         for span in spans {
@@ -670,13 +1332,16 @@ impl Chamber {
                 continue;
             };
             let is_selected = self.timeline_selected == Some(TimelineSelection::Turn(span.id));
+            let is_linked = linked_upstream == Some(span.id) || linked_downstream == Some(span.id);
             let base_fill = match span.status {
                 TimelineSpanStatus::Error => theme::error(),
                 TimelineSpanStatus::Blocked => theme::warning(),
                 TimelineSpanStatus::Running | TimelineSpanStatus::Completed => quark_color,
             };
             let fill_alpha = if is_selected {
-                if is_dark { 0.92 } else { 0.88 }
+                if is_dark { 0.94 } else { 0.90 }
+            } else if is_linked {
+                if is_dark { 0.88 } else { 0.84 }
             } else if span.status == TimelineSpanStatus::Running {
                 if is_dark { 0.82 } else { 0.78 }
             } else if is_dark {
@@ -686,6 +1351,8 @@ impl Chamber {
             };
             let border_col = if is_selected {
                 theme::text()
+            } else if is_linked {
+                theme::info()
             } else if span.status == TimelineSpanStatus::Running {
                 theme::accent()
             } else {
@@ -694,6 +1361,11 @@ impl Chamber {
             let label_fg =
                 theme::contrast_foreground_for_bg(blend_rgba(base_fill, track_bg, fill_alpha));
 
+            let from_ident = self.resolve_identity(&span.from);
+            let reply_ident = span
+                .reply_to
+                .as_deref()
+                .map(|r| self.resolve_identity(r).name);
             let gate_dot = span.gate.as_ref().map(|g| {
                 div()
                     .size(px(6.0))
@@ -701,10 +1373,19 @@ impl Chamber {
                     .rounded_full()
                     .bg(gate_outcome_color(g.outcome))
             });
-            let show_label = width >= 0.09;
-            let bar_label = format_span_duration(span.duration_secs());
-            let tip = format_turn_tooltip(&ident.name, span);
+            let bar_label = turn_bar_label(
+                span.duration_secs(),
+                reply_ident.as_deref(),
+                width,
+            );
+            let tip = format_turn_tooltip(
+                &from_ident.name,
+                &ident.name,
+                reply_ident.as_deref(),
+                span,
+            );
             let span_id = span.id;
+            let span_start = span.start;
 
             track = track.child(
                 div()
@@ -729,18 +1410,20 @@ impl Chamber {
                         Tooltip::new(SharedString::from(tip.clone())).build(window, cx)
                     })
                     .when_some(gate_dot, |bar, dot| bar.child(dot))
-                    .when(show_label, |bar| {
+                    .when_some(bar_label, |bar, text| {
                         bar.child(
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(label_fg)
                                 .whitespace_nowrap()
-                                .child(bar_label),
+                                .truncate()
+                                .child(text),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.timeline_selected = Some(TimelineSelection::Turn(span_id));
+                        this.timeline_scrub = Some(span_start);
                         cx.notify();
                     })),
             );
@@ -803,6 +1486,7 @@ impl Chamber {
         viewport: &TimelineViewport,
         grid_fracs: &[f32],
         now_frac: Option<f32>,
+        scrub_frac: Option<f32>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let track_bg = theme::bg_surface_raised();
@@ -819,6 +1503,7 @@ impl Chamber {
                 .overflow_hidden(),
             grid_fracs,
             now_frac,
+            scrub_frac,
         );
 
         for gate in gate_spans {
@@ -830,9 +1515,11 @@ impl Chamber {
             let fill_alpha = if is_selected { 0.92 } else { 0.76 };
             let ident = self.resolve_identity(&gate.quark);
             let label_opt = gate_bar_label(&ident.name, gate.duration_secs(), width);
-            let label_fg = theme::contrast_foreground_for_bg(blend_rgba(col, track_bg, fill_alpha));
+            let label_fg =
+                theme::contrast_foreground_for_bg(blend_rgba(col, track_bg, fill_alpha));
             let tip = format_gate_tooltip(&ident.name, gate);
             let gate_id = gate.id;
+            let gate_start = gate.start;
 
             track = track.child(
                 div()
@@ -867,6 +1554,7 @@ impl Chamber {
                     })
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.timeline_selected = Some(TimelineSelection::Gate(gate_id));
+                        this.timeline_scrub = Some(gate_start);
                         cx.notify();
                     })),
             );
@@ -905,6 +1593,411 @@ impl Chamber {
             .child(track)
     }
 
+    /// Integrated O(1) bounded chronological `Tasks` handoff feed (`TimelineViewMode::Tasks`),
+    /// surfacing `@from → @to` (and `↪ @reply_to`) handoffs, plan-retitled task titles,
+    /// status & gate badges, and click-to-inspect sync with the shared Inspector.
+    fn timeline_tasks_feed(
+        &self,
+        filtered_lanes: &[(&crate::model::timeline::TimelineLane, Vec<TimelineSpan>)],
+        linked_upstream: Option<usize>,
+        linked_downstream: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut flat: Vec<TimelineSpan> = filtered_lanes
+            .iter()
+            .flat_map(|(_, spans)| spans.iter().cloned())
+            .collect();
+        flat.sort_by_key(|s| (s.start, s.id));
+        let total = flat.len();
+
+        let active_ix = match self.timeline_selected {
+            Some(TimelineSelection::Turn(sel_id)) => flat
+                .iter()
+                .position(|s| s.id == sel_id)
+                .unwrap_or_else(|| total.saturating_sub(1)),
+            _ => match self.timeline_scrub {
+                Some(ts) => flat
+                    .iter()
+                    .rposition(|s| s.start <= ts)
+                    .unwrap_or(0),
+                None => total.saturating_sub(1),
+            },
+        };
+
+        let window = compute_list_window(total, active_ix, TIMELINE_LIST_WINDOW_SIZE);
+        let mut rows_col = v_flex().w_full().gap_1p5().pr_2();
+
+        if window.start > 0 {
+            let earlier_target = flat.get(window.start.saturating_sub(1)).map(|s| (s.id, s.start));
+            let hidden_earlier = window.start;
+            rows_col = rows_col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "Showing #{}–#{} of {total} ({hidden_earlier} earlier)",
+                                window.start + 1,
+                                window.end
+                            )),
+                    )
+                    .child(
+                        widgets::chip_button("timeline-tasks-earlier")
+                            .child(Icon::new(IconName::ChevronLeft).xsmall())
+                            .child("Earlier")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some((id, ts)) = earlier_target {
+                                    let now = chrono::Utc::now();
+                                    this.focus_timeline_selection(
+                                        TimelineSelection::Turn(id),
+                                        ts,
+                                        now,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        for (offset, span) in flat[window.clone()].iter().enumerate() {
+            let seq_ix = window.start + offset;
+            let is_selected = self.timeline_selected == Some(TimelineSelection::Turn(span.id));
+            let is_linked = linked_upstream == Some(span.id) || linked_downstream == Some(span.id);
+            let from_ident = self.resolve_identity(&span.from);
+            let to_ident = self.resolve_identity(&span.quark);
+            let reply_ident = span.reply_to.as_deref().map(|r| self.resolve_identity(r));
+            let status_col = status_accent(span.status);
+            let time_str = span
+                .start
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string();
+            let span_id = span.id;
+            let span_start = span.start;
+
+            let border_col = if is_selected {
+                theme::accent()
+            } else if is_linked {
+                theme::info()
+            } else {
+                theme::border()
+            };
+
+            let row = v_flex()
+                .id(("timeline-task-row", span_id))
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .gap_1()
+                .rounded_md()
+                .bg(if is_selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_surface_raised()
+                })
+                .border_1()
+                .border_color(border_col)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_elevated()))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    let now = chrono::Utc::now();
+                    this.focus_timeline_selection(
+                        TimelineSelection::Turn(span_id),
+                        span_start,
+                        now,
+                        cx,
+                    );
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(theme::text_muted())
+                                        .child(format!("#{:02}", seq_ix + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(status_col),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(from_ident.color)
+                                        .child(from_ident.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("→"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(to_ident.color)
+                                        .child(to_ident.name),
+                                )
+                                .when_some(reply_ident, |row, rep| {
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::hairline_border())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child("↪"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rep.color)
+                                                    .child(rep.name),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when_some(span.gate.as_ref(), |row, gate| {
+                                    let gc = gate_outcome_color(gate.outcome);
+                                    row.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(gc.opacity(0.18))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(gc)
+                                            .child(gate.outcome.label()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(status_col.opacity(0.18))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(status_col)
+                                        .child(span.status.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(theme::text_muted())
+                                        .child(format!(
+                                            "{} · {time_str}",
+                                            format_span_duration(span.duration_secs())
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(if is_selected {
+                            theme::text()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .truncate()
+                        .child(span.title.clone()),
+                );
+
+            rows_col = rows_col.child(row);
+        }
+
+        if window.end < total {
+            let later_target = flat
+                .get(window.end.min(total.saturating_sub(1)))
+                .map(|s| (s.id, s.start));
+            let hidden_later = total - window.end;
+            rows_col = rows_col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("{hidden_later} later task(s)")),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                widgets::chip_button("timeline-tasks-later")
+                                    .child("Later")
+                                    .child(Icon::new(IconName::ChevronRight).xsmall())
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        if let Some((id, ts)) = later_target {
+                                            let now = chrono::Utc::now();
+                                            this.focus_timeline_selection(
+                                                TimelineSelection::Turn(id),
+                                                ts,
+                                                now,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(
+                                widgets::chip_button("timeline-tasks-latest")
+                                    .child("Latest")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.timeline_pan_end = None;
+                                        this.timeline_scrub = None;
+                                        this.timeline_selected = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_h(px(420.0))
+            .rounded_lg()
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border())
+            .p_2()
+            .child(
+                div()
+                    .id("swarm-timeline-tasks-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.timeline_list_scroll)
+                    .child(rows_col),
+            )
+            .child(
+                div().absolute().top_0().bottom_0().right_0().child(
+                    Scrollbar::vertical(&self.timeline_list_scroll).mode(ScrollbarMode::Always),
+                ),
+            )
+    }
+
+    fn inspector_actions(
+        &self,
+        jump_id: &'static str,
+        msg_ix: Option<usize>,
+        fork_event_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .flex_wrap()
+            .when_some(msg_ix, |row, ix| {
+                row.child(
+                    widgets::chip_button(jump_id)
+                        .child("Jump to Message")
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.jump_to_timeline_message(ix, cx);
+                        })),
+                )
+            })
+            .when_some(fork_event_id, |row, ev_id| {
+                row.child(
+                    widgets::chip_button("timeline-fork-here")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Fork a new archived session up to this event")
+                                .build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Redo).xsmall())
+                        .child("Fork Here")
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.handle_fork_field_command(&ev_id, cx);
+                        })),
+                )
+            })
+            .child(
+                widgets::chip_button("timeline-close-inspector")
+                    .tooltip(|window, cx| Tooltip::new("Close inspector").build(window, cx))
+                    .child(Icon::new(IconName::Close).xsmall())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.timeline_selected = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn inspector_markdown_preview(
+        &self,
+        scope: &'static str,
+        ix: usize,
+        body: &str,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .max_h(px(120.0))
+            .overflow_y_scrollbar()
+            .p_2()
+            .rounded_md()
+            .bg(theme::term_bg())
+            .border_1()
+            .border_color(theme::hairline_border())
+            .text_xs()
+            .text_color(theme::text())
+            .child(self.markdown_body(scope, ix, body, &self.view.roster))
+    }
+
     fn timeline_inspector_card(
         &self,
         timeline: &SwarmTimeline,
@@ -915,6 +2008,8 @@ impl Chamber {
             TimelineSelection::Turn(id) => {
                 let span = timeline.turn_by_id(id)?;
                 let ident = self.resolve_identity(&span.quark);
+                let from_ident = self.resolve_identity(&span.from);
+                let reply_ident = span.reply_to.as_deref().map(|r| self.resolve_identity(r));
                 let start_str = span.start.with_timezone(&chrono::Local).format("%H:%M:%S");
                 let end_str = if span.status == TimelineSpanStatus::Running {
                     "now".to_string()
@@ -926,6 +2021,59 @@ impl Chamber {
                 };
                 let status_col = status_accent(span.status);
                 let msg_ix = span.message_ix;
+                let msg_row = msg_ix.and_then(|ix| self.view.messages.get(ix));
+                let fork_event_id = span.event_id.clone().or_else(|| {
+                    msg_ix
+                        .and_then(|ix| self.events.get(ix))
+                        .map(|e| e.id.to_string())
+                });
+                let telemetry = format_usage_telemetry(msg_row, span.fresh_tokens);
+
+                let upstream_btn = span.upstream_span_id.and_then(|up_id| {
+                    let up = timeline.turn_by_id(up_id)?;
+                    let up_name = self.resolve_identity(&up.quark).name;
+                    let up_start = up.start;
+                    Some(
+                        widgets::chip_button("timeline-handoff-upstream")
+                            .child(Icon::new(IconName::ArrowLeft).xsmall())
+                            .child(format!("From {up_name}"))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                let now = chrono::Utc::now();
+                                this.focus_timeline_selection(
+                                    TimelineSelection::Turn(up_id),
+                                    up_start,
+                                    now,
+                                    cx,
+                                );
+                            })),
+                    )
+                });
+
+                let downstream_btn = span.downstream_span_id.and_then(|down_id| {
+                    let down = timeline.turn_by_id(down_id)?;
+                    let down_name = self.resolve_identity(&down.quark).name;
+                    let down_start = down.start;
+                    Some(
+                        widgets::chip_button("timeline-handoff-downstream")
+                            .child(format!("Next {down_name}"))
+                            .child(Icon::new(IconName::ChevronRight).xsmall())
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                let now = chrono::Utc::now();
+                                this.focus_timeline_selection(
+                                    TimelineSelection::Turn(down_id),
+                                    down_start,
+                                    now,
+                                    cx,
+                                );
+                            })),
+                    )
+                });
+
+                let handoff_route = format_handoff_route(
+                    &from_ident.name,
+                    &ident.name,
+                    reply_ident.as_ref().map(|r| r.name.as_str()),
+                );
 
                 let mut meta = h_flex()
                     .gap_2()
@@ -934,6 +2082,7 @@ impl Chamber {
                     .child(
                         div()
                             .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_color(theme::text_muted())
                             .child(format!(
                                 "{start_str} → {end_str} ({})",
@@ -941,12 +2090,13 @@ impl Chamber {
                             )),
                     );
 
-                if let Some(tokens) = span.fresh_tokens {
+                if let Some(tok_str) = telemetry {
                     meta = meta.child(
                         div()
                             .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(format!("· {} fresh tok", format_num(tokens))),
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(theme::accent())
+                            .child(format!("· {tok_str}")),
                     );
                 }
 
@@ -973,6 +2123,12 @@ impl Chamber {
                     );
                 }
 
+                let preview_body = msg_row
+                    .map(|m| m.body.as_str())
+                    .filter(|b| !b.trim().is_empty())
+                    .unwrap_or(span.title.as_str());
+                let preview_ix = msg_ix.unwrap_or(span.id);
+
                 Some(
                     widgets::session_card()
                         .id("timeline-inspector-card")
@@ -985,6 +2141,7 @@ impl Chamber {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
+                                .flex_wrap()
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -1015,38 +2172,41 @@ impl Chamber {
                                                 .child(span.status.label()),
                                         ),
                                 )
+                                .child(self.inspector_actions(
+                                    "timeline-jump-msg",
+                                    msg_ix,
+                                    fork_event_id,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary())
+                                        .child(handoff_route),
+                                )
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
-                                        .when_some(msg_ix, |row, ix| {
-                                            row.child(
-                                                widgets::chip_button("timeline-jump-msg")
-                                                    .child("Jump to Message")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _window, cx| {
-                                                            this.jump_to_timeline_message(ix, cx);
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        .child(
-                                            widgets::chip_button("timeline-close-inspector")
-                                                .child("×")
-                                                .on_click(cx.listener(|this, _, _window, cx| {
-                                                    this.timeline_selected = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                        .when_some(upstream_btn, |row, btn| row.child(btn))
+                                        .when_some(downstream_btn, |row, btn| row.child(btn)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(span.title.clone()),
-                        )
                         .child(meta)
+                        .child(self.inspector_markdown_preview(
+                            "timeline-turn-preview",
+                            preview_ix,
+                            preview_body,
+                        ))
                         .into_any_element(),
                 )
             }
@@ -1064,6 +2224,10 @@ impl Chamber {
                         .to_string()
                 };
                 let msg_ix = gate.message_ix;
+                let msg_row = msg_ix.and_then(|ix| self.view.messages.get(ix));
+                let fork_event_id = msg_ix
+                    .and_then(|ix| self.events.get(ix))
+                    .map(|e| e.id.to_string());
                 let head_info = gate
                     .head
                     .as_deref()
@@ -1087,6 +2251,7 @@ impl Chamber {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
+                                .flex_wrap()
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -1110,30 +2275,12 @@ impl Chamber {
                                                 .child(ident.name),
                                         ),
                                 )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .when_some(msg_ix, |row, ix| {
-                                            row.child(
-                                                widgets::chip_button("timeline-jump-gate-msg")
-                                                    .child("Jump to Message")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _window, cx| {
-                                                            this.jump_to_timeline_message(ix, cx);
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        .child(
-                                            widgets::chip_button("timeline-close-inspector")
-                                                .child("×")
-                                                .on_click(cx.listener(|this, _, _window, cx| {
-                                                    this.timeline_selected = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
+                                .child(self.inspector_actions(
+                                    "timeline-jump-gate-msg",
+                                    msg_ix,
+                                    fork_event_id,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -1145,10 +2292,112 @@ impl Chamber {
                                     gate.label
                                 )),
                         )
+                        .when_some(
+                            msg_row.filter(|m| !m.body.trim().is_empty()),
+                            |card, m| {
+                                card.child(self.inspector_markdown_preview(
+                                    "timeline-gate-preview",
+                                    msg_ix.unwrap_or(gate.id),
+                                    &m.body,
+                                ))
+                            },
+                        )
                         .into_any_element(),
                 )
             }
-            TimelineSelection::Event(_) => None,
+            TimelineSelection::Event(ev_ix) => {
+                let m = self.view.messages.get(ev_ix)?;
+                let author = self.resolve_identity(&m.from);
+                let time_full = m
+                    .ts
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                let fork_event_id = self.events.get(ev_ix).map(|e| e.id.to_string());
+                let telemetry = format_usage_telemetry(Some(m), None);
+
+                Some(
+                    widgets::session_card()
+                        .id("timeline-inspector-card")
+                        .flex_none()
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(author.color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(theme::text())
+                                                .child(format!(
+                                                    "Event #{:02} · {}",
+                                                    ev_ix + 1,
+                                                    author.name
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme::bg_elevated())
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(m.kind_label),
+                                        ),
+                                )
+                                .child(self.inspector_actions(
+                                    "timeline-jump-msg",
+                                    Some(ev_ix),
+                                    fork_event_id,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(theme::text_muted())
+                                        .child(time_full),
+                                )
+                                .when_some(telemetry, |row, tok| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(theme::accent())
+                                            .child(format!("· {tok}")),
+                                    )
+                                }),
+                        )
+                        .child(self.inspector_markdown_preview(
+                            "timeline-event-preview",
+                            ev_ix,
+                            &m.body,
+                        ))
+                        .into_any_element(),
+                )
+            }
         }
     }
 }
@@ -1156,6 +2405,7 @@ impl Chamber {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn timeline_semantic_colors_adapt_to_light_and_dark_themes() {
@@ -1192,8 +2442,11 @@ mod tests {
     }
 
     #[test]
-    fn timeline_renderer_is_display_only_with_zero_disk_or_subprocess_calls() {
-        let prod = widgets::prod_code_only(include_str!("timeline.rs"));
+    fn timeline_renderer_is_display_only_and_uses_ssot_widgets() {
+        let src = include_str!("timeline.rs");
+        let prod = widgets::prod_code_only(src);
+        let prod_with_strings = widgets::prod_code_with_strings(src);
+
         for banned in [
             "std::fs",
             "Command::new",
@@ -1207,16 +2460,57 @@ mod tests {
             );
         }
         assert!(
-            prod.contains("theme::contrast_foreground_for_bg"),
-            "render/timeline.rs must use SSOT theme::contrast_foreground_for_bg for bar labels"
+            !prod_with_strings.contains(".child(\"×\")"),
+            "render/timeline.rs must use vector IconName::Close rather than raw `×` glyph"
         );
+        for required in [
+            "theme::contrast_foreground_for_bg",
+            "IconName::Close",
+            "IconName::Play",
+            "IconName::ArrowLeft",
+            "IconName::ChevronLeft",
+            "IconName::ChevronRight",
+            "IconName::Minus",
+            "IconName::Plus",
+            "IconName::Redo",
+            "handle_fork_field_command",
+            "widgets::chip_button",
+            "widgets::capsule_tab_bar",
+            "widgets::capsule_tab_pill",
+        ] {
+            assert!(
+                prod.contains(required),
+                "render/timeline.rs must wire SSOT widget/icon/action `{required}`"
+            );
+        }
     }
 
     #[test]
-    fn lane_subtitle_tooltips_gate_labels_and_blend_contrast() {
-        use chrono::TimeZone;
+    fn handoff_route_bar_labels_and_tooltips_surface_peer_replies() {
+        assert_eq!(
+            format_handoff_route("Agy", "Antigravity", Some("Agy")),
+            "@Agy → @Antigravity ↪ @Agy"
+        );
+        assert_eq!(
+            format_handoff_route("@human", "@Agy", None),
+            "@human → @Agy"
+        );
 
-        assert_eq!(format_lane_subtitle(3, 0, 252.0, 84_200), "3t · 4m 12s · 84.2k tok");
+        assert_eq!(turn_bar_label(45.0, Some("Agy"), 0.05), None);
+        assert_eq!(
+            turn_bar_label(45.0, Some("Agy"), 0.12).as_deref(),
+            Some("45s")
+        );
+        assert_eq!(
+            turn_bar_label(45.0, Some("@Agy"), 0.20).as_deref(),
+            Some("45s → Agy")
+        );
+        assert_eq!(turn_bar_label(45.0, None, 0.20).as_deref(), Some("45s"));
+
+        assert_eq!(
+            format_lane_subtitle(3, 0, 252.0, 84_200),
+            "3t · 4m 12s · 84.2k tok"
+        );
         assert_eq!(format_lane_subtitle(2, 1, 65.0, 0), "2t (1 live) · 1m 05s");
 
         assert_eq!(gate_bar_label("alpha", 12.0, 0.08), None);
@@ -1228,11 +2522,11 @@ mod tests {
 
         let span = TimelineSpan {
             id: 1,
-            quark: "alpha".into(),
-            from: "human".into(),
-            reply_to: None,
-            title: "Ship timeline polish".into(),
-            raw_body: "Ship timeline polish".into(),
+            quark: "antigravity".into(),
+            from: "agy".into(),
+            reply_to: Some("agy".into()),
+            title: "Ship timeline consolidation".into(),
+            raw_body: "Ship timeline consolidation".into(),
             start: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
             end: chrono::Utc.timestamp_opt(1_700_000_045, 0).unwrap(),
             status: TimelineSpanStatus::Completed,
@@ -1240,8 +2534,8 @@ mod tests {
             message_ix: Some(2),
             dispatch_msg_ix: Some(1),
             event_id: Some("01TESTEVENT".into()),
-            upstream_span_id: None,
-            downstream_span_id: None,
+            upstream_span_id: Some(0),
+            downstream_span_id: Some(2),
             gate: Some(crate::model::timeline::GateBadge {
                 outcome: GateRunOutcome::Passed,
                 label: "passed".into(),
@@ -1250,9 +2544,10 @@ mod tests {
                 files_changed: 2,
             }),
         };
-        let tip = format_turn_tooltip("Alpha", &span);
-        assert!(tip.contains("Alpha · Completed · 45s · 12.5k fresh tok"));
-        assert!(tip.contains("Ship timeline polish"));
+        let tip = format_turn_tooltip("Agy", "Antigravity", Some("Agy"), &span);
+        assert!(tip.contains("Antigravity · Completed · 45s · 12.5k fresh tok"));
+        assert!(tip.contains("Handoff: @Agy → @Antigravity ↪ @Agy"));
+        assert!(tip.contains("Ship timeline consolidation"));
         assert!(tip.contains("Gate Passed: passed @deadbeef (9s)"));
 
         let gate = TimelineGateSpan {
@@ -1273,7 +2568,6 @@ mod tests {
         // Ensure blended contrast resolves cleanly against actual track-composited colors
         // in both dark and Daylight Paper themes.
         let _guard = theme::lock_obsidian_theme();
-        // Dark surface itself yields white ink; bright blended warning yields dark ink.
         let dark_bg = theme::bg_surface_raised();
         assert_eq!(
             theme::contrast_foreground_for_bg(dark_bg),
@@ -1294,5 +2588,58 @@ mod tests {
             theme::contrast_foreground_for_bg(theme::error()),
             gpui::rgb(0xffffff).into()
         );
+    }
+
+    #[test]
+    fn minimap_bucketing_and_usage_telemetry_handle_edge_cases() {
+        let t0 = chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let t1 = t0 + chrono::Duration::seconds(60);
+        let t2 = t0 + chrono::Duration::seconds(120);
+
+        let empty = SwarmTimeline::default();
+        assert_eq!(minimap_bucket_counts(&empty, t2, 8), vec![0; 8]);
+        assert_eq!(minimap_bucket_counts(&empty, t2, 0), Vec::<usize>::new());
+
+        let timeline = SwarmTimeline {
+            session_start: Some(t0),
+            session_end: Some(t2),
+            lanes: vec![crate::model::timeline::TimelineLane {
+                quark: "alpha".into(),
+                spans: vec![TimelineSpan {
+                    id: 0,
+                    quark: "alpha".into(),
+                    from: "human".into(),
+                    reply_to: None,
+                    title: "Work".into(),
+                    raw_body: "Work".into(),
+                    start: t0,
+                    end: t1,
+                    status: TimelineSpanStatus::Completed,
+                    fresh_tokens: Some(4_500),
+                    message_ix: None,
+                    dispatch_msg_ix: None,
+                    event_id: None,
+                    upstream_span_id: None,
+                    downstream_span_id: None,
+                    gate: None,
+                }],
+                total_turns: 1,
+                active_turns: 0,
+                total_duration_secs: 60.0,
+                total_fresh_tokens: 4_500,
+            }],
+            ..SwarmTimeline::default()
+        };
+
+        let counts = minimap_bucket_counts(&timeline, t2, 8);
+        assert_eq!(counts.len(), 8);
+        assert!(counts[0] >= 1 && counts[3] >= 1);
+        assert_eq!(counts[7], 0);
+
+        assert_eq!(
+            format_usage_telemetry(None, Some(12_500)).as_deref(),
+            Some("12.5k fresh tok")
+        );
+        assert_eq!(format_usage_telemetry(None, None), None);
     }
 }
