@@ -947,7 +947,10 @@ pub(super) fn is_cargo_lock_alert_remediated(
 }
 
 /// Parse GitHub Dependabot (`dependabot/alerts`) JSON array into [`GitHubSecurityAlertInfo`] rows.
-pub fn parse_dependabot_alerts_json(bytes: &[u8]) -> Result<Vec<GitHubSecurityAlertInfo>, String> {
+#[cfg(test)]
+pub(crate) fn parse_dependabot_alerts_json(
+    bytes: &[u8],
+) -> Result<Vec<GitHubSecurityAlertInfo>, String> {
     parse_dependabot_alerts_json_for_repo(bytes, None)
 }
 

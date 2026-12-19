@@ -909,6 +909,9 @@ index 111..222 100644
             include_str!("diff.rs"),
             include_str!("remote.rs"),
         ]
+        .into_iter()
+        .map(crate::app::widgets::prod_code_only)
+        .collect::<Vec<_>>()
         .join("\n");
         assert!(
             git_prod.contains("should_mount_working_diff_filter("),
@@ -1048,13 +1051,22 @@ index 111..222 100644
             );
         }
 
-        let git_prod = [
+        let git_sources = [
             include_str!("mod.rs"),
             include_str!("graph.rs"),
             include_str!("diff.rs"),
             include_str!("remote.rs"),
-        ]
-        .join("\n");
+        ];
+        let git_prod = git_sources
+            .into_iter()
+            .map(crate::app::widgets::prod_code_only)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let git_with_strings = git_sources
+            .into_iter()
+            .map(crate::app::widgets::prod_code_with_strings)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             git_prod.contains("Collapsible::new()"),
             "git.rs must wrap Git > Remote sections in Collapsible::new()"
@@ -1072,9 +1084,9 @@ index 111..222 100644
             "git.rs file headers must use file_icon_path and .truncate()"
         );
         assert!(
-            git_prod.contains("Kbd::label(\"j\")")
-                && git_prod.contains("Kbd::label(\"k\")")
-                && git_prod.contains("Kbd::label(\"Enter\")"),
+            git_with_strings.contains("Kbd::label(\"j\")")
+                && git_with_strings.contains("Kbd::label(\"k\")")
+                && git_with_strings.contains("Kbd::label(\"Enter\")"),
             "git.rs must render Kbd::label hints for j/k/Enter navigation"
         );
         assert!(
@@ -1217,7 +1229,7 @@ index 111..222 100644
             ("chat.rs", include_str!("../chat.rs")),
             ("settings/acp_probe.rs", include_str!("../../settings/acp_probe.rs")),
         ] {
-            let prod = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            let prod = crate::app::widgets::prod_code_only(src);
             assert!(
                 prod.contains("gpui_component::clipboard::Clipboard::new("),
                 "{name} must use native gpui_component::clipboard::Clipboard::new"
@@ -1227,12 +1239,40 @@ index 111..222 100644
                 "{name} must not retain hand-rolled IconName::Copy buttons"
             );
         }
-        let http_prod = include_str!("../../settings/http_probe.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or("");
+        let http_prod = crate::app::widgets::prod_code_only(include_str!(
+            "../../settings/http_probe.rs"
+        ));
         assert!(
             http_prod.contains("probe_error_copy_row("),
             "settings/http_probe.rs must delegate error copy note to SSOT probe_error_copy_row"
         );
+    }
+
+    #[test]
+    fn git_source_guards_strip_comments_and_string_literals() {
+        let prose_and_comments = concat!(
+            "// should_mount_working_diff_filter( Kbd::label(\"j\") IconName::Copy\n",
+            "/* Collapsible::new() .motion_id(\"x\") ForceDirectedGraph step_simulation */\n",
+            "const DOC: &str = \"gpui_component::clipboard::Clipboard::new( IconName::Copy probe_error_copy_row(\";\n",
+            "const RAW: &str = r#\"should_mount_working_diff_filter( .motion_id(\"#;\n",
+        );
+        let stripped = crate::app::widgets::prod_code_only(prose_and_comments);
+        assert!(!stripped.contains("should_mount_working_diff_filter("));
+        assert!(!stripped.contains("Collapsible::new()"));
+        assert!(!stripped.contains(".motion_id("));
+        assert!(!stripped.contains("ForceDirectedGraph"));
+        assert!(!stripped.contains("IconName::Copy"));
+        assert!(!stripped.contains("gpui_component::clipboard::Clipboard::new("));
+        assert!(!stripped.contains("probe_error_copy_row("));
+
+        let with_strings = crate::app::widgets::prod_code_with_strings(prose_and_comments);
+        assert!(!with_strings.contains("Kbd::label(\"j\")"));
+
+        let real_code = concat!(
+            "fn demo() { let _ = (should_mount_working_diff_filter(true, 1, 2), ",
+            "Kbd::label(\"j\"), IconName::Copy, d.motion_id(\"a\")); }\n",
+        );
+        assert!(crate::app::widgets::prod_code_only(real_code).contains(".motion_id("));
+        assert!(crate::app::widgets::prod_code_only(real_code).contains("IconName::Copy"));
+        assert!(crate::app::widgets::prod_code_with_strings(real_code).contains("Kbd::label(\"j\")"));
     }

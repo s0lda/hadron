@@ -2186,6 +2186,11 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(super) use draft_tests::{
+    prod_code_only, prod_code_with_strings, strip_comments_and_string_literals,
+};
+
+#[cfg(test)]
 mod draft_tests {
     use super::*;
     use hadron_lattice::live::Activity;
@@ -2613,7 +2618,7 @@ mod draft_tests {
     /// Returns the production portion of a Rust source file before its trailing `#[cfg(test)]`
     /// test module, preserving top-level `#[cfg(test)]` imports/helpers so subsequent
     /// production code is still scanned.
-    fn prod_code_slice(src: &str) -> &str {
+    pub(in crate::app) fn prod_code_slice(src: &str) -> &str {
         if let Some((head, _)) = src.split_once("\n#[cfg(test)]\nmod ") {
             return head;
         }
@@ -2623,14 +2628,14 @@ mod draft_tests {
         src
     }
 
-    /// Strips `//` line comments, `/* ... */` block comments, and optionally Rust string
-    /// literals (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`) from `src`.
+    /// Strips `//` line comments, `/* ... */` block comments (including nested block comments),
+    /// and optionally Rust string literals (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`) from `src`.
     ///
     /// - `strip_strings = true`: for code/identifier/chain checks so release prose or
     ///   tooltip strings (e.g. `releases.rs`) cannot trigger false positives or spoof API calls.
     /// - `strip_strings = false`: for raw-glyph and literal-ID checks so comments cannot
     ///   false-positive while UI string literals remain inspected.
-    fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
+    pub(in crate::app) fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
         let mut out = String::with_capacity(src.len());
         let bytes = src.as_bytes();
         let mut i = 0usize;
@@ -2642,18 +2647,23 @@ mod draft_tests {
                 }
                 continue;
             }
-            // Block comment: skip until `*/`, preserving newlines.
+            // Block comment (supports nesting): skip until matching `*/`, preserving newlines.
             if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                 i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
                         i += 2;
-                        break;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
                     }
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
                 }
                 continue;
             }
@@ -2804,11 +2814,11 @@ mod draft_tests {
         ]
     }
 
-    fn prod_code_only(src: &str) -> String {
+    pub(in crate::app) fn prod_code_only(src: &str) -> String {
         strip_comments_and_string_literals(prod_code_slice(src), true)
     }
 
-    fn prod_code_with_strings(src: &str) -> String {
+    pub(in crate::app) fn prod_code_with_strings(src: &str) -> String {
         strip_comments_and_string_literals(prod_code_slice(src), false)
     }
 
@@ -3207,7 +3217,7 @@ mod draft_tests {
         // while comments are stripped and string literals preserved when strip_strings=false.
         assert!(
             !strip_comments_and_string_literals(
-                r#"/* resizable_panel() */ let s = "resizable_panel().input_size(Size::Size(px(80.0)))"; // ✓"#,
+                r#"/* outer /* inner */ resizable_panel() */ let s = "resizable_panel().input_size(Size::Size(px(80.0)))"; // ✓"#,
                 true
             )
             .contains("resizable_panel(")
