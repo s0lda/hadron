@@ -153,6 +153,7 @@ hadron rules validate                                   # validate schema_versio
 hadron rules test --path src/lib.rs --line "todo!()"    # dry-run rules against a sample added line (--strict, --json supported)
 hadron rules test --file src/app.ts --strict            # dry-run rules against a file on disk (optional --path override)
 hadron eval --recent 5                                  # evaluate field.jsonl trajectory metrics (`--baseline`, `--json`)
+hadron eval --trend 5                                   # compare latest N sessions with per-session summary & latest-vs-previous deltas (`--json`)
 # Also available as `hadron-gluon rules ...` and `hadron-gluon eval ...`
 ```
 

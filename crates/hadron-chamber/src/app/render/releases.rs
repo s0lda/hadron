@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.8",
+        date: Some("2026-12-19"),
+        added: &[
+            "Adaptive Git Graph Layout, Scope Tabs & UI Refresh (hadron-chamber): Replaced whole-history max lane width with per-row adaptive sliding-window gutters (and 1-lane dot gutters during search), added All/Current/First-parent scope tabs and Snapshots toggle excluding internal refs, monotonic GraphLoadTicket sequencing, hollow merge dots, HEAD halo, responsive narrow-pane column shedding, aligned expanded panels, and unborn 0-commit repo handling",
+            "Multi-Session Trajectory Trends (hadron-gluon, hadron-chamber): Added hadron eval --trend [N] (and hadron-gluon eval --trend [N]) comparing the latest N sessions with per-session metrics, latest-vs-previous deltas, and consistent JSON output",
+            "CI RustSec Security Audit Gate (ci, deps): Added a read-only security-audit cargo-audit job to CI, aligned hadron-forge-mcp base64 to 0.22, and applied compatible Cargo.lock patch updates (async-io 2.7.0, block-buffer 0.12.3, rangemap 1.10.0, smallvec 1.16.7)",
+        ],
+        changed: &[],
+        fixed: &[
+            "Gatekeeper Liveness Splits & Hunk Header Parsing (hadron-gatekeeper): Scoped cross-file pub removal matching in liveness.rs by crate bucket so intra-crate splits do not trigger false advisories while cross-crate additions stay audited, and tracked hunk state so lines starting with --- or +++ inside hunks are not parsed as file headers",
+            "Chamber Test Scoping & Syntax-Aware Source Guards (hadron-chamber): Test-scoped parse_dependabot_alerts_json, unified include_str! source guards on widgets.rs comment and string stripping with UTF-8 line-aligned slicing, and replaced prod_code_slice truncation with syntax-aware cfg(test) item masking",
+        ],
+    },
+    Release {
         version: "0.34.7",
         date: Some("2026-12-18"),
         added: &[],

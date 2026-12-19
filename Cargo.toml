@@ -17,7 +17,7 @@ default-members = ["crates/hadron-chamber"]
 # Older toolchains fail with E0658 during dependency build.
 [workspace.package]
 rust-version = "1.100"
-version = "0.34.7"
+version = "0.34.8"
 edition = "2021"
 license = "Apache-2.0"
 
