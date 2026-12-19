@@ -30,6 +30,164 @@ pub(crate) use seat::is_false;
 /// Frozen schema version for `.hadron/team.json` and `~/.hadron/team.json`.
 pub const TEAM_SCHEMA_VERSION: u32 = 2;
 
+/// Default percentage (`80%`) of `max_session_cost_usd` at which Gluon emits a
+/// non-waking warning notice before reaching the pause cap.
+pub const DEFAULT_COST_WARNING_PCT: u8 = 80;
+
+/// Evaluated status of the active session's USD spend against a configured cost budget.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SessionCostBudgetStatus {
+    /// No positive finite `max_session_cost_usd` is configured.
+    Unconfigured { spent_usd: f64 },
+    /// Spend is strictly below the warning threshold.
+    Ok {
+        spent_usd: f64,
+        limit_usd: f64,
+        warning_pct: u8,
+        used_pct: f64,
+    },
+    /// Spend has reached or crossed `warning_pct` of `limit_usd` while still below `limit_usd`.
+    Warning {
+        spent_usd: f64,
+        limit_usd: f64,
+        warning_pct: u8,
+        used_pct: f64,
+    },
+    /// Spend has reached or exceeded `limit_usd` — non-human-override dispatches must pause.
+    Exceeded {
+        spent_usd: f64,
+        limit_usd: f64,
+        warning_pct: u8,
+        used_pct: f64,
+    },
+}
+
+impl SessionCostBudgetStatus {
+    pub fn spent_usd(&self) -> f64 {
+        match *self {
+            Self::Unconfigured { spent_usd }
+            | Self::Ok { spent_usd, .. }
+            | Self::Warning { spent_usd, .. }
+            | Self::Exceeded { spent_usd, .. } => spent_usd,
+        }
+    }
+
+    pub fn limit_usd(&self) -> Option<f64> {
+        match *self {
+            Self::Unconfigured { .. } => None,
+            Self::Ok { limit_usd, .. }
+            | Self::Warning { limit_usd, .. }
+            | Self::Exceeded { limit_usd, .. } => Some(limit_usd),
+        }
+    }
+
+    pub fn used_pct(&self) -> Option<f64> {
+        match *self {
+            Self::Unconfigured { .. } => None,
+            Self::Ok { used_pct, .. }
+            | Self::Warning { used_pct, .. }
+            | Self::Exceeded { used_pct, .. } => Some(used_pct),
+        }
+    }
+
+    pub fn warning_pct(&self) -> Option<u8> {
+        match *self {
+            Self::Unconfigured { .. } => None,
+            Self::Ok { warning_pct, .. }
+            | Self::Warning { warning_pct, .. }
+            | Self::Exceeded { warning_pct, .. } => Some(warning_pct),
+        }
+    }
+}
+
+/// Slice `events` to the active session (strictly after the most recent `/clear` command).
+pub fn active_session_events(events: &[crate::Event]) -> &[crate::Event] {
+    match events.iter().rposition(|e| {
+        matches!(
+            &e.kind,
+            crate::Kind::Command { cmd, .. }
+                if cmd.trim() == "/clear" || cmd.trim().starts_with("/clear ")
+        )
+    }) {
+        Some(clear_idx) => &events[clear_idx + 1..],
+        None => events,
+    }
+}
+
+/// Compute total estimated USD spend for the active session (after the most recent
+/// `/clear` command), deduplicating multi-event turns by `event.turn` to match
+/// Chamber's `SessionStats` accounting (SSOT).
+pub fn active_session_cost_usd(events: &[crate::Event]) -> f64 {
+    let mut counted_turns = std::collections::HashSet::new();
+    let mut total = 0.0_f64;
+    for e in active_session_events(events) {
+        let Some(usage) = e.usage.as_ref() else {
+            continue;
+        };
+        if let Some(tid) = e.turn {
+            if !counted_turns.insert(tid) {
+                continue;
+            }
+        }
+        if let Some(c) = usage.cost_usd().filter(|c| c.is_finite() && *c > 0.0) {
+            total += c;
+        }
+    }
+    total
+}
+
+/// Evaluate `spent_usd` against optional `max_session_cost_usd` and `cost_warning_pct`
+/// (`1..=99`, default [`DEFAULT_COST_WARNING_PCT`]). Non-finite, zero, or negative caps
+/// are treated as unconfigured.
+pub fn evaluate_session_cost_budget(
+    spent_usd: f64,
+    max_session_cost_usd: Option<f64>,
+    cost_warning_pct: Option<u8>,
+) -> SessionCostBudgetStatus {
+    let spent = if spent_usd.is_finite() && spent_usd > 0.0 {
+        spent_usd
+    } else {
+        0.0
+    };
+    let Some(limit_usd) = max_session_cost_usd.filter(|&v| v.is_finite() && v > 0.0) else {
+        return SessionCostBudgetStatus::Unconfigured { spent_usd: spent };
+    };
+    let warning_pct = cost_warning_pct
+        .map(|p| p.clamp(1, 99))
+        .unwrap_or(DEFAULT_COST_WARNING_PCT);
+    let used_pct = (spent / limit_usd) * 100.0;
+    if spent + 1e-9 >= limit_usd {
+        SessionCostBudgetStatus::Exceeded {
+            spent_usd: spent,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        }
+    } else if used_pct + 1e-9 >= warning_pct as f64 {
+        SessionCostBudgetStatus::Warning {
+            spent_usd: spent,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        }
+    } else {
+        SessionCostBudgetStatus::Ok {
+            spent_usd: spent,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        }
+    }
+}
+
+fn f64_opt_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
 fn default_team_schema_version() -> u32 {
     TEAM_SCHEMA_VERSION
 }
@@ -55,7 +213,7 @@ pub enum MergeStrategy {
 ///   once the quark *definitions* live globally.
 ///
 /// [`resolve_team`] folds the two (plus the catalogue) into a plain `Vec<Seat>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Team {
     #[serde(default = "default_team_schema_version")]
     pub schema_version: u32,
@@ -124,7 +282,44 @@ pub struct Team {
     /// [`default_auto_test_max_threads`]), `Some(0)` = explicitly uncapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_max_threads: Option<usize>,
+    /// Optional per-session USD spend cap. Absent, non-finite, zero, or negative values
+    /// disable the session cost guardrail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_cost_usd: Option<f64>,
+    /// Optional warning threshold percentage (`1..=99`, default `80`) of
+    /// `max_session_cost_usd` at which Gluon emits a non-waking warning notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_warning_pct: Option<u8>,
 }
+
+impl PartialEq for Team {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.quarks == other.quarks
+            && self.roster == other.roster
+            && self.max_exchanges == other.max_exchanges
+            && self.nucleus_index_budget_kb == other.nucleus_index_budget_kb
+            && self.merge_strategy == other.merge_strategy
+            && self.turn_deadline_secs == other.turn_deadline_secs
+            && self.max_turn_wall_clock_secs == other.max_turn_wall_clock_secs
+            && self.stale_after_secs == other.stale_after_secs
+            && self.git_auto_prune_worktrees == other.git_auto_prune_worktrees
+            && self.git_author_name == other.git_author_name
+            && self.git_author_email == other.git_author_email
+            && self.sandbox_mode == other.sandbox_mode
+            && self.hadron_lab_enabled == other.hadron_lab_enabled
+            && self.max_concurrent_turns == other.max_concurrent_turns
+            && self.max_concurrent_gates == other.max_concurrent_gates
+            && self.gate_batch_size == other.gate_batch_size
+            && self.fast_path_docs_only == other.fast_path_docs_only
+            && self.test_low_priority == other.test_low_priority
+            && self.test_max_threads == other.test_max_threads
+            && f64_opt_eq(self.max_session_cost_usd, other.max_session_cost_usd)
+            && self.cost_warning_pct == other.cost_warning_pct
+    }
+}
+
+impl Eq for Team {}
 
 impl Default for Team {
     fn default() -> Self {
@@ -149,6 +344,8 @@ impl Default for Team {
             fast_path_docs_only: None,
             test_low_priority: None,
             test_max_threads: None,
+            max_session_cost_usd: None,
+            cost_warning_pct: None,
         }
     }
 }
@@ -288,6 +485,28 @@ impl Team {
     pub fn effective_test_max_threads(&self) -> Option<usize> {
         effective_test_max_threads_for_cores(self.test_max_threads, logical_cpus())
     }
+
+    /// Effective per-session USD spend cap, ignoring non-finite, zero, or negative values.
+    pub fn effective_max_session_cost_usd(&self) -> Option<f64> {
+        self.max_session_cost_usd
+            .filter(|&usd| usd.is_finite() && usd > 0.0)
+    }
+
+    /// Effective session cost warning threshold percentage (`1..=99`, default `80`).
+    pub fn effective_cost_warning_pct(&self) -> u8 {
+        self.cost_warning_pct
+            .map(|pct| pct.clamp(1, 99))
+            .unwrap_or(DEFAULT_COST_WARNING_PCT)
+    }
+
+    /// Evaluate `spent_usd` against this team's configured session USD cost budget.
+    pub fn evaluate_session_cost_budget(&self, spent_usd: f64) -> SessionCostBudgetStatus {
+        evaluate_session_cost_budget(
+            spent_usd,
+            self.effective_max_session_cost_usd(),
+            Some(self.effective_cost_warning_pct()),
+        )
+    }
 }
 
 pub(crate) fn logical_cpus() -> usize {
@@ -425,5 +644,9 @@ pub fn resolve_team(repo: &Team, global: &Team) -> Team {
         fast_path_docs_only: repo.fast_path_docs_only.or(global.fast_path_docs_only),
         test_low_priority: repo.test_low_priority.or(global.test_low_priority),
         test_max_threads: repo.test_max_threads.or(global.test_max_threads),
+        max_session_cost_usd: repo
+            .effective_max_session_cost_usd()
+            .or_else(|| global.effective_max_session_cost_usd()),
+        cost_warning_pct: repo.cost_warning_pct.or(global.cost_warning_pct),
     }
 }

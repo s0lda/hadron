@@ -1554,6 +1554,69 @@ impl Chamber {
                 self.post_chat_message(Actor::Gluon, body, cx);
                 true
             }
+            "budget" => {
+                let sub = match crate::text::parse_budget_subcommand(args) {
+                    Ok(sub) => sub,
+                    Err(msg) => {
+                        self.post_chat_message(Actor::Gluon, msg, cx);
+                        return true;
+                    }
+                };
+                let spent_usd = hadron_lattice::active_session_cost_usd(&self.events);
+                match sub {
+                    crate::text::BudgetSubcommand::Status => {
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let body = crate::text::format_budget_status_notice(
+                            resolved.evaluate_session_cost_budget(spent_usd),
+                        );
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                    }
+                    crate::text::BudgetSubcommand::SetLimit(usd) => {
+                        self.team.max_session_cost_usd = Some(usd);
+                        self.save_repo_team(cx);
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let status = resolved.evaluate_session_cost_budget(spent_usd);
+                        let body = format!(
+                            "Session cost budget cap set to `${usd:.2}`.\n{}",
+                            crate::text::format_budget_status_notice(status)
+                        );
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                        cx.notify();
+                    }
+                    crate::text::BudgetSubcommand::SetWarningPct(pct) => {
+                        self.team.cost_warning_pct = Some(pct);
+                        self.save_repo_team(cx);
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let status = resolved.evaluate_session_cost_budget(spent_usd);
+                        let body = format!(
+                            "Session cost budget warning threshold set to `{pct}%`.\n{}",
+                            crate::text::format_budget_status_notice(status)
+                        );
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                        cx.notify();
+                    }
+                    crate::text::BudgetSubcommand::Clear => {
+                        self.team.max_session_cost_usd = None;
+                        self.save_repo_team(cx);
+                        let resolved = resolve_team(&self.team, &self.global);
+                        let body = if let Some(global_cap) = resolved.effective_max_session_cost_usd() {
+                            format!(
+                                "Repo session cost budget cap cleared (inherited global `~/.hadron/team.json` cap of `${global_cap:.2}` still applies).\n{}",
+                                crate::text::format_budget_status_notice(
+                                    resolved.evaluate_session_cost_budget(spent_usd)
+                                )
+                            )
+                        } else {
+                            format!(
+                                "Session cost budget cap cleared (active session spend: `${spent_usd:.2}`)."
+                            )
+                        };
+                        self.post_chat_message(Actor::Gluon, body, cx);
+                        cx.notify();
+                    }
+                }
+                true
+            }
             "find" | "search" => {
                 // Local only: narrows the Chat list in memory, posts nothing. An empty
                 // query clears the filter.

@@ -17,7 +17,9 @@ mod join;
 
 pub use dispatch::should_gate_superseded_branch;
 pub(in crate::engine) use dispatch::{
-    has_active_sibling_workers, is_worker_escalation_or_question, should_defer_orchestrator_fan_in,
+    budget_cap_already_emitted, budget_warning_already_emitted, format_budget_cap_notice,
+    format_budget_warning_notice, has_active_sibling_workers, is_human_budget_override,
+    is_worker_escalation_or_question, should_defer_orchestrator_fan_in,
     should_defer_orchestrator_on_broadcast,
 };
 pub(in crate::engine) use in_flight::InFlight;
@@ -400,6 +402,38 @@ impl super::Engine {
                 self.refresh_roster_energy();
                 let mut events = read_events(&self.field_path)?;
 
+                // Evaluate live session USD cost budget (SSOT in hadron-lattice). When
+                // spend crosses `cost_warning_pct`, emit a single non-waking warning
+                // notice; when `max_session_cost_usd` is reached, pause new
+                // non-human-override dispatches below.
+                let budget_status = hadron_lattice::evaluate_session_cost_budget(
+                    hadron_lattice::active_session_cost_usd(&events),
+                    self.max_session_cost_usd,
+                    self.cost_warning_pct,
+                );
+                if let hadron_lattice::SessionCostBudgetStatus::Warning {
+                    spent_usd,
+                    limit_usd,
+                    warning_pct,
+                    used_pct,
+                } = budget_status
+                {
+                    if !budget_warning_already_emitted(&events, limit_usd, warning_pct) {
+                        let body = format_budget_warning_notice(
+                            spent_usd,
+                            limit_usd,
+                            warning_pct,
+                            used_pct,
+                        );
+                        self.append(
+                            Event::new(Actor::Gluon, None, Kind::Message { body })
+                                .with_severity(hadron_lattice::Severity::Warning),
+                        )
+                        .await?;
+                        events = read_events(&self.field_path)?;
+                    }
+                }
+
                 // The human's force-restart, serviced on the same re-read the poll
                 // tick loops back to — so a *solo* wedged quark (nothing else pending,
                 // `join_next` blocked forever on its hung turn) is still rescued: the
@@ -716,6 +750,32 @@ impl super::Engine {
 
                     if self.max_concurrent_turns.is_some_and(|cap| in_flight.len() >= cap) {
                         continue;
+                    }
+
+                    // Session USD cost budget cap guardrail: pause any new dispatch
+                    // once `max_session_cost_usd` is reached unless the driving event
+                    // is a direct human override (`--override-budget`). Leaving the
+                    // assignment pending (rather than `park_blocked`) allows raising
+                    // or clearing `/budget` to resume paused work seamlessly.
+                    if let hadron_lattice::SessionCostBudgetStatus::Exceeded {
+                        spent_usd,
+                        limit_usd,
+                        used_pct,
+                        ..
+                    } = budget_status
+                    {
+                        if !is_human_budget_override(&events, driver.as_ref()) {
+                            if !budget_cap_already_emitted(&events, limit_usd) {
+                                let body = format_budget_cap_notice(spent_usd, limit_usd, used_pct);
+                                self.append(
+                                    Event::new(Actor::Gluon, None, Kind::Message { body })
+                                        .with_severity(hadron_lattice::Severity::Error),
+                                )
+                                .await?;
+                                events = read_events(&self.field_path)?;
+                            }
+                            continue;
+                        }
                     }
 
                     // `effective_mode`, not `resolve_mode`: a worker clamped to

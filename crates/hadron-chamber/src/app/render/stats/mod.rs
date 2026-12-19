@@ -714,6 +714,10 @@ impl super::Chamber {
         let has_activity =
             stats.total_turns > 0 || stats.total_fresh > 0 || stats.total_cached > 0;
 
+        let active_session_spend = hadron_lattice::active_session_cost_usd(&self.events);
+        let resolved_team = resolve_team(&self.team, &self.global);
+        let budget_status = resolved_team.evaluate_session_cost_budget(active_session_spend);
+
         if has_activity {
             // Session totals as a row of KPI tiles with distinct semantic tokens.
             col = col.child(
@@ -749,6 +753,8 @@ impl super::Chamber {
                         .min_w(px(108.0)),
                     ),
             );
+
+            col = col.child(self.session_cost_budget_card(budget_status));
 
             // Token Spend & Latency Flamechart (Capability #18)
             col = col.child(self.token_flamechart(stats, cx));
@@ -833,6 +839,9 @@ impl super::Chamber {
                     ),
             );
         } else {
+            if budget_status.limit_usd().is_some() {
+                col = col.child(self.session_cost_budget_card(budget_status));
+            }
             col = col.child(widgets::empty_state(
                 Some(IconName::Cpu),
                 format!("No spend or turn activity in {}", window.label()),
@@ -1118,6 +1127,159 @@ impl super::Chamber {
         }
 
         col
+    }
+
+    /// Live active-session USD cost budget progress card (display-only, strictly
+    /// in-memory from `self.events` + resolved `Team`, zero disk I/O).
+    fn session_cost_budget_card(
+        &self,
+        status: hadron_lattice::SessionCostBudgetStatus,
+    ) -> gpui::AnyElement {
+        let view = budget_meter_view(status);
+        let tone_color = budget_meter_tone_color(view.tone);
+
+        let mut card = session_card()
+            .id("stats-session-cost-budget-card")
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child("Session Cost Budget"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .bg(tone_color.opacity(0.16))
+                                    .border_1()
+                                    .border_color(tone_color.opacity(0.45))
+                                    .text_color(tone_color)
+                                    .child(view.badge.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child(view.headline),
+                    ),
+            );
+
+        if let Some(fill) = view.fill_fraction {
+            card = card.child(progress_meter(fill, tone_color));
+        }
+
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(view.detail),
+        );
+
+        card.into_any_element()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BudgetMeterTone {
+    Muted,
+    Healthy,
+    Warning,
+    Exceeded,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BudgetMeterView {
+    pub badge: &'static str,
+    pub headline: String,
+    pub detail: String,
+    pub fill_fraction: Option<f32>,
+    pub tone: BudgetMeterTone,
+}
+
+pub(super) fn budget_meter_tone_color(tone: BudgetMeterTone) -> gpui::Rgba {
+    match tone {
+        BudgetMeterTone::Muted => theme::text_muted(),
+        BudgetMeterTone::Healthy => theme::success(),
+        BudgetMeterTone::Warning => theme::warning(),
+        BudgetMeterTone::Exceeded => theme::error(),
+    }
+}
+
+pub(super) fn budget_meter_view(status: hadron_lattice::SessionCostBudgetStatus) -> BudgetMeterView {
+    match status {
+        hadron_lattice::SessionCostBudgetStatus::Unconfigured { spent_usd } => BudgetMeterView {
+            badge: "Uncapped",
+            headline: format!("${spent_usd:.2} spent"),
+            detail: "No session USD cap configured — run `/budget <usd>` to enable warnings & soft-pause protection."
+                .to_string(),
+            fill_fraction: None,
+            tone: BudgetMeterTone::Muted,
+        },
+        hadron_lattice::SessionCostBudgetStatus::Ok {
+            spent_usd,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        } => {
+            let remaining = (limit_usd - spent_usd).max(0.0);
+            BudgetMeterView {
+                badge: "Active",
+                headline: format!("${spent_usd:.2} / ${limit_usd:.2} ({used_pct:.0}%)"),
+                detail: format!(
+                    "${remaining:.2} remaining · warning at {warning_pct}% · adjust with `/budget <usd>` or `/budget clear`"
+                ),
+                fill_fraction: Some((used_pct as f32 / 100.0).clamp(0.0, 1.0)),
+                tone: BudgetMeterTone::Healthy,
+            }
+        }
+        hadron_lattice::SessionCostBudgetStatus::Warning {
+            spent_usd,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        } => {
+            let remaining = (limit_usd - spent_usd).max(0.0);
+            BudgetMeterView {
+                badge: "Warning",
+                headline: format!("${spent_usd:.2} / ${limit_usd:.2} ({used_pct:.0}%)"),
+                detail: format!(
+                    "${remaining:.2} remaining · crossed {warning_pct}% alert threshold · raise with `/budget <usd>`"
+                ),
+                fill_fraction: Some((used_pct as f32 / 100.0).clamp(0.0, 1.0)),
+                tone: BudgetMeterTone::Warning,
+            }
+        }
+        hadron_lattice::SessionCostBudgetStatus::Exceeded {
+            spent_usd,
+            limit_usd,
+            used_pct,
+            ..
+        } => BudgetMeterView {
+            badge: "Paused",
+            headline: format!("${spent_usd:.2} / ${limit_usd:.2} ({used_pct:.0}%)"),
+            detail: "Cap reached — new non-override dispatches are paused. Run `/budget <new_usd>` or `/budget clear` to resume."
+                .to_string(),
+            fill_fraction: Some(1.0),
+            tone: BudgetMeterTone::Exceeded,
+        },
     }
 }
 

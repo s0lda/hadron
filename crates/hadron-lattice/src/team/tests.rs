@@ -1737,3 +1737,142 @@ fn is_1m_context_model_covers_claude_5_opus_4_6_plus_gemini_and_explicit_1m() {
     }
 }
 
+#[test]
+fn session_cost_budget_fields_defaults_sanitization_resolve_and_serde() {
+    let mut team = Team::default();
+    assert_eq!(team.effective_max_session_cost_usd(), None);
+    assert_eq!(team.effective_cost_warning_pct(), DEFAULT_COST_WARNING_PCT);
+
+    // Invalid caps (0, negative, NaN, inf) are ignored.
+    for invalid in [0.0, -2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        team.max_session_cost_usd = Some(invalid);
+        assert_eq!(team.effective_max_session_cost_usd(), None);
+    }
+
+    // Warning percentage clamps strictly to 1..=99.
+    team.cost_warning_pct = Some(0);
+    assert_eq!(team.effective_cost_warning_pct(), 1);
+    team.cost_warning_pct = Some(150);
+    assert_eq!(team.effective_cost_warning_pct(), 99);
+    team.cost_warning_pct = Some(75);
+    assert_eq!(team.effective_cost_warning_pct(), 75);
+
+    // Roundtrip serde and backwards compatibility with missing fields.
+    team.max_session_cost_usd = Some(12.5);
+    let json = serde_json::to_string(&team).unwrap();
+    let back: Team = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.max_session_cost_usd, Some(12.5));
+    assert_eq!(back.cost_warning_pct, Some(75));
+
+    let legacy: Team = serde_json::from_str(r#"{"quarks":[]}"#).unwrap();
+    assert_eq!(legacy.max_session_cost_usd, None);
+    assert_eq!(legacy.cost_warning_pct, None);
+
+    // resolve_team inherits valid global cap, overrides with valid repo cap, and ignores invalid repo cap.
+    let global = Team {
+        max_session_cost_usd: Some(20.0),
+        cost_warning_pct: Some(70),
+        ..Team::default()
+    };
+    let repo_empty = Team::default();
+    let inherited = resolve_team(&repo_empty, &global);
+    assert_eq!(inherited.effective_max_session_cost_usd(), Some(20.0));
+    assert_eq!(inherited.effective_cost_warning_pct(), 70);
+
+    let repo_invalid_cap = Team {
+        max_session_cost_usd: Some(-5.0),
+        cost_warning_pct: Some(85),
+        ..Team::default()
+    };
+    let fallback = resolve_team(&repo_invalid_cap, &global);
+    assert_eq!(fallback.effective_max_session_cost_usd(), Some(20.0));
+    assert_eq!(fallback.effective_cost_warning_pct(), 85);
+
+    let repo_override = Team {
+        max_session_cost_usd: Some(7.5),
+        cost_warning_pct: Some(90),
+        ..Team::default()
+    };
+    let overridden = resolve_team(&repo_override, &global);
+    assert_eq!(overridden.effective_max_session_cost_usd(), Some(7.5));
+    assert_eq!(overridden.effective_cost_warning_pct(), 90);
+}
+
+#[test]
+fn evaluate_session_cost_budget_transitions_and_active_session_dedup() {
+    assert!(matches!(
+        evaluate_session_cost_budget(3.5, None, None),
+        SessionCostBudgetStatus::Unconfigured { spent_usd } if (spent_usd - 3.5).abs() < 1e-9
+    ));
+    assert!(matches!(
+        evaluate_session_cost_budget(2.0, Some(3.0), Some(80)),
+        SessionCostBudgetStatus::Ok { warning_pct: 80, .. }
+    ));
+    // Exact decimal boundary: 2.40 is 80% of 3.00 despite IEEE-754 0.8 * 3.0 rounding.
+    assert!(matches!(
+        evaluate_session_cost_budget(2.40, Some(3.0), Some(80)),
+        SessionCostBudgetStatus::Warning { warning_pct: 80, .. }
+    ));
+    assert!(matches!(
+        evaluate_session_cost_budget(3.00, Some(3.0), Some(80)),
+        SessionCostBudgetStatus::Exceeded { .. }
+    ));
+
+    // Active session cost scopes strictly after `/clear` and deduplicates by turn ULID.
+    let sonnet_usage = |input: u32| crate::Usage {
+        model: Some("claude-sonnet-4-5".into()),
+        spend: crate::TokenSpend {
+            input: Some(input),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let turn_old = ulid::Ulid::new();
+    let turn_dup = ulid::Ulid::new();
+    let turn_single = ulid::Ulid::new();
+    let events = vec![
+        crate::Event::new(
+            crate::Actor::Quark(QuarkId::new("a")),
+            None,
+            crate::Kind::Message { body: "pre-clear".into() },
+        )
+        .with_turn(turn_old)
+        .with_usage(sonnet_usage(1_000_000)), // $3.00 before /clear (excluded)
+        crate::Event::new(
+            crate::Actor::Human,
+            None,
+            crate::Kind::Command {
+                cmd: "/clear".into(),
+                exit: 0,
+                out_summary: String::new(),
+            },
+        ),
+        crate::Event::new(
+            crate::Actor::Quark(QuarkId::new("a")),
+            None,
+            crate::Kind::Message { body: "turn 1".into() },
+        )
+        .with_turn(turn_dup)
+        .with_usage(sonnet_usage(1_000_000)), // $3.00
+        crate::Event::new(
+            crate::Actor::Quark(QuarkId::new("a")),
+            None,
+            crate::Kind::Status { state: crate::QuarkState::Ground },
+        )
+        .with_turn(turn_dup)
+        .with_usage(sonnet_usage(1_000_000)), // duplicate turn ULID -> ignored
+        crate::Event::new(
+            crate::Actor::Quark(QuarkId::new("b")),
+            None,
+            crate::Kind::Message { body: "turn 2".into() },
+        )
+        .with_turn(turn_single)
+        .with_usage(sonnet_usage(500_000)), // $1.50
+    ];
+    let spent = active_session_cost_usd(&events);
+    assert!(
+        (spent - 4.5).abs() < 1e-6,
+        "expected $4.50 post-clear deduplicated spend, got {spent}"
+    );
+}
+

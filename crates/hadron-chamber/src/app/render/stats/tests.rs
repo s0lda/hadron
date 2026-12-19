@@ -2023,3 +2023,60 @@ fn eval_trend_ui_helpers_sparkline_table_delta_cache_and_theme_polarity() {
     assert_ne!(eval_trend_tone_color(EvalTrendTone::Warning), dark_warn);
     assert_ne!(eval_trend_tone_color(EvalTrendTone::Regressed), dark_bad);
 }
+
+#[test]
+fn session_cost_budget_meter_view_covers_all_states_and_theme_polarity() {
+    use super::{budget_meter_tone_color, budget_meter_view, BudgetMeterTone};
+    use crate::theme;
+
+    let unconf = budget_meter_view(hadron_lattice::evaluate_session_cost_budget(
+        1.75, None, None,
+    ));
+    assert_eq!(unconf.badge, "Uncapped");
+    assert_eq!(unconf.fill_fraction, None);
+    assert_eq!(unconf.tone, BudgetMeterTone::Muted);
+    assert!(unconf.headline.contains("$1.75"));
+
+    let ok = budget_meter_view(hadron_lattice::evaluate_session_cost_budget(
+        2.50,
+        Some(10.0),
+        Some(80),
+    ));
+    assert_eq!(ok.badge, "Active");
+    assert_eq!(ok.tone, BudgetMeterTone::Healthy);
+    assert!((ok.fill_fraction.unwrap() - 0.25).abs() < 1e-4);
+    assert!(ok.detail.contains("$7.50 remaining"));
+
+    let warn = budget_meter_view(hadron_lattice::evaluate_session_cost_budget(
+        8.50,
+        Some(10.0),
+        Some(80),
+    ));
+    assert_eq!(warn.badge, "Warning");
+    assert_eq!(warn.tone, BudgetMeterTone::Warning);
+    assert!((warn.fill_fraction.unwrap() - 0.85).abs() < 1e-4);
+
+    let exceeded = budget_meter_view(hadron_lattice::evaluate_session_cost_budget(
+        14.0,
+        Some(10.0),
+        Some(80),
+    ));
+    assert_eq!(exceeded.badge, "Paused");
+    assert_eq!(exceeded.tone, BudgetMeterTone::Exceeded);
+    assert_eq!(exceeded.fill_fraction, Some(1.0));
+    assert!(exceeded.detail.contains("/budget <new_usd>"));
+
+    // Theme polarity check across dark and light presets.
+    let _guard = theme::lock_obsidian_theme();
+    let dark_ok = budget_meter_tone_color(BudgetMeterTone::Healthy);
+    let dark_warn = budget_meter_tone_color(BudgetMeterTone::Warning);
+    let dark_err = budget_meter_tone_color(BudgetMeterTone::Exceeded);
+    assert_eq!(dark_ok, theme::success());
+    assert_eq!(dark_warn, theme::warning());
+    assert_eq!(dark_err, theme::error());
+
+    theme::set_active_preset(crate::config::ThemePreset::Daylight);
+    assert_ne!(budget_meter_tone_color(BudgetMeterTone::Healthy), dark_ok);
+    assert_ne!(budget_meter_tone_color(BudgetMeterTone::Warning), dark_warn);
+    assert_ne!(budget_meter_tone_color(BudgetMeterTone::Exceeded), dark_err);
+}

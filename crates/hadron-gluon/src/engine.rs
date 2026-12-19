@@ -560,6 +560,10 @@ pub struct Engine {
     pub max_concurrent_gates: usize,
     pub gate_batch_size: usize,
     pub fast_path_docs_only: bool,
+    /// Optional per-session USD spend ceiling (from `Team::max_session_cost_usd`).
+    max_session_cost_usd: Option<f64>,
+    /// Optional warning threshold percentage (`1..=99`, default `80`) for session USD spend.
+    cost_warning_pct: Option<u8>,
     /// Wakes `run_until_quiesce`'s in-flight `select!` loop immediately when a
     /// new message arrives (via `daemon/wake` RPC or `FieldWatcher`), avoiding
     /// the up-to-150ms `FIELD_POLL` sleep before an interrupt is noticed.
@@ -669,6 +673,8 @@ impl Engine {
             max_concurrent_gates: 1,
             gate_batch_size: 1,
             fast_path_docs_only: false,
+            max_session_cost_usd: None,
+            cost_warning_pct: None,
             wake_notify: Arc::new(tokio::sync::Notify::new()),
             rpc_dispatcher: None,
         }
@@ -726,6 +732,17 @@ impl Engine {
     /// Set whether fast path docs-only verification is enabled.
     pub fn with_fast_path_docs_only(mut self, enabled: bool) -> Self {
         self.fast_path_docs_only = enabled;
+        self
+    }
+
+    /// Configure the per-session USD cost budget cap and optional warning percentage.
+    pub fn with_session_cost_budget(
+        mut self,
+        max_session_cost_usd: Option<f64>,
+        cost_warning_pct: Option<u8>,
+    ) -> Self {
+        self.max_session_cost_usd = max_session_cost_usd.filter(|&v| v.is_finite() && v > 0.0);
+        self.cost_warning_pct = cost_warning_pct;
         self
     }
 
@@ -999,6 +1016,17 @@ impl Engine {
     /// Set whether fast path docs-only verification is enabled.
     pub fn set_fast_path_docs_only(&mut self, enabled: bool) {
         self.fast_path_docs_only = enabled;
+    }
+
+    /// Update the live per-session USD cost budget cap and warning threshold.
+    /// Live-reload seam called when `team.json` changes (e.g. via `/budget`).
+    pub fn set_session_cost_budget(
+        &mut self,
+        max_session_cost_usd: Option<f64>,
+        cost_warning_pct: Option<u8>,
+    ) {
+        self.max_session_cost_usd = max_session_cost_usd.filter(|&v| v.is_finite() && v > 0.0);
+        self.cost_warning_pct = cost_warning_pct;
     }
 
     /// Switch a seated quark's **participation** on or off.

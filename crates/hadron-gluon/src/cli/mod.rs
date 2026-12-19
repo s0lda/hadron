@@ -701,6 +701,10 @@ pub async fn run() {
         .with_max_concurrent_gates(effective_gates)
         .with_gate_batch_size(team.effective_gate_batch_size())
         .with_fast_path_docs_only(team.effective_fast_path_docs_only())
+        .with_session_cost_budget(
+            team.effective_max_session_cost_usd(),
+            Some(team.effective_cost_warning_pct()),
+        )
         .with_nucleus_index_budget_bytes(crate::nucleus_status::resolve_budget_bytes(&team))
         .with_nucleus(crate::engine::build_nucleus_digest(&repo_root))
         // `Engine::new` defaults this to `None` (hermetic — see the field doc), so the
@@ -884,6 +888,10 @@ pub async fn run() {
                                 );
                                 engine.set_gate_batch_size(desired.effective_gate_batch_size());
                                 engine.set_fast_path_docs_only(desired.effective_fast_path_docs_only());
+                                engine.set_session_cost_budget(
+                                    desired.effective_max_session_cost_usd(),
+                                    Some(desired.effective_cost_warning_pct()),
+                                );
                                 engine.set_nucleus_index_budget_bytes(
                                     crate::nucleus_status::resolve_budget_bytes(&desired),
                                 );

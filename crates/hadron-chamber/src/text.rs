@@ -192,6 +192,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "sessions", detail: "List archived sessions with labels", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "clear-history", detail: "Delete all archived sessions while preserving token usage ledger", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "spend", detail: "Show spend per seat over a window: today (session), week, or all (e.g. /spend @Quark week)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "budget", detail: "View or configure session USD cost budget cap: /budget [status|<usd>|warn <pct>|clear]", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "find", detail: "Filter chat messages live in place (or press Ctrl+F; Esc to clear)", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "search", detail: "Alias for /find: filter chat messages live in place", arity: Arity::Line, arg: ArgSource::None, listed: false },
     Command { name: "diff", detail: "Summarize a seat's branch diff against the default branch, or the working tree if no seat is given", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
@@ -211,7 +212,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "preview-rebase", detail: "Dry-run rebase inspection of a quark branch onto main to preview incoming conflicts", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "theme", detail: "Switch color theme preset (e.g. /theme daylight, /theme oled, /theme tokyo, /theme obsidian)", arity: Arity::Line, arg: ArgSource::Theme, listed: true },
     Command { name: "stats", detail: "Switch to telemetry and token spend statistics tab", arity: Arity::None, arg: ArgSource::None, listed: true },
-    Command { name: "eval", detail: "Run offline trajectory evaluation over the current field or N recent archives (/eval [--recent <N>|<N>])", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "eval", detail: "Run offline trajectory evaluation over the current field, N recent archives, or multi-session trend (/eval [--recent <N>|--trend [N]|<N>])", arity: Arity::Line, arg: ArgSource::None, listed: true },
     Command { name: "team", detail: "Display active swarm roster, models, and seats, or broadcast a prompt to @team", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "team-review", detail: "Multi-quark peer review board across security, architecture, and simplicity", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
     Command { name: "bakeoff", detail: "Spawn speculative tournament bake-off across competing solutions", arity: Arity::Body, arg: ArgSource::None, listed: true },
@@ -2837,6 +2838,97 @@ pub fn find_retryable_message_for_targets(
 
 /// Format `/gate-cancel` output truthfully based on active merge-gate notices in `events`,
 /// providing actionable `/stop` / `/abandon` guidance rather than claiming an unperformed kill.
+/// Parsed `/budget` chat subcommand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetSubcommand {
+    /// Display current session USD spend vs configured cap.
+    Status,
+    /// Set a positive finite per-session USD spend ceiling.
+    SetLimit(f64),
+    /// Set the warning alert percentage (`1..=99`).
+    SetWarningPct(u8),
+    /// Clear the repo session USD cost budget cap.
+    Clear,
+}
+
+/// Parse arguments to `/budget [status | <usd> | warn <pct> | clear]`.
+pub fn parse_budget_subcommand(args: &str) -> Result<BudgetSubcommand, String> {
+    const USAGE: &str = "Usage: `/budget [status | <usd> | warn <1-99> | clear]` (e.g. `/budget 10`, `/budget warn 80`, `/budget clear`).";
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => Ok(BudgetSubcommand::Status),
+        [tok] if tok.eq_ignore_ascii_case("status") => Ok(BudgetSubcommand::Status),
+        [tok]
+            if tok.eq_ignore_ascii_case("clear")
+                || tok.eq_ignore_ascii_case("off")
+                || tok.eq_ignore_ascii_case("none")
+                || tok.eq_ignore_ascii_case("disable") =>
+        {
+            Ok(BudgetSubcommand::Clear)
+        }
+        [tok] => {
+            let cleaned = tok.trim_start_matches('$');
+            let Ok(usd) = cleaned.parse::<f64>() else {
+                return Err(format!("Invalid USD amount `{tok}`. {USAGE}"));
+            };
+            if !usd.is_finite() || usd <= 0.0 {
+                return Err(format!("Budget cap must be a positive finite USD amount, got `{tok}`. {USAGE}"));
+            }
+            Ok(BudgetSubcommand::SetLimit(usd))
+        }
+        [kw, val] if kw.eq_ignore_ascii_case("warn") || kw.eq_ignore_ascii_case("warning") => {
+            let cleaned = val.trim_end_matches('%');
+            let Ok(pct) = cleaned.parse::<u8>() else {
+                return Err(format!("Invalid warning percentage `{val}`. {USAGE}"));
+            };
+            if !(1..=99).contains(&pct) {
+                return Err(format!("Warning percentage must be between 1 and 99, got `{val}`. {USAGE}"));
+            }
+            Ok(BudgetSubcommand::SetWarningPct(pct))
+        }
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+/// Format a non-waking `Actor::Gluon` status notice for a [`hadron_lattice::SessionCostBudgetStatus`].
+pub fn format_budget_status_notice(status: hadron_lattice::SessionCostBudgetStatus) -> String {
+    match status {
+        hadron_lattice::SessionCostBudgetStatus::Unconfigured { spent_usd } => format!(
+            "**Session Cost Budget**: unconfigured (active session spend: `${spent_usd:.2}`). Set a cap with `/budget <usd>` (e.g. `/budget 10.00`)."
+        ),
+        hadron_lattice::SessionCostBudgetStatus::Ok {
+            spent_usd,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        } => {
+            let remaining = (limit_usd - spent_usd).max(0.0);
+            format!(
+                "**Session Cost Budget**: `${spent_usd:.2} / ${limit_usd:.2}` ({used_pct:.0}% used · `${remaining:.2}` remaining · warning at {warning_pct}%)."
+            )
+        }
+        hadron_lattice::SessionCostBudgetStatus::Warning {
+            spent_usd,
+            limit_usd,
+            warning_pct,
+            used_pct,
+        } => {
+            let remaining = (limit_usd - spent_usd).max(0.0);
+            format!(
+                "**Session Cost Budget (Warning)**: `${spent_usd:.2} / ${limit_usd:.2}` ({used_pct:.0}% used · `${remaining:.2}` remaining · {warning_pct}% alert threshold reached)."
+            )
+        }
+        hadron_lattice::SessionCostBudgetStatus::Exceeded {
+            spent_usd,
+            limit_usd,
+            used_pct,
+            ..
+        } => format!(
+            "**Session Cost Budget (Paused)**: `${spent_usd:.2} / ${limit_usd:.2}` ({used_pct:.0}% used · cap reached). New dispatches are paused — run `/budget <new_usd>` to raise the cap, `/budget clear` to disable it, or include `--override-budget` in a direct human message for one turn."
+        ),
+    }
+}
+
 pub fn gate_cancel_body(events: &[hadron_lattice::Event]) -> String {
     let notices = parse_gate_notices(events);
     let active_notice = notices
@@ -4881,6 +4973,51 @@ mod tests {
             unknown_in_docs.is_empty(),
             "docs/commands.md advertises slash commands/aliases not in COMMANDS: {unknown_in_docs:?}"
         );
+    }
+
+    #[test]
+    fn parse_budget_subcommand_handles_status_limit_warn_clear_and_errors() {
+        assert_eq!(parse_budget_subcommand(""), Ok(BudgetSubcommand::Status));
+        assert_eq!(parse_budget_subcommand("status"), Ok(BudgetSubcommand::Status));
+        assert_eq!(parse_budget_subcommand("12.50"), Ok(BudgetSubcommand::SetLimit(12.5)));
+        assert_eq!(parse_budget_subcommand("$25"), Ok(BudgetSubcommand::SetLimit(25.0)));
+        assert_eq!(parse_budget_subcommand("warn 75"), Ok(BudgetSubcommand::SetWarningPct(75)));
+        assert_eq!(parse_budget_subcommand("warning 85%"), Ok(BudgetSubcommand::SetWarningPct(85)));
+        assert_eq!(parse_budget_subcommand("clear"), Ok(BudgetSubcommand::Clear));
+        assert_eq!(parse_budget_subcommand("off"), Ok(BudgetSubcommand::Clear));
+
+        assert!(parse_budget_subcommand("0").is_err());
+        assert!(parse_budget_subcommand("-5").is_err());
+        assert!(parse_budget_subcommand("NaN").is_err());
+        assert!(parse_budget_subcommand("inf").is_err());
+        assert!(parse_budget_subcommand("warn 0").is_err());
+        assert!(parse_budget_subcommand("warn 100").is_err());
+        assert!(parse_budget_subcommand("10 extra").is_err());
+
+        let unconf = format_budget_status_notice(
+            hadron_lattice::evaluate_session_cost_budget(1.25, None, None),
+        );
+        assert!(unconf.contains("unconfigured"));
+        assert!(unconf.contains("$1.25"));
+
+        let ok = format_budget_status_notice(
+            hadron_lattice::evaluate_session_cost_budget(2.0, Some(10.0), Some(80)),
+        );
+        assert!(ok.contains("$2.00 / $10.00"));
+        assert!(ok.contains("$8.00"));
+
+        let warn = format_budget_status_notice(
+            hadron_lattice::evaluate_session_cost_budget(8.5, Some(10.0), Some(80)),
+        );
+        assert!(warn.contains("Warning"));
+        assert!(warn.contains("80%"));
+
+        let exc = format_budget_status_notice(
+            hadron_lattice::evaluate_session_cost_budget(10.5, Some(10.0), Some(80)),
+        );
+        assert!(exc.contains("Paused"));
+        assert!(exc.contains("/budget <new_usd>"));
+        assert!(exc.contains("/budget clear"));
     }
 }
 

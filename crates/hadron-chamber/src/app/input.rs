@@ -1228,6 +1228,7 @@ mod tests {
             "sessions",
             "clear-history",
             "spend",
+            "budget",
             "find",
             "search",
             "diff",
