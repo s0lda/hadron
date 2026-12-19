@@ -76,6 +76,8 @@ pub use ledger::*;
 pub mod clipboard;
 pub use clipboard::*;
 
+pub mod templates;
+
 // Module-qualified on purpose (`hadron_lattice::evidence::EvidenceEntry`): no glob re-export.
 pub mod json_store;
 pub mod gate_baseline;

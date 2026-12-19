@@ -226,6 +226,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "baseline", detail: "Snapshot pre-turn baseline test health (Rule 5)", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "scout", detail: "Spawn ephemeral read-only sub-worker for zero-footprint codebase search", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "clip", detail: "Manage shared inter-quark artifact clipboard: /clip [list|put <key> <value>|get <key>|clear]", arity: Arity::Line, arg: ArgSource::None, listed: true },
+    Command { name: "template", detail: "Manage and run reusable prompt templates: /template [list|show <slug>|save [--global] <slug> <body>|delete [--global] <slug>|use <slug> [key=val ...]]", arity: Arity::Body, arg: ArgSource::None, listed: true },
 ];
 
 /// A short kebab-case id for a lesson line: the first few words, lowercased,

@@ -13,6 +13,7 @@ mod eval_cmd;
 mod git_hooks;
 mod sessions;
 mod team;
+mod templates_cmd;
 #[cfg(test)]
 mod tests;
 

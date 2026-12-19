@@ -809,7 +809,10 @@ pub(super) fn split_leading_commands_with_skills(
                         None => first.to_string(),
                     };
                     let mut body_end = lines.len();
-                    if cmd_name != "add-skill" {
+                    if cmd_name != "add-skill"
+                        && !(cmd_name == "template"
+                            && first.split_whitespace().next() == Some("save"))
+                    {
                         let mut scan_fence = false;
                         for (idx, next_line) in lines.iter().enumerate().skip(i + 1) {
                             if fenced && next_line.trim_start().starts_with("```") {
@@ -1296,6 +1299,7 @@ mod tests {
             "preview-rebase",
             "scout",
             "clip",
+            "template",
             "rules",
             "audit-diff",
             "hook",
@@ -1637,6 +1641,30 @@ mod tests {
 
         let hook_help = execute_hook_chat_command(root, "--help");
         assert!(hook_help.contains("Usage: `/hook"));
+    }
+
+    #[test]
+    fn split_leading_commands_preserves_multiline_template_save_with_embedded_commands() {
+        let raw = "/template save sec-audit\n---\ndescription: Security audit\ntarget: reviewer\n---\n/security-review {{branch}}";
+        let (cmds, body) = split_leading_commands(raw);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "template");
+        assert_eq!(
+            cmds[0].1,
+            "save sec-audit\n---\ndescription: Security audit\ntarget: reviewer\n---\n/security-review {{branch}}"
+        );
+        assert_eq!(body, None);
+
+        let (cmds2, body2) = split_leading_commands("/template list");
+        assert_eq!(cmds2, vec![("template".to_string(), "list".to_string())]);
+        assert_eq!(body2, None);
+
+        let (cmds3, body3) = split_leading_commands("/template use sec-audit branch=main");
+        assert_eq!(
+            cmds3,
+            vec![("template".to_string(), "use sec-audit branch=main".to_string())]
+        );
+        assert_eq!(body3, None);
     }
 }
 

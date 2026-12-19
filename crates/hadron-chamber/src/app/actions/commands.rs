@@ -1999,6 +1999,10 @@ impl Chamber {
                 );
                 true
             }
+            "template" => {
+                self.handle_template_command(args, cx);
+                true
+            }
             _ => {
                 // If it contains a slash, it's probably a path. 
                 // Return false to let it pass through as a normal message.
