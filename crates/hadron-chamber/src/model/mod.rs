@@ -10,6 +10,7 @@ use hadron_lattice::{Actor, Event, Kind, QuarkId, QuarkState, Team};
 
 mod stats;
 pub mod tasks;
+pub mod timeline;
 pub mod breadcrumb;
 pub mod repl;
 #[cfg(test)]

@@ -3014,6 +3014,7 @@ pub(super) fn resolve_find_target(
                 MissionSubtab::Artifacts => Some(FindTarget::InspectorArtifacts),
                 MissionSubtab::Plan
                 | MissionSubtab::Tasks
+                | MissionSubtab::Timeline
                 | MissionSubtab::Gate
                 | MissionSubtab::TimeTravel => None,
             },

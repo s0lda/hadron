@@ -33,6 +33,7 @@ pub mod canvas;
 pub mod nucleus_graph;
 pub mod selector;
 pub(super) mod gate_explorer;
+mod timeline;
 
 pub use gpui_component::scroll::ScrollableElement;
 

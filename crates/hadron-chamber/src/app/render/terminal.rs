@@ -2799,6 +2799,7 @@ impl super::Chamber {
                             )
                             .into_any_element()
                     }
+                    MissionSubtab::Timeline => self.render_swarm_timeline(cx).into_any_element(),
                     MissionSubtab::Gate => self.render_gate_explorer(cx).into_any_element(),
                     MissionSubtab::TimeTravel => self.time_travel_inspector(cx).into_any_element(),
                     MissionSubtab::Artifacts => self.render_artifacts_rail(cx).into_any_element(),

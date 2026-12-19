@@ -132,22 +132,24 @@ impl GitSubtab {
 }
 
 /// The sub-views inside [`RightRailTab::Mission`]: implementation plan & wave DAG,
-/// live swarm task feed, live merge-gate test explorer, time-travel scrubber, and
-/// shared Artifact Bus.
+/// live swarm task feed, parallel swimlane execution timeline, live merge-gate test
+/// explorer, time-travel scrubber, and shared Artifact Bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MissionSubtab {
     #[default]
     Plan,
     Tasks,
+    Timeline,
     Gate,
     TimeTravel,
     Artifacts,
 }
 
 impl MissionSubtab {
-    pub(super) const ALL: [MissionSubtab; 5] = [
+    pub(super) const ALL: [MissionSubtab; 6] = [
         MissionSubtab::Plan,
         MissionSubtab::Tasks,
+        MissionSubtab::Timeline,
         MissionSubtab::Gate,
         MissionSubtab::TimeTravel,
         MissionSubtab::Artifacts,
@@ -157,9 +159,10 @@ impl MissionSubtab {
         match self {
             MissionSubtab::Plan => 0,
             MissionSubtab::Tasks => 1,
-            MissionSubtab::Gate => 2,
-            MissionSubtab::TimeTravel => 3,
-            MissionSubtab::Artifacts => 4,
+            MissionSubtab::Timeline => 2,
+            MissionSubtab::Gate => 3,
+            MissionSubtab::TimeTravel => 4,
+            MissionSubtab::Artifacts => 5,
         }
     }
 
@@ -171,6 +174,7 @@ impl MissionSubtab {
         match self {
             MissionSubtab::Plan => "Plan & Waves",
             MissionSubtab::Tasks => "Swarm Tasks",
+            MissionSubtab::Timeline => "Timeline",
             MissionSubtab::Gate => "Gate",
             MissionSubtab::TimeTravel => "Time Travel",
             MissionSubtab::Artifacts => "Artifacts",
@@ -389,13 +393,15 @@ mod tests {
         assert_eq!(RightRailTab::from_index(3), RightRailTab::Mission);
         assert_eq!(RightRailTab::from_index(4), RightRailTab::Visualizer);
         assert_eq!(RightRailTab::Mission.label(), "Mission");
-        assert_eq!(MissionSubtab::ALL.len(), 5);
+        assert_eq!(MissionSubtab::ALL.len(), 6);
         assert_eq!(MissionSubtab::default(), MissionSubtab::Plan);
         assert_eq!(MissionSubtab::from_index(0), MissionSubtab::Plan);
         assert_eq!(MissionSubtab::from_index(1), MissionSubtab::Tasks);
-        assert_eq!(MissionSubtab::from_index(2), MissionSubtab::Gate);
-        assert_eq!(MissionSubtab::from_index(3), MissionSubtab::TimeTravel);
-        assert_eq!(MissionSubtab::from_index(4), MissionSubtab::Artifacts);
+        assert_eq!(MissionSubtab::from_index(2), MissionSubtab::Timeline);
+        assert_eq!(MissionSubtab::from_index(3), MissionSubtab::Gate);
+        assert_eq!(MissionSubtab::from_index(4), MissionSubtab::TimeTravel);
+        assert_eq!(MissionSubtab::from_index(5), MissionSubtab::Artifacts);
+        assert_eq!(MissionSubtab::Timeline.label(), "Timeline");
         assert_eq!(MissionSubtab::Gate.label(), "Gate");
         assert_eq!(MissionSubtab::TimeTravel.label(), "Time Travel");
         assert_eq!(MissionSubtab::Artifacts.label(), "Artifacts");
