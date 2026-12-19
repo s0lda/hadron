@@ -3097,10 +3097,9 @@ pub(super) fn resolve_find_target(
             RightRailTab::Mission => match mission_subtab {
                 MissionSubtab::Artifacts => Some(FindTarget::InspectorArtifacts),
                 MissionSubtab::Plan
-                | MissionSubtab::Tasks
                 | MissionSubtab::Timeline
-                | MissionSubtab::Gate
-                | MissionSubtab::TimeTravel => None,
+                | MissionSubtab::Schedules
+                | MissionSubtab::Gate => None,
             },
             RightRailTab::Visualizer => match visualizer_mode {
                 VisualizerMode::CratesAndModules => Some(FindTarget::InspectorVisualizerDependencies),

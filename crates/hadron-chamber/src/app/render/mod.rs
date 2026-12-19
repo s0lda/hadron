@@ -7,8 +7,7 @@ use super::*;
 
 mod titlebar;
 mod roster;
-// `pub(crate)` only so `widgets::task_row` can reuse `chat::format_duration` rather
-// than growing a second copy of it.
+// `pub(crate)` so `roster`, `timeline`, and `visualizer` reuse `chat::format_duration`.
 pub(crate) mod chat;
 mod terminal;
 mod git;
@@ -24,7 +23,6 @@ pub(super) mod dag_visualizer;
 pub(crate) mod pty_grid;
 mod flamechart;
 pub(super) mod diff_inspector;
-mod scrubber;
 pub(super) mod schedules;
 mod artifacts;
 pub mod split_canvas;

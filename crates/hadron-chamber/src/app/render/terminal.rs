@@ -1881,40 +1881,69 @@ impl super::Chamber {
                     .count()
                     + model::tasks::live_rows_from_activities(&self.last_gate_activities).len();
 
+                let schedules_badge = super::schedules::schedules_tab_badge(
+                    &self.cached_schedule_registry.jobs,
+                    &self.cached_schedule_due_statuses,
+                );
+                let active_gate_count = self
+                    .gate_streams
+                    .values()
+                    .filter(|s| s.active)
+                    .count();
+                let failed_gate_count = self
+                    .gate_streams
+                    .values()
+                    .filter(|s| !s.active && s.last_verdict == Some(false))
+                    .count();
+
                 let mission_subtabs = widgets::capsule_tab_bar("mission-capsule-subtabs").children(
                     MissionSubtab::ALL.map(|t| {
                         let is_selected = t.index() == selected_subtab.index();
                         let ix = t.index();
-                        let active_gate_count = self
-                            .gate_streams
-                            .values()
-                            .filter(|s| s.active)
-                            .count();
-                        let failed_gate_count = self
-                            .gate_streams
-                            .values()
-                            .filter(|s| !s.active && s.last_verdict == Some(false))
-                            .count();
-                        let label = if t == MissionSubtab::Tasks && working_task_count > 0 {
-                            format!("{} ({working_task_count})", t.label())
-                        } else if t == MissionSubtab::Gate && active_gate_count > 0 {
-                            format!("{} ({active_gate_count} running)", t.label())
-                        } else if t == MissionSubtab::Gate && failed_gate_count > 0 {
-                            format!("{} ({failed_gate_count} failed)", t.label())
-                        } else if t == MissionSubtab::Artifacts && !self.cached_artifacts.is_empty() {
-                            format!("{} ({})", t.label(), self.cached_artifacts.len())
-                        } else {
-                            t.label().to_string()
-                        };
-                        widgets::capsule_tab_pill(("mission-subtab-pill", ix), is_selected)
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.mission_subtab = MissionSubtab::from_index(ix);
-                                if this.mission_subtab == MissionSubtab::Plan {
-                                    this.refresh_mission_plan(cx);
+                        let mut pill =
+                            widgets::capsule_tab_pill(("mission-subtab-pill", ix), is_selected);
+                        if t == MissionSubtab::Schedules {
+                            if let Some((badge, is_urgent)) = &schedules_badge {
+                                if *is_urgent {
+                                    pill = pill.child(t.label()).child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(theme::warning().opacity(0.18))
+                                            .text_color(theme::warning())
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .child(badge.clone()),
+                                    );
+                                } else {
+                                    pill = pill.child(format!("{} ({badge})", t.label()));
                                 }
-                                cx.notify();
-                            }))
+                            } else {
+                                pill = pill.child(t.label());
+                            }
+                        } else {
+                            let label = if t == MissionSubtab::Timeline && working_task_count > 0 {
+                                format!("{} ({working_task_count})", t.label())
+                            } else if t == MissionSubtab::Gate && active_gate_count > 0 {
+                                format!("{} ({active_gate_count} running)", t.label())
+                            } else if t == MissionSubtab::Gate && failed_gate_count > 0 {
+                                format!("{} ({failed_gate_count} failed)", t.label())
+                            } else if t == MissionSubtab::Artifacts
+                                && !self.cached_artifacts.is_empty()
+                            {
+                                format!("{} ({})", t.label(), self.cached_artifacts.len())
+                            } else {
+                                t.label().to_string()
+                            };
+                            pill = pill.child(label);
+                        }
+                        pill.on_click(cx.listener(move |this, _, _window, cx| {
+                            this.mission_subtab = MissionSubtab::from_index(ix);
+                            if this.mission_subtab == MissionSubtab::Plan {
+                                this.refresh_mission_plan(cx);
+                            }
+                            cx.notify();
+                        }))
                     }),
                 );
 
@@ -2611,70 +2640,9 @@ impl super::Chamber {
                             )
                             .into_any_element()
                     }
-                    MissionSubtab::Tasks => {
-                        let render_now = chrono::Utc::now();
-                        let schedules_card = self.render_schedules_card(cx);
-
-                        let tasks_to_render: Vec<&crate::model::SwarmTask> =
-                            self.view.tasks.iter().collect();
-
-                        let live_gate_rows: Vec<crate::model::SwarmTask> =
-                            model::tasks::live_rows_from_activities(&self.last_gate_activities);
-
-                        let swarm_list = if tasks_to_render.is_empty() && live_gate_rows.is_empty() {
-                            div()
-                                .p_2()
-                                .child(empty_hint("No swarm tasks yet."))
-                                .into_any_element()
-                        } else {
-                            let mono_font = cx.theme().mono_font_family.clone();
-                            let mut col = v_flex().gap_1().w_full();
-                            for t in &live_gate_rows {
-                                let to = self.resolve_identity(&t.to);
-                                let from = self.resolve_identity(&t.from);
-                                col = col.child(task_row(t, render_now, &to, &from, &mono_font));
-                            }
-                            for t in tasks_to_render {
-                                let to = self.resolve_identity(&t.to);
-                                let from = self.resolve_identity(&t.from);
-                                col = col.child(task_row(t, render_now, &to, &from, &mono_font));
-                            }
-                            col.into_any_element()
-                        };
-
-                        let list = v_flex()
-                            .gap_2()
-                            .p_2()
-                            .w_full()
-                            .child(schedules_card)
-                            .child(swarm_list)
-                            .into_any_element();
-
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .relative()
-                            .child(
-                                div()
-                                    .id("tasks-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.tasks_scroll)
-                                    .text_sm()
-                                    .text_color(theme::text())
-                                    .child(list),
-                            )
-                            .child(
-                                div().absolute().top_0().bottom_0().right_0().child(
-                                    Scrollbar::vertical(&self.tasks_scroll)
-                                        .mode(ScrollbarMode::Always),
-                                ),
-                            )
-                            .into_any_element()
-                    }
                     MissionSubtab::Timeline => self.render_swarm_timeline(cx).into_any_element(),
+                    MissionSubtab::Schedules => self.render_schedules_tab(cx).into_any_element(),
                     MissionSubtab::Gate => self.render_gate_explorer(cx).into_any_element(),
-                    MissionSubtab::TimeTravel => self.time_travel_inspector(cx).into_any_element(),
                     MissionSubtab::Artifacts => self.render_artifacts_rail(cx).into_any_element(),
                 };
 

@@ -223,7 +223,7 @@ use widgets::{
     markdown_style, menu_button, mode_color, mode_hint, mode_label, mode_tag, next_global_mode,
     next_mode, next_sandbox_mode, panel_eyebrow, progress_meter, sandbox_tag, session_card,
     settings_card_section, settings_field, settings_field_stacked, stat_tile, stat_tile_with_note,
-    streaming_drafts, task_row, text_button,
+    streaming_drafts, text_button,
 };
 
 mod actions;
@@ -641,12 +641,8 @@ struct Chamber {
     pub(super) diff3way_list: gpui::ListState,
     /// Active drag state for the borderless Chat <-> Inspector splitter `(start_x, start_width)`.
     pub(super) inspector_resize_drag: Option<(f32, f32)>,
-    /// Scroll position of the Tasks pane.
+    /// Scroll position of the Schedules pane.
     tasks_scroll: ScrollHandle,
-    /// Scroll position of the Time Travel inspector pane.
-    time_travel_scroll: ScrollHandle,
-    /// Timeline scrub instant for the Tasks tab. `None` means live.
-    pub(super) task_scrub: Option<chrono::DateTime<chrono::Utc>>,
     pub(super) plan_collapsed_tasks: std::collections::HashSet<String>,
     pub(super) plan_dag_expanded: bool,
     pub(super) plan_context_collapsed: bool,
@@ -2586,8 +2582,6 @@ impl Chamber {
             diff3way_list,
             inspector_resize_drag: None,
             tasks_scroll: ScrollHandle::new(),
-            time_travel_scroll: ScrollHandle::new(),
-            task_scrub: None,
             plan_collapsed_tasks: std::collections::HashSet::new(),
             plan_dag_expanded: false,
             plan_context_collapsed: true,

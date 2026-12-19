@@ -132,37 +132,35 @@ impl GitSubtab {
 }
 
 /// The sub-views inside [`RightRailTab::Mission`]: implementation plan & wave DAG,
-/// live swarm task feed, parallel swimlane execution timeline, live merge-gate test
-/// explorer, time-travel scrubber, and shared Artifact Bus.
+/// parallel swimlane execution timeline (with integrated task handoffs and time-travel
+/// scrubbing), dedicated scheduled jobs, live merge-gate test explorer, and shared
+/// Artifact Bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MissionSubtab {
     #[default]
     Plan,
-    Tasks,
     Timeline,
+    Schedules,
     Gate,
-    TimeTravel,
     Artifacts,
 }
 
 impl MissionSubtab {
-    pub(super) const ALL: [MissionSubtab; 6] = [
+    pub(super) const ALL: [MissionSubtab; 5] = [
         MissionSubtab::Plan,
-        MissionSubtab::Tasks,
         MissionSubtab::Timeline,
+        MissionSubtab::Schedules,
         MissionSubtab::Gate,
-        MissionSubtab::TimeTravel,
         MissionSubtab::Artifacts,
     ];
 
     pub(super) fn index(self) -> usize {
         match self {
             MissionSubtab::Plan => 0,
-            MissionSubtab::Tasks => 1,
-            MissionSubtab::Timeline => 2,
+            MissionSubtab::Timeline => 1,
+            MissionSubtab::Schedules => 2,
             MissionSubtab::Gate => 3,
-            MissionSubtab::TimeTravel => 4,
-            MissionSubtab::Artifacts => 5,
+            MissionSubtab::Artifacts => 4,
         }
     }
 
@@ -173,10 +171,9 @@ impl MissionSubtab {
     pub(super) fn label(self) -> &'static str {
         match self {
             MissionSubtab::Plan => "Plan & Waves",
-            MissionSubtab::Tasks => "Swarm Tasks",
             MissionSubtab::Timeline => "Timeline",
+            MissionSubtab::Schedules => "Schedules",
             MissionSubtab::Gate => "Gate",
-            MissionSubtab::TimeTravel => "Time Travel",
             MissionSubtab::Artifacts => "Artifacts",
         }
     }
@@ -393,18 +390,19 @@ mod tests {
         assert_eq!(RightRailTab::from_index(3), RightRailTab::Mission);
         assert_eq!(RightRailTab::from_index(4), RightRailTab::Visualizer);
         assert_eq!(RightRailTab::Mission.label(), "Mission");
-        assert_eq!(MissionSubtab::ALL.len(), 6);
+        assert_eq!(MissionSubtab::ALL.len(), 5);
         assert_eq!(MissionSubtab::default(), MissionSubtab::Plan);
         assert_eq!(MissionSubtab::from_index(0), MissionSubtab::Plan);
-        assert_eq!(MissionSubtab::from_index(1), MissionSubtab::Tasks);
-        assert_eq!(MissionSubtab::from_index(2), MissionSubtab::Timeline);
+        assert_eq!(MissionSubtab::from_index(1), MissionSubtab::Timeline);
+        assert_eq!(MissionSubtab::from_index(2), MissionSubtab::Schedules);
         assert_eq!(MissionSubtab::from_index(3), MissionSubtab::Gate);
-        assert_eq!(MissionSubtab::from_index(4), MissionSubtab::TimeTravel);
-        assert_eq!(MissionSubtab::from_index(5), MissionSubtab::Artifacts);
+        assert_eq!(MissionSubtab::from_index(4), MissionSubtab::Artifacts);
+        assert_eq!(MissionSubtab::Plan.label(), "Plan & Waves");
         assert_eq!(MissionSubtab::Timeline.label(), "Timeline");
+        assert_eq!(MissionSubtab::Schedules.label(), "Schedules");
         assert_eq!(MissionSubtab::Gate.label(), "Gate");
-        assert_eq!(MissionSubtab::TimeTravel.label(), "Time Travel");
         assert_eq!(MissionSubtab::Artifacts.label(), "Artifacts");
+        assert_eq!(MissionSubtab::from_index(99), MissionSubtab::Plan);
         assert_eq!(GitSubtab::from_index(2), GitSubtab::Changes);
     }
 

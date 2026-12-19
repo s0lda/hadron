@@ -2027,19 +2027,32 @@ impl Chamber {
             "replay" => {
                 let body = match resolve_replay_target(&self.events, args) {
                     Ok(None) => {
-                        self.task_scrub = None;
+                        self.timeline_scrub = None;
+                        self.timeline_pan_end = None;
+                        self.timeline_selected = None;
                         self.right_rail_tab = RightRailTab::Mission;
-                        self.mission_subtab = MissionSubtab::TimeTravel;
+                        self.mission_subtab = MissionSubtab::Timeline;
                         self.prefs.inspector_collapsed = false;
-                        "**Time Travel**: jumped to live stream in Mission > Time Travel.".to_string()
+                        "**Timeline**: jumped to live stream in Mission > Timeline.".to_string()
                     }
                     Ok(Some((matched_id, ts))) => {
-                        self.task_scrub = Some(ts);
+                        let now = chrono::Utc::now();
+                        let timeline = crate::model::timeline::project_swarm_timeline(
+                            &self.events,
+                            &self.view.messages,
+                            &self.last_gate_activities,
+                            now,
+                        );
+                        self.timeline_selected = timeline
+                            .resolve_event_selection(&self.events, ts)
+                            .map(|(sel, _)| sel);
+                        self.timeline_scrub = Some(ts);
+                        self.timeline_pan_end = timeline.center_on_ts(self.timeline_zoom, ts, now);
                         self.right_rail_tab = RightRailTab::Mission;
-                        self.mission_subtab = MissionSubtab::TimeTravel;
+                        self.mission_subtab = MissionSubtab::Timeline;
                         self.prefs.inspector_collapsed = false;
                         format!(
-                            "**Time Travel**: scrubbed to event `{}` ({}) in Mission > Time Travel.",
+                            "**Timeline**: scrubbed to event `{}` ({}) in Mission > Timeline.",
                             matched_id,
                             ts.format("%Y-%m-%d %H:%M:%S UTC")
                         )

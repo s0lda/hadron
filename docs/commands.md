@@ -146,7 +146,7 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/rename` | `/rename <name>` | Explicitly name or rename the active session (takes precedence over automatic session naming). | `/rename router-refactor` |
 | `/resume` | `/resume [id]` | Reopen an archived session as the live active session. | `/resume router-refactor` |
 | `/fork-field` | `/fork-field <event_id>` | Fork a resumable archived session from a historical event ULID (or unique prefix) under `.hadron/sessions/<fork_id>/` with an explicit session name. | `/fork-field 01J8...` |
-| `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Time Travel` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
+| `/replay` | `/replay [event_id \| live]` | Scrub `Mission > Timeline` to a historical event ULID (or jump back to `live`). | `/replay 01J8...` |
 | `/export` | `/export [id]` | Export the current session transcript as Markdown. | `/export` |
 | `/find` (alias `/search`) | `/find <query>` | Filter chat messages live in place via the non-clobbering inline Chat Find bar (`Ctrl+F` / `Cmd+F`) with role filter chips (`All`, `Human`, `Quarks`, `Errors`) and one-click **Clear filters** recovery (`Esc` resets without writing a field event). | `/find merge gate` |
 | `/clear` | `/clear [--soft \| --keep-context]` | Stamp/refine an inferred session title if not manually named, archive, and clear the current chat history (supports `--soft` and `--keep-context`). | `/clear` |

@@ -1158,125 +1158,6 @@ pub(super) fn task_state_tag(state: TaskState) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// One card in the Tasks tab: who it's addressed to, its title, how long it has taken,
-/// asked timestamp and a state chip — styled as a glass card matching the Delegation view.
-///
-/// `now` is the render pass's clock, so an in-flight row counts UP while you watch it.
-/// That column is the whole point of the tab: a task with no elapsed time next to it
-/// cannot distinguish "started a second ago" from "wedged twenty minutes ago", which
-/// is the one question this list exists to answer.
-///
-/// `to` and `from` are resolved by the CALLER through `Chamber::resolve_identity`, which
-/// is the one place a display name and a colour come from — nucleus
-/// `presence-dot-was-computed-in-three-places` and `mentions-render-raw-id-not-display-name`.
-/// `SwarmTask` carries raw seat ids (`acp-claude-2`), never the name a human reads.
-/// `SwarmTask` carries raw seat ids (`acp-claude-2`), never the name a human reads.
-pub(super) fn task_row(
-    t: &SwarmTask,
-    now: chrono::DateTime<chrono::Utc>,
-    to: &ResolvedIdentity,
-    from: &ResolvedIdentity,
-    mono_font: &gpui::SharedString,
-) -> impl IntoElement {
-    let time = t
-        .asked_at
-        .with_timezone(&chrono::Local)
-        .format("%H:%M:%S")
-        .to_string();
-    let elapsed = crate::app::render::chat::format_duration(t.elapsed_secs(now));
-    let from_str = if from.name.starts_with('@') {
-        from.name.clone()
-    } else {
-        format!("@{}", from.name)
-    };
-    let to_str = if to.name.starts_with('@') {
-        to.name.clone()
-    } else {
-        format!("@{}", to.name)
-    };
-
-    let (_state_color, _state_label) = task_state_info(t.state);
-
-    v_flex()
-        .w_full()
-        .p_2p5()
-        .rounded_lg()
-        .bg(theme::glass_card())
-        .border_1()
-        .border_color(theme::glass_highlight())
-        .gap_1p5()
-        .hover(|s| s.bg(theme::bg_elevated()))
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(from.color)
-                                .child(from_str),
-                        )
-                        .child(div().text_color(theme::text_muted()).child("➜"))
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(to.color)
-                                .child(to_str),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .text_xs()
-                                .font_family(mono_font.clone())
-                                .text_color(theme::text_muted())
-                                .child(time),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::bg_base())
-                                .text_xs()
-                                .font_family(mono_font.clone())
-                                .text_color(theme::text_secondary())
-                                .child(elapsed),
-                        )
-                        .child(task_state_tag(t.state)),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text())
-                .truncate()
-                .child(t.title.clone()),
-        )
-}
-
 /// A single row in the compact activity Log: time · actor · kind · body, tabular and dense
 /// so the Log reads like a console rather than a second chat. Body truncates to one line —
 /// the Chat tab is where a message is read in full.
@@ -3231,7 +3112,7 @@ mod draft_tests {
 
     #[test]
     fn sprint5_render_files_ssot_widgets_and_no_raw_glyphs() {
-        let scrubber_code = prod_code_only(include_str!("render/scrubber.rs"));
+        let schedules_code = prod_code_only(include_str!("render/schedules.rs"));
         let overlays_code = prod_code_only(include_str!("render/overlays.rs"));
         let providers_code = prod_code_only(include_str!("settings/providers.rs"));
         let git_code = git_render_sources()
@@ -3240,7 +3121,7 @@ mod draft_tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let scrubber_str = prod_code_with_strings(include_str!("render/scrubber.rs"));
+        let schedules_str = prod_code_with_strings(include_str!("render/schedules.rs"));
         let overlays_str = prod_code_with_strings(include_str!("render/overlays.rs"));
         let providers_str = prod_code_with_strings(include_str!("settings/providers.rs"));
         let git_str = git_render_sources()
@@ -3250,7 +3131,7 @@ mod draft_tests {
             .join("\n");
 
         for (name, src) in [
-            ("scrubber", &scrubber_code),
+            ("schedules", &schedules_code),
             ("overlays", &overlays_code),
             ("providers", &providers_code),
             ("git", &git_code),
@@ -3262,28 +3143,34 @@ mod draft_tests {
         }
 
         assert!(
-            !scrubber_str.contains('\u{25B6}')
-                && !scrubber_str.contains('\u{25C0}')
-                && !scrubber_str.contains('\u{23EE}')
-                && !scrubber_str.contains('\u{2713}')
-                && !scrubber_str.contains('\u{2715}')
-                && !scrubber_str.contains('\u{00D7}')
-                && !scrubber_str.contains('\u{26A0}')
-                && !scrubber_str.contains('\u{21BB}'),
-            "scrubber.rs must not use raw ▶/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
+            !schedules_str.contains('\u{25B6}')
+                && !schedules_str.contains('\u{2699}')
+                && !schedules_str.contains('\u{25C0}')
+                && !schedules_str.contains('\u{23EE}')
+                && !schedules_str.contains('\u{2713}')
+                && !schedules_str.contains('\u{2715}')
+                && !schedules_str.contains('\u{00D7}')
+                && !schedules_str.contains('\u{26A0}')
+                && !schedules_str.contains('\u{21BB}'),
+            "schedules.rs must not use raw ▶/⚙/◀/⏮/✓/✕/×/⚠/↻ glyphs in production UI"
         );
-        for id in ["tt-jump-live", "tt-nav-start", "tt-nav-prev", "tt-nav-next"] {
+        for id in [
+            "mission-manage-schedules-btn",
+            "mission-add-schedule-btn",
+            "mission-sched-run",
+            "mission-sched-toggle",
+        ] {
             assert!(
-                scrubber_str.contains(&format!("widgets::chip_button(\"{id}\")")),
-                "scrubber.rs must route {id} through SSOT widgets::chip_button"
+                schedules_str.contains(&format!("widgets::chip_button(\"{id}\""))
+                    || schedules_str.contains(&format!("widgets::chip_button((\"{id}\"")),
+                "schedules.rs must route {id} through SSOT widgets::chip_button"
             );
         }
         assert!(
-            scrubber_code.contains("IconName::Play")
-                && scrubber_code.contains("IconName::ArrowLeft")
-                && scrubber_code.contains("IconName::ChevronLeft")
-                && scrubber_code.contains("IconName::ChevronRight"),
-            "scrubber.rs must use vector IconName::Play/ArrowLeft/ChevronLeft/ChevronRight for Time Travel controls"
+            schedules_code.contains("IconName::Play")
+                && schedules_code.contains("IconName::Settings2")
+                && schedules_code.contains("IconName::Plus"),
+            "schedules.rs must use vector IconName::Play/Settings2/Plus for Schedules controls"
         );
 
         assert!(
