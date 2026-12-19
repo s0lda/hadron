@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "hadron"
-version = "0.34.8"
+version = "0.34.9"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-forge"
-version = "0.34.8"
+version = "0.34.9"
 dependencies = [
  "blake3",
  "chrono",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-forge-mcp"
-version = "0.34.8"
+version = "0.34.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-gatekeeper"
-version = "0.34.8"
+version = "0.34.9"
 dependencies = [
  "hadron-lattice",
  "regex",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-gluon"
-version = "0.34.8"
+version = "0.34.9"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "hadron-lattice"
-version = "0.34.8"
+version = "0.34.9"
 dependencies = [
  "anyhow",
  "bytes",

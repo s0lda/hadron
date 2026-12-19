@@ -23,6 +23,21 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.9",
+        date: Some("2026-12-19"),
+        added: &[
+            "Workspace Global Code Search (hadron-chamber): Added jailed off-thread content search with Files | Search toggle, Ctrl+Shift+F / Cmd+Shift+F shortcut, literal and 1 MiB-capped regex matching, case sensitivity, binary/symlink/skip-dir guards, and click-to-open-at-line preview highlighting",
+            "Swarm Execution Timeline (hadron-chamber): Added Mission > Timeline horizontal swimlane Gantt chart built strictly from in-memory events with All / 30m / 10m zoom presets, peak concurrency and overlap KPIs, Merge Gate lane, and click-to-inspect Jump to Message",
+            "Reusable Prompt Templates & /template (hadron-lattice, hadron-chamber): Added .hadron/templates/ (repo override) and ~/.hadron/templates/ (global) prompt macros with YAML front-matter, strict slug validation, atomic writes, {{var}} / {{var|default}} substitution, and off-thread /template list|show|save|delete|use",
+            "Session USD Cost Budget Guardrails & /budget (hadron-lattice, hadron-gluon, hadron-chamber): Added max_session_cost_usd and cost_warning_pct in team config, live Gluon warning and cap-pause guardrails with --override-budget support, /budget command, and a theme-tokenized Stats cost budget meter",
+            "Merge-Gate Intelligence, eval --trend --check & Swarm Eval Trend UI (hadron-gatekeeper, hadron-gluon, hadron-chamber): Hardened TestFailureMinimizer for UTF-8 and compiler errors and wired it into red-gate handbacks with per-stage gate timing, added eval --trend --check regression thresholds, Chamber /eval --trend [N], and the Stats > Swarm Eval sparkline and history table",
+        ],
+        changed: &[
+            "SSOT Source-Guard Migration & Patch Update (hadron-chamber, deps): Migrated the remaining 15 manual cfg-test split guards across render modules onto shared widgets helpers and updated notify to 9.0.1",
+        ],
+        fixed: &[],
+    },
+    Release {
         version: "0.34.8",
         date: Some("2026-12-19"),
         added: &[
