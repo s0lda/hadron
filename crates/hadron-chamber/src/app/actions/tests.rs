@@ -659,6 +659,7 @@ fn format_eval_command_summary_is_non_waking_and_includes_metrics_and_dream() {
         turn_latency: Default::default(),
         gate_latency: Default::default(),
         per_quark: Default::default(),
+        binary_drift: None,
     };
 
     let without_dream = format_eval_command_summary_with_scope(&report, None, None);
@@ -771,6 +772,7 @@ fn format_eval_command_summary_surfaces_orchestrator_and_reliability_breakdowns(
         turn_latency: Default::default(),
         gate_latency: Default::default(),
         per_quark: Default::default(),
+        binary_drift: None,
     };
 
     // Empty breakdowns must be omitted while orchestrator counters still render cleanly.

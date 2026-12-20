@@ -2216,3 +2216,56 @@ fn detect_binary_drift_skips_unrelated_git_repos() {
     // non-Hadron repository must never report stale Hadron binary drift.
     assert_eq!(detect_binary_drift(dir.path()), None);
 }
+
+#[test]
+fn eval_and_trend_reports_render_and_serialize_binary_drift_purely() {
+    let mut report = evaluate_field_events(&[], &[], &[]);
+    assert_eq!(report.binary_drift, None);
+
+    // Pure to_markdown() must NOT shell out to git or emit drift when binary_drift is None.
+    let clean_md = report.to_markdown();
+    assert!(!clean_md.contains("Stale `hadron-gluon` binary"));
+
+    // skip_serializing_if = "Option::is_none" omits binary_drift from baseline JSON.
+    let clean_json = report.to_json_pretty().expect("serialize eval report");
+    assert!(!clean_json.contains("binary_drift"));
+
+    // Backwards-compatible deserialization of legacy JSON without binary_drift.
+    let parsed_legacy: TrajectoryEvalReport =
+        serde_json::from_str(&clean_json).expect("deserialize legacy eval JSON");
+    assert_eq!(parsed_legacy.binary_drift, None);
+
+    // When attached, drift renders in Markdown and serializes in JSON.
+    let drift = check_binary_drift(Some("d208e30f"), Some("cd996d6e"), "0.34.8", Some("0.34.12"))
+        .expect("drift must be constructed");
+    report.binary_drift = Some(drift.clone());
+    let drift_md = report.to_markdown();
+    assert!(drift_md.contains("Stale `hadron-gluon` binary"));
+    assert!(drift_md.contains(BINARY_DRIFT_REBUILD_HINT));
+    let drift_json = report.to_json_pretty().expect("serialize eval report with drift");
+    let roundtrip: TrajectoryEvalReport =
+        serde_json::from_str(&drift_json).expect("roundtrip eval JSON with drift");
+    assert_eq!(roundtrip.binary_drift.as_ref(), Some(&drift));
+
+    // Same guarantees for TrajectoryTrendReport.
+    let mut trend = TrajectoryTrendReport {
+        schema_version: EVAL_SCHEMA_VERSION,
+        requested_sessions: 3,
+        sessions: vec![],
+        latest_vs_previous: None,
+        binary_drift: None,
+    };
+    assert!(!trend.to_markdown().contains("Stale `hadron-gluon` binary"));
+    let clean_trend_json = trend.to_json_pretty().expect("serialize trend report");
+    assert!(!clean_trend_json.contains("binary_drift"));
+    let parsed_trend_legacy: TrajectoryTrendReport =
+        serde_json::from_str(&clean_trend_json).expect("deserialize legacy trend JSON");
+    assert_eq!(parsed_trend_legacy.binary_drift, None);
+
+    trend.binary_drift = Some(drift.clone());
+    assert!(trend.to_markdown().contains(BINARY_DRIFT_REBUILD_HINT));
+    let drift_trend_json = trend.to_json_pretty().expect("serialize trend report with drift");
+    let trend_roundtrip: TrajectoryTrendReport =
+        serde_json::from_str(&drift_trend_json).expect("roundtrip trend JSON with drift");
+    assert_eq!(trend_roundtrip.binary_drift.as_ref(), Some(&drift));
+}

@@ -515,6 +515,7 @@ mod tests {
                 max_secs: Some(120.0),
             },
             per_quark: BTreeMap::new(),
+            binary_drift: None,
         }
     }
 
@@ -566,6 +567,7 @@ mod tests {
                 },
             ],
             latest_vs_previous: Some(delta),
+            binary_drift: None,
         };
         let formatted = format_eval_trend_report(&trend);
         assert!(formatted.contains("Trajectory Trend: 2 session(s) (requested up to 5)"));
@@ -601,6 +603,7 @@ mod tests {
                 },
             ],
             latest_vs_previous: None,
+            binary_drift: None,
         };
         let out = format_eval_trend_report(&injected);
         assert!(out.contains("`bad' @orchestrator`"));
@@ -615,6 +618,7 @@ mod tests {
             requested_sessions: 5,
             sessions: vec![],
             latest_vs_previous: None,
+            binary_drift: None,
         });
         assert!(empty.contains("No sessions available"));
         assert!(!empty.trim_start().starts_with('@'));

@@ -211,6 +211,7 @@ fn eval_card_formatting_and_health_badge_helpers() {
         turn_latency: Default::default(),
         gate_latency: Default::default(),
         per_quark: Default::default(),
+        binary_drift: None,
     };
 
     assert_eq!(
@@ -375,6 +376,7 @@ fn eval_reliability_display_and_badge_factor_in_all_six_counters() {
         turn_latency: Default::default(),
         gate_latency: Default::default(),
         per_quark: Default::default(),
+        binary_drift: None,
     };
 
     let clean = eval_reliability_display(&report.reliability);
@@ -554,6 +556,7 @@ fn eval_reliability_surfaces_orchestrator_recoveries_and_halts_with_theme_tokens
         turn_latency: Default::default(),
         gate_latency: Default::default(),
         per_quark: Default::default(),
+        binary_drift: None,
     };
 
     // Recoveries alone are Warning-level advisories (never severe alerts).
@@ -721,6 +724,7 @@ fn eval_scope_labels_archives_and_cache_invalidation() {
             turn_latency: Default::default(),
             gate_latency: Default::default(),
             per_quark: Default::default(),
+            binary_drift: None,
         },
         baseline_delta: None,
     };
@@ -783,6 +787,7 @@ fn eval_trend_pills_formatting_polarity_and_tokens() {
             turn_latency: Default::default(),
             gate_latency: Default::default(),
             per_quark: Default::default(),
+            binary_drift: None,
         }
     };
 
@@ -1165,6 +1170,7 @@ fn eval_latency_tiles_and_trend_pills_format_correctly() {
             max_secs: Some(6.0),
         },
         per_quark: Default::default(),
+        binary_drift: None,
     };
     let mut cur = arch.clone();
     cur.turn_latency.p50_secs = Some(7.5); // -2.5s Improved
@@ -1245,6 +1251,7 @@ fn eval_trend_pills_escalate_orchestrator_halts_and_surface_audit_blocks_with_th
             turn_latency: Default::default(),
             gate_latency: Default::default(),
             per_quark: Default::default(),
+            binary_drift: None,
         }
     };
 
@@ -1672,6 +1679,7 @@ fn swarm_eval_tiles_and_boxes_fit_within_narrow_inspector_bounds(
             max_secs: Some(27.3),
         },
         per_quark: Default::default(),
+        binary_drift: None,
     };
     let dream = DreamSummary {
         schema_version: DREAM_SUMMARY_SCHEMA_VERSION,
@@ -1928,6 +1936,7 @@ fn eval_trend_ui_helpers_sparkline_table_delta_cache_and_theme_polarity() {
                 max_secs: gate_p50,
             },
             per_quark: std::collections::BTreeMap::new(),
+            binary_drift: None,
         }
     };
 
@@ -1959,6 +1968,7 @@ fn eval_trend_ui_helpers_sparkline_table_delta_cache_and_theme_polarity() {
             },
         ],
         latest_vs_previous: Some(delta.clone()),
+        binary_drift: None,
     };
 
     // Sparkline bars stay oldest -> newest with bounded pixel heights.

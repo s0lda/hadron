@@ -1,6 +1,6 @@
 //! `hadron-gluon eval` CLI subcommand parsing and execution.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hadron_lattice::term::{self, Source};
 
@@ -256,6 +256,13 @@ pub(crate) fn resolve_default_eval_field_path(cwd: &std::path::Path) -> PathBuf 
     PathBuf::from(".hadron/field.jsonl")
 }
 
+fn repo_dir_for_field_path(field_path: &Path) -> &Path {
+    field_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Evaluates trajectory metrics for `field.jsonl` (`eval` subcommand).
 ///
 /// Expects `args` to start with the subcommand name (e.g. `["eval", "--recent", "5"]`,
@@ -279,9 +286,11 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         resolve_default_eval_field_path(&cwd)
     });
+    let binary_drift = crate::eval::detect_binary_drift(repo_dir_for_field_path(&field_path));
     if let Some(n) = parsed.trend {
-        let trend =
+        let mut trend =
             crate::eval::evaluate_field_trend(&field_path, parsed.team_path.as_deref(), n)?;
+        trend.binary_drift = binary_drift;
         if parsed.json {
             println!("{}", trend.to_json_pretty()?);
         } else {
@@ -304,12 +313,13 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         }
         return Ok(0);
     }
-    let report = match parsed.recent {
+    let mut report = match parsed.recent {
         Some(n) => {
             crate::eval::evaluate_field_with_recent(&field_path, parsed.team_path.as_deref(), n)?
         }
         None => crate::eval::evaluate_field_file(&field_path, parsed.team_path.as_deref())?,
     };
+    report.binary_drift = binary_drift;
     let delta = if let Some(baseline_path) = &parsed.baseline {
         let baseline_text = std::fs::read_to_string(baseline_path).map_err(|e| {
             anyhow::anyhow!("reading baseline report {}: {e}", baseline_path.display())
@@ -509,6 +519,66 @@ mod tests {
             ]))
             .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn repo_dir_for_field_path_handles_parent_and_bare_filename() {
+        assert_eq!(
+            repo_dir_for_field_path(Path::new("/repo/.hadron/field.jsonl")),
+            Path::new("/repo/.hadron")
+        );
+        assert_eq!(
+            repo_dir_for_field_path(Path::new(".hadron/field.jsonl")),
+            Path::new(".hadron")
+        );
+        assert_eq!(
+            repo_dir_for_field_path(Path::new("field.jsonl")),
+            Path::new(".")
+        );
+    }
+
+    #[test]
+    fn detect_binary_drift_scopes_to_field_path_repo_root() {
+        let hadron_dir = tempdir().unwrap();
+        std::fs::create_dir_all(hadron_dir.path().join("crates").join("hadron-gluon")).unwrap();
+        std::fs::create_dir_all(hadron_dir.path().join(".hadron")).unwrap();
+        std::fs::write(
+            hadron_dir.path().join("Cargo.toml"),
+            "[workspace.package]\nversion = \"99.99.99\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hadron_dir
+                .path()
+                .join("crates")
+                .join("hadron-gluon")
+                .join("Cargo.toml"),
+            "[package]\nname = \"hadron-gluon\"\nversion = \"99.99.99\"\n",
+        )
+        .unwrap();
+        let mut init = hadron_lattice::wsl::git_command(hadron_dir.path());
+        init.args(["init", "-q"]);
+        let out = hadron_lattice::sys::process::run_bounded(
+            init,
+            std::time::Duration::from_secs(5),
+            "test git init",
+        )
+        .unwrap();
+        assert!(out.success());
+
+        let hadron_field = hadron_dir.path().join(".hadron").join("field.jsonl");
+        let drift = crate::eval::detect_binary_drift(repo_dir_for_field_path(&hadron_field))
+            .expect("hadron repo with mismatched workspace version must report drift");
+        assert!(drift.version_mismatch);
+        assert_eq!(drift.workspace_version.as_deref(), Some("99.99.99"));
+
+        let other_dir = tempdir().unwrap();
+        std::fs::create_dir_all(other_dir.path().join(".hadron")).unwrap();
+        let other_field = other_dir.path().join(".hadron").join("field.jsonl");
+        assert_eq!(
+            crate::eval::detect_binary_drift(repo_dir_for_field_path(&other_field)),
+            None
         );
     }
 }

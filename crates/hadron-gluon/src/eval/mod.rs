@@ -189,14 +189,6 @@ pub fn detect_binary_drift(repo_dir: &Path) -> Option<BinaryDrift> {
     )
 }
 
-fn append_current_binary_drift_warning(out: &mut String) {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(drift) = detect_binary_drift(&cwd) {
-            out.push_str(&drift.to_markdown_warning());
-        }
-    }
-}
-
 /// A detected duplicate wake where the same actor was assigned/woken more than once
 /// for the same underlying human message or `@team` broadcast.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +374,8 @@ pub struct TrajectoryEvalReport {
     pub gate_latency: LatencySummary,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub per_quark: BTreeMap<String, QuarkEvalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_drift: Option<BinaryDrift>,
 }
 
 /// Signed metric delta between a baseline [`TrajectoryEvalReport`] and a candidate report.
@@ -576,6 +570,8 @@ pub struct TrajectoryTrendReport {
     pub sessions: Vec<TrendSessionSummary>,
     #[serde(default)]
     pub latest_vs_previous: Option<TrendDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_drift: Option<BinaryDrift>,
 }
 
 impl TrajectoryTrendReport {
@@ -591,7 +587,9 @@ impl TrajectoryTrendReport {
             crate::adapter::prompt::daemon_build_stamp(),
             self.sessions.len()
         );
-        append_current_binary_drift_warning(&mut out);
+        if let Some(drift) = &self.binary_drift {
+            out.push_str(&drift.to_markdown_warning());
+        }
         out.push_str(
             "| Session | Events | Turns | Turn Errors | Turn p50 | Gate (P / B / Rate) | Gate p50 / p90 | Double-Wakes | Misfires | Advisories (L / E) |\n",
         );
@@ -695,7 +693,9 @@ impl TrajectoryEvalReport {
             "# Trajectory Evaluation Report ({})\n\n",
             crate::adapter::prompt::daemon_build_stamp()
         );
-        append_current_binary_drift_warning(&mut out);
+        if let Some(drift) = &self.binary_drift {
+            out.push_str(&drift.to_markdown_warning());
+        }
         out.push_str("| Metric | Value |\n|---|---|\n");
         out.push_str(&format!("| Events | {} |\n", self.total_events));
         out.push_str(&format!("| Turns | {} |\n", self.total_turns));
@@ -1182,6 +1182,7 @@ pub fn evaluate_field_events(
         turn_latency,
         gate_latency,
         per_quark,
+        binary_drift: None,
     }
 }
 
@@ -1433,6 +1434,7 @@ pub fn evaluate_field_trend(
         requested_sessions: max_sessions,
         sessions,
         latest_vs_previous,
+        binary_drift: None,
     })
 }
 
@@ -1522,6 +1524,7 @@ fn merge_reports(reports: &[TrajectoryEvalReport]) -> TrajectoryEvalReport {
         turn_latency: LatencySummary::default(),
         gate_latency: LatencySummary::default(),
         per_quark: BTreeMap::new(),
+        binary_drift: None,
     };
     let mut per_quark_latencies: BTreeMap<String, Vec<&LatencySummary>> = BTreeMap::new();
 

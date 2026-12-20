@@ -208,28 +208,31 @@ impl AcpQuark {
 
     /// The model the agent reported it is **actually** running, once a session is open.
     ///
-    /// Wired into `Usage::model` via [`AcpQuark::resolved_turn_model`] (falling back
-    /// to configured `self.model` when absent) so ACP turns flow model attribution
-    /// into `Usage::cost_usd()`, `/budget` guardrails, and Stats.
+    /// Trims surrounding whitespace and omits blank values consistently with
+    /// [`AcpQuark::resolved_turn_model`]. Wired into `Usage::model` via
+    /// [`AcpQuark::resolved_turn_model`] (falling back to configured `self.model`
+    /// when absent) so ACP turns flow model attribution into `Usage::cost_usd()`,
+    /// `/budget` guardrails, and Stats.
     pub fn running_model(&self) -> Option<String> {
-        self.session
+        let model = self
+            .session
             .as_ref()?
             .model
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone()?;
+        let trimmed = model.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     /// Resolve the model attribution to record on `Usage::model` for a turn: prefer
     /// the live session-reported [`Self::running_model`], falling back to the
     /// configured seat model when absent or blank.
     pub(super) fn resolved_turn_model(&self) -> Option<String> {
-        self.running_model()
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| {
-                let trimmed = self.model.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            })
+        self.running_model().or_else(|| {
+            let trimmed = self.model.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
     }
 
     /// Keep `cancel_slot`'s content in sync with whatever session (if any) is

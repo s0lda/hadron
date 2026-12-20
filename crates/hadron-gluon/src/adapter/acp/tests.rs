@@ -2096,7 +2096,14 @@ fn acp_quark_resolved_turn_model_prefers_running_model_and_feeds_cost_usd() {
     assert!((sonnet_cost - 3.0).abs() < 1e-6, "expected sonnet input cost $3.00, got {sonnet_cost}");
 
     *q.session.as_ref().unwrap().model.lock().unwrap() = Some("   ".to_string());
+    assert_eq!(q.running_model(), None);
     assert_eq!(q.resolved_turn_model().as_deref(), Some("claude-sonnet-4-5"));
+
+    // Surrounding whitespace on live session model is trimmed consistently.
+    *q.session.as_ref().unwrap().model.lock().unwrap() =
+        Some("  claude-opus-4-6 \n".to_string());
+    assert_eq!(q.running_model().as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(q.resolved_turn_model().as_deref(), Some("claude-opus-4-6"));
 
     // Blank configured model and absent session model yield None (never invent a model).
     q.model = "   ".to_string();
