@@ -23,6 +23,17 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.14",
+        date: Some("2026-12-20"),
+        added: &[],
+        changed: &[
+            "Collider Ring H-Triad App Icon & Cross-Platform Packaging (hadron-chamber, assets, packaging): Replaced the app icon with the machined Collider Ring H + glowing 3-quark glass triad across assets/hadron_app_icon.png, 7-frame SSOT crates/hadron-chamber/assets/hadron.ico, assets/hadron.svg, and macOS assets/hadron.icns; embedded hadron-mark.svg in Project Selector and About (keeping the 3-line titlebar menu); set WindowOptions.app_id, fixed hadron.desktop (Exec=hadron), added Linux XDG icon/desktop install to install.sh, updated release.yml per-platform icon archives, and added the icon header to README.md",
+        ],
+        fixed: &[
+            "Chat, Artifact & Log Text Drag-Selection & Copy-Paste (hadron-chamber): Memoized widgets::github_syntax_theme() by (is_dark, 18 RGBA tokens) so markdown_style() reuses the same Arc<HighlightTheme> across frames, preventing gpui-component 1.0 Arc::ptr_eq highlighter cache misses from clearing selected_text() on every draw while preserving StuckSelectionGuard and Windows WindowControlArea hit-testing",
+        ],
+    },
+    Release {
         version: "0.34.13",
         date: Some("2026-12-20"),
         added: &[],

@@ -5,6 +5,19 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.14] - 2026-12-20
+
+### Changed
+- **Hadron Collider Ring H-Triad App Icon & Unified Cross-Platform Icon Packaging (`hadron-chamber`, `assets`, `packaging`)**:
+  - Replaced the legacy Bohr-atom app icon with the new machined Collider Ring `H` + glowing translucent 3-quark glass triad across `assets/hadron_app_icon.png` (`1024×1024` RGBA), multi-frame SSOT `crates/hadron-chamber/assets/hadron.ico` (`16/24/32/48/64/128/256px`), vector `assets/hadron.svg`, and macOS `assets/hadron.icns`, removing the duplicate root `assets/hadron.ico` and stale fallback in `crates/hadron-chamber/build.rs`.
+  - Embedded `hadron-mark.svg` (`HADRON_MARK_ICON`) into `ChamberAssets` for the Project Selector and About modal (keeping the top-left `3 line` app menu untouched) and added the app icon header to `README.md`.
+  - Fixed `assets/hadron.desktop` (`Exec=hadron`, `StartupWMClass=hadron`, `Icon=hadron`), set `WindowOptions.app_id: Some("hadron".into())` in `crates/hadron-chamber/src/app/mod.rs`, updated `install.sh` (+ `tests/test_install_script.sh`) to install Linux XDG icons and `.desktop` entries, and updated `.github/workflows/release.yml` to ship platform-native icons (`.ico` on Windows, `.svg`/`.png`/`.desktop` on Linux, `.icns` on macOS).
+
+### Fixed
+- **Restored Chat, Artifact & Log Text Drag-Selection & Copy-Paste (`hadron-chamber`)**:
+  - Memoized `widgets::github_syntax_theme()` in a bounded (cap 8) poison-tolerant cache keyed by `(is_dark, 18 packed RGBA tokens)` so `markdown_style()` returns the identical `Arc<HighlightTheme>` on every render frame; previously, per-frame JSON parsing produced a fresh `Arc` that missed `gpui-component 1.0`'s `Arc::ptr_eq` `shared_code_block_highlighter` cache and triggered `gpui-base 1.0` reflow clearing `selected_text()` on every draw.
+  - Added regression tests covering `Arc::ptr_eq` reuse across theme polarity switches and full chat-stack drag-selection, re-render retention, post-titlebar-click selection, and right-click `Copy Selected Text` while preserving `StuckSelectionGuard` and Windows `WindowControlArea` hit-testing.
+
 ## [0.34.13] - 2026-12-20
 
 ### Changed
