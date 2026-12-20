@@ -2030,6 +2030,8 @@ impl Chamber {
                         self.timeline_scrub = None;
                         self.timeline_pan_end = None;
                         self.timeline_selected = None;
+                        self.timeline_inspector_scroll
+                            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
                         self.right_rail_tab = RightRailTab::Mission;
                         self.mission_subtab = MissionSubtab::Timeline;
                         self.prefs.inspector_collapsed = false;
@@ -2043,10 +2045,16 @@ impl Chamber {
                             &self.last_gate_activities,
                             now,
                         );
-                        self.timeline_selected = timeline
-                            .resolve_event_selection(&self.events, ts)
-                            .map(|(sel, _)| sel);
-                        self.timeline_scrub = Some(ts);
+                        if let Some((sel, _)) =
+                            timeline.resolve_event_selection(&self.events, ts)
+                        {
+                            self.set_timeline_selection(sel, ts);
+                        } else {
+                            self.timeline_selected = None;
+                            self.timeline_scrub = Some(ts);
+                            self.timeline_inspector_scroll
+                                .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+                        }
                         self.timeline_pan_end = timeline.center_on_ts(self.timeline_zoom, ts, now);
                         self.right_rail_tab = RightRailTab::Mission;
                         self.mission_subtab = MissionSubtab::Timeline;

@@ -150,10 +150,21 @@ pub(crate) fn parse_workspace_version(cargo_toml: &str) -> Option<String> {
 /// the workspace `Cargo.toml` version to detect whether the running `hadron-gluon`
 /// binary is stale. Returns `None` on any error or outside a Hadron workspace.
 pub fn detect_binary_drift(repo_dir: &Path) -> Option<BinaryDrift> {
+    // Only inspect Hadron checkouts so running `eval` inside an unrelated git repo
+    // never triggers a false stale-binary warning against that repo's own HEAD SHA.
+    let hadron_root = crate::snapshot::main_repo_root(repo_dir)
+        .ok()
+        .filter(|root| {
+            root.join("crates")
+                .join("hadron-gluon")
+                .join("Cargo.toml")
+                .is_file()
+        })?;
+
     let compiled_sha = option_env!("HADRON_GLUON_BUILD_SHA");
     let compiled_version = env!("CARGO_PKG_VERSION");
 
-    let mut cmd = hadron_lattice::wsl::git_command(repo_dir);
+    let mut cmd = hadron_lattice::wsl::git_command(&hadron_root);
     cmd.args(["rev-parse", "--short=8", "HEAD"]);
     let head_sha = hadron_lattice::sys::process::run_bounded(
         cmd,
@@ -166,17 +177,8 @@ pub fn detect_binary_drift(repo_dir: &Path) -> Option<BinaryDrift> {
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty());
 
-    // Only inspect workspace Cargo.toml inside a Hadron checkout so running `eval`
-    // against an unrelated repository never triggers a false version warning.
-    let workspace_version = crate::snapshot::main_repo_root(repo_dir)
+    let workspace_version = std::fs::read_to_string(hadron_root.join("Cargo.toml"))
         .ok()
-        .filter(|root| {
-            root.join("crates")
-                .join("hadron-gluon")
-                .join("Cargo.toml")
-                .is_file()
-        })
-        .and_then(|root| std::fs::read_to_string(root.join("Cargo.toml")).ok())
         .and_then(|toml| parse_workspace_version(&toml));
 
     check_binary_drift(

@@ -439,7 +439,7 @@ impl Chamber {
 
     /// Update `timeline_selected` + `timeline_scrub`, resetting the inspector preview scroll
     /// back to the top whenever the user selects a different item.
-    fn set_timeline_selection(
+    pub(in crate::app) fn set_timeline_selection(
         &mut self,
         selection: TimelineSelection,
         ts: chrono::DateTime<chrono::Utc>,

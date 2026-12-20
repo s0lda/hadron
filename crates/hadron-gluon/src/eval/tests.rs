@@ -2190,3 +2190,29 @@ fn detect_binary_drift_is_graceful_outside_git_repo() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(detect_binary_drift(dir.path()), None);
 }
+
+#[test]
+fn detect_binary_drift_skips_unrelated_git_repos() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let mut cmd = hadron_lattice::wsl::git_command(dir.path());
+        cmd.args(args);
+        let out = hadron_lattice::sys::process::run_bounded(
+            cmd,
+            std::time::Duration::from_secs(5),
+            "test git",
+        )
+        .expect("git command should run");
+        assert!(out.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // Even with a real HEAD SHA that differs from HADRON_GLUON_BUILD_SHA, a
+    // non-Hadron repository must never report stale Hadron binary drift.
+    assert_eq!(detect_binary_drift(dir.path()), None);
+}
