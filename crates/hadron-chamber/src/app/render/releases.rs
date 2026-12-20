@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.13",
+        date: Some("2026-12-20"),
+        added: &[],
+        changed: &[
+            "Window-Scoped Mission > Timeline KPIs & Inspector Close-Button Parity (hadron-chamber): Wired Turns, Peak Parallel, Avg Turn, and Gate Pass to SwarmTimeline::metrics_for_viewport so KPIs dynamically update across All/30m/10m/5m/2m and panned windows with clipped sweep-line concurrency and scope tooltips, and aligned the timeline-close-inspector (x) button to 22x22 matching Jump to Message and Fork Here while keeping compact < > + - time controls",
+            "Pure Repo-Scoped Eval Binary Drift & JSON Output (hadron-gluon): Added optional serde-defaulted binary_drift to TrajectoryEvalReport and TrajectoryTrendReport, removed hidden cwd/git side effects from to_markdown(), and computed drift once in cli/eval.rs scoped to field_path's repo for both Markdown and --json output",
+            "Comment- & String-Stripped app/mod.rs Source Guards (hadron-chamber): Migrated every_reproject_call_goes_through_sync_view and chamber_new_source_uses_unified_deferred_startup_without_wsl_sync_branch to SSOT widgets::prod_code_only",
+        ],
+        fixed: &[
+            "Whitespace-Trimmed AcpQuark::running_model() (hadron-gluon): Trimmed surrounding whitespace and omitted blank values consistently with resolved_turn_model()",
+        ],
+    },
+    Release {
         version: "0.34.12",
         date: Some("2026-12-20"),
         added: &[
