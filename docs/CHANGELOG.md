@@ -5,6 +5,26 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.12] - 2026-12-20
+
+### Added
+- **Zero-Cargo `text::COMMANDS` ↔ `docs/commands.md` Parity Guard (`hadron-gatekeeper`)**:
+  - Added `CommandsDocsParityGuard` (`CommandsDocsParityTracker` in `invariant_linter/{mod,guards}.rs`) to flag newly added or `listed: false → true` flipped `Command` entries in `crates/hadron-chamber/src/text.rs` whenever `docs/commands.md` is not updated in the same diff, while ignoring in-place gloss edits, unlisted aliases, and `#[cfg(test)]` helpers.
+- **Stale Binary Drift Warning in `hadron-gluon eval` (`hadron-gluon`)**:
+  - Added `BinaryDrift`, `check_binary_drift`, `parse_workspace_version`, and `detect_binary_drift` (`eval/mod.rs`) wired into both `TrajectoryEvalReport::to_markdown` and `TrajectoryTrendReport::to_markdown`, surfacing a concise rebuild warning (`cargo build -p hadron-gluon --bin hadron-gluon`) when the running binary lags behind a Hadron checkout's `HEAD` SHA or `[workspace.package]` version (and gracefully skipping non-Hadron git repos or unavailable `git`).
+
+### Changed
+- **Flexing `Mission > Timeline` Inspector Card, Render-Frame Caching & Dead-Code Cleanup (`hadron-chamber`)**:
+  - Upgraded `timeline-inspector-card` (`Turn` / `Gate` / `Event` with body) and `inspector_markdown_preview` (`app/render/timeline.rs`) to flex cleanly into all leftover bottom space on a persistent `timeline_inspector_scroll` (resetting to top when selection changes or on `/replay` via `set_timeline_selection`) with an SSOT `Copy` action, uncapped `Swimlanes`/`Tasks` height when no item is selected, and added content-fitted `timeline_body_max_h` clamping when the inspector is open.
+  - Added `CachedSwarmTimeline` (`RefCell` cache cleared in `clear_projection_caches`) with `compute_timeline_cache_key` and in-place `refresh_live_end_timestamps` so steady-state frames avoid re-projecting and re-parsing plan tasks, and removed unused `Chamber::breadcrumb_bar` (`app/render/breadcrumb.rs`) for zero workspace compiler warnings.
+- **SSOT `GATE_HANDBACK_MARKER` & Compatible Dependency Refresh (`hadron-lattice`, `hadron-gluon`, `hadron-chamber`, `deps`)**:
+  - Promoted `GATE_HANDBACK_MARKER` to `hadron-lattice` (`event/mod.rs`, re-exported at crate root), replacing duplicate definitions in `hadron-gluon/src/engine/merge.rs` and `hadron-chamber/src/app/render/chat.rs` and removing the cross-crate `include_str!` guard test.
+  - Applied compatible `Cargo.lock` refreshes (`libc 0.2.191 → 0.2.192`, `zbus` / `zbus_macros 6.7.0 → 6.8.0`, adding transitive `zoter 0.3.0`) while keeping exact-pinned `gpui =0.3.0` and breaking major dependencies unchanged.
+
+### Fixed
+- **Live ACP Model Attribution into `Usage.model` & Cost Guardrails (`hadron-gluon`)**:
+  - Added `AcpQuark::resolved_turn_model()` (`adapter/acp/mod.rs`, `session.rs`) preferring non-blank `running_model()` with fallback to the configured seat model and wired it into `Usage.model` so live ACP turns flow accurate model attribution into `Usage::cost_usd()`, `/budget` guardrails, and Stats telemetry.
+
 ## [0.34.11] - 2026-12-19
 
 ### Added

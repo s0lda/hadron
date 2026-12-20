@@ -23,6 +23,21 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.12",
+        date: Some("2026-12-20"),
+        added: &[
+            "Zero-Cargo Command Docs Parity Guard (hadron-gatekeeper): Added CommandsDocsParityGuard in InvariantLinter to catch added or newly listed chat commands in text.rs without matching docs/commands.md updates in sub-second static audits while skipping gloss edits, unlisted aliases, and tests",
+            "Stale Binary Drift Warning in Trajectory Eval (hadron-gluon): Added BinaryDrift detection to hadron-gluon eval and eval --trend reports, warning with a rebuild hint when the compiled binary lags behind a Hadron checkout's HEAD or workspace version while skipping non-Hadron repos cleanly",
+        ],
+        changed: &[
+            "Flexing Mission > Timeline Inspector & Render Caching (hadron-chamber): Let timeline-inspector-card and its Markdown preview expand into all leftover bottom space on a persistent scroll handle (reset on selection change and /replay) with a Copy button, uncapped Timeline height when closed with content-fitted sizing when open, cached SwarmTimeline projections per frame with live-span timestamp refreshes, and removed dead breadcrumb_bar",
+            "Shared GATE_HANDBACK_MARKER SSOT & Compatible Dependency Refresh (hadron-lattice, hadron-gluon, hadron-chamber, deps): Unified GATE_HANDBACK_MARKER in hadron-lattice replacing cross-crate duplicates, and refreshed compatible libc (0.2.192) and zbus (6.8.0) lockfile entries",
+        ],
+        fixed: &[
+            "Live ACP Model Attribution in Usage Telemetry (hadron-gluon): Wired AcpQuark::running_model (with seat-model fallback) into Usage.model so live ACP turns feed real model pricing into Usage::cost_usd(), /budget guardrails, and Stats",
+        ],
+    },
+    Release {
         version: "0.34.11",
         date: Some("2026-12-19"),
         added: &[
