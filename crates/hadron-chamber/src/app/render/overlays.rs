@@ -499,13 +499,10 @@ impl super::Chamber {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| crate::vcs::repo_root_of(&self.path).to_string_lossy().to_string());
 
-        // Signature brand motif: the four quark energies as a small constellation of dots,
-        // echoing the field's corner glows.
-        let quark_dots = h_flex().gap_1p5().items_center().children(
-            theme::quark_constellation_colors()
-                .into_iter()
-                .map(|c| div().size(px(9.0)).rounded_full().bg(c).into_any_element()),
-        );
+        // Hadron brand mark emblem (embedded vector SVG)
+        let brand_mark = gpui::img(crate::symbols::HADRON_MARK_ICON)
+            .size(px(28.0))
+            .flex_none();
 
         div()
             .absolute()
@@ -536,7 +533,7 @@ impl super::Chamber {
                         h_flex()
                             .items_center()
                             .gap_3()
-                            .child(quark_dots)
+                            .child(brand_mark)
                             .child(
                                 div()
                                     .text_xl()

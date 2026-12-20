@@ -87,7 +87,7 @@ fi
 
 TARBALL_NAME="hadron-v0.31.1-${TARGET}.tar.gz"
 
-# Create mock binaries
+# Create mock binaries and Linux desktop/icon assets
 mkdir -p "$MOCK_STAGE/bin_src"
 echo "#!/bin/sh" > "$MOCK_STAGE/bin_src/hadron"
 echo 'echo "hadron 0.31.1"' >> "$MOCK_STAGE/bin_src/hadron"
@@ -96,11 +96,15 @@ echo 'echo "gluon mock"' >> "$MOCK_STAGE/bin_src/hadron-gluon"
 echo "#!/bin/sh" > "$MOCK_STAGE/bin_src/hadron-forge-mcp"
 echo 'echo "forge mock"' >> "$MOCK_STAGE/bin_src/hadron-forge-mcp"
 chmod +x "$MOCK_STAGE"/bin_src/*
+cp assets/hadron.svg "$MOCK_STAGE/bin_src/hadron.svg"
+cp assets/hadron.desktop "$MOCK_STAGE/bin_src/hadron.desktop"
 
-tar -czf "$MOCK_STAGE/$TARBALL_NAME" -C "$MOCK_STAGE/bin_src" hadron hadron-gluon hadron-forge-mcp
+tar -czf "$MOCK_STAGE/$TARBALL_NAME" -C "$MOCK_STAGE/bin_src" hadron hadron-gluon hadron-forge-mcp hadron.svg hadron.desktop
 (cd "$MOCK_STAGE" && sha256sum "$TARBALL_NAME" > SHA256SUMS)
 
 INSTALL_DEST="$TMP_TEST_DIR/installed_bin"
+XDG_DATA_DEST="$TMP_TEST_DIR/xdg_data"
+XDG_DATA_HOME="$XDG_DATA_DEST" \
 HADRON_DOWNLOAD_URL="file://$MOCK_STAGE/$TARBALL_NAME" \
 HADRON_CHECKSUMS_URL="file://$MOCK_STAGE/SHA256SUMS" \
 ./install.sh --version 0.31.1 --prefix "$INSTALL_DEST"
@@ -109,6 +113,10 @@ HADRON_CHECKSUMS_URL="file://$MOCK_STAGE/SHA256SUMS" \
 test -x "$INSTALL_DEST/hadron"
 test -x "$INSTALL_DEST/hadron-gluon"
 test -x "$INSTALL_DEST/hadron-forge-mcp"
+if [ "$OS" = "Linux" ]; then
+    test -f "$XDG_DATA_DEST/icons/hicolor/scalable/apps/hadron.svg"
+    test -f "$XDG_DATA_DEST/applications/hadron.desktop"
+fi
 assert_output_contains "installed hadron binary" "hadron 0.31.1" "$INSTALL_DEST/hadron"
 echo "install.sh end-to-end install and extraction passed"
 

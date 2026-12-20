@@ -3767,6 +3767,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         }
 
         let window_options = WindowOptions {
+            app_id: Some("hadron".into()),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Hadron".into()),
                 ..TitleBar::title_bar_options()

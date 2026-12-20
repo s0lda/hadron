@@ -1,6 +1,8 @@
-# Hadron
-
 <div align="center">
+
+<img src="assets/hadron_app_icon.png" alt="Hadron" width="88" />
+
+# Hadron
 
 **Isolated git worktrees, OS sandboxing, and an automated Merge Gate for parallel AI coding agents.**
 

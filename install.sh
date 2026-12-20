@@ -264,6 +264,21 @@ if [ "$OS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
     done
 fi
 
+# Linux desktop entry & icon integration (when bundled in release archive)
+if [ "$OS" = "linux" ]; then
+    DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+    if [ -f "$BIN_SRC_DIR/hadron.svg" ]; then
+        ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
+        mkdir -p "$ICON_DIR"
+        cp -f "$BIN_SRC_DIR/hadron.svg" "$ICON_DIR/hadron.svg"
+    fi
+    if [ -f "$BIN_SRC_DIR/hadron.desktop" ]; then
+        APPS_DIR="$DATA_HOME/applications"
+        mkdir -p "$APPS_DIR"
+        cp -f "$BIN_SRC_DIR/hadron.desktop" "$APPS_DIR/hadron.desktop"
+    fi
+fi
+
 # Linux library sanity warnings
 if [ "$OS" = "linux" ]; then
     HAS_XKB=0

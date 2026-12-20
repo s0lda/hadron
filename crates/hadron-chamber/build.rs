@@ -115,19 +115,8 @@ fn main() {
         if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
             let manifest_path = PathBuf::from(&manifest_dir);
             let ico_path = manifest_path.join("assets").join("hadron.ico");
-            let fallback_ico_path = manifest_path
-                .join("..")
-                .join("..")
-                .join("assets")
-                .join("hadron.ico");
 
-            let target_ico = if ico_path.exists() {
-                Some(ico_path)
-            } else if fallback_ico_path.exists() {
-                Some(fallback_ico_path)
-            } else {
-                None
-            };
+            let target_ico = ico_path.exists().then_some(ico_path);
 
             if let Some(ico) = target_ico {
                 println!("cargo:rerun-if-changed={}", ico.display());

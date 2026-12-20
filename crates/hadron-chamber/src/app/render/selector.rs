@@ -27,12 +27,10 @@ impl super::Chamber {
 
         let wsl_distros = self.cached_wsl_distros.clone();
 
-        // Quark brand constellation dots
-        let quark_dots = h_flex().gap_1p5().items_center().children(
-            theme::quark_constellation_colors()
-                .into_iter()
-                .map(|c| div().size(px(9.0)).rounded_full().bg(c).into_any_element()),
-        );
+        // Hadron brand mark emblem (embedded vector SVG)
+        let brand_mark = gpui::img(crate::symbols::HADRON_MARK_ICON)
+            .size(px(30.0))
+            .flex_none();
 
         let changelog = self.changelog_open.then(|| self.changelog_overlay(cx));
         let toasts = self.render_toasts(cx);
@@ -95,7 +93,7 @@ impl super::Chamber {
                                         h_flex()
                                             .items_center()
                                             .gap_3()
-                                            .child(quark_dots)
+                                            .child(brand_mark)
                                             .child(
                                                 div()
                                                     .text_2xl()

@@ -49,6 +49,9 @@ impl AssetSource for ChamberAssets {
     }
 }
 
+/// Embedded vector brand mark for Project Selector, About, and in-app branding.
+pub const HADRON_MARK_ICON: &str = "symbols/hadron-mark.svg";
+
 /// Resolve a file path or filename to its corresponding Symbols SVG asset path.
 pub fn file_icon_path(path: &str) -> &'static str {
     let p = std::path::Path::new(path);
@@ -1981,5 +1984,7 @@ mod tests {
         assert!(rust_svg.is_some(), "rust.svg should exist in embedded assets");
         let folder_svg = assets.load("symbols/folders/folder.svg").expect("load should succeed");
         assert!(folder_svg.is_some(), "folder.svg should exist in embedded assets");
+        let brand_svg = assets.load(HADRON_MARK_ICON).expect("load should succeed");
+        assert!(brand_svg.is_some(), "hadron-mark.svg should exist in embedded assets");
     }
 }

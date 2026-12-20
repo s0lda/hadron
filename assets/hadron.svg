@@ -1,0 +1,53 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="hadron-bg" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#22202d"/>
+      <stop offset="65%" stop-color="#14131a"/>
+      <stop offset="100%" stop-color="#0d0d12"/>
+    </radialGradient>
+    <linearGradient id="hadron-ring" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5a5473"/>
+      <stop offset="45%" stop-color="#353147"/>
+      <stop offset="100%" stop-color="#4e4766"/>
+    </linearGradient>
+    <linearGradient id="hadron-h" x1="40" y1="36" x2="88" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7f7fb"/>
+      <stop offset="50%" stop-color="#e3e2ec"/>
+      <stop offset="100%" stop-color="#c9c7d8"/>
+    </linearGradient>
+    <radialGradient id="q-violet" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#d4beff"/>
+      <stop offset="55%" stop-color="#a87ffb"/>
+      <stop offset="100%" stop-color="#6b42c9"/>
+    </radialGradient>
+    <radialGradient id="q-orchid" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#f2bdfc"/>
+      <stop offset="55%" stop-color="#c778dd"/>
+      <stop offset="100%" stop-color="#8b3da3"/>
+    </radialGradient>
+    <radialGradient id="q-mint" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#a8f0b5"/>
+      <stop offset="55%" stop-color="#62c073"/>
+      <stop offset="100%" stop-color="#2f8545"/>
+    </radialGradient>
+  </defs>
+  <!-- Obsidian squircle tile -->
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#hadron-bg)" stroke="#443e5a" stroke-width="2"/>
+  <!-- Machined collider ring + violet inner rim -->
+  <circle cx="64" cy="64" r="46" stroke="url(#hadron-ring)" stroke-width="8"/>
+  <circle cx="64" cy="64" r="42" stroke="#a87ffb" stroke-opacity="0.82" stroke-width="1.6"/>
+  <circle cx="64" cy="64" r="50" stroke="#7c7399" stroke-opacity="0.35" stroke-width="1"/>
+  <!-- Chamfered geometric H with central baryon cradle cutout -->
+  <path d="M40 38.5C40 37.12 41.12 36 42.5 36H52.5C53.88 36 55 37.12 55 38.5V56.5H59.5C59.1 58.1 59.1 59.9 59.7 61.5C57.1 62.6 55.3 65.1 55.1 68H55V89.5C55 90.88 53.88 92 52.5 92H42.5C41.12 92 40 90.88 40 89.5V38.5Z" fill="url(#hadron-h)"/>
+  <path d="M73 38.5C73 37.12 74.12 36 75.5 36H85.5C86.88 36 88 37.12 88 38.5V89.5C88 90.88 86.88 92 85.5 92H75.5C74.12 92 73 90.88 73 89.5V68H72.9C72.7 65.1 70.9 62.6 68.3 61.5C68.9 59.9 68.9 58.1 68.5 56.5H73V38.5Z" fill="url(#hadron-h)"/>
+  <!-- Strong-force gluon flux bridges -->
+  <path d="M64 59.5L59 68.5H69L64 59.5Z" stroke="#b99aff" stroke-opacity="0.85" stroke-width="2.4" stroke-linejoin="round"/>
+  <!-- 3-quark glass triad -->
+  <circle cx="64" cy="59.2" r="5.1" fill="url(#q-violet)"/>
+  <circle cx="58.6" cy="68.6" r="5.1" fill="url(#q-orchid)"/>
+  <circle cx="69.4" cy="68.6" r="5.1" fill="url(#q-mint)"/>
+  <!-- Specular highlights -->
+  <circle cx="62.5" cy="57.7" r="1.4" fill="#ffffff" fill-opacity="0.65"/>
+  <circle cx="57.1" cy="67.1" r="1.4" fill="#ffffff" fill-opacity="0.65"/>
+  <circle cx="67.9" cy="67.1" r="1.4" fill="#ffffff" fill-opacity="0.65"/>
+</svg>
