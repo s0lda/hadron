@@ -199,10 +199,9 @@ pub(super) fn parse_skill_block_notice(body: &str) -> Option<SkillBlockNotice> {
     None
 }
 
-/// Verbatim copy of `hadron_gluon::engine::merge::GATE_HANDBACK_MARKER`, which is
-/// crate-private there. If the gate's wording changes, the triage card stops
-/// appearing (fails closed) — the test below pins the sentence.
-const GATE_HANDBACK_MARKER: &str = "The merge gate stopped this branch from landing.";
+/// Re-exported from `hadron_lattice` (SSOT) so red gate triage notices stay
+/// locked to the exact sentence `hadron-gluon` emits on merge-gate hand-backs.
+use hadron_lattice::GATE_HANDBACK_MARKER;
 
 /// Extract `<id>` from an inline `` `quark/<id>/<ulid>` `` branch ref in a gluon gate notice.
 fn extract_quark_from_branch_ref(body: &str) -> Option<String> {
@@ -3806,12 +3805,17 @@ mod gate_triage_tests {
         > tests failed: 2 failed\n> test foo::bar ... FAILED\n\n\
         You are still on your own branch in your own worktree — fix it THERE.";
 
-    /// Guard, not a source: our copy of the gate's sentence must match gluon's.
+    /// Confirms Chamber and Gluon consume the single `hadron_lattice::GATE_HANDBACK_MARKER` SSOT.
     #[test]
     fn marker_matches_gluons_gate_handback_marker() {
-        let merge_rs = include_str!("../../../../hadron-gluon/src/engine/merge.rs");
-        let needle = format!("GATE_HANDBACK_MARKER: &str = \"{}\";", super::GATE_HANDBACK_MARKER);
-        assert!(merge_rs.contains(&needle), "gluon's GATE_HANDBACK_MARKER changed: {needle}");
+        assert_eq!(
+            super::GATE_HANDBACK_MARKER,
+            hadron_lattice::GATE_HANDBACK_MARKER
+        );
+        assert!(
+            HANDBACK.contains(hadron_lattice::GATE_HANDBACK_MARKER),
+            "sample hand-back must contain GATE_HANDBACK_MARKER"
+        );
     }
 
     #[test]

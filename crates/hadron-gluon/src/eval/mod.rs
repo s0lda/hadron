@@ -27,6 +27,174 @@ use crate::skills::{
 /// Schema version for serialized [`TrajectoryEvalReport`] JSON baselines.
 pub const EVAL_SCHEMA_VERSION: u32 = 1;
 
+/// Rebuild command displayed when the running `hadron-gluon` binary lags behind repo `HEAD`
+/// or workspace `Cargo.toml` version.
+pub const BINARY_DRIFT_REBUILD_HINT: &str = "cargo build -p hadron-gluon --bin hadron-gluon";
+
+/// Detected drift between the compiled `hadron-gluon` binary and the workspace checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryDrift {
+    pub compiled_version: String,
+    pub workspace_version: Option<String>,
+    pub compiled_sha: Option<String>,
+    pub head_sha: Option<String>,
+    pub version_mismatch: bool,
+    pub sha_mismatch: bool,
+}
+
+impl BinaryDrift {
+    /// Format a concise Markdown warning blockquote with rebuild hint.
+    pub fn to_markdown_warning(&self) -> String {
+        let compiled_label = match self.compiled_sha.as_deref() {
+            Some(sha) => format!("v{} @ {sha}", self.compiled_version),
+            None => format!("v{}", self.compiled_version),
+        };
+        let repo_label = match (self.workspace_version.as_deref(), self.head_sha.as_deref()) {
+            (Some(ver), Some(sha)) => format!("v{ver} @ {sha}"),
+            (Some(ver), None) => format!("v{ver}"),
+            (None, Some(sha)) => sha.to_string(),
+            (None, None) => "unknown".to_string(),
+        };
+        format!(
+            "> **Warning:** Stale `hadron-gluon` binary (`{compiled_label}`) lags behind repo HEAD (`{repo_label}`). Rebuild with `{BINARY_DRIFT_REBUILD_HINT}`.\n\n"
+        )
+    }
+}
+
+fn normalize_sha(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn normalize_version(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Pure check comparing the compiled binary's build SHA & version against repo `HEAD`
+/// and workspace `Cargo.toml` version. Returns `None` when aligned or when no
+/// comparable signal indicates drift (e.g., `git` unavailable or SHA is `"unknown"`).
+pub fn check_binary_drift(
+    compiled_sha: Option<&str>,
+    head_sha: Option<&str>,
+    compiled_version: &str,
+    workspace_version: Option<&str>,
+) -> Option<BinaryDrift> {
+    let c_sha = normalize_sha(compiled_sha);
+    let h_sha = normalize_sha(head_sha);
+    let c_ver = normalize_version(compiled_version)?;
+    let w_ver = workspace_version.and_then(normalize_version);
+
+    let sha_mismatch = match (c_sha, h_sha) {
+        (Some(c), Some(h)) => {
+            let c_lo = c.to_ascii_lowercase();
+            let h_lo = h.to_ascii_lowercase();
+            let matches = c_lo == h_lo
+                || (c_lo.len().min(h_lo.len()) >= 7
+                    && (c_lo.starts_with(&h_lo) || h_lo.starts_with(&c_lo)));
+            !matches
+        }
+        _ => false,
+    };
+    let version_mismatch = match w_ver {
+        Some(w) => w != c_ver,
+        None => false,
+    };
+
+    if !sha_mismatch && !version_mismatch {
+        return None;
+    }
+
+    Some(BinaryDrift {
+        compiled_version: c_ver.to_string(),
+        workspace_version: w_ver.map(ToString::to_string),
+        compiled_sha: c_sha.map(ToString::to_string),
+        head_sha: h_sha.map(ToString::to_string),
+        version_mismatch,
+        sha_mismatch,
+    })
+}
+
+/// Extract `[workspace.package] version = "..."` from a workspace `Cargo.toml`.
+pub(crate) fn parse_workspace_version(cargo_toml: &str) -> Option<String> {
+    let mut in_workspace_pkg = false;
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_workspace_pkg = line == "[workspace.package]";
+            continue;
+        }
+        if !in_workspace_pkg {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("version") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let value = rest.trim().split('#').next()?.trim();
+        if let Some(stripped) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return (!stripped.trim().is_empty()).then(|| stripped.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Inspect `repo_dir` via bounded `git rev-parse --short=8 HEAD` (WSL-aware) and
+/// the workspace `Cargo.toml` version to detect whether the running `hadron-gluon`
+/// binary is stale. Returns `None` on any error or outside a Hadron workspace.
+pub fn detect_binary_drift(repo_dir: &Path) -> Option<BinaryDrift> {
+    let compiled_sha = option_env!("HADRON_GLUON_BUILD_SHA");
+    let compiled_version = env!("CARGO_PKG_VERSION");
+
+    let mut cmd = hadron_lattice::wsl::git_command(repo_dir);
+    cmd.args(["rev-parse", "--short=8", "HEAD"]);
+    let head_sha = hadron_lattice::sys::process::run_bounded(
+        cmd,
+        std::time::Duration::from_secs(5),
+        "eval git rev-parse HEAD",
+    )
+    .ok()
+    .filter(|out| out.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    // Only inspect workspace Cargo.toml inside a Hadron checkout so running `eval`
+    // against an unrelated repository never triggers a false version warning.
+    let workspace_version = crate::snapshot::main_repo_root(repo_dir)
+        .ok()
+        .filter(|root| {
+            root.join("crates")
+                .join("hadron-gluon")
+                .join("Cargo.toml")
+                .is_file()
+        })
+        .and_then(|root| std::fs::read_to_string(root.join("Cargo.toml")).ok())
+        .and_then(|toml| parse_workspace_version(&toml));
+
+    check_binary_drift(
+        compiled_sha,
+        head_sha.as_deref(),
+        compiled_version,
+        workspace_version.as_deref(),
+    )
+}
+
+fn append_current_binary_drift_warning(out: &mut String) {
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(drift) = detect_binary_drift(&cwd) {
+            out.push_str(&drift.to_markdown_warning());
+        }
+    }
+}
+
 /// A detected duplicate wake where the same actor was assigned/woken more than once
 /// for the same underlying human message or `@team` broadcast.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +589,7 @@ impl TrajectoryTrendReport {
             crate::adapter::prompt::daemon_build_stamp(),
             self.sessions.len()
         );
+        append_current_binary_drift_warning(&mut out);
         out.push_str(
             "| Session | Events | Turns | Turn Errors | Turn p50 | Gate (P / B / Rate) | Gate p50 / p90 | Double-Wakes | Misfires | Advisories (L / E) |\n",
         );
@@ -524,6 +693,7 @@ impl TrajectoryEvalReport {
             "# Trajectory Evaluation Report ({})\n\n",
             crate::adapter::prompt::daemon_build_stamp()
         );
+        append_current_binary_drift_warning(&mut out);
         out.push_str("| Metric | Value |\n|---|---|\n");
         out.push_str(&format!("| Events | {} |\n", self.total_events));
         out.push_str(&format!("| Turns | {} |\n", self.total_turns));

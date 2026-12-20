@@ -5,6 +5,13 @@ pub use ulid::Ulid;
 
 use crate::QuarkId;
 
+/// The sentence every merge-gate hand-back opens with. Shared SSOT across
+/// `hadron-gluon` (which emits and matches it to bound repair retries) and
+/// `hadron-chamber` (which detects red gate triage notices). A visible sentence
+/// rather than a hidden token on purpose — the quark reads this body as its task,
+/// so a marker it can see is one it can quote back.
+pub const GATE_HANDBACK_MARKER: &str = "The merge gate stopped this branch from landing.";
+
 /// Who authored an event. Serializes as a bare string: "human", "gluon",
 /// or the quark's id. `human` and `gluon` are reserved names.
 #[derive(Debug, Clone, PartialEq, Eq)]

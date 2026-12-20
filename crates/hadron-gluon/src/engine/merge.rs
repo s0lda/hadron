@@ -33,11 +33,9 @@ const NUDGE_LOOKBACK: usize = 20;
 pub(super) const DEBUGGING_PASS_NUDGE_MARKER: &str =
     "This turn's transcript shows a debugging pass.";
 
-/// The sentence every merge-gate hand-back opens with. Two jobs: it tells the quark what
-/// happened, and it is what `is_gate_handback` matches to bound the retries. A
-/// visible sentence rather than a hidden token on purpose — the quark reads this body as
-/// its task, so a marker it can see is one it can quote back.
-pub(crate) const GATE_HANDBACK_MARKER: &str = "The merge gate stopped this branch from landing.";
+/// Re-exported from `hadron_lattice` (SSOT) so `hadron-gluon` and `hadron-chamber`
+/// share one definition of the merge-gate hand-back opening sentence.
+pub(crate) use hadron_lattice::GATE_HANDBACK_MARKER;
 
 /// How many repair turns ONE assignment gets before the gate stops handing the branch
 /// back and asks a human instead. Each one costs a full test run plus a model turn, so

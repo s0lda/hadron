@@ -2111,3 +2111,82 @@ fn deserializes_legacy_v1_report_without_breakdown_maps() {
     assert!(!serialized.contains("liveness_advisory_symbols"));
     assert!(!serialized.contains("evidence_advisory_reasons"));
 }
+
+#[test]
+fn check_binary_drift_handles_alignment_mismatch_and_unknown_inputs() {
+    // Aligned version and SHA -> None.
+    assert_eq!(
+        check_binary_drift(Some("d97bdce3"), Some("d97bdce3"), "0.34.11", Some("0.34.11")),
+        None
+    );
+    // Short vs full SHA prefix match (case-insensitive) -> None.
+    assert_eq!(
+        check_binary_drift(
+            Some("d97bdce3"),
+            Some("D97BDCE3abcdef123456"),
+            "0.34.11",
+            Some("v0.34.11")
+        ),
+        None
+    );
+    // Unknown SHA or unavailable git with matching versions -> graceful None.
+    assert_eq!(
+        check_binary_drift(Some("unknown"), Some("d97bdce3"), "0.34.11", Some("0.34.11")),
+        None
+    );
+    assert_eq!(
+        check_binary_drift(Some("d97bdce3"), None, "0.34.11", None),
+        None
+    );
+    assert_eq!(check_binary_drift(None, None, "0.34.11", None), None);
+
+    // SHA mismatch only -> Some with rebuild hint.
+    let sha_drift =
+        check_binary_drift(Some("d208e30f"), Some("d97bdce3"), "0.34.11", Some("0.34.11"))
+            .expect("sha drift must be reported");
+    assert!(sha_drift.sha_mismatch);
+    assert!(!sha_drift.version_mismatch);
+    let warn = sha_drift.to_markdown_warning();
+    assert!(warn.contains("v0.34.11 @ d208e30f"));
+    assert!(warn.contains("v0.34.11 @ d97bdce3"));
+    assert!(warn.contains(BINARY_DRIFT_REBUILD_HINT));
+
+    // Version + SHA mismatch -> Some flagging both.
+    let both = check_binary_drift(Some("d208e30f"), Some("d97bdce3"), "0.34.8", Some("0.34.11"))
+        .expect("version and sha drift must be reported");
+    assert!(both.sha_mismatch);
+    assert!(both.version_mismatch);
+    assert!(both.to_markdown_warning().contains("v0.34.8 @ d208e30f"));
+    assert!(both.to_markdown_warning().contains("v0.34.11 @ d97bdce3"));
+
+    // Version mismatch with git unavailable -> Some flagging version_mismatch only.
+    let ver_only = check_binary_drift(Some("unknown"), None, "0.34.8", Some("0.34.11"))
+        .expect("version drift must be reported");
+    assert!(!ver_only.sha_mismatch);
+    assert!(ver_only.version_mismatch);
+    assert!(ver_only.to_markdown_warning().contains(BINARY_DRIFT_REBUILD_HINT));
+}
+
+#[test]
+fn parse_workspace_version_reads_only_workspace_package_section() {
+    let toml = r#"
+[package]
+name = "other"
+version = "9.9.9"
+
+[workspace.package]
+edition = "2021"
+version = "0.34.11" # release version
+
+[workspace.dependencies]
+version = "1.2.3"
+"#;
+    assert_eq!(parse_workspace_version(toml).as_deref(), Some("0.34.11"));
+    assert_eq!(parse_workspace_version("[package]\nversion = \"1.0.0\"\n"), None);
+}
+
+#[test]
+fn detect_binary_drift_is_graceful_outside_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(detect_binary_drift(dir.path()), None);
+}
