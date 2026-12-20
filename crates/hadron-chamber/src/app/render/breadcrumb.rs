@@ -2,21 +2,6 @@ use super::*;
 use crate::model::breadcrumb::{BreadcrumbKind, BreadcrumbSummary};
 
 impl Chamber {
-    /// Render the general Nucleus Invariants & Context Breadcrumb Bar.
-    /// Displays active feature map rows, invariants, lessons, and active plan context.
-    pub(super) fn breadcrumb_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (ref feat_content, ref inv_content, ref index_content) = self.cached_nucleus_docs;
-
-        let summary = BreadcrumbSummary::from_nucleus(
-            feat_content.as_deref(),
-            inv_content.as_deref(),
-            index_content.as_deref(),
-            self.last_plan_path.as_deref(),
-        );
-
-        self.render_breadcrumb_summary(summary, "Nucleus & Swarm Context", cx)
-    }
-
     /// Render dynamic breadcrumb pills specifically contextualized to the currently viewed plan.
     pub(super) fn breadcrumb_bar_for_plan(
         &self,

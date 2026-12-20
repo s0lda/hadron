@@ -356,6 +356,26 @@ pub(super) struct CachedPlanDag {
     pub task_groups: Vec<(String, Vec<(String, mentions::StepStatus)>)>,
 }
 
+/// Fingerprint of every in-memory Chamber input to `render::timeline::build_enriched_timeline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) struct TimelineCacheKey {
+    pub events_len: usize,
+    pub last_event_id: Option<hadron_lattice::Ulid>,
+    pub messages_len: usize,
+    pub gate_activities_hash: u64,
+    pub active_plan_hash: u64,
+    pub research_titles_len: usize,
+    pub research_titles_hash: u64,
+}
+
+/// Cached enriched `SwarmTimeline` projection held in `Chamber::cached_swarm_timeline` so
+/// 100ms/500ms live ticks do not re-project events or re-parse plan Markdown on steady frames.
+#[derive(Debug, Clone)]
+pub(in crate::app) struct CachedSwarmTimeline {
+    pub key: TimelineCacheKey,
+    pub timeline: crate::model::timeline::SwarmTimeline,
+}
+
 pub(super) struct TerminalTab {
     pub title: String,
     pub term: Option<crate::pty::PtyTerminal>,
@@ -555,6 +575,8 @@ struct Chamber {
     pub(in crate::app) timeline_scrub: Option<chrono::DateTime<chrono::Utc>>,
     pub(in crate::app) timeline_scroll: ScrollHandle,
     pub(in crate::app) timeline_list_scroll: ScrollHandle,
+    pub(in crate::app) timeline_inspector_scroll: ScrollHandle,
+    pub(in crate::app) cached_swarm_timeline: std::cell::RefCell<Option<CachedSwarmTimeline>>,
     pub(in crate::app) gate_streams:
         std::collections::BTreeMap<String, render::gate_explorer::QuarkGateStream>,
     pub(in crate::app) selected_gate_quark: Option<String>,
@@ -2522,6 +2544,8 @@ impl Chamber {
             timeline_scrub: None,
             timeline_scroll: ScrollHandle::new(),
             timeline_list_scroll: ScrollHandle::new(),
+            timeline_inspector_scroll: ScrollHandle::new(),
+            cached_swarm_timeline: std::cell::RefCell::new(None),
             gate_streams: std::collections::BTreeMap::new(),
             selected_gate_quark: None,
             gate_test_filter: render::gate_explorer::GateTestFilter::All,

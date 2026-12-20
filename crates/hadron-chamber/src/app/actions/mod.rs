@@ -229,6 +229,7 @@ impl Chamber {
         self.turn_summaries.borrow_mut().clear();
         self.cached_stats.borrow_mut().clear();
         *self.cached_eval_report.borrow_mut() = None;
+        *self.cached_swarm_timeline.borrow_mut() = None;
     }
 
     /// Change the live chat filter (`/find`). In memory only: nothing reaches the
