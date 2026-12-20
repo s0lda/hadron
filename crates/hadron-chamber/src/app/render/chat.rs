@@ -4415,6 +4415,260 @@ mod milestone_3_tests {
         assert!(super::is_cursor_on_first_line("", 5));
         assert!(super::is_cursor_on_last_line("", 5));
     }
+
+    #[cfg(feature = "gui")]
+    struct RealChatStackTestView {
+        focus_handle: gpui::FocusHandle,
+        list_state: gpui::ListState,
+        inspector_focus: gpui::FocusHandle,
+        messages: Vec<&'static str>,
+        context_menu_opened: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        context_menu_saw_selection: std::sync::Arc<std::sync::Mutex<String>>,
+    }
+
+    #[cfg(feature = "gui")]
+    impl gpui::Render for RealChatStackTestView {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{
+                InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
+                Styled as _, div, px,
+            };
+            use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
+            use gpui_component::text::TextView;
+
+            let titlebar = div()
+                .id("titlebar")
+                .h(px(40.0))
+                .w_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    gpui_component::GlobalState::suppress_text_selection(cx);
+                });
+
+            let messages = self.messages.clone();
+            let opened = self.context_menu_opened.clone();
+            let saw_sel = self.context_menu_saw_selection.clone();
+            let chat_list = gpui::list(self.list_state.clone(), move |ix, _window, _cx| {
+                let body = messages[ix];
+                let opened = opened.clone();
+                let saw_sel = saw_sel.clone();
+                div()
+                    .w_full()
+                    .pb(px(16.0))
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("chat-msg-row-{ix}")))
+                            .flex()
+                            .flex_row()
+                            .w_full()
+                            .items_start()
+                            .gap(px(10.0))
+                            .py(px(4.0))
+                            .context_menu(move |menu, window, cx| {
+                                opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let sel = gpui_base::TextSelection::selected_text(window, cx);
+                                *saw_sel.lock().unwrap() = sel.clone();
+                                if !sel.trim().is_empty() {
+                                    menu.item(PopupMenuItem::new("Copy Selected Text"))
+                                } else {
+                                    menu.item(PopupMenuItem::new("Copy Message"))
+                                }
+                            })
+                            .child(div().size(px(28.0)).flex_none())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(div().h(px(18.0)).child("Agy"))
+                                    .child(
+                                        div()
+                                            .id(gpui::SharedString::from(format!(
+                                                "md-body-chat-md-{ix}"
+                                            )))
+                                            .debug_selector(move || format!("md-body-chat-md-{ix}"))
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(14.0))
+                                            .line_height(gpui::relative(1.55))
+                                            .child(
+                                                TextView::markdown(("chat-md", ix), body)
+                                                    .selectable(true)
+                                                    .style(crate::app::widgets::markdown_style(
+                                                        None, true,
+                                                    ))
+                                                    .markdown_extensions(
+                                                        crate::mermaid::plugin::chamber_markdown_extensions(),
+                                                    )
+                                                    .on_link_click(
+                                                        crate::app::handle_chat_link_click,
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .size_full();
+
+            let inspector_focus = self.inspector_focus.clone();
+            let focus_handle = self.focus_handle.clone();
+            let body = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            if inspector_focus.contains_focused(window, cx) {
+                                window.focus(&focus_handle, cx);
+                            }
+                        })
+                        .child(chat_list),
+                );
+
+            let content = div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .child(titlebar)
+                .child(body);
+
+            crate::window_frame::window_frame(window, _cx, content)
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    #[gpui::test]
+    fn real_chat_stack_supports_drag_select_copy_and_after_titlebar_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Modifiers, MouseButton, Styled as _, point, px};
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_sel = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let opened_c = opened.clone();
+        let saw_sel_c = saw_sel.clone();
+        let (root, vcx) = cx.add_window_view(|window, cx| {
+            let prefs = crate::config::ChamberPrefs::default();
+            crate::app::Chamber::apply_theme_and_typography(cx, &prefs);
+            let list_state = gpui::ListState::new(2, gpui::ListAlignment::Bottom, px(1000.0));
+            let view = cx.new(|cx| RealChatStackTestView {
+                focus_handle: cx.focus_handle(),
+                list_state,
+                inspector_focus: cx.focus_handle(),
+                messages: vec![
+                    "First selectable markdown message in chat list",
+                    "Second message with [@Agy](hadron-mention:Agy) and `inline_code` here",
+                ],
+                context_menu_opened: opened_c,
+                context_menu_saw_selection: saw_sel_c,
+            });
+            gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black())
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        // Click the titlebar first (sets GlobalState::suppress_text_selection).
+        vcx.simulate_mouse_down(
+            point(px(100.0), px(15.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            point(px(100.0), px(15.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let msg_bounds = vcx
+            .debug_bounds("md-body-chat-md-1")
+            .expect("md-body-chat-md-1 bounds missing");
+        let start = point(msg_bounds.left() + px(2.0), msg_bounds.top() + px(10.0));
+        let end = point(msg_bounds.left() + px(260.0), msg_bounds.top() + px(10.0));
+
+        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let mid_drag =
+            vcx.update(|window, cx| gpui_base::TextSelection::selected_text(window, cx));
+        vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let after_up =
+            vcx.update(|window, cx| gpui_base::TextSelection::selected_text(window, cx));
+
+        // Periodic Chamber re-render must not wipe active selection text.
+        root.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let after_rerender =
+            vcx.update(|window, cx| gpui_base::TextSelection::selected_text(window, cx));
+
+        assert!(
+            !mid_drag.is_empty() && !after_up.is_empty(),
+            "chat drag-select must populate selected text (mid_drag={mid_drag:?}, after_up={after_up:?})"
+        );
+        assert!(
+            after_rerender.contains("Second message"),
+            "chat selection must survive re-render, got: {after_rerender:?}"
+        );
+        assert!(
+            !after_rerender.contains("hadron-mention:"),
+            "chat selection must copy plain display text, got: {after_rerender:?}"
+        );
+
+        // Right-click context menu ("Copy Selected Text") must see the selection.
+        vcx.simulate_mouse_down(
+            point(msg_bounds.left() + px(50.0), msg_bounds.top() + px(10.0)),
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_up(
+            point(msg_bounds.left() + px(50.0), msg_bounds.top() + px(10.0)),
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            opened.load(std::sync::atomic::Ordering::SeqCst),
+            "context menu did not open"
+        );
+        let seen = saw_sel.lock().unwrap().clone();
+        assert!(
+            seen.contains("Second message"),
+            "context menu must see selected text, got: {seen:?}"
+        );
+    }
 }
 
 

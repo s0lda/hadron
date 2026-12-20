@@ -1384,42 +1384,95 @@ pub(super) fn log_kind_color(kind: &str) -> gpui::Rgba {
     }
 }
 
-fn rgba_hex(c: gpui::Rgba) -> String {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-}
-
 /// Syntax highlight theme dynamically synchronized with Chamber's active `theme::syntax_*()` tokens
 /// and `theme::is_dark()` polarity.
+///
+/// Memoized by `(is_dark, resolved RGBA tokens)` so callers like [`markdown_style`] return the
+/// exact same `Arc<HighlightTheme>` on every render frame. `gpui-component 1.0` caches its
+/// `shared_code_block_highlighter` strictly by `Arc::ptr_eq`, and `gpui-base 1.0` treats a new
+/// highlighter `Arc` pointer as a layout-invalidating change (`preserve_selection_for_reflow`),
+/// which otherwise breaks drag-to-select in `TextView` on every frame.
 pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighter::HighlightTheme> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct SyntaxThemeCacheKey {
+        is_dark: bool,
+        colors: [u32; 18],
+    }
+
+    fn rgba_packed(c: gpui::Rgba) -> u32 {
+        let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    fn hex_from_packed(v: u32) -> String {
+        format!("#{v:08x}")
+    }
+
+    const CACHE_CAPACITY: usize = 8;
+    type SyntaxThemeCache =
+        std::sync::Mutex<Vec<(SyntaxThemeCacheKey, std::sync::Arc<gpui_component::highlighter::HighlightTheme>)>>;
+    static CACHE: std::sync::OnceLock<SyntaxThemeCache> = std::sync::OnceLock::new();
+
     let is_dark = theme::is_dark();
+    let key = SyntaxThemeCacheKey {
+        is_dark,
+        colors: [
+            rgba_packed(theme::syntax_attribute()),
+            rgba_packed(theme::syntax_boolean()),
+            rgba_packed(theme::syntax_comment()),
+            rgba_packed(theme::syntax_constant()),
+            rgba_packed(theme::text()),
+            rgba_packed(theme::syntax_function()),
+            rgba_packed(theme::syntax_keyword()),
+            rgba_packed(theme::info()),
+            rgba_packed(theme::syntax_number()),
+            rgba_packed(theme::syntax_operator()),
+            rgba_packed(theme::text_muted()),
+            rgba_packed(theme::syntax_punctuation()),
+            rgba_packed(theme::syntax_delimiter()),
+            rgba_packed(theme::syntax_string()),
+            rgba_packed(theme::syntax_tag()),
+            rgba_packed(theme::syntax_type()),
+            rgba_packed(theme::syntax_variable()),
+            rgba_packed(theme::syntax_variable_special()),
+        ],
+    };
+
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cached)) = guard.iter().find(|(k, _)| *k == key) {
+            return std::sync::Arc::clone(cached);
+        }
+    }
+
     let theme_name = if is_dark {
         "GitHub Dark (Custom)"
     } else {
         "GitHub Light (Custom)"
     };
     let appearance = if is_dark { "dark" } else { "light" };
-    let att = rgba_hex(theme::syntax_attribute());
-    let boolean = rgba_hex(theme::syntax_boolean());
-    let cmt = rgba_hex(theme::syntax_comment());
-    let cst = rgba_hex(theme::syntax_constant());
-    let embedded = rgba_hex(theme::text());
-    let func = rgba_hex(theme::syntax_function());
-    let kw = rgba_hex(theme::syntax_keyword());
-    let link_text = rgba_hex(theme::info());
-    let num = rgba_hex(theme::syntax_number());
-    let op = rgba_hex(theme::syntax_operator());
-    let predictive = rgba_hex(theme::text_muted());
-    let punc = rgba_hex(theme::syntax_punctuation());
-    let del = rgba_hex(theme::syntax_delimiter());
-    let str_col = rgba_hex(theme::syntax_string());
-    let tag = rgba_hex(theme::syntax_tag());
-    let ty = rgba_hex(theme::syntax_type());
-    let var = rgba_hex(theme::syntax_variable());
-    let var_spec = rgba_hex(theme::syntax_variable_special());
+    let att = hex_from_packed(key.colors[0]);
+    let boolean = hex_from_packed(key.colors[1]);
+    let cmt = hex_from_packed(key.colors[2]);
+    let cst = hex_from_packed(key.colors[3]);
+    let embedded = hex_from_packed(key.colors[4]);
+    let func = hex_from_packed(key.colors[5]);
+    let kw = hex_from_packed(key.colors[6]);
+    let link_text = hex_from_packed(key.colors[7]);
+    let num = hex_from_packed(key.colors[8]);
+    let op = hex_from_packed(key.colors[9]);
+    let predictive = hex_from_packed(key.colors[10]);
+    let punc = hex_from_packed(key.colors[11]);
+    let del = hex_from_packed(key.colors[12]);
+    let str_col = hex_from_packed(key.colors[13]);
+    let tag = hex_from_packed(key.colors[14]);
+    let ty = hex_from_packed(key.colors[15]);
+    let var = hex_from_packed(key.colors[16]);
+    let var_spec = hex_from_packed(key.colors[17]);
 
     let json = format!(
         r##"{{
@@ -1471,7 +1524,7 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
             }}
         }}"##
     );
-    match serde_json::from_str::<gpui_component::highlighter::HighlightTheme>(&json) {
+    let built = match serde_json::from_str::<gpui_component::highlighter::HighlightTheme>(&json) {
         Ok(theme) => std::sync::Arc::new(theme),
         Err(err) => {
             hadron_lattice::term::error(
@@ -1484,7 +1537,17 @@ pub(super) fn github_syntax_theme() -> std::sync::Arc<gpui_component::highlighte
                 gpui_component::highlighter::HighlightTheme::default_light()
             }
         }
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, cached)) = guard.iter().find(|(k, _)| *k == key) {
+        return std::sync::Arc::clone(cached);
     }
+    if guard.len() >= CACHE_CAPACITY {
+        guard.remove(0);
+    }
+    guard.push((key, std::sync::Arc::clone(&built)));
+    built
 }
 
 pub(super) fn markdown_style(ui_font_size: Option<f32>, word_wrap: bool) -> gpui_component::text::TextViewStyle {
@@ -1775,6 +1838,31 @@ mod tests {
             light.style("keyword").unwrap().color,
             dark.style("keyword").unwrap().color
         );
+    }
+
+    #[test]
+    fn test_github_syntax_theme_reuses_arc_for_unchanged_tokens() {
+        let _guard = theme::lock_obsidian_theme();
+
+        let first = github_syntax_theme();
+        let second = github_syntax_theme();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "github_syntax_theme must return the same Arc when tokens are unchanged so gpui-component's shared_code_block_highlighter cache hits"
+        );
+
+        theme::set_active_preset(crate::config::ThemePreset::Daylight);
+        let light_first = github_syntax_theme();
+        let light_second = github_syntax_theme();
+        assert!(!std::sync::Arc::ptr_eq(&first, &light_first));
+        assert!(
+            std::sync::Arc::ptr_eq(&light_first, &light_second),
+            "Daylight syntax theme must also reuse its cached Arc"
+        );
+
+        theme::set_active_preset(crate::config::ThemePreset::Obsidian);
+        let back_to_dark = github_syntax_theme();
+        assert!(std::sync::Arc::ptr_eq(&first, &back_to_dark));
     }
 
     #[test]
