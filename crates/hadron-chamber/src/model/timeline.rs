@@ -484,15 +484,24 @@ impl SwarmTimeline {
                     }
                 }
                 let clamped_end = span.end.max(span.start);
-                clipped_intervals.push((
-                    span.start.max(viewport.start),
-                    clamped_end.min(viewport.end),
-                ));
+                let clip_start = span.start.max(viewport.start);
+                let clip_end = clamped_end.min(viewport.end);
+                // Avoid widening a non-zero span that only grazes a viewport boundary
+                // (`clip_start == clip_end`) into a synthetic 1ms interval that could
+                // spuriously overlap a sequential neighbor starting/ending at that edge.
+                if clip_end > clip_start || clamped_end == span.start {
+                    clipped_intervals.push((clip_start, clip_end));
+                }
             }
         }
 
-        let (peak_concurrency, parallel_overlap_ratio) =
+        let (raw_peak_concurrency, parallel_overlap_ratio) =
             compute_concurrency_intervals(&clipped_intervals);
+        let peak_concurrency = if total_turns > 0 {
+            raw_peak_concurrency.max(1)
+        } else {
+            raw_peak_concurrency
+        };
 
         let avg_turn_duration_secs = if terminal_dur_count > 0 {
             Some(terminal_dur_sum / terminal_dur_count as f64)
@@ -2127,5 +2136,50 @@ mod tests {
         assert_eq!(m_mixed.running_turns, 1);
         // Terminal turn (50s) is preferred over running turn (40s).
         assert!((m_mixed.avg_turn_duration_secs.unwrap() - 50.0).abs() < 1e-6);
+
+        // 8) Sequential turns touching a viewport edge ([0, 100] and [100, 200] with viewport [100, 200]):
+        // edge-grazing non-zero span must NOT inflate peak_concurrency to 2 or add fake 1ms overlap.
+        let edge_a = ev_at(
+            0,
+            Actor::Human,
+            Some("alpha"),
+            Kind::Assign {
+                task: "Edge A".into(),
+                invariants: vec![],
+            },
+        );
+        let mut edge_a_done = ev_at(
+            100,
+            Actor::Quark(QuarkId::new("alpha")),
+            None,
+            Kind::Message { body: "done a".into() },
+        );
+        edge_a_done.answers = Some(edge_a.id);
+        let edge_b = ev_at(
+            100,
+            Actor::Human,
+            Some("beta"),
+            Kind::Assign {
+                task: "Edge B".into(),
+                invariants: vec![],
+            },
+        );
+        let mut edge_b_done = ev_at(
+            200,
+            Actor::Quark(QuarkId::new("beta")),
+            None,
+            Kind::Message { body: "done b".into() },
+        );
+        edge_b_done.answers = Some(edge_b.id);
+        let edge_events = vec![edge_a, edge_a_done, edge_b, edge_b_done];
+        let edge_view = project(&edge_events);
+        let edge_tl = project_swarm_timeline(&edge_events, &edge_view.messages, &[], ts(200));
+        let m_edge = edge_tl.metrics_for_viewport(&TimelineViewport {
+            start: ts(100),
+            end: ts(200),
+        });
+        assert_eq!(m_edge.total_turns, 2);
+        assert_eq!(m_edge.peak_concurrency, 1);
+        assert_eq!(m_edge.parallel_overlap_ratio, 0.0);
     }
 }
