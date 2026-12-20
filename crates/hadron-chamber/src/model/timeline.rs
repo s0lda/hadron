@@ -310,6 +310,13 @@ impl TimelineViewport {
         (self.end - self.start).num_milliseconds().max(1)
     }
 
+    /// True when `[span_start, span_end]` overlaps this viewport `[self.start, self.end]`.
+    /// Single source of truth shared by `bar_fraction` and `SwarmTimeline::metrics_for_viewport`.
+    pub fn overlaps(&self, span_start: DateTime<Utc>, span_end: DateTime<Utc>) -> bool {
+        let clamped_end = span_end.max(span_start);
+        clamped_end >= self.start && span_start <= self.end
+    }
+
     /// Project `[span_start, span_end]` onto `(left_fraction, width_fraction)` within `[0.0, 1.0]`.
     /// Returns `None` when the span falls completely outside the zoomed viewport.
     pub fn bar_fraction(
@@ -317,10 +324,10 @@ impl TimelineViewport {
         span_start: DateTime<Utc>,
         span_end: DateTime<Utc>,
     ) -> Option<(f32, f32)> {
-        let clamped_end = span_end.max(span_start);
-        if clamped_end < self.start || span_start > self.end {
+        if !self.overlaps(span_start, span_end) {
             return None;
         }
+        let clamped_end = span_end.max(span_start);
         let total = self.duration_ms() as f64;
         let vis_start = span_start.max(self.start);
         let vis_end = clamped_end.min(self.end);
@@ -372,6 +379,39 @@ impl TimelineViewport {
     }
 }
 
+/// Aggregate execution KPIs scoped to a specific [`TimelineViewport`] window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimelineWindowMetrics {
+    pub total_turns: usize,
+    pub running_turns: usize,
+    pub completed_turns: usize,
+    pub blocked_turns: usize,
+    pub failed_turns: usize,
+    pub peak_concurrency: usize,
+    /// Fraction `[0.0, 1.0]` of active wall-clock time within the viewport where `>= 2` turns ran in parallel.
+    pub parallel_overlap_ratio: f64,
+    pub avg_turn_duration_secs: Option<f64>,
+    pub gate_passed: usize,
+    pub gate_failed: usize,
+    pub gate_running: usize,
+}
+
+impl TimelineWindowMetrics {
+    /// Gate pass percentage across finished gate runs overlapping the window (`passed / (passed + failed) * 100`).
+    pub fn gate_pass_rate_pct(&self) -> Option<f64> {
+        gate_pass_rate(self.gate_passed, self.gate_failed)
+    }
+}
+
+fn gate_pass_rate(passed: usize, failed: usize) -> Option<f64> {
+    let finished = passed + failed;
+    if finished == 0 {
+        None
+    } else {
+        Some((passed as f64 / finished as f64) * 100.0)
+    }
+}
+
 /// Complete Swarm Execution Timeline projection ready for display-only rendering.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SwarmTimeline {
@@ -396,11 +436,98 @@ pub struct SwarmTimeline {
 impl SwarmTimeline {
     /// Gate pass percentage across finished gate runs (`passed / (passed + failed) * 100`).
     pub fn gate_pass_rate_pct(&self) -> Option<f64> {
-        let finished = self.gate_passed + self.gate_failed;
-        if finished == 0 {
-            None
+        gate_pass_rate(self.gate_passed, self.gate_failed)
+    }
+
+    /// Compute KPI metrics scoped strictly to turn and gate spans overlapping `viewport`.
+    ///
+    /// Concurrency (`peak_concurrency`, `parallel_overlap_ratio`) is computed on spans clipped
+    /// to `[viewport.start, viewport.end]`, while `avg_turn_duration_secs` averages the actual
+    /// durations of overlapping turns (preferring terminal turns when any exist in the window,
+    /// falling back to running turns otherwise). For the full-session viewport (`TimelineZoom::All`),
+    /// this matches the global [`SwarmTimeline`] aggregates.
+    pub fn metrics_for_viewport(&self, viewport: &TimelineViewport) -> TimelineWindowMetrics {
+        let mut clipped_intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+        let mut total_turns = 0usize;
+        let mut running_turns = 0usize;
+        let mut completed_turns = 0usize;
+        let mut blocked_turns = 0usize;
+        let mut failed_turns = 0usize;
+        let mut terminal_dur_sum = 0.0f64;
+        let mut terminal_dur_count = 0usize;
+        let mut all_dur_sum = 0.0f64;
+
+        for lane in &self.lanes {
+            for span in &lane.spans {
+                if !viewport.overlaps(span.start, span.end) {
+                    continue;
+                }
+                total_turns += 1;
+                let dur = span.duration_secs();
+                all_dur_sum += dur;
+                match span.status {
+                    TimelineSpanStatus::Running => running_turns += 1,
+                    TimelineSpanStatus::Completed => {
+                        completed_turns += 1;
+                        terminal_dur_sum += dur;
+                        terminal_dur_count += 1;
+                    }
+                    TimelineSpanStatus::Blocked => {
+                        blocked_turns += 1;
+                        terminal_dur_sum += dur;
+                        terminal_dur_count += 1;
+                    }
+                    TimelineSpanStatus::Error => {
+                        failed_turns += 1;
+                        terminal_dur_sum += dur;
+                        terminal_dur_count += 1;
+                    }
+                }
+                let clamped_end = span.end.max(span.start);
+                clipped_intervals.push((
+                    span.start.max(viewport.start),
+                    clamped_end.min(viewport.end),
+                ));
+            }
+        }
+
+        let (peak_concurrency, parallel_overlap_ratio) =
+            compute_concurrency_intervals(&clipped_intervals);
+
+        let avg_turn_duration_secs = if terminal_dur_count > 0 {
+            Some(terminal_dur_sum / terminal_dur_count as f64)
+        } else if total_turns > 0 {
+            Some(all_dur_sum / total_turns as f64)
         } else {
-            Some((self.gate_passed as f64 / finished as f64) * 100.0)
+            None
+        };
+
+        let mut gate_passed = 0usize;
+        let mut gate_failed = 0usize;
+        let mut gate_running = 0usize;
+        for gate in &self.gate_spans {
+            if !viewport.overlaps(gate.start, gate.end) {
+                continue;
+            }
+            match gate.outcome {
+                GateRunOutcome::Passed => gate_passed += 1,
+                GateRunOutcome::Failed => gate_failed += 1,
+                GateRunOutcome::Running => gate_running += 1,
+            }
+        }
+
+        TimelineWindowMetrics {
+            total_turns,
+            running_turns,
+            completed_turns,
+            blocked_turns,
+            failed_turns,
+            peak_concurrency,
+            parallel_overlap_ratio,
+            avg_turn_duration_secs,
+            gate_passed,
+            gate_failed,
+            gate_running,
         }
     }
 
@@ -1112,21 +1239,27 @@ pub fn project_swarm_timeline(
 /// End events sort BEFORE start events at the exact same timestamp (`-1 < +1`) so
 /// sequential back-to-back turns sharing a boundary timestamp do not inflate concurrency.
 fn compute_concurrency_metrics(spans: &[TimelineSpan]) -> (usize, f64) {
-    if spans.is_empty() {
+    let intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> =
+        spans.iter().map(|span| (span.start, span.end)).collect();
+    compute_concurrency_intervals(&intervals)
+}
+
+fn compute_concurrency_intervals(intervals: &[(DateTime<Utc>, DateTime<Utc>)]) -> (usize, f64) {
+    if intervals.is_empty() {
         return (0, 0.0);
     }
 
-    let mut edges: Vec<(DateTime<Utc>, i32)> = Vec::with_capacity(spans.len() * 2);
-    for span in spans {
-        let end = span.end.max(span.start);
+    let mut edges: Vec<(DateTime<Utc>, i32)> = Vec::with_capacity(intervals.len() * 2);
+    for &(start, raw_end) in intervals {
+        let end = raw_end.max(start);
         // Zero-duration completed turns still represent 1 unit of peak concurrency,
         // so give them at least 1ms for sweep-line ordering without altering display.
-        let eff_end = if end == span.start {
-            span.start + Duration::milliseconds(1)
+        let eff_end = if end == start {
+            start + Duration::milliseconds(1)
         } else {
             end
         };
-        edges.push((span.start, 1));
+        edges.push((start, 1));
         edges.push((eff_end, -1));
     }
     edges.sort_by_key(|(ts, delta)| (*ts, *delta));
@@ -1789,5 +1922,210 @@ mod tests {
         assert_eq!(compute_list_window(200, 5, TIMELINE_LIST_WINDOW_SIZE), 0..80);
         assert_eq!(compute_list_window(200, 199, TIMELINE_LIST_WINDOW_SIZE), 120..200);
         assert_eq!(compute_list_window(10, 3, TIMELINE_LIST_WINDOW_SIZE), 0..10);
+    }
+
+    #[test]
+    fn metrics_for_viewport_scopes_all_kpis_across_zoom_pan_clip_and_empty_windows() {
+        // Early parallel wave [0, 60] & [10, 40] (avg 45s, peak 2, overlap 50%, 1 failed gate at [40, 60])
+        let req_a = ev_at(
+            0,
+            Actor::Human,
+            Some("alpha"),
+            Kind::Assign {
+                task: "Early alpha".into(),
+                invariants: vec![],
+            },
+        );
+        let req_b = ev_at(
+            10,
+            Actor::Human,
+            Some("beta"),
+            Kind::Assign {
+                task: "Early beta".into(),
+                invariants: vec![],
+            },
+        );
+        let mut done_b = ev_at(
+            40,
+            Actor::Quark(QuarkId::new("beta")),
+            None,
+            Kind::Message { body: "b done".into() },
+        );
+        done_b.answers = Some(req_b.id);
+        let mut done_a = ev_at(
+            60,
+            Actor::Quark(QuarkId::new("alpha")),
+            None,
+            Kind::Message { body: "a done".into() },
+        );
+        done_a.answers = Some(req_a.id);
+        done_a.receipt = Some(WorkerReceipt::from_parts(
+            "quark/alpha/1",
+            Some("11111111"),
+            &["a.rs".into()],
+            GateVerdict::Red,
+            Some(20.0),
+        ));
+
+        // Mid single turn [1500, 1600] (dur 100s, passed gate [1590, 1600])
+        let req_mid = ev_at(
+            1500,
+            Actor::Human,
+            Some("gamma"),
+            Kind::Assign {
+                task: "Mid gamma".into(),
+                invariants: vec![],
+            },
+        );
+        let mut done_mid = ev_at(
+            1600,
+            Actor::Quark(QuarkId::new("gamma")),
+            None,
+            Kind::Message { body: "mid done".into() },
+        );
+        done_mid.answers = Some(req_mid.id);
+        done_mid.receipt = Some(WorkerReceipt::from_parts(
+            "quark/gamma/1",
+            Some("22222222"),
+            &["g.rs".into()],
+            GateVerdict::Passed,
+            Some(10.0),
+        ));
+
+        // Late single turn [2450, 2500] (dur 50s, passed gate [2490, 2500])
+        let req_late = ev_at(
+            2450,
+            Actor::Human,
+            Some("alpha"),
+            Kind::Assign {
+                task: "Late alpha".into(),
+                invariants: vec![],
+            },
+        );
+        let mut done_late = ev_at(
+            2500,
+            Actor::Quark(QuarkId::new("alpha")),
+            None,
+            Kind::Message { body: "late done".into() },
+        );
+        done_late.answers = Some(req_late.id);
+        done_late.receipt = Some(WorkerReceipt::from_parts(
+            "quark/alpha/2",
+            Some("33333333"),
+            &["z.rs".into()],
+            GateVerdict::Passed,
+            Some(10.0),
+        ));
+
+        let events = vec![req_a, req_b, done_b, done_a, req_mid, done_mid, req_late, done_late];
+        let view = project(&events);
+        let tl = project_swarm_timeline(&events, &view.messages, &[], ts(2550));
+
+        // 1) All viewport matches global SwarmTimeline aggregates exactly.
+        let vp_all = tl.viewport(TimelineZoom::All, ts(2550)).unwrap();
+        let m_all = tl.metrics_for_viewport(&vp_all);
+        assert_eq!(m_all.total_turns, tl.total_turns);
+        assert_eq!(m_all.completed_turns, tl.completed_turns);
+        assert_eq!(m_all.peak_concurrency, tl.peak_concurrency);
+        assert!((m_all.parallel_overlap_ratio - tl.parallel_overlap_ratio).abs() < 1e-9);
+        assert_eq!(m_all.avg_turn_duration_secs, tl.avg_turn_duration_secs);
+        assert_eq!(m_all.gate_passed, tl.gate_passed);
+        assert_eq!(m_all.gate_failed, tl.gate_failed);
+        assert_eq!(m_all.gate_running, tl.gate_running);
+        assert_eq!(m_all.gate_pass_rate_pct(), tl.gate_pass_rate_pct());
+
+        // 2) 30m window [700, 2500]: includes mid (100s) + late (50s), excludes early parallel wave.
+        let vp_30m = tl.viewport(TimelineZoom::Last30m, ts(2550)).unwrap();
+        assert_eq!(vp_30m.start, ts(700));
+        assert_eq!(vp_30m.end, ts(2500));
+        let m_30m = tl.metrics_for_viewport(&vp_30m);
+        assert_eq!(m_30m.total_turns, 2);
+        assert_eq!(m_30m.peak_concurrency, 1);
+        assert_eq!(m_30m.parallel_overlap_ratio, 0.0);
+        assert!((m_30m.avg_turn_duration_secs.unwrap() - 75.0).abs() < 1e-6);
+        assert_eq!(m_30m.gate_passed, 2);
+        assert_eq!(m_30m.gate_failed, 0);
+        assert!((m_30m.gate_pass_rate_pct().unwrap() - 100.0).abs() < 1e-6);
+
+        // 3) 2m window [2380, 2500]: only late turn (50s, 1 passed gate).
+        let vp_2m = tl.viewport(TimelineZoom::Last2m, ts(2550)).unwrap();
+        let m_2m = tl.metrics_for_viewport(&vp_2m);
+        assert_eq!(m_2m.total_turns, 1);
+        assert_eq!(m_2m.peak_concurrency, 1);
+        assert!((m_2m.avg_turn_duration_secs.unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(m_2m.gate_passed, 1);
+        assert_eq!(m_2m.gate_failed, 0);
+
+        // 4) Panned window over early wave [0, 120]: peak 2, overlap 50%, 1 failed gate (0%).
+        let vp_early = TimelineViewport {
+            start: ts(0),
+            end: ts(120),
+        };
+        let m_early = tl.metrics_for_viewport(&vp_early);
+        assert_eq!(m_early.total_turns, 2);
+        assert_eq!(m_early.peak_concurrency, 2);
+        assert!((m_early.parallel_overlap_ratio - 0.5).abs() < 1e-6);
+        assert!((m_early.avg_turn_duration_secs.unwrap() - 45.0).abs() < 1e-6);
+        assert_eq!(m_early.gate_passed, 0);
+        assert_eq!(m_early.gate_failed, 1);
+        assert!((m_early.gate_pass_rate_pct().unwrap() - 0.0).abs() < 1e-6);
+
+        // 5) Clipped concurrency inside partial window [30, 120]:
+        // alpha clipped to [30, 60] (30s), beta clipped to [30, 40] (10s) -> overlap = 10/30 = 1/3,
+        // while avg_turn_duration_secs still uses actual turn durations ((60 + 30) / 2 = 45s).
+        let vp_clip = TimelineViewport {
+            start: ts(30),
+            end: ts(120),
+        };
+        let m_clip = tl.metrics_for_viewport(&vp_clip);
+        assert_eq!(m_clip.total_turns, 2);
+        assert_eq!(m_clip.peak_concurrency, 2);
+        assert!((m_clip.parallel_overlap_ratio - (1.0 / 3.0)).abs() < 1e-6);
+        assert!((m_clip.avg_turn_duration_secs.unwrap() - 45.0).abs() < 1e-6);
+
+        // 6) Empty gap [500, 1000]: zero turns, zero concurrency, no avg duration, no gate pass rate.
+        let vp_empty = TimelineViewport {
+            start: ts(500),
+            end: ts(1000),
+        };
+        let m_empty = tl.metrics_for_viewport(&vp_empty);
+        assert_eq!(m_empty.total_turns, 0);
+        assert_eq!(m_empty.peak_concurrency, 0);
+        assert_eq!(m_empty.parallel_overlap_ratio, 0.0);
+        assert_eq!(m_empty.avg_turn_duration_secs, None);
+        assert_eq!(m_empty.gate_pass_rate_pct(), None);
+
+        // 7) Running-only window falls back to running turn duration; mixed window prefers terminal turns.
+        let req_run = ev_at(
+            2600,
+            Actor::Human,
+            Some("delta"),
+            Kind::Assign {
+                task: "Running delta".into(),
+                invariants: vec![],
+            },
+        );
+        let mut events_live = events;
+        events_live.push(req_run);
+        let view_live = project(&events_live);
+        let tl_live = project_swarm_timeline(&events_live, &view_live.messages, &[], ts(2640));
+
+        let m_run_only = tl_live.metrics_for_viewport(&TimelineViewport {
+            start: ts(2550),
+            end: ts(2640),
+        });
+        assert_eq!(m_run_only.total_turns, 1);
+        assert_eq!(m_run_only.running_turns, 1);
+        assert!((m_run_only.avg_turn_duration_secs.unwrap() - 40.0).abs() < 1e-6);
+
+        let m_mixed = tl_live.metrics_for_viewport(&TimelineViewport {
+            start: ts(2440),
+            end: ts(2640),
+        });
+        assert_eq!(m_mixed.total_turns, 2);
+        assert_eq!(m_mixed.completed_turns, 1);
+        assert_eq!(m_mixed.running_turns, 1);
+        // Terminal turn (50s) is preferred over running turn (40s).
+        assert!((m_mixed.avg_turn_duration_secs.unwrap() - 50.0).abs() < 1e-6);
     }
 }
