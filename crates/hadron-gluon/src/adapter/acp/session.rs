@@ -1710,10 +1710,7 @@ impl super::AcpQuark {
                 context_window_size: size.min(u32::MAX as u64) as u32,
                 used_percentage: if size > 0 { (used as f64 / size as f64) * 100.0 } else { 0.0 },
             }),
-            model: self
-                .session
-                .as_ref()
-                .and_then(|s| s.model.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            model: self.resolved_turn_model(),
             quota: reply.quota,
         };
 

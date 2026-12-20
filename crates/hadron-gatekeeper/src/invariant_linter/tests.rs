@@ -1,6 +1,7 @@
 use super::guards::{
     CANVAS_SIZING_GUARD_RULE, CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE,
-    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, TEST_FLOCK_UNLOCK_RULE,
+    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, COMMANDS_DOCS_PARITY_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
+    TEST_FLOCK_UNLOCK_RULE,
 };
 use super::*;
 
@@ -2254,4 +2255,107 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
     assert_eq!(ui_violations[2].file_path, "crates/hadron-chamber/src/app/mod.rs");
     assert_eq!(ui_violations[3].file_path, "crates/hadron-chamber/src/app/reload.rs");
     assert!(ui_violations[3].snippet.contains("let bad ="));
+}
+
+#[test]
+fn test_commands_docs_parity_guard_flags_new_listed_command_without_docs() {
+    let linter = InvariantLinter::new();
+
+    // 1. Adding a listed: true single-line Command without docs/commands.md MUST be flagged.
+    let missing_docs = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -115,0 +116,1 @@ pub const COMMANDS: &[Command] = &[
++    Command { name: \"widget\", detail: \"Show widget\", arity: Arity::None, arg: ArgSource::None, listed: true },
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(missing_docs)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert_eq!(violations.len(), 1, "expected 1 parity violation, got {violations:?}");
+    assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/text.rs");
+    assert!(violations[0].snippet.contains("docs/commands.md"));
+    assert!(violations[0]
+        .snippet
+        .contains("docs_commands_md_stays_in_parity_with_commands_table"));
+
+    // 2. Adding a multi-line listed: true Command without docs/commands.md MUST be flagged.
+    let multiline_missing_docs = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -115,0 +116,7 @@ pub const COMMANDS: &[Command] = &[
++    Command {
++        name: \"multi\",
++        detail: \"Multi-line command\",
++        arity: Arity::None,
++        arg: ArgSource::None,
++        listed: true,
++    },
+";
+    let multi_violations: Vec<InvariantViolation> = linter
+        .lint_diff(multiline_missing_docs)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert_eq!(multi_violations.len(), 1, "expected 1 multi-line violation, got {multi_violations:?}");
+
+    // 3. Pairing the same addition with docs/commands.md (even later in diff) MUST pass.
+    let paired = format!(
+        "{missing_docs}\
+diff --git a/docs/commands.md b/docs/commands.md
++++ b/docs/commands.md
+@@ -40,0 +41,1 @@
++| `/widget` | Show widget |
+"
+    );
+    assert!(
+        linter
+            .lint_diff(&paired)
+            .into_iter()
+            .all(|v| v.rule_name != COMMANDS_DOCS_PARITY_RULE),
+        "paired docs/commands.md edit must satisfy {COMMANDS_DOCS_PARITY_RULE}"
+    );
+
+    // 4. Adding a listed: false alias, editing an existing listed: true command's gloss,
+    //    or unrelated text.rs edits / #[cfg(test)] helpers MUST produce zero false positives.
+    let safe_diff = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -93,1 +93,2 @@ pub const COMMANDS: &[Command] = &[
+-    Command { name: \"help\", detail: \"Old help\", arity: Arity::None, arg: ArgSource::None, listed: true },
++    Command { name: \"help\", detail: \"Updated help\", arity: Arity::None, arg: ArgSource::None, listed: true },
++    Command { name: \"h\", detail: \"Alias for /help\", arity: Arity::None, arg: ArgSource::None, listed: false },
+@@ -66,1 +67,2 @@
++pub struct Command { pub name: &'static str }
++pub fn unrelated_helper() -> usize { 42 }
++#[cfg(test)]
++mod tests {
++    fn make() { let _ = Command { name: \"t\", detail: \"d\", arity: Arity::None, arg: ArgSource::None, listed: true }; }
++}
+";
+    let safe_violations: Vec<InvariantViolation> = linter
+        .lint_diff(safe_diff)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert!(
+        safe_violations.is_empty(),
+        "expected zero false positives for alias/gloss/unrelated/test edits, got {safe_violations:?}"
+    );
+
+    // 5. Flipping listed: false -> listed: true without docs/commands.md MUST be flagged.
+    let flip_listed = "\
+diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.rs
++++ b/crates/hadron-chamber/src/text.rs
+@@ -124,1 +124,1 @@ pub const COMMANDS: &[Command] = &[
+-    Command { name: \"adr\", detail: \"Settle\", arity: Arity::Body, arg: ArgSource::None, listed: false },
++    Command { name: \"adr\", detail: \"Settle\", arity: Arity::Body, arg: ArgSource::None, listed: true },
+";
+    let flip_violations: Vec<InvariantViolation> = linter
+        .lint_diff(flip_listed)
+        .into_iter()
+        .filter(|v| v.rule_name == COMMANDS_DOCS_PARITY_RULE)
+        .collect();
+    assert_eq!(flip_violations.len(), 1, "flipping listed: false -> true must be flagged");
 }

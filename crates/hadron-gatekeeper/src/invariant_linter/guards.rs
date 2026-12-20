@@ -15,6 +15,7 @@ pub(super) const CHAMBER_RENDER_GLOBAL_ATOMIC_RULE: &str = "Chamber Render Globa
 pub(super) const CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE: &str = "Chamber Canvas MouseUp Deselect Guard";
 pub(super) const SHELL_PIPEFAIL_GREP_Q_RULE: &str = "Shell Pipefail Grep-Q SIGPIPE Guard";
 pub(super) const TEST_FLOCK_UNLOCK_RULE: &str = "Test Flock Unlock Guard";
+pub(super) const COMMANDS_DOCS_PARITY_RULE: &str = "CommandsDocsParityGuard";
 
 pub(super) fn has_window_zoom_window_call(trimmed: &str) -> bool {
     let code = strip_line_comments_and_strings(trimmed);
@@ -1107,5 +1108,274 @@ impl TestFlockTracker {
         }
         self.pending.clear();
         self.saw_unlock = false;
+    }
+}
+
+/// Detect `Command {` struct literal openers (excluding `struct Command {` declarations).
+fn has_command_struct_literal_opener(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"Command";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after = i + needle.len();
+            let after_ok = after == bytes.len()
+                || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+            if before_ok && after_ok {
+                let mut j = after;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'{' {
+                    let prev_word = code[..i]
+                        .trim_end()
+                        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    if prev_word != "struct" && prev_word != "enum" {
+                        return true;
+                    }
+                }
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detect `listed: true` or `listed: false` field assignments with identifier boundaries.
+fn has_listed_bool_field(code: &str, expected: bool) -> bool {
+    let bytes = code.as_bytes();
+    let key = b"listed";
+    let val = if expected { b"true".as_slice() } else { b"false".as_slice() };
+    let mut i = 0;
+    while i + key.len() <= bytes.len() {
+        if &bytes[i..i + key.len()] == key {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + key.len();
+            if before_ok {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j + val.len() <= bytes.len() && &bytes[j..j + val.len()] == val {
+                        let end = j + val.len();
+                        let end_ok = end == bytes.len()
+                            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                        if end_ok {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extract the string literal value of a `name: "..."` field on a comment-stripped line.
+fn extract_command_name_field(code_with_strings: &str) -> Option<String> {
+    let bytes = code_with_strings.as_bytes();
+    let key = b"name";
+    let mut i = 0;
+    while i + key.len() <= bytes.len() {
+        if &bytes[i..i + key.len()] == key {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + key.len();
+            if before_ok {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let start = j + 1;
+                        if let Some(rel_end) = code_with_strings[start..].find('"') {
+                            return Some(code_with_strings[start..start + rel_end].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_brace_delta(code: &str) -> i32 {
+    let mut delta = 0i32;
+    for b in code.bytes() {
+        if b == b'{' {
+            delta += 1;
+        } else if b == b'}' {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+/// Tracks newly added `listed: true` `Command` entries in `crates/hadron-chamber/src/text.rs`
+/// and flags them at end-of-diff when `docs/commands.md` is not also touched.
+#[derive(Default)]
+pub(super) struct CommandsDocsParityTracker {
+    touched_docs_commands_md: bool,
+    removed_listed_true_names: std::collections::BTreeSet<String>,
+    pending_entries: Vec<(String, usize, String, Option<String>)>,
+    in_literal: bool,
+    brace_depth: i32,
+    saw_added_opener_or_listed: bool,
+    saw_listed_true: bool,
+    opener_line: usize,
+    opener_snippet: String,
+    cmd_name: Option<String>,
+    in_removed_literal: bool,
+    removed_brace_depth: i32,
+    removed_saw_listed_true: bool,
+    removed_cmd_name: Option<String>,
+}
+
+impl CommandsDocsParityTracker {
+    pub(super) fn mark_file(&mut self, path: &str) {
+        self.reset_literal_state();
+        if path != "/dev/null" && path.replace('\\', "/") == "docs/commands.md" {
+            self.touched_docs_commands_md = true;
+        }
+    }
+
+    pub(super) fn reset_literal_state(&mut self) {
+        self.in_literal = false;
+        self.brace_depth = 0;
+        self.saw_added_opener_or_listed = false;
+        self.saw_listed_true = false;
+        self.opener_line = 0;
+        self.opener_snippet.clear();
+        self.cmd_name = None;
+        self.in_removed_literal = false;
+        self.removed_brace_depth = 0;
+        self.removed_saw_listed_true = false;
+        self.removed_cmd_name = None;
+    }
+
+    pub(super) fn record_removed_line(&mut self, raw_code_line: &str) {
+        let trimmed = raw_code_line.trim();
+        let code = strip_line_comments_and_strings(trimmed);
+        let code_with_strings = strip_line_comments_only(trimmed);
+        if !self.in_removed_literal && has_command_struct_literal_opener(&code) {
+            self.in_removed_literal = true;
+            self.removed_brace_depth = 0;
+            self.removed_saw_listed_true = false;
+            self.removed_cmd_name = None;
+        }
+        if self.in_removed_literal {
+            if self.removed_cmd_name.is_none() {
+                self.removed_cmd_name = extract_command_name_field(&code_with_strings);
+            }
+            if has_listed_bool_field(&code, true) {
+                self.removed_saw_listed_true = true;
+            }
+            self.removed_brace_depth += count_brace_delta(&code);
+            if self.removed_brace_depth <= 0 {
+                if self.removed_saw_listed_true {
+                    if let Some(name) = self.removed_cmd_name.take() {
+                        self.removed_listed_true_names.insert(name);
+                    }
+                }
+                self.in_removed_literal = false;
+                self.removed_brace_depth = 0;
+                self.removed_saw_listed_true = false;
+                self.removed_cmd_name = None;
+            }
+        }
+    }
+
+    pub(super) fn record_line(
+        &mut self,
+        file_path: &str,
+        line_number: usize,
+        is_added: bool,
+        trimmed: &str,
+    ) {
+        let code = strip_line_comments_and_strings(trimmed);
+        let code_with_strings = strip_line_comments_only(trimmed);
+        let opens = has_command_struct_literal_opener(&code);
+        if !self.in_literal && opens {
+            self.in_literal = true;
+            self.brace_depth = 0;
+            self.saw_added_opener_or_listed = is_added;
+            self.saw_listed_true = false;
+            self.opener_line = line_number;
+            self.opener_snippet = trimmed.to_string();
+            self.cmd_name = None;
+        }
+        if self.in_literal {
+            if self.cmd_name.is_none() {
+                self.cmd_name = extract_command_name_field(&code_with_strings);
+            }
+            if has_listed_bool_field(&code, true) {
+                self.saw_listed_true = true;
+                if is_added {
+                    self.saw_added_opener_or_listed = true;
+                }
+            }
+            self.brace_depth += count_brace_delta(&code);
+            if self.brace_depth <= 0 {
+                if self.saw_added_opener_or_listed && self.saw_listed_true {
+                    self.pending_entries.push((
+                        file_path.to_string(),
+                        self.opener_line,
+                        std::mem::take(&mut self.opener_snippet),
+                        self.cmd_name.take(),
+                    ));
+                }
+                self.in_literal = false;
+                self.brace_depth = 0;
+                self.saw_added_opener_or_listed = false;
+                self.saw_listed_true = false;
+                self.opener_line = 0;
+                self.opener_snippet.clear();
+                self.cmd_name = None;
+            }
+        }
+    }
+
+    pub(super) fn flush_into(mut self, violations: &mut Vec<InvariantViolation>) {
+        if self.touched_docs_commands_md {
+            return;
+        }
+        for (file_path, line_number, snippet, cmd_name) in self.pending_entries.drain(..) {
+            if cmd_name
+                .as_deref()
+                .is_some_and(|n| self.removed_listed_true_names.contains(n))
+            {
+                continue;
+            }
+            push_unless_waived(
+                violations,
+                &snippet,
+                None,
+                InvariantViolation {
+                    rule_name: COMMANDS_DOCS_PARITY_RULE.to_string(),
+                    file_path,
+                    line_number,
+                    snippet: format!(
+                        "{snippet} // update docs/commands.md in the same diff to satisfy docs_commands_md_stays_in_parity_with_commands_table"
+                    ),
+                },
+            );
+        }
     }
 }

@@ -208,13 +208,9 @@ impl AcpQuark {
 
     /// The model the agent reported it is **actually** running, once a session is open.
     ///
-    /// **Implemented, unwired.** Nothing consumes this yet, and that is a deliberate
-    /// stopping point rather than an oversight: its home is a `model` field on
-    /// `hadron_lattice::Usage`, so that a turn's telemetry records the model that ran
-    /// and a turn can finally be *priced* (you cannot cost a turn you cannot attribute
-    /// to a model). Adding that field touches every exhaustive `Usage { .. }` literal,
-    /// two of which are in files another quark is mid-write in. It lands next, on a
-    /// tree that is not moving.
+    /// Wired into `Usage::model` via [`AcpQuark::resolved_turn_model`] (falling back
+    /// to configured `self.model` when absent) so ACP turns flow model attribution
+    /// into `Usage::cost_usd()`, `/budget` guardrails, and Stats.
     pub fn running_model(&self) -> Option<String> {
         self.session
             .as_ref()?
@@ -222,6 +218,18 @@ impl AcpQuark {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Resolve the model attribution to record on `Usage::model` for a turn: prefer
+    /// the live session-reported [`Self::running_model`], falling back to the
+    /// configured seat model when absent or blank.
+    pub(super) fn resolved_turn_model(&self) -> Option<String> {
+        self.running_model()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| {
+                let trimmed = self.model.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
     }
 
     /// Keep `cancel_slot`'s content in sync with whatever session (if any) is

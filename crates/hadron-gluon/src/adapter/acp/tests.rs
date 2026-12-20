@@ -2040,6 +2040,79 @@ fn live_feed_publish_error_and_error_detail_labels_stamp_typed_is_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn acp_quark_resolved_turn_model_prefers_running_model_and_feeds_cost_usd() {
+    let mut q = AcpQuark::new(
+        QuarkId::new("acp-model"),
+        Flavor::Worker,
+        "claude-sonnet-4-5",
+        None,
+        None,
+        AcpTarget::claude_adapter(),
+    );
+    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancels_tx, _cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    q.session = Some(AcpSession {
+        turns: turns_tx,
+        mode: Arc::new(Mutex::new(Mode::Ask)),
+        model: Arc::new(Mutex::new(Some("claude-opus-4-6".to_string()))),
+        cancels: cancels_tx,
+        in_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        live: None,
+        running_via_wsl: false,
+        forge_attached: false,
+    });
+
+    let spend = hadron_lattice::TokenSpend {
+        input: Some(1_000_000),
+        output: Some(0),
+        cache_read: Some(0),
+        cache_write: Some(0),
+    };
+
+    // Session-reported running_model wins over configured seat model and drives cost_usd().
+    let reported = q.resolved_turn_model();
+    assert_eq!(reported.as_deref(), Some("claude-opus-4-6"));
+    let opus_cost = hadron_lattice::Usage {
+        spend: spend.clone(),
+        model: reported,
+        ..Default::default()
+    }
+    .cost_usd()
+    .expect("opus model must be priceable");
+    assert!((opus_cost - 15.0).abs() < 1e-6, "expected opus input cost $15.00, got {opus_cost}");
+
+    // None or blank session model falls back to configured seat model.
+    *q.session.as_ref().unwrap().model.lock().unwrap() = None;
+    let fallback = q.resolved_turn_model();
+    assert_eq!(fallback.as_deref(), Some("claude-sonnet-4-5"));
+    let sonnet_cost = hadron_lattice::Usage {
+        spend: spend.clone(),
+        model: fallback,
+        ..Default::default()
+    }
+    .cost_usd()
+    .expect("fallback sonnet model must be priceable");
+    assert!((sonnet_cost - 3.0).abs() < 1e-6, "expected sonnet input cost $3.00, got {sonnet_cost}");
+
+    *q.session.as_ref().unwrap().model.lock().unwrap() = Some("   ".to_string());
+    assert_eq!(q.resolved_turn_model().as_deref(), Some("claude-sonnet-4-5"));
+
+    // Blank configured model and absent session model yield None (never invent a model).
+    q.model = "   ".to_string();
+    *q.session.as_ref().unwrap().model.lock().unwrap() = None;
+    assert_eq!(q.resolved_turn_model(), None);
+    assert_eq!(
+        hadron_lattice::Usage {
+            spend,
+            model: q.resolved_turn_model(),
+            ..Default::default()
+        }
+        .cost_usd(),
+        None
+    );
+}
+
 
 
 
