@@ -23,6 +23,20 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.15",
+        date: Some("2026-12-21"),
+        added: &[],
+        changed: &[
+            "Upgraded rmcp to 3.16.0 (hadron-forge-mcp, deps): Resolved RustSec advisories RUSTSEC-2026-0457 and RUSTSEC-2026-0462 with identical server/transport-io/macros features and zero <3.9.0 lockfile copies, restoring green security-audit CI",
+            "Off-Thread ACP Wizard Catalogue & Source-Guard SSOT (hadron-chamber, hadron-gluon): Added pure available_agents_from_registry and cached cached_available_agents on Chamber (seeded from bundled_registry and refreshed off-thread via background_executor when opening Settings/Providers/Add Quark), and deduplicated theme.rs's test comment/string stripper onto widgets.rs",
+            "Render-Thread Registry Guard & Claim Auditor Remediation (hadron-gatekeeper): Extended UI Render-Thread I/O Guard to block sync ACP registry calls outside background_executor closures, and hardened claim_auditor with unquoted command extraction, --doc/--ignored narrowed scope detection, and explicit full-suite remediation advice",
+        ],
+        fixed: &[
+            "Refreshed Bundled ACP Registry & Dropped Withdrawn agoragentic-acp (hadron-gluon, Issue #4): Updated bundled acp_registry.json from upstream ACP CDN (39 to 46 agents), removing withdrawn agoragentic-acp / agoragentic-mcp@1.3.0 with regression tests across hadron-gluon and hadron-chamber",
+            "Windows Home Path SSOT & Interrupted-Turn Test Lost-Wakeup Race (hadron-gluon): Switched registry cache/fallback and build_cache lookups from raw HOME to hadron_lattice user_hadron_dir/user_home_dir, and fixed a Notify::notify_waiters lost-wakeup race in engine tests that caused Windows CI timeouts",
+        ],
+    },
+    Release {
         version: "0.34.14",
         date: Some("2026-12-20"),
         added: &[],

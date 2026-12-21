@@ -5,6 +5,27 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.15] - 2026-12-21
+
+### Security
+- **Upgraded `rmcp` to `3.16.0` (`hadron-forge-mcp`, `deps`)**:
+  - Upgraded `rmcp` (`2.2.0 → 3.16.0`) in `crates/hadron-forge-mcp/Cargo.toml` and `Cargo.lock` (retaining identical `["server", "transport-io", "macros"]` features with zero `<3.9.0` copies remaining), resolving RustSec advisories `RUSTSEC-2026-0457` and `RUSTSEC-2026-0462` and restoring green `security-audit` CI on `main`.
+
+### Changed
+- **Off-Thread ACP Wizard Catalogue Caching & Deduplicated Source-Guard Stripper (`hadron-chamber`, `hadron-gluon`)**:
+  - Extracted pure `QuarkKind::available_agents_from_registry(Option<&AcpRegistryData>)` in `crates/hadron-gluon/src/adapter/registry/mod.rs` and cached `cached_available_agents` on `Chamber` (seeded once from `bundled_registry()` and refreshed off-thread via `refresh_available_agents_in_background` on `cx.background_executor()` when opening Settings, `Providers`, or the Add Quark wizard) so `WizardState::PickPreset` never reads `~/.hadron/acp_registry.json` on the GPUI render thread.
+  - Deduplicated `theme.rs`'s comment/string stripper onto `crate::app::widgets::strip_comments_and_string_literals` (-175 lines) while preserving exact 1-based line numbers for source-guard diagnostics.
+- **Render-Thread ACP Registry Guard & Filtered-Test Claim Remediation (`hadron-gatekeeper`)**:
+  - Extended `InvariantLinter`'s `UI Render-Thread I/O Guard` (`has_sync_registry_io`) to block added production calls to `available_agents(`, `load_cached_registry(`, and `fetch_and_cache_registry(` in Chamber strict UI paths and UI methods outside `background_executor` closures while allowing pure `available_agents_from_registry(`.
+  - Hardened `claim_auditor` to extract unquoted test-runner commands, classify `--doc`-only and `-- --ignored` runs as narrowed scopes, populate `narrowed_scope` on pass claims even when `gate_command` is empty, and append explicit full-suite remediation guidance on narrowed/filtered pass claims and ledger scope mismatches.
+
+### Fixed
+- **Refreshed Bundled ACP Registry Snapshot & Removed Withdrawn `agoragentic-acp` (`hadron-gluon`, Issue #4)**:
+  - Refreshed `crates/hadron-gluon/src/adapter/registry/acp_registry.json` from the upstream ACP registry CDN (`39 → 46` agents), dropping the withdrawn `agoragentic-acp` (`agoragentic-mcp@1.3.0`) entry and adding upstream updates (`bob`, `gitlab-duo`, `kimchi`, `kimi-code`, `kiro`, `minimax-code`, `muse-code`, `opencode-v2`) with regression tests in both `hadron-gluon` and `hadron-chamber`.
+- **Cross-Platform Windows Home Paths & Interrupted-Turn Test Lost-Wakeup Race (`hadron-gluon`)**:
+  - Replaced raw `$HOME` lookups in `adapter/registry/loader.rs` (`cache_path`, `fallback_path`) and `worktree/build_cache.rs` with `hadron_lattice::{user_hadron_dir, user_home_dir}` (and `std::env::temp_dir().join(".hadron")` fallback) so Windows users read/write `%USERPROFILE%\.hadron\acp_registry.json` cleanly.
+  - Fixed a lost-wakeup race in `engine::tests::interrupted_turn_carries_wip_onto_resumed_branch_without_running_superseded_merge_gate` (`WipCarryQuark::excite`: reset `cancelled` before publishing `cwd`, check `cancelled` before `select!`, switch `notify_waiters()` to `notify_one()`, and widen timeout to `15s`) to eliminate the Windows CI timeout failure.
+
 ## [0.34.14] - 2026-12-20
 
 ### Changed
