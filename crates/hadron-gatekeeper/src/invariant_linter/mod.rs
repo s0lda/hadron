@@ -23,8 +23,8 @@ use guards::{
     has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join, has_window_zoom_window_call,
     line_enables_sh_pipefail, load_repo_sh_has_pipefail, update_absolute_chain_on_line,
     update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
-    CommandsDocsParityTracker, TestFlockTracker, CHAMBER_RENDER_GLOBAL_ATOMIC_RULE,
-    SHELL_PIPEFAIL_GREP_Q_RULE,
+    CommandsDocsParityTracker, TestFlockTracker, UnboundedStreamReadTracker,
+    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
 };
 use paths::{
     is_atomic_write_ssot_path, is_backend_subprocess_guarded_path, is_chamber_render_path,
@@ -226,6 +226,7 @@ impl InvariantLinter {
         let mut sh_has_pipefail = false;
         let mut test_flock = TestFlockTracker::default();
         let mut commands_docs_parity = CommandsDocsParityTracker::default();
+        let mut unbounded_stream_read = UnboundedStreamReadTracker::default();
         let mut last_in_cfg_test = false;
 
         for line in diff.lines() {
@@ -233,6 +234,7 @@ impl InvariantLinter {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
                 canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
+                unbounded_stream_read.reset();
                 current_file = raw_path.trim().to_string();
                 commands_docs_parity.mark_file(&current_file);
                 current_line = 0;
@@ -262,6 +264,7 @@ impl InvariantLinter {
                 canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
                 commands_docs_parity.reset_literal_state();
+                unbounded_stream_read.reset();
                 last_in_cfg_test = false;
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
@@ -306,6 +309,7 @@ impl InvariantLinter {
             if brace_scan_text.is_empty() && trimmed.starts_with("#[cfg(test)]") {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
                 canvas_mouseup.reset();
+                unbounded_stream_read.reset();
                 continue;
             }
 
@@ -317,6 +321,7 @@ impl InvariantLinter {
                 if is_ui_render_signature(trimmed) {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
                     canvas_mouseup.reset();
+                    unbounded_stream_read.reset();
                     in_ui_render_fn = true;
                     bg_exec.reset();
                     event_handler.reset();
@@ -326,6 +331,7 @@ impl InvariantLinter {
                 } else if is_fn_boundary(trimmed) {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
                     test_flock.flush_and_reset(&mut violations);
+                    unbounded_stream_read.reset();
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
@@ -401,6 +407,16 @@ impl InvariantLinter {
                 && !is_comment_or_string_line(trimmed)
             {
                 commands_docs_parity.record_line(&current_file, current_line, is_added, trimmed);
+            }
+
+            if is_prod_rs && !is_comment_or_string_line(trimmed) {
+                unbounded_stream_read.process_line(
+                    &current_file,
+                    current_line,
+                    is_added,
+                    trimmed,
+                    &mut violations,
+                );
             }
 
             if is_added {

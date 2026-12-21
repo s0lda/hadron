@@ -76,6 +76,11 @@ pub struct GenericLspClient {
 /// Hard ceiling on a single incoming JSON-RPC message (32 MiB), preventing an
 /// out-of-memory panic on a corrupt or hostile `Content-Length` header.
 const MAX_LSP_MESSAGE: usize = 32 * 1024 * 1024;
+/// Hard ceiling on a single incoming LSP header line (16 KiB), preventing an
+/// unbounded allocation when a corrupt or hostile server omits `\n` in headers.
+const MAX_LSP_HEADER_LINE_BYTES: usize = 16 * 1024;
+/// Maximum number of header lines permitted in a single LSP frame.
+const MAX_LSP_HEADERS: usize = 64;
 
 /// `file://` URI for an absolute filesystem path: `file:///C:/x` for a drive path and
 /// `file://server/share/x` for a UNC path. Percent-encodes `%`, spaces, `#`, and `?`
@@ -99,46 +104,63 @@ fn file_uri(path: &str) -> String {
 async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<Vec<u8>>, String> {
+    let mut line = String::new();
+    let mut content_len: Option<usize> = None;
+    let mut header_count: usize = 0;
+
+    // Read headers until empty line "\r\n", bounding both per-line bytes and header count.
     loop {
-        let mut line = String::new();
-        let mut content_len: Option<usize> = None;
-
-        // Read headers until empty line "\r\n"
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => return Ok(None), // EOF
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            if let Ok(len) = v.trim().parse::<usize>() {
-                                content_len = Some(len);
-                            }
-                        }
-                    }
-                }
-                Err(e) => return Err(format!("LSP header read failed: {e}")),
+        line.clear();
+        let n = reader
+            .take((MAX_LSP_HEADER_LINE_BYTES as u64).saturating_add(1))
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("LSP header read failed: {e}"))?;
+        if n == 0 {
+            if header_count == 0 {
+                return Ok(None); // Clean EOF between frames
             }
+            return Err("LSP frame truncated mid-headers".to_string());
         }
-
-        if let Some(len) = content_len {
-            if len > MAX_LSP_MESSAGE {
-                return Err(format!(
-                    "LSP Content-Length {len} exceeds {MAX_LSP_MESSAGE} byte cap"
-                ));
+        if line.len() > MAX_LSP_HEADER_LINE_BYTES {
+            return Err(format!(
+                "LSP header line exceeds {MAX_LSP_HEADER_LINE_BYTES} byte cap"
+            ));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_LSP_HEADERS {
+            return Err(format!(
+                "LSP header count exceeds {MAX_LSP_HEADERS} header cap"
+            ));
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let len = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("LSP invalid Content-Length header: {}", v.trim()))?;
+                content_len = Some(len);
             }
-            let mut body_buf = vec![0u8; len];
-            reader
-                .read_exact(&mut body_buf)
-                .await
-                .map_err(|e| format!("LSP body read failed: {e}"))?;
-            return Ok(Some(body_buf));
         }
     }
+
+    let len =
+        content_len.ok_or_else(|| "LSP frame missing Content-Length header".to_string())?;
+    if len > MAX_LSP_MESSAGE {
+        return Err(format!(
+            "LSP Content-Length {len} exceeds {MAX_LSP_MESSAGE} byte cap"
+        ));
+    }
+    let mut body_buf = vec![0u8; len];
+    reader
+        .read_exact(&mut body_buf)
+        .await
+        .map_err(|e| format!("LSP body read failed: {e}"))?;
+    Ok(Some(body_buf))
 }
 
 /// LSP `languageId` for a workspace-relative path.
@@ -808,5 +830,49 @@ mod tests {
         bytes.extend_from_slice(ok_body);
         let mut reader = BufReader::new(bytes.as_slice());
         assert_eq!(read_lsp_frame(&mut reader).await.unwrap().as_deref(), Some(ok_body.as_slice()));
+        assert_eq!(read_lsp_frame(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_lsp_frame_caps_header_line_length_count_and_requires_content_length() {
+        // 1. Oversized header line without newline is rejected at MAX_LSP_HEADER_LINE_BYTES.
+        let huge_header = "X-Pad: ".to_string() + &"a".repeat(MAX_LSP_HEADER_LINE_BYTES + 128);
+        let mut reader = BufReader::new(huge_header.as_bytes());
+        let err = read_lsp_frame(&mut reader).await.unwrap_err();
+        assert!(
+            err.contains("header line exceeds"),
+            "expected header line cap error, got: {err}"
+        );
+
+        // 2. Too many header lines in a single frame are rejected at MAX_LSP_HEADERS.
+        let mut many_headers = String::new();
+        for i in 0..=MAX_LSP_HEADERS {
+            many_headers.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        many_headers.push_str("Content-Length: 2\r\n\r\n{}");
+        let mut reader = BufReader::new(many_headers.as_bytes());
+        let err = read_lsp_frame(&mut reader).await.unwrap_err();
+        assert!(
+            err.contains("header count exceeds"),
+            "expected header count cap error, got: {err}"
+        );
+
+        // 3. Header block lacking Content-Length errors cleanly instead of looping forever.
+        let missing_len = b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n";
+        let mut reader = BufReader::new(missing_len.as_slice());
+        let err = read_lsp_frame(&mut reader).await.unwrap_err();
+        assert!(
+            err.contains("missing Content-Length"),
+            "expected missing Content-Length error, got: {err}"
+        );
+
+        // 4. EOF mid-headers returns an explicit truncation error.
+        let truncated = b"Content-Length: 2\r\n";
+        let mut reader = BufReader::new(truncated.as_slice());
+        let err = read_lsp_frame(&mut reader).await.unwrap_err();
+        assert!(
+            err.contains("truncated mid-headers"),
+            "expected mid-header truncation error, got: {err}"
+        );
     }
 }

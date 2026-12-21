@@ -428,10 +428,31 @@ pub fn detect_raster_image_format_label(ext: &str, head: &[u8]) -> Option<&'stat
     None
 }
 
-/// Reads the contents of a workspace file.
+/// Hard ceiling on a single workspace text file read into memory by Chamber (`8 MiB`).
+pub const MAX_WORKSPACE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads the contents of a workspace file, bounded to [`MAX_WORKSPACE_FILE_BYTES`].
 pub fn read_workspace_file(repo_root: &Path, file_path: &str) -> Option<String> {
+    read_workspace_file_bounded(repo_root, file_path, MAX_WORKSPACE_FILE_BYTES)
+}
+
+fn read_workspace_file_bounded(
+    repo_root: &Path,
+    file_path: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+
     let jailed = resolve_jailed_workspace_file(repo_root, file_path)?;
-    std::fs::read_to_string(jailed).ok()
+    let file = std::fs::File::open(jailed).ok()?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Classify and load a workspace file preview strictly inside `repo_root` with bounded reads.
@@ -2548,6 +2569,20 @@ mod tests {
         let content = read_workspace_file(Path::new("."), "Cargo.toml");
         assert!(content.is_some());
         assert!(content.unwrap().contains("hadron"));
+    }
+
+    #[test]
+    fn read_workspace_file_bounded_rejects_oversized_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("exact.txt"), "12345678").unwrap();
+        fs::write(root.join("too_big.txt"), "123456789").unwrap();
+
+        assert_eq!(
+            read_workspace_file_bounded(root, "exact.txt", 8).as_deref(),
+            Some("12345678")
+        );
+        assert_eq!(read_workspace_file_bounded(root, "too_big.txt", 8), None);
     }
 
     #[test]

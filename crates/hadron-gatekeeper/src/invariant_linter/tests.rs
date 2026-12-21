@@ -2423,3 +2423,57 @@ diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/ap
     assert_eq!(ui_violations[5].file_path, "crates/hadron-chamber/src/app/mod.rs");
     assert!(ui_violations[5].snippet.contains("bad_ui_method"));
 }
+
+#[test]
+fn test_unbounded_stream_read_guard_blocks_unbounded_and_allows_take_chains() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/example.rs
++++ b/crates/hadron-gluon/src/example.rs
+@@ -10,1 +10,36 @@ fn read_examples()
++    // Unbounded calls must be flagged:
++    let _ = file.read_to_end(&mut buf);
++    let _ = std::io::stdin().read_to_string(&mut payload);
++    let _ = std::io::stdin()
++        .read_to_string(&mut multiline_stdin);
++    let mut raw_stdin = std::io::stdin();
++    let _ = raw_stdin.read_to_string(&mut bound_var_stdin);
++    let _ = x.take(16); y.read_to_end(&mut second_stmt);
++    // Bounded calls, fs::read_to_string, comments, strings, and tests must pass:
++    let _ = file.take(MAX_BYTES as u64).read_to_end(&mut ok_inline);
++    let _ = file
++        .by_ref()
++        .take(MAX_BYTES as u64)
++        .read_to_end(&mut ok_multiline);
++    let mut limited = reader.take(MAX_BYTES as u64);
++    let _ = limited.read_to_end(&mut ok_var);
++    let _ = std::io::stdin().take(MAX_BYTES as u64).read_to_string(&mut ok_stdin);
++    let _ = std::fs::read_to_string(&path);
++    let _note = \"file.read_to_end(&mut buf) stdin().read_to_string(&mut s)\";
++    // Context-line .take( followed by added .read_to_end( must pass:
+     ctx_file.take(1024)
++        .read_to_end(&mut ok_ctx_chain)?;
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _ = file.read_to_end(&mut buf);
++        let _ = std::io::stdin().read_to_string(&mut s);
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Unbounded Stream Read Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        5,
+        "expected exactly 5 unbounded stream read violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("file.read_to_end(&mut buf)"));
+    assert!(violations[1].snippet.contains("stdin().read_to_string(&mut payload)"));
+    assert!(violations[2].snippet.contains("multiline_stdin"));
+    assert!(violations[3].snippet.contains("bound_var_stdin"));
+    assert!(violations[4].snippet.contains("second_stmt"));
+}
