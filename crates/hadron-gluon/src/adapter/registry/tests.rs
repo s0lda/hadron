@@ -729,6 +729,47 @@ fn the_bundled_snapshot_parses_and_carries_claude() {
     assert!(data.agents.iter().any(|a| a.id == "claude-acp"));
 }
 
+/// GitHub Issue #4: `agoragentic-acp` (`agoragentic-mcp`) was withdrawn upstream and
+/// must not appear in the bundled snapshot, the wizard catalogue, or registry lookup.
+#[test]
+fn bundled_registry_excludes_withdrawn_agoragentic() {
+    let bundled = loader::bundled_registry().expect("the bundled snapshot must parse");
+    assert!(
+        !bundled.agents.iter().any(|a| {
+            let pkg = a
+                .distribution
+                .npx
+                .as_ref()
+                .map(|n| n.package.as_str())
+                .or_else(|| a.distribution.uvx.as_ref().map(|u| u.package.as_str()))
+                .unwrap_or("");
+            a.id.to_ascii_lowercase().contains("agoragentic")
+                || a.name.to_ascii_lowercase().contains("agoragentic")
+                || pkg.to_ascii_lowercase().contains("agoragentic")
+        }),
+        "bundled ACP registry must not include withdrawn agoragentic entries"
+    );
+
+    let entries = QuarkKind::available_agents_from_registry(Some(&bundled));
+    assert!(
+        !entries.iter().any(|e| {
+            e.vendor.to_ascii_lowercase().contains("agoragentic")
+                || e.name.to_ascii_lowercase().contains("agoragentic")
+        }),
+        "fresh bundled-only catalogue must not propose agoragentic"
+    );
+    assert_no_duplicate_catalogue_names(&entries);
+
+    assert_eq!(
+        loader::resolve_from_registry_data(&bundled, "agoragentic"),
+        Err(RegistryError::AgentNotFound("agoragentic".to_string()))
+    );
+    assert_eq!(
+        loader::resolve_from_registry_data(&bundled, "agoragentic-acp"),
+        Err(RegistryError::AgentNotFound("agoragentic-acp".to_string()))
+    );
+}
+
 /// **A catalogue boot command may never be cwd-relative.** The ACP transport spawns it
 /// with `Command::new(program)` and never sets `current_dir`, so a relative path is
 /// resolved against whatever directory the human launched the chamber from. Launching
@@ -1081,8 +1122,7 @@ fn an_acp_seat_whose_program_is_absolute_and_absent_is_refused_at_seating() {
 /// Compares NORMALISED names (our presets suffix " (ACP)", the publisher does not),
 /// because the duplicate is visible to a human as two rows reading the same product —
 /// distinct vendor keys are exactly what the bug had.
-#[test]
-fn no_two_catalogue_rows_name_the_same_agent() {
+fn assert_no_duplicate_catalogue_names(entries: &[CatalogueEntry]) {
     let normalise = |s: &str| {
         s.to_lowercase()
             .replace("(acp)", "")
@@ -1092,9 +1132,8 @@ fn no_two_catalogue_rows_name_the_same_agent() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let entries = QuarkKind::available_agents();
     let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for e in &entries {
+    for e in entries {
         let key = normalise(&e.name);
         if let Some(first) = seen.insert(key.clone(), e.vendor.clone()) {
             panic!(
@@ -1104,6 +1143,12 @@ fn no_two_catalogue_rows_name_the_same_agent() {
             );
         }
     }
+}
+
+#[test]
+fn no_two_catalogue_rows_name_the_same_agent() {
+    let entries = QuarkKind::available_agents();
+    assert_no_duplicate_catalogue_names(&entries);
 }
 
 /// **The "Needs a manual command" guard.** A registry row whose only distribution is

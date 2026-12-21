@@ -468,6 +468,13 @@ impl QuarkKind {
     /// booting one means downloading and executing a third-party archive, which Hadron
     /// does not do. `None` is the honest answer and what the wizard greys out.
     pub fn available_agents() -> Vec<CatalogueEntry> {
+        let registry = loader::load_cached_registry();
+        Self::available_agents_from_registry(registry.as_ref())
+    }
+
+    /// Pure catalogue merge helper: combines compiled presets with an explicit ACP
+    /// registry snapshot without touching disk or network.
+    pub fn available_agents_from_registry(registry: Option<&AcpRegistryData>) -> Vec<CatalogueEntry> {
         let mut out: Vec<CatalogueEntry> = ACP_AGENTS
             .iter()
             .map(|a| CatalogueEntry {
@@ -481,7 +488,7 @@ impl QuarkKind {
                 proven: a.proven,
             })
             .collect();
-        let Some(registry) = loader::load_cached_registry() else {
+        let Some(registry) = registry else {
             return out;
         };
         for agent in &registry.agents {

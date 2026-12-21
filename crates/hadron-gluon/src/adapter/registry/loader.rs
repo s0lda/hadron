@@ -194,16 +194,14 @@ pub fn resolve_from_registry_data(
 
 /// Path to the cached ACP registry file: `~/.hadron/acp_registry.json`.
 pub fn cache_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".hadron").join("acp_registry.json"))
+    hadron_lattice::user_hadron_dir().map(|d| d.join("acp_registry.json"))
 }
 
 /// Offline fallback path: `~/.local/share/zed/external_agents/registry/registry.json`.
 pub fn fallback_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = hadron_lattice::user_home_dir()?;
     Some(
-        PathBuf::from(home)
-            .join(".local")
+        home.join(".local")
             .join("share")
             .join("zed")
             .join("external_agents")

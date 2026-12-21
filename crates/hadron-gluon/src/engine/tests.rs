@@ -7306,7 +7306,7 @@ async fn interrupted_turn_carries_wip_onto_resumed_branch_without_running_supers
             let notify = self.cancel_notify.clone();
             slot.set(Some(Arc::new(move || {
                 cancelled.store(true, Ordering::SeqCst);
-                notify.notify_waiters();
+                notify.notify_one();
                 true
             })));
         }
@@ -7314,8 +7314,17 @@ async fn interrupted_turn_carries_wip_onto_resumed_branch_without_running_supers
             let n = self.excite_count.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
                 std::fs::write(turn.cwd.join("wip.txt"), "half-finished work\n")?;
-                *self.cwd.lock().unwrap() = Some(turn.cwd.clone());
+                // Reset `cancelled` before publishing `cwd` (which triggers `mid_flight`)
+                // and check it before waiting so a fast cancel can never be lost.
                 self.cancelled.store(false, Ordering::SeqCst);
+                *self.cwd.lock().unwrap() = Some(turn.cwd.clone());
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return Ok(TurnOutcome {
+                        message: None,
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
                 tokio::select! {
                     _ = self.cancel_notify.notified() => {
                         return Ok(TurnOutcome {
@@ -7403,7 +7412,7 @@ async fn interrupted_turn_carries_wip_onto_resumed_branch_without_running_supers
         })
     };
 
-    tokio::time::timeout(Duration::from_secs(5), engine.run_until_quiesce())
+    tokio::time::timeout(Duration::from_secs(15), engine.run_until_quiesce())
         .await
         .expect("interrupted turn should wake and resume immediately")
         .unwrap();

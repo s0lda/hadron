@@ -36,8 +36,10 @@ impl CompilerAccelerator {
             }
         });
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let sccache_dir = PathBuf::from(home).join(".hadron").join("cache").join("sccache");
+        let sccache_dir = hadron_lattice::user_hadron_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join(".hadron"))
+            .join("cache")
+            .join("sccache");
 
         Self {
             has_sccache,
