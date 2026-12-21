@@ -197,80 +197,236 @@ pub fn cache_path() -> Option<PathBuf> {
     hadron_lattice::user_hadron_dir().map(|d| d.join("acp_registry.json"))
 }
 
-/// Offline fallback path: `~/.local/share/zed/external_agents/registry/registry.json`.
+/// Commit epoch of the bundled `acp_registry.json` snapshot emitted by `build.rs`.
+/// Returns `None` when unset or `0` (e.g., built outside a git checkout).
+pub fn bundled_registry_epoch() -> Option<std::time::SystemTime> {
+    let secs = option_env!("HADRON_BUNDLED_ACP_REGISTRY_EPOCH")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+}
+
+/// Resolve the Zed offline fallback registry path for the given platform and env dirs.
+pub(crate) fn fallback_path_for(
+    home: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    target_os: &str,
+) -> Option<PathBuf> {
+    match target_os {
+        "macos" => Some(
+            home?.join("Library")
+                .join("Application Support")
+                .join("Zed")
+                .join("external_agents")
+                .join("registry")
+                .join("registry.json"),
+        ),
+        "windows" => {
+            let base = local_app_data
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| home.map(|h| h.join("AppData").join("Local")))?;
+            Some(
+                base.join("Zed")
+                    .join("external_agents")
+                    .join("registry")
+                    .join("registry.json"),
+            )
+        }
+        _ => Some(
+            home?.join(".local")
+                .join("share")
+                .join("zed")
+                .join("external_agents")
+                .join("registry")
+                .join("registry.json"),
+        ),
+    }
+}
+
+/// Offline fallback path to Zed's copy of the ACP registry (cross-platform).
 pub fn fallback_path() -> Option<PathBuf> {
-    let home = hadron_lattice::user_home_dir()?;
-    Some(
-        home.join(".local")
-            .join("share")
-            .join("zed")
-            .join("external_agents")
-            .join("registry")
-            .join("registry.json"),
+    fallback_path_for(
+        hadron_lattice::user_home_dir(),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::consts::OS,
     )
 }
 
 /// Maximum age (24 hours) before a background CDN refresh of `acp_registry.json` is triggered.
 const REGISTRY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// Minimum cooldown (10 minutes) between background CDN refresh attempts so transient
+/// offline errors do not spam `curl`, while avoiding a permanent one-shot latch.
+const REFRESH_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Which ACP registry source wins precedence at load time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrySource {
+    Cache,
+    ZedFallback,
+    Bundled,
+}
+
+/// Pure precedence selector for ACP registry sources:
+/// - On-disk `~/.hadron/acp_registry.json` (`Cache`) wins over `Bundled` only when
+///   its `mtime >= bundled_epoch` (or when `bundled_epoch` is unknown).
+/// - Zed's `fallback_path()` (`ZedFallback`) wins over `Bundled` only when its
+///   `mtime > bundled_epoch` (or when `bundled_epoch` is unknown).
+/// - Otherwise falls back to `Bundled`.
+pub(crate) fn select_registry_source(
+    cache_mtime: Option<std::time::SystemTime>,
+    cache_valid: bool,
+    fallback_mtime: Option<std::time::SystemTime>,
+    fallback_valid: bool,
+    bundled_epoch: Option<std::time::SystemTime>,
+) -> RegistrySource {
+    if cache_valid {
+        let cache_is_current = match (cache_mtime, bundled_epoch) {
+            (Some(mtime), Some(epoch)) => mtime >= epoch,
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        if cache_is_current {
+            return RegistrySource::Cache;
+        }
+    }
+    if fallback_valid {
+        let fallback_is_newer = match (fallback_mtime, bundled_epoch) {
+            (Some(mtime), Some(epoch)) => mtime > epoch,
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        if fallback_is_newer {
+            return RegistrySource::ZedFallback;
+        }
+    }
+    RegistrySource::Bundled
+}
+
 /// Pure freshness predicate for the cached registry file's modified timestamp.
+/// Marks the cache stale when missing, older than the bundled snapshot epoch, or
+/// at least [`REGISTRY_CACHE_TTL`] old.
 pub(crate) fn is_registry_cache_stale(
     modified: Option<std::time::SystemTime>,
     now: std::time::SystemTime,
+    bundled_epoch: Option<std::time::SystemTime>,
 ) -> bool {
     let Some(mtime) = modified else {
         return true;
     };
+    if let Some(epoch) = bundled_epoch {
+        if mtime < epoch {
+            return true;
+        }
+    }
     now.duration_since(mtime)
         .map(|age| age >= REGISTRY_CACHE_TTL)
         .unwrap_or(false)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct RefreshState {
+    pub(crate) in_flight: bool,
+    pub(crate) last_attempt: Option<std::time::Instant>,
+}
+
+/// Pure gate deciding whether a background registry refresh should start right now.
+pub(crate) fn should_start_refresh(
+    state: &RefreshState,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) -> bool {
+    if state.in_flight {
+        return false;
+    }
+    match state.last_attempt {
+        Some(last) => now.saturating_duration_since(last) >= cooldown,
+        None => true,
+    }
+}
+
 #[cfg(not(test))]
 fn trigger_background_registry_refresh_if_stale() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static REFRESH_STARTED: AtomicBool = AtomicBool::new(false);
+    use std::sync::Mutex;
+    static REFRESH_STATE: Mutex<RefreshState> = Mutex::new(RefreshState {
+        in_flight: false,
+        last_attempt: None,
+    });
 
     let modified = cache_path()
         .and_then(|cp| fs::metadata(cp).ok())
         .and_then(|m| m.modified().ok());
-    if !is_registry_cache_stale(modified, std::time::SystemTime::now()) {
+    if !is_registry_cache_stale(
+        modified,
+        std::time::SystemTime::now(),
+        bundled_registry_epoch(),
+    ) {
         return;
     }
-    if REFRESH_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+
+    let now = std::time::Instant::now();
     {
-        let _ = std::thread::Builder::new()
-            .name("hadron-acp-registry-refresh".to_string())
-            .spawn(|| {
-                let _ = fetch_and_cache_registry();
-            });
+        let mut state = REFRESH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_start_refresh(&state, now, REFRESH_RETRY_COOLDOWN) {
+            return;
+        }
+        state.in_flight = true;
+        state.last_attempt = Some(now);
+    }
+
+    struct InFlightGuard(&'static Mutex<RefreshState>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight = false;
+        }
+    }
+
+    let guard = InFlightGuard(&REFRESH_STATE);
+    let _ = std::thread::Builder::new()
+        .name("hadron-acp-registry-refresh".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = fetch_and_cache_registry();
+        });
+}
+
+fn read_registry_file(
+    path: &std::path::Path,
+) -> Option<(AcpRegistryData, Option<std::time::SystemTime>)> {
+    let contents = fs::read_to_string(path).ok()?;
+    let data = parse_registry_json(&contents).ok()?;
+    let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    Some((data, mtime))
+}
+
+/// Read cached registry data from disk (`~/.hadron/acp_registry.json`, Zed fallback,
+/// or bundled snapshot) without triggering a background CDN refresh.
+pub fn load_cached_registry_without_refresh() -> Option<AcpRegistryData> {
+    let cache = cache_path().and_then(|cp| read_registry_file(&cp));
+    let fallback = fallback_path().and_then(|fp| read_registry_file(&fp));
+    let source = select_registry_source(
+        cache.as_ref().and_then(|(_, m)| *m),
+        cache.is_some(),
+        fallback.as_ref().and_then(|(_, m)| *m),
+        fallback.is_some(),
+        bundled_registry_epoch(),
+    );
+    match source {
+        RegistrySource::Cache => cache.map(|(data, _)| data),
+        RegistrySource::ZedFallback => fallback.map(|(data, _)| data),
+        // Zed's copy is a convenience, not a dependency — a box without it still has a
+        // catalogue, and a pre-upgrade stale cache must not shadow newer bundled drops.
+        RegistrySource::Bundled => bundled_registry(),
     }
 }
 
-/// Read cached registry data from disk (`~/.hadron/acp_registry.json` or fallback).
+/// Read cached registry data from disk (`~/.hadron/acp_registry.json` or fallback),
+/// triggering a bounded background CDN refresh when stale.
 pub fn load_cached_registry() -> Option<AcpRegistryData> {
     #[cfg(not(test))]
     trigger_background_registry_refresh_if_stale();
-
-    if let Some(cp) = cache_path() {
-        if let Ok(contents) = fs::read_to_string(&cp) {
-            if let Ok(data) = parse_registry_json(&contents) {
-                return Some(data);
-            }
-        }
-    }
-    if let Some(fp) = fallback_path() {
-        if let Ok(contents) = fs::read_to_string(&fp) {
-            if let Ok(data) = parse_registry_json(&contents) {
-                return Some(data);
-            }
-        }
-    }
-    // Zed's copy is a convenience, not a dependency — a box without it still has a
-    // catalogue.
-    bundled_registry()
+    load_cached_registry_without_refresh()
 }
 
 /// Save registry data to `~/.hadron/acp_registry.json`.
@@ -281,7 +437,7 @@ pub fn save_cached_registry(data: &AcpRegistryData) -> Result<(), std::io::Error
 
 fn build_registry_curl_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-sSL", "--connect-timeout", "5", "--max-time", "5", REGISTRY_URL])
+    cmd.args(["-fsSL", "--connect-timeout", "5", "--max-time", "5", REGISTRY_URL])
         .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -295,7 +451,7 @@ fn build_registry_curl_command() -> std::process::Command {
 const REGISTRY_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Fetch latest registry from CDN via `curl` subprocess, cache to `~/.hadron/acp_registry.json`,
-/// falling back to cached disk data if offline or fetch fails.
+/// falling back to cached disk data (without re-entering background refresh) if offline or fetch fails.
 pub fn fetch_and_cache_registry() -> Option<AcpRegistryData> {
     let output = hadron_lattice::sys::process::run_bounded(
         build_registry_curl_command(),
@@ -318,12 +474,13 @@ pub fn fetch_and_cache_registry() -> Option<AcpRegistryData> {
             }
         }
     }
-    load_cached_registry()
+    load_cached_registry_without_refresh()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant, SystemTime};
 
     #[test]
     fn registry_curl_command_sets_connect_and_max_timeouts() {
@@ -332,7 +489,111 @@ mod tests {
         let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
         assert_eq!(
             args,
-            vec!["-sSL", "--connect-timeout", "5", "--max-time", "5", REGISTRY_URL]
+            vec!["-fsSL", "--connect-timeout", "5", "--max-time", "5", REGISTRY_URL]
         );
+    }
+
+    #[test]
+    fn select_registry_source_enforces_bundle_epoch_precedence() {
+        let epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let older = epoch - Duration::from_secs(1);
+        let newer = epoch + Duration::from_secs(1);
+
+        // Pre-upgrade stale cache loses to bundled snapshot.
+        assert_eq!(
+            select_registry_source(Some(older), true, None, false, Some(epoch)),
+            RegistrySource::Bundled
+        );
+        // Undated cache loses to bundled snapshot when bundle epoch is known.
+        assert_eq!(
+            select_registry_source(None, true, None, false, Some(epoch)),
+            RegistrySource::Bundled
+        );
+        // Equal-or-newer cache wins over bundled snapshot.
+        assert_eq!(
+            select_registry_source(Some(epoch), true, Some(newer), true, Some(epoch)),
+            RegistrySource::Cache
+        );
+        assert_eq!(
+            select_registry_source(Some(newer), true, None, false, Some(epoch)),
+            RegistrySource::Cache
+        );
+        // Old or equal Zed fallback loses to bundled snapshot.
+        assert_eq!(
+            select_registry_source(Some(older), true, Some(older), true, Some(epoch)),
+            RegistrySource::Bundled
+        );
+        assert_eq!(
+            select_registry_source(None, false, Some(epoch), true, Some(epoch)),
+            RegistrySource::Bundled
+        );
+        // Strictly newer Zed fallback beats bundled snapshot when cache is stale/absent.
+        assert_eq!(
+            select_registry_source(Some(older), true, Some(newer), true, Some(epoch)),
+            RegistrySource::ZedFallback
+        );
+        // Unknown bundle epoch preserves disk-first behavior.
+        assert_eq!(
+            select_registry_source(Some(older), true, None, false, None),
+            RegistrySource::Cache
+        );
+        assert_eq!(
+            select_registry_source(None, false, Some(older), true, None),
+            RegistrySource::ZedFallback
+        );
+        assert_eq!(
+            select_registry_source(None, false, None, false, None),
+            RegistrySource::Bundled
+        );
+    }
+
+    #[test]
+    fn refresh_state_machine_enforces_in_flight_and_cooldown() {
+        let t0 = Instant::now();
+        let cooldown = REFRESH_RETRY_COOLDOWN;
+        let mut state = RefreshState::default();
+
+        assert!(should_start_refresh(&state, t0, cooldown));
+
+        state.in_flight = true;
+        state.last_attempt = Some(t0);
+        assert!(!should_start_refresh(&state, t0 + cooldown * 2, cooldown));
+
+        // After attempt finishes, retry is blocked until cooldown elapses.
+        state.in_flight = false;
+        assert!(!should_start_refresh(&state, t0 + cooldown - Duration::from_secs(1), cooldown));
+        assert!(should_start_refresh(&state, t0 + cooldown, cooldown));
+    }
+
+    #[test]
+    fn fallback_path_for_handles_linux_macos_and_windows() {
+        let home = Some(PathBuf::from("/home/alice"));
+        let linux = fallback_path_for(home.clone(), None, "linux").unwrap();
+        assert!(linux.ends_with(".local/share/zed/external_agents/registry/registry.json"));
+
+        let macos = fallback_path_for(home.clone(), None, "macos").unwrap();
+        assert!(macos.ends_with("Library/Application Support/Zed/external_agents/registry/registry.json"));
+
+        let win_local = fallback_path_for(
+            home.clone(),
+            Some(PathBuf::from("C:/Users/alice/AppData/Local")),
+            "windows",
+        )
+        .unwrap();
+        assert_eq!(
+            win_local,
+            PathBuf::from("C:/Users/alice/AppData/Local")
+                .join("Zed")
+                .join("external_agents")
+                .join("registry")
+                .join("registry.json")
+        );
+
+        let win_empty = fallback_path_for(home, Some(PathBuf::new()), "windows").unwrap();
+        assert!(win_empty.ends_with("AppData/Local/Zed/external_agents/registry/registry.json"));
+
+        assert_eq!(fallback_path_for(None, None, "linux"), None);
+        assert_eq!(fallback_path_for(None, None, "macos"), None);
+        assert_eq!(fallback_path_for(None, None, "windows"), None);
     }
 }

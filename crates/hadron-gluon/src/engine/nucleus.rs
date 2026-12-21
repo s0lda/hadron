@@ -100,8 +100,7 @@ pub async fn read_nucleus_lesson(
 }
 
 fn home_dir() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(std::path::PathBuf::from(home))
+    hadron_lattice::user_home_dir()
 }
 
 /// Where a user's own always-on rules live, under their home directory. Their

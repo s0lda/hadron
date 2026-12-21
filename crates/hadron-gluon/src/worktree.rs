@@ -547,9 +547,7 @@ pub fn shared_build_env_for_quark(cwd: &Path, quark_id: &str) -> Vec<(String, St
         }
     }
 
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
+    let home = hadron_lattice::user_home_dir();
     let current_path = std::env::var_os("PATH");
     if let Some(new_path) = prepend_cargo_bin_if_missing(home.as_deref(), current_path.as_deref()) {
         env.push(("PATH".to_string(), new_path));

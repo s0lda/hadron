@@ -1288,9 +1288,27 @@ fn agy_bridge_seat_rejects_nonexistent_custom_program_without_blocking_provision
 fn registry_cache_staleness_predicate_handles_missing_fresh_and_expired_mtimes() {
     use std::time::{Duration, SystemTime};
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-    assert!(loader::is_registry_cache_stale(None, now));
-    assert!(!loader::is_registry_cache_stale(Some(now - Duration::from_secs(3600)), now));
-    assert!(loader::is_registry_cache_stale(Some(now - Duration::from_secs(86_400)), now));
+    assert!(loader::is_registry_cache_stale(None, now, None));
+    assert!(!loader::is_registry_cache_stale(Some(now - Duration::from_secs(3600)), now, None));
+    assert!(loader::is_registry_cache_stale(Some(now - Duration::from_secs(86_400)), now, None));
+
+    // Pre-bundle cache is stale even when younger than the 24h TTL.
+    let bundle_epoch = now - Duration::from_secs(1800);
+    assert!(loader::is_registry_cache_stale(
+        Some(now - Duration::from_secs(3600)),
+        now,
+        Some(bundle_epoch),
+    ));
+    assert!(!loader::is_registry_cache_stale(
+        Some(bundle_epoch),
+        now,
+        Some(bundle_epoch),
+    ));
+    assert!(!loader::is_registry_cache_stale(
+        Some(now - Duration::from_secs(600)),
+        now,
+        Some(bundle_epoch),
+    ));
 }
 
 #[test]

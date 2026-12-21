@@ -36,8 +36,20 @@ fn emit_git_rerun_hints() {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/adapter/registry/acp_registry.json");
     emit_git_rerun_hints();
 
     let sha = git_output(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=HADRON_GLUON_BUILD_SHA={sha}");
+
+    let bundled_registry_epoch = git_output(&[
+        "log",
+        "-1",
+        "--format=%ct",
+        "--",
+        "src/adapter/registry/acp_registry.json",
+    ])
+    .and_then(|s| s.parse::<u64>().ok())
+    .unwrap_or(0);
+    println!("cargo:rustc-env=HADRON_BUNDLED_ACP_REGISTRY_EPOCH={bundled_registry_epoch}");
 }

@@ -408,12 +408,9 @@ fn agy_candidate_homes(work_dir: Option<&std::path::Path>) -> Vec<std::path::Pat
             }
         }
     }
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(val) = std::env::var_os(var) {
-            let p = std::path::PathBuf::from(val);
-            if !p.as_os_str().is_empty() && !homes.contains(&p) {
-                homes.push(p);
-            }
+    if let Some(p) = hadron_lattice::user_home_dir() {
+        if !homes.contains(&p) {
+            homes.push(p);
         }
     }
     homes
