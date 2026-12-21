@@ -19,7 +19,7 @@ use guards::{
     has_fs_rename, has_fs_write, has_prod_danger_token_call, has_prod_lock_unwrap_or_expect,
     has_raw_git_or_gh_command, has_raw_powershell_command, has_render_global_atomic_bool,
     has_sh_pipe_into_grep_quiet, has_silent_persistence_error_drop, has_sync_fs_io,
-    has_sync_path_stat, has_ui_subprocess_call, has_unguarded_git_diff,
+    has_sync_path_stat, has_sync_registry_io, has_ui_subprocess_call, has_unguarded_git_diff,
     has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join, has_window_zoom_window_call,
     line_enables_sh_pipefail, load_repo_sh_has_pipefail, update_absolute_chain_on_line,
     update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
@@ -474,13 +474,16 @@ impl InvariantLinter {
                 // `app/mod.rs`, `app/reload.rs`, `app/actions.rs`, `app/actions/*.rs`).
                 let is_strict_ui_sync_io = is_chamber_strict_ui_path(&current_file)
                     && !in_background_exec
-                    && (has_sync_fs_io(trimmed) || has_sync_path_stat(trimmed));
+                    && (has_sync_fs_io(trimmed)
+                        || has_sync_path_stat(trimmed)
+                        || has_sync_registry_io(trimmed));
                 let is_ui_path_process_or_parallelism = is_chamber_ui_path(&current_file)
                     && (has_ui_subprocess_call(trimmed) || has_available_parallelism(trimmed));
                 let is_ui_method_io = in_ui_render_fn
                     && !in_background_exec
                     && (has_sync_fs_io(trimmed)
                         || has_sync_path_stat(trimmed)
+                        || has_sync_registry_io(trimmed)
                         || has_ui_subprocess_call(trimmed)
                         || has_available_parallelism(trimmed));
                 if is_prod_rs

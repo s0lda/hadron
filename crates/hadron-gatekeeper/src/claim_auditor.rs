@@ -127,6 +127,17 @@ fn is_test_target_only_command(cmd: &str) -> bool {
     has_test_target && !has_broader_targets
 }
 
+fn is_doc_only_command(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let has_doc = tokens.iter().any(|&t| t == "--doc");
+    let has_broader_targets = tokens.iter().any(|&t| {
+        matches!(t, "--lib" | "--bin" | "--bins" | "--tests" | "--test" | "--all-targets")
+            || t.starts_with("--bin=")
+            || t.starts_with("--test=")
+    });
+    has_doc && !has_broader_targets
+}
+
 fn has_no_fail_fast(cmd: &str) -> bool {
     cmd.split_whitespace().any(|t| t == "--no-fail-fast")
 }
@@ -200,7 +211,7 @@ fn has_positional_test_filter(cmd: &str) -> bool {
             {
                 return true;
             }
-        } else if tok == "--skip" || tok.starts_with("--skip=") {
+        } else if tok == "--skip" || tok.starts_with("--skip=") || tok == "--ignored" {
             return true;
         } else if matches!(tok, "--test-threads" | "--format" | "--logfile") {
             idx += 2;
@@ -220,7 +231,7 @@ fn detect_narrowed_scope(cmd: &str) -> Option<NarrowedScope> {
         Some(NarrowedScope::BinOnly)
     } else if is_lib_only_command(cmd) {
         Some(NarrowedScope::LibOnly)
-    } else if is_test_target_only_command(cmd) {
+    } else if is_test_target_only_command(cmd) || is_doc_only_command(cmd) {
         Some(NarrowedScope::TestTargetOnly)
     } else if has_positional_test_filter(cmd) {
         Some(NarrowedScope::PositionalFilter)
@@ -238,6 +249,7 @@ fn command_rank(cmd: &str) -> u8 {
         1
     } else if is_lib_only_command(cmd)
         || is_test_target_only_command(cmd)
+        || is_doc_only_command(cmd)
         || has_positional_test_filter(cmd)
     {
         2
@@ -277,6 +289,29 @@ fn highest_succeeded_test_command(
     best
 }
 
+fn extract_unquoted_command_prefix(slice: &str) -> &str {
+    let mut end = slice.len();
+    for (idx, ch) in slice.char_indices() {
+        if matches!(ch, '\n' | '\r' | '→' | '—' | ';' | '|' | ',' | '(' | ')') {
+            end = idx;
+            break;
+        }
+        if ch == '-' && slice[idx..].starts_with("->") {
+            end = idx;
+            break;
+        }
+        // Stop on prose `:` (followed by whitespace or EOL), preserving Rust paths like `foo::bar`.
+        if ch == ':' {
+            let next = slice[idx + 1..].chars().next();
+            if next.is_none() || next.is_some_and(char::is_whitespace) {
+                end = idx;
+                break;
+            }
+        }
+    }
+    slice[..end].trim().trim_end_matches('.')
+}
+
 fn claimed_command(evidence: &str) -> Option<String> {
     let mut best: Option<(&str, u8)> = None;
     for span in evidence.split('`').skip(1).step_by(2).map(str::trim) {
@@ -288,7 +323,43 @@ fn claimed_command(evidence: &str) -> Option<String> {
             best = Some((span, rank));
         }
     }
+    if let Some((span, _)) = best {
+        return Some(span.to_string());
+    }
+    // Fallback for unquoted test-runner commands in prose (e.g. `cargo test -p x --lib -> ok`).
+    for runner in TEST_RUNNERS {
+        let mut offset = 0usize;
+        while let Some(rel) = evidence[offset..].find(runner) {
+            let idx = offset + rel;
+            let preceded_by_ident = idx > 0
+                && evidence[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            offset = idx + runner.len();
+            if preceded_by_ident {
+                continue;
+            }
+            let candidate = extract_unquoted_command_prefix(&evidence[idx..]);
+            if candidate.is_empty() {
+                continue;
+            }
+            let rank = command_rank(candidate);
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((candidate, rank));
+            }
+        }
+    }
     best.map(|(span, _)| span.to_string())
+}
+
+fn remediation_advice(gate_command: &str) -> String {
+    let gate = gate_command.trim();
+    if gate.is_empty() {
+        "; remediation: run the full crate/workspace test suite before claiming pass".to_string()
+    } else {
+        format!("; remediation: run `{gate}` (full crate/workspace suite) before claiming pass")
+    }
 }
 
 fn normalize(cmd: &str) -> String {
@@ -349,6 +420,11 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
                 detail.push_str(&format!(
                     "; report ran narrowed `--test`-scoped `{cmd}` (omits lib/bin/doc/other integration tests), gate ran `{gate_command}`"
                 ));
+            } else if is_doc_only_command(cmd) && !is_doc_only_command(gate_command) {
+                narrowed_scope = Some(NarrowedScope::TestTargetOnly);
+                detail.push_str(&format!(
+                    "; report ran `--doc`-only `{cmd}` (omits unit/integration tests), gate ran `{gate_command}`"
+                ));
             } else if has_positional_test_filter(cmd) && !has_positional_test_filter(gate_command)
             {
                 narrowed_scope = Some(NarrowedScope::PositionalFilter);
@@ -363,17 +439,25 @@ pub fn audit_evidence_claims(message_body: &str, gate_passed: bool, gate_command
             } else {
                 detail.push_str(&format!("; report ran `{cmd}`, gate ran `{gate_command}`"));
             }
-        } else if !gate_passed
+        } else if (!gate_passed || claim == Some(Claim::Pass))
             && (gate_command.trim().is_empty() || normalize(cmd) != normalize(gate_command))
         {
             if let Some(scope) = detect_narrowed_scope(cmd) {
                 narrowed_scope = Some(scope);
+                let suffix = if gate_passed {
+                    ""
+                } else {
+                    " while full gate failed"
+                };
                 detail.push_str(&format!(
-                    "; report ran narrowed {} `{cmd}` while full gate failed",
+                    "; report ran narrowed {} `{cmd}`{suffix}",
                     scope.label()
                 ));
             }
         }
+    }
+    if claim == Some(Claim::Pass) && narrowed_scope.is_some() {
+        detail.push_str(&remediation_advice(gate_command));
     }
     ClaimAuditReport { verdict, claimed_command, narrowed_scope, detail }
 }
@@ -468,6 +552,13 @@ pub fn audit_evidence_claims_with_ledger_and_head(
                             "; scope mismatch: highest recorded ledger command is `--test`-scoped `{ledger_cmd}` (omits lib/bin/doc/other integration tests)"
                         )),
                     )
+                } else if is_doc_only_command(&ledger_cmd) {
+                    (
+                        Some(NarrowedScope::TestTargetOnly),
+                        Some(format!(
+                            "; scope mismatch: highest recorded ledger command is `--doc`-only `{ledger_cmd}` (omits unit/integration tests)"
+                        )),
+                    )
                 } else if has_positional_test_filter(&ledger_cmd) {
                     (
                         Some(NarrowedScope::PositionalFilter),
@@ -491,11 +582,15 @@ pub fn audit_evidence_claims_with_ledger_and_head(
         (None, None)
     };
 
+    let had_narrowed_scope = base.narrowed_scope.is_some();
     if let Some(scope) = ledger_scope {
         base.narrowed_scope = Some(scope);
     }
     if let Some(note) = &scope_note {
         base.detail.push_str(note);
+        if !had_narrowed_scope {
+            base.detail.push_str(&remediation_advice(gate_command));
+        }
     }
 
     if cited.is_empty() {
@@ -925,5 +1020,71 @@ mod tests {
         let cited_full = report("[ev-1] `cargo test --workspace` → test result: ok");
         let r_ledger = audit_evidence_claims_with_ledger(&cited_full, false, GATE, &[ledger_ev]);
         assert_eq!(r_ledger.narrowed_scope, Some(NarrowedScope::TestTargetOnly));
+    }
+
+    #[test]
+    fn emits_remediation_for_filtered_unquoted_doc_and_ignored_pass_claims_but_not_full_suite() {
+        // 1. Filtered `--lib` and positional pass claims include explicit remediation advice.
+        let lib_pass = report("`cargo test -p hadron --lib` → test result: ok. 740 passed; 0 failed");
+        let r_lib = audit_evidence_claims(&lib_pass, false, GATE);
+        assert_eq!(r_lib.verdict, ClaimVerdict::Contradicted);
+        assert_eq!(r_lib.narrowed_scope, Some(NarrowedScope::LibOnly));
+        assert!(
+            r_lib.detail.contains("remediation: run `cargo test --workspace` (full crate/workspace suite)"),
+            "{}",
+            r_lib.detail
+        );
+
+        let pos_pass = report("`cargo test -p hadron-gluon engine::tests::foo` → test result: ok. 1 passed; 0 failed");
+        let r_pos = audit_evidence_claims(&pos_pass, true, "");
+        assert_eq!(r_pos.verdict, ClaimVerdict::Verified);
+        assert_eq!(r_pos.narrowed_scope, Some(NarrowedScope::PositionalFilter));
+        assert!(
+            r_pos.detail.contains("remediation: run the full crate/workspace test suite before claiming pass"),
+            "{}",
+            r_pos.detail
+        );
+
+        // 2. Unquoted commands without backticks are still detected and annotated.
+        let unquoted_lib = report("cargo test -p hadron --lib -> test result: ok. 740 passed; 0 failed");
+        let r_unquoted = audit_evidence_claims(&unquoted_lib, false, GATE);
+        assert_eq!(r_unquoted.claimed_command.as_deref(), Some("cargo test -p hadron --lib"));
+        assert_eq!(r_unquoted.narrowed_scope, Some(NarrowedScope::LibOnly));
+        assert!(r_unquoted.detail.contains("remediation: run `cargo test --workspace`"), "{}", r_unquoted.detail);
+
+        let unquoted_path = report("Ran cargo test -p hadron-gluon engine::tests::foo: test result: ok. 1 passed; 0 failed");
+        let r_unquoted_path = audit_evidence_claims(&unquoted_path, false, GATE);
+        assert_eq!(
+            r_unquoted_path.claimed_command.as_deref(),
+            Some("cargo test -p hadron-gluon engine::tests::foo")
+        );
+        assert_eq!(r_unquoted_path.narrowed_scope, Some(NarrowedScope::PositionalFilter));
+
+        // 3. `--doc`-only and `-- --ignored` are treated as narrowed (rank 2), never full-suite.
+        let doc_only = report("`cargo test --doc` → test result: ok. 0 passed; 0 failed");
+        let r_doc = audit_evidence_claims(&doc_only, false, GATE);
+        assert_eq!(r_doc.narrowed_scope, Some(NarrowedScope::TestTargetOnly));
+        assert!(r_doc.detail.contains("`--doc`-only"), "{}", r_doc.detail);
+        assert!(r_doc.detail.contains("remediation: run `cargo test --workspace`"), "{}", r_doc.detail);
+
+        let ignored_only = report("`cargo test --workspace -- --ignored` → test result: ok. 2 passed; 0 failed");
+        let r_ign = audit_evidence_claims(&ignored_only, false, GATE);
+        assert_eq!(r_ign.narrowed_scope, Some(NarrowedScope::PositionalFilter));
+        assert!(r_ign.detail.contains("remediation: run `cargo test --workspace`"), "{}", r_ign.detail);
+
+        // 4. Ledger scope mismatch appends remediation advice cleanly.
+        let mut doc_ev = ev("ev-1", Some(0), false);
+        doc_ev.args = vec!["test".into(), "--doc".into()];
+        let full_claim = report("`cargo test --workspace` → test result: ok. 10 passed; 0 failed");
+        let r_ledger_doc = audit_evidence_claims_with_ledger(&full_claim, false, GATE, &[doc_ev]);
+        assert_eq!(r_ledger_doc.narrowed_scope, Some(NarrowedScope::TestTargetOnly));
+        assert!(r_ledger_doc.detail.contains("`--doc`-only"), "{}", r_ledger_doc.detail);
+        assert!(r_ledger_doc.detail.contains("remediation: run `cargo test --workspace`"), "{}", r_ledger_doc.detail);
+
+        // 5. Full-suite reports do NOT emit narrowed_scope or remediation advice.
+        let full_ok = audit_evidence_claims(&full_claim, true, GATE);
+        assert_eq!(full_ok.verdict, ClaimVerdict::Verified);
+        assert_eq!(full_ok.narrowed_scope, None);
+        assert!(!full_ok.detail.contains("remediation:"), "{}", full_ok.detail);
     }
 }

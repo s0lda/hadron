@@ -783,6 +783,20 @@ pub(super) fn has_sync_path_stat(trimmed: &str) -> bool {
     PATH_STAT_CALLS.iter().any(|needle| code.contains(needle))
 }
 
+/// Detect synchronous ACP registry disk/network calls (`available_agents(`,
+/// `load_cached_registry(`, `fetch_and_cache_registry(`) outside comments/strings.
+/// Pure `available_agents_from_registry(` does not match because `contains_ident_token`
+/// matches the exact trailing `(`.
+pub(super) fn has_sync_registry_io(trimmed: &str) -> bool {
+    const AVAILABLE_AGENTS: &str = concat!("available_", "agents(");
+    const LOAD_CACHED_REGISTRY: &str = concat!("load_cached_", "registry(");
+    const FETCH_AND_CACHE_REGISTRY: &str = concat!("fetch_and_cache_", "registry(");
+    let code = strip_line_comments_and_strings(trimmed);
+    contains_ident_token(&code, AVAILABLE_AGENTS)
+        || contains_ident_token(&code, LOAD_CACHED_REGISTRY)
+        || contains_ident_token(&code, FETCH_AND_CACHE_REGISTRY)
+}
+
 pub(super) fn has_prod_lock_unwrap_or_expect(trimmed: &str) -> bool {
     let code: String = strip_line_comments_and_strings(trimmed)
         .chars()

@@ -2359,3 +2359,67 @@ diff --git a/crates/hadron-chamber/src/text.rs b/crates/hadron-chamber/src/text.
         .collect();
     assert_eq!(flip_violations.len(), 1, "flipping listed: false -> true must be flagged");
 }
+
+#[test]
+fn test_ui_render_thread_guard_blocks_sync_registry_calls_outside_background_executor() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-chamber/src/app/settings/providers.rs b/crates/hadron-chamber/src/app/settings/providers.rs
++++ b/crates/hadron-chamber/src/app/settings/providers.rs
+@@ -2750,1 +2750,20 @@ fn render_wizard(&mut self, cx: &mut Context<Self>)
++    let bad_avail = QuarkKind::available_agents();
++    let bad_cached = hadron_gluon::adapter::registry::loader::load_cached_registry();
++    let bad_fetch = hadron_gluon::adapter::registry::loader::fetch_and_cache_registry();
++    // Pure bundled snapshot lookup is allowed on the UI thread (zero disk/network I/O).
++    let ok_pure = QuarkKind::available_agents_from_registry(bundled.as_ref());
++    // Comments and string literals must not trigger: available_agents() load_cached_registry()
++    let _note = \"available_agents() load_cached_registry() fetch_and_cache_registry()\";
++    cx.background_executor().spawn(async move {
++        let _bg_avail = QuarkKind::available_agents();
++        let _bg_cached = loader::load_cached_registry();
++        let _bg_fetch = loader::fetch_and_cache_registry();
++    });
++#[cfg(test)]
++mod tests {
++    fn ok_test() {
++        let _ = QuarkKind::available_agents();
++        let _ = loader::load_cached_registry();
++    }
++}
+diff --git a/crates/hadron-chamber/src/app/render/mod.rs b/crates/hadron-chamber/src/app/render/mod.rs
++++ b/crates/hadron-chamber/src/app/render/mod.rs
+@@ -40,1 +40,2 @@ fn helper_pane()
++    let _ = QuarkKind::available_agents();
+diff --git a/crates/hadron-chamber/src/app/widgets.rs b/crates/hadron-chamber/src/app/widgets.rs
++++ b/crates/hadron-chamber/src/app/widgets.rs
+@@ -80,1 +80,2 @@ fn helper_widget()
++    let _ = loader::load_cached_registry();
+diff --git a/crates/hadron-chamber/src/app/mod.rs b/crates/hadron-chamber/src/app/mod.rs
++++ b/crates/hadron-chamber/src/app/mod.rs
+@@ -500,1 +500,6 @@ fn open_settings(&mut self, cx: &mut Context<Self>)
++    let bad_ui_method = QuarkKind::available_agents();
++    cx.background_executor().spawn(async move {
++        let _ok_bg = QuarkKind::available_agents();
++    });
+";
+    let ui_violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
+    assert_eq!(
+        ui_violations.len(),
+        6,
+        "expected 3 violations in settings/providers.rs + 1 in app/render/mod.rs + 1 in app/widgets.rs + 1 in app/mod.rs UI method, and 0 for available_agents_from_registry/background_executor/comments/tests, got: {ui_violations:?}"
+    );
+    assert_eq!(ui_violations[0].file_path, "crates/hadron-chamber/src/app/settings/providers.rs");
+    assert!(ui_violations[0].snippet.contains("bad_avail"));
+    assert_eq!(ui_violations[1].file_path, "crates/hadron-chamber/src/app/settings/providers.rs");
+    assert!(ui_violations[1].snippet.contains("bad_cached"));
+    assert_eq!(ui_violations[2].file_path, "crates/hadron-chamber/src/app/settings/providers.rs");
+    assert!(ui_violations[2].snippet.contains("bad_fetch"));
+    assert_eq!(ui_violations[3].file_path, "crates/hadron-chamber/src/app/render/mod.rs");
+    assert_eq!(ui_violations[4].file_path, "crates/hadron-chamber/src/app/widgets.rs");
+    assert_eq!(ui_violations[5].file_path, "crates/hadron-chamber/src/app/mod.rs");
+    assert!(ui_violations[5].snippet.contains("bad_ui_method"));
+}
