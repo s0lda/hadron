@@ -605,7 +605,7 @@ impl IsolatedSandbox {
             if let Some(home) = scrubbed
                 .get("HOME")
                 .cloned()
-                .or_else(|| std::env::var("HOME").ok())
+                .or_else(|| hadron_lattice::user_home_dir().map(|p| p.to_string_lossy().into_owned()))
             {
                 let mut parts: Vec<String> = Vec::new();
                 for rel in [".hadron/bin", ".local/bin", ".cargo/bin"] {

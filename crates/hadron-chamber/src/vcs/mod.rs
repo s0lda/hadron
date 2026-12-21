@@ -259,9 +259,7 @@ pub fn format_working_dir(field_path: &Path) -> String {
         root.canonicalize()
             .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| root.to_path_buf()))
     };
-    let home_var = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok();
+    let home_var = hadron_lattice::user_home_dir().map(|p| p.to_string_lossy().into_owned());
     format_repo_root_display(&abs_path, home_var.as_deref())
 }
 

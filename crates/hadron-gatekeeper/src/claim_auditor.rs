@@ -308,8 +308,21 @@ fn extract_unquoted_command_prefix(slice: &str) -> &str {
                 break;
             }
         }
+        // Stop on sentence-ending `.` (preceded by an identifier/closer and followed by
+        // whitespace or EOL), preserving paths/globs like `tests/test_foo.py`, `pytest .`,
+        // and `go test ./...`.
+        if ch == '.' {
+            let prev = slice[..idx].chars().next_back();
+            let next = slice[idx + 1..].chars().next();
+            if prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, ')' | ']' | '\'' | '"'))
+                && (next.is_none() || next.is_some_and(char::is_whitespace))
+            {
+                end = idx;
+                break;
+            }
+        }
     }
-    slice[..end].trim().trim_end_matches('.')
+    slice[..end].trim()
 }
 
 fn claimed_command(evidence: &str) -> Option<String> {
@@ -1086,5 +1099,26 @@ mod tests {
         assert_eq!(full_ok.verdict, ClaimVerdict::Verified);
         assert_eq!(full_ok.narrowed_scope, None);
         assert!(!full_ok.detail.contains("remediation:"), "{}", full_ok.detail);
+    }
+
+    #[test]
+    fn unquoted_command_prefix_stops_at_sentence_period_but_preserves_paths_and_globs() {
+        let sentence = report("Ran cargo test -p x foo. All pass.");
+        let r_sentence = audit_evidence_claims(&sentence, false, GATE);
+        assert_eq!(r_sentence.claimed_command.as_deref(), Some("cargo test -p x foo"));
+        assert_eq!(r_sentence.narrowed_scope, Some(NarrowedScope::PositionalFilter));
+
+        let py_file = report("Ran pytest tests/test_foo.py. All tests pass.");
+        let r_py = audit_evidence_claims(&py_file, true, "");
+        assert_eq!(r_py.claimed_command.as_deref(), Some("pytest tests/test_foo.py"));
+
+        assert_eq!(
+            extract_unquoted_command_prefix("go test ./... -> ok"),
+            "go test ./..."
+        );
+        assert_eq!(
+            extract_unquoted_command_prefix("cargo test -p x foo. All pass."),
+            "cargo test -p x foo"
+        );
     }
 }

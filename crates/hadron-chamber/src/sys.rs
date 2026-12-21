@@ -2049,7 +2049,9 @@ pub(crate) fn fallback_pick_image() -> Option<String> {
     // 2) WSL: drive a native Windows OpenFileDialog through PowerShell, then translate the
     //    returned `C:\…` path to `/mnt/c/…` with `wslpath`.
     let initial_path = if is_wsl() {
-        let home = std::env::var("HOME").ok().unwrap_or_else(|| ".".to_string());
+        let home = hadron_lattice::user_home_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_string());
         run_wslpath("-w", &home)
     } else {
         None
@@ -2089,8 +2091,7 @@ pub(crate) fn fallback_pick_directory() -> Option<String> {
 pub(crate) fn pick_directory_at(initial_dir: Option<&Path>) -> Option<String> {
     let start_dir = initial_dir
         .map(|p| p.to_string_lossy().to_string())
-        .or_else(|| std::env::var("HOME").ok())
-        .or_else(|| std::env::var("USERPROFILE").ok())
+        .or_else(|| hadron_lattice::user_home_dir().map(|p| p.to_string_lossy().into_owned()))
         .unwrap_or_else(|| ".".to_string());
 
     if !cfg!(windows) && !start_dir.starts_with(r"\\") {

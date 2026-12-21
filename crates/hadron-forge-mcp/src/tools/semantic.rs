@@ -46,12 +46,9 @@ fn default_limit() -> usize {
 pub(crate) fn resolve_semantic_cache_path(hadron_dir: &Path) -> PathBuf {
     if hadron_lattice::wsl::is_wsl_unc_path(hadron_dir) {
         let hash = SemanticGraphIndex::content_hash(hadron_dir.to_string_lossy().as_bytes());
-        let base = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let base = hadron_lattice::user_hadron_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join(".hadron"));
         return base
-            .join(".hadron")
             .join("ledgers")
             .join(format!("semantic-{hash:016x}.json"));
     }
