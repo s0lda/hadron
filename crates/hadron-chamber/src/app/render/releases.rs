@@ -23,6 +23,18 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.17",
+        date: Some("2026-12-21"),
+        added: &[
+            "Unbounded Stream Read Guard (hadron-gatekeeper): Added InvariantLinter's UnboundedStreamReadTracker blocking newly added unbounded .read_to_end( and stdin().read_to_string( calls in production Rust while allowing bounded .take(limit) chains and rejecting 0-arg Option::take() bypasses",
+        ],
+        changed: &[],
+        fixed: &[
+            "Bounded Stream, Stderr, LSP & Workspace Reads (hadron-gluon, hadron-forge, hadron-chamber): Capped statusline stdin (256 KiB), scout post-stat TOCTOU reads, CLI subprocess stderr tail buffering (256 KiB), LSP header lines (16 KiB / 64 headers), and Chamber read_workspace_file (8 MiB)",
+            "Bounded field/poll Pagination & Error Propagation (hadron-gluon): Capped rpc_server field/poll reads at 8 MiB (failing loudly on oversized single lines) and replaced double whole-file read_events().unwrap_or(0) with streaming count_field_events propagating I/O errors as JSON-RPC -32000",
+        ],
+    },
+    Release {
         version: "0.34.16",
         date: Some("2026-12-21"),
         added: &[],

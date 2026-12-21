@@ -5,6 +5,25 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.17] - 2026-12-21
+
+### Security
+- **Bounded Backend Stream, Subprocess Stderr, LSP Header & Workspace Reads (`hadron-gluon`, `hadron-forge`, `hadron-chamber`)**:
+  - Bounded `statusline::run_shim` stdin reads (`read_bounded_stdin`, `256 KiB` cap via `.take(...)`), preserving exit-0 / `"hadron"` fallback behavior on oversized or invalid UTF-8 input.
+  - Closed the post-stat TOCTOU growth window in `scout.rs` (`read_bounded_scout_file`, `.take(MAX_SCOUT_FILE_BYTES + 1)`).
+  - Replaced unbounded CLI subprocess stderr buffering in `adapter/runner.rs` with `read_bounded_stderr_tail` (`256 KiB` rolling tail buffer draining the full pipe so children never block on full pipes while preserving recent quota/error diagnostics).
+  - Hardened `hadron-forge/src/lsp.rs::read_lsp_frame` with per-line header capping (`MAX_LSP_HEADER_LINE_BYTES = 16 KiB`), header count capping (`MAX_LSP_HEADERS = 64`), and explicit rejection of missing `Content-Length` or mid-header EOF.
+  - Bounded `hadron-chamber/src/sys.rs::read_workspace_file` (`MAX_WORKSPACE_FILE_BYTES = 8 MiB` via `File::open` + `.take(...)`) while preserving workspace path jailing.
+
+### Changed
+- **Automated `Unbounded Stream Read Guard` in Merge Gate (`hadron-gatekeeper`)**:
+  - Added `UnboundedStreamReadTracker` (`Unbounded Stream Read Guard`) to `InvariantLinter` blocking newly added unbounded `.read_to_end(` and `stdin().read_to_string(` calls in production Rust while permitting single-line, multi-line, context-line, and variable-bound `.take(limit)` chains and rejecting zero-argument `Option::take()` bypasses (`has_bounded_take`).
+
+### Fixed
+- **Bounded `field/poll` Pagination & Streaming Event Counting (`hadron-gluon`)**:
+  - Bounded `rpc_server/dispatcher.rs::poll_field_page_bounded` at `MAX_FIELD_POLL_READ_BYTES` (`8 MiB`), advancing `next_offset` strictly past complete events and returning `InvalidData` on oversized single lines instead of looping with zero progress.
+  - Replaced `field/poll`'s double whole-file `read_events().unwrap_or(0)` with a streaming `BufReader` line counter (`count_field_events`) that propagates I/O errors as JSON-RPC `-32000`.
+
 ## [0.34.16] - 2026-12-21
 
 ### Changed
