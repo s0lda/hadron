@@ -51,6 +51,7 @@ impl Chamber {
         self.load_settings_inputs(window, cx);
         self.refresh_custom_skills_in_background(cx);
         self.refresh_custom_themes_in_background(cx);
+        self.refresh_available_agents_in_background(cx);
         cx.notify();
     }
 
@@ -545,6 +546,12 @@ impl Chamber {
                 self.agy_bridge_probe = None;
                 self.http_model_probe = None;
                 self.refresh_custom_themes_in_background(cx);
+            }
+            SettingsTarget::Providers => {
+                self.acp_model_probe = None;
+                self.agy_bridge_probe = None;
+                self.http_model_probe = None;
+                self.refresh_available_agents_in_background(cx);
             }
             _ => {
                 self.acp_model_probe = None;

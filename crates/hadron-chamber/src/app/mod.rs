@@ -217,6 +217,8 @@ use providers::{
 };
 
 mod widgets;
+#[cfg(test)]
+pub(crate) use widgets::strip_comments_and_string_literals;
 use widgets::{
     control_button, drag_region, effective_presence_state, effort_tag, empty_hint,
     fallback_pick_image, format_num, frame_corner_radii, kv_row, log_row,
@@ -858,6 +860,10 @@ struct Chamber {
     _window_activation_sub: Subscription,
     _settings_subs: Vec<Subscription>,
     providers: Vec<ConfiguredQuark>,
+    /// Cached merged add-quark catalogue (compiled presets + ACP registry),
+    /// seeded once from `bundled_registry()` and refreshed off-thread when opening
+    /// Settings or entering `WizardState::PickPreset`.
+    cached_available_agents: Vec<hadron_gluon::adapter::registry::CatalogueEntry>,
     wizard_state: WizardState,
     /// Offered-model probe for the ACP quark whose Settings are open — drives the model
     /// dropdown. `None` for a non-ACP target or before the first probe. See `providers`.
@@ -2697,6 +2703,10 @@ impl Chamber {
             _window_activation_sub,
             _settings_subs,
             providers,
+            cached_available_agents:
+                hadron_gluon::adapter::registry::QuarkKind::available_agents_from_registry(
+                    hadron_gluon::adapter::registry::loader::bundled_registry().as_ref(),
+                ),
             wizard_state: WizardState::None,
             acp_model_probe: None,
             acp_probe_seq: 0,

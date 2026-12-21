@@ -2798,6 +2798,7 @@ impl Chamber {
         self.set_settings_target_and_reset_scroll(SettingsTarget::Providers);
         self.wizard_state = WizardState::PickPreset;
         self.load_settings_inputs(window, cx);
+        self.refresh_available_agents_in_background(cx);
         cx.notify();
     }
 

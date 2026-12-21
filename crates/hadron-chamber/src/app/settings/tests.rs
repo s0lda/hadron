@@ -654,3 +654,69 @@ fn custom_skills_helpers_sanitize_write_scan_and_remove() {
     assert_eq!(rescanned.len(), 2);
     assert!(rescanned.iter().any(|s| s.name == "shared-skill" && s.is_global));
 }
+
+#[test]
+fn fresh_bundled_wizard_catalogue_excludes_agoragentic() {
+    use hadron_gluon::adapter::registry::{loader, QuarkKind};
+    let bundled = loader::bundled_registry();
+    assert!(bundled.is_some(), "bundled ACP registry snapshot must parse");
+    let entries = QuarkKind::available_agents_from_registry(bundled.as_ref());
+    assert!(!entries.is_empty(), "bundled catalogue must not be empty");
+    assert!(
+        !entries.iter().any(|e| {
+            e.vendor.to_ascii_lowercase().contains("agoragentic")
+                || e.name.to_ascii_lowercase().contains("agoragentic")
+        }),
+        "fresh bundled-only wizard catalogue must not propose agoragentic"
+    );
+}
+
+fn find_sync_registry_calls_outside_bg_executor(prod_src: &str) -> Vec<(usize, String)> {
+    const FORBIDDEN: [&str; 3] = [
+        "available_agents(",
+        "load_cached_registry(",
+        "fetch_and_cache_registry(",
+    ];
+    let mut hits = Vec::new();
+    let mut pending_bg = false;
+    let mut bg_brace_depth = 0usize;
+
+    for (idx, line) in prod_src.lines().enumerate() {
+        let inside_bg = bg_brace_depth > 0;
+        if !inside_bg {
+            for needle in FORBIDDEN {
+                if line.contains(needle) {
+                    hits.push((idx + 1, line.trim().to_string()));
+                }
+            }
+        }
+        if line.contains(".background_executor()") {
+            pending_bg = true;
+        }
+        let opens = line.chars().filter(|&c| c == '{').count();
+        let closes = line.chars().filter(|&c| c == '}').count();
+        if bg_brace_depth > 0 {
+            bg_brace_depth = (bg_brace_depth + opens).saturating_sub(closes);
+        } else if pending_bg && opens > 0 {
+            bg_brace_depth = opens.saturating_sub(closes);
+            pending_bg = false;
+        }
+    }
+    hits
+}
+
+#[test]
+fn providers_rs_never_calls_available_agents_synchronously() {
+    // Non-vacuous check on the detector itself.
+    let bad = "fn render() { let _ = QuarkKind::available_agents(); }\n";
+    assert_eq!(find_sync_registry_calls_outside_bg_executor(bad).len(), 1);
+    let good = "cx.background_executor()\n    .spawn(async move {\n        QuarkKind::available_agents()\n    });\n";
+    assert!(find_sync_registry_calls_outside_bg_executor(good).is_empty());
+
+    let prod = crate::app::widgets::prod_code_only(include_str!("providers.rs"));
+    let hits = find_sync_registry_calls_outside_bg_executor(&prod);
+    assert!(
+        hits.is_empty(),
+        "providers.rs must not invoke registry/available_agents synchronously outside background_executor: {hits:?}"
+    );
+}

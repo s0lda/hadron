@@ -2157,9 +2157,9 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) use draft_tests::{
-    prod_code_only, prod_code_with_strings, strip_comments_and_string_literals,
-};
+pub(super) use draft_tests::{prod_code_only, prod_code_with_strings};
+#[cfg(test)]
+pub(crate) use draft_tests::strip_comments_and_string_literals;
 
 #[cfg(test)]
 mod draft_tests {
@@ -2748,7 +2748,7 @@ mod draft_tests {
     ///   tooltip strings (e.g. `releases.rs`) cannot trigger false positives or spoof API calls.
     /// - `strip_strings = false`: for raw-glyph and literal-ID checks so comments cannot
     ///   false-positive while UI string literals remain inspected.
-    pub(in crate::app) fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
+    pub(crate) fn strip_comments_and_string_literals(src: &str, strip_strings: bool) -> String {
         let mut out = String::with_capacity(src.len());
         let bytes = src.as_bytes();
         let mut i = 0usize;

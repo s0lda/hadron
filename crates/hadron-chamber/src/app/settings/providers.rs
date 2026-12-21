@@ -196,6 +196,26 @@ impl super::Chamber {
         .detach();
     }
 
+    /// Refresh the merged add-quark catalogue (`compiled presets + cached ACP registry`)
+    /// off the UI thread and notify when changed.
+    pub(in crate::app) fn refresh_available_agents_in_background(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let entries = cx
+                .background_executor()
+                .spawn(async move {
+                    hadron_gluon::adapter::registry::QuarkKind::available_agents()
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| {
+                if chamber.cached_available_agents != entries {
+                    chamber.cached_available_agents = entries;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Connect and probe an ACP agent in the background, automatically saving and adopting
     /// the quark upon successful model detection without requiring manual confirmation.
     pub(super) fn start_acp_preset_probe(
@@ -2737,6 +2757,7 @@ impl super::Chamber {
                             .child(text_button("add-quark", "Add Quark").on_click(cx.listener(
                                 |this, _, _window, cx| {
                                     this.wizard_state = WizardState::PickPreset;
+                                    this.refresh_available_agents_in_background(cx);
                                     cx.notify();
                                 },
                             ))),
@@ -2755,20 +2776,17 @@ impl super::Chamber {
                     )
             }
             WizardState::PickPreset => {
-                // The merged catalogue: compiled presets + the published ACP registry,
-                // so "seat an agent" can offer any registry agent with no CLI install —
-                // not just the ones we've hand-written a preset for. `available_presets`
-                // only ever saw the compiled list; extending that one view rather than
-                // keeping a second is the point (see `available_agents`'s doc comment).
-                let entries = hadron_gluon::adapter::registry::QuarkKind::available_agents();
-
+                // The cached merged catalogue: compiled presets + published ACP registry,
+                // seeded from `bundled_registry()` and refreshed off-thread via
+                // `refresh_available_agents_in_background` so render never touches disk.
                 // Case-insensitive substring match on name + command. Empty filter shows
                 // all. (A custom provider is added via the "Custom CLI…" option, which
                 // has its own working wizard — the old empty-command "Custom command…"
                 // escape hatch was a dead end and has been removed.)
                 let filter = self.preset_filter.read(cx).value().trim().to_lowercase();
-                let entries: Vec<_> = entries
-                    .into_iter()
+                let entries: Vec<_> = self
+                    .cached_available_agents
+                    .iter()
                     .filter(|e| {
                         let command_line = e
                             .command
@@ -2926,14 +2944,14 @@ impl super::Chamber {
                     // not download and execute a third-party archive, so this row is a
                     // real agent worth listing but stays greyed and unclickable rather
                     // than offering a command that cannot work.
-                    let row = match entry.command {
+                    let row = match &entry.command {
                         Some((program, args)) => {
                             let preset = AgentDescriptor {
                                 id: entry.vendor.clone(),
                                 name: entry.name.clone(),
                                 description: entry.description.clone(),
-                                command: program,
-                                args,
+                                command: program.clone(),
+                                args: args.clone(),
                             };
                             row.hover(|s| s.bg(theme::bg_surface_raised()))
                                 .cursor_pointer()
