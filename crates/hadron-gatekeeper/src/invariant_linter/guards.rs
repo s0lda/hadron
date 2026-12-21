@@ -1433,6 +1433,21 @@ fn extract_receiver_ident(before_dot: &str) -> Option<&str> {
     Some(ident)
 }
 
+/// Returns `true` when `code` contains a `.take(...)` call with a non-empty argument
+/// (e.g. `Read::take(MAX_BYTES)` or multi-line `.take(\n MAX_BYTES)`), while rejecting
+/// zero-argument `Option::take()` calls such as `child.stderr.take()`.
+fn has_bounded_take(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(idx) = rest.find(".take(") {
+        let after = &rest[idx + ".take(".len()..];
+        if !after.trim_start().starts_with(')') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 /// Tracks `.take(...)` bounds and `stdin()` chains across single- and multi-line Rust
 /// expressions to block newly added unbounded `.read_to_end(` or `stdin().read_to_string(`
 /// calls in production code.
@@ -1467,96 +1482,105 @@ impl UnboundedStreamReadTracker {
         const STDIN_CALL: &str = concat!("std", "in()");
 
         let code = strip_line_comments_and_strings(trimmed);
-        let let_ident = extract_let_binding_ident(&code);
+        let parts: Vec<&str> = code.split(';').collect();
+        let last_idx = parts.len().saturating_sub(1);
+        let mut violated = false;
 
-        if is_added {
-            let mut violated = false;
+        for (idx, seg) in parts.iter().enumerate() {
+            let ends_stmt = idx < last_idx;
+            let seg_let_ident = extract_let_binding_ident(seg);
 
-            if let Some(pos) = code.find(READ_TO_END_CALL) {
-                let before = &code[..pos];
-                let crosses_stmt = before.contains(';');
-                let stmt_prefix = before.rsplit(';').next().unwrap_or(before);
-                let bounded_inline = stmt_prefix.contains(".take(");
-                let bounded_chain = !crosses_stmt && self.in_take_chain;
-                let bounded_var = extract_receiver_ident(stmt_prefix)
-                    .is_some_and(|ident| self.bounded_vars.contains(ident));
-                if !bounded_inline && !bounded_chain && !bounded_var {
-                    violated = true;
-                }
-            }
-
-            if !violated {
-                if let Some(pos) = code.find(READ_TO_STRING_CALL) {
-                    let before = &code[..pos];
-                    let crosses_stmt = before.contains(';');
-                    let stmt_prefix = before.rsplit(';').next().unwrap_or(before);
-                    let bounded_inline = stmt_prefix.contains(".take(");
-                    let bounded_chain = !crosses_stmt && self.in_take_chain;
-                    let from_stdin_inline = stmt_prefix.contains(STDIN_CALL);
-                    let from_stdin_chain = !crosses_stmt && self.in_stdin_chain;
-                    let from_stdin_var = extract_receiver_ident(stmt_prefix)
-                        .is_some_and(|ident| self.stdin_vars.contains(ident));
-                    if (from_stdin_inline || from_stdin_chain || from_stdin_var)
-                        && !bounded_inline
-                        && !bounded_chain
-                    {
+            if is_added && !violated {
+                if let Some(pos) = seg.find(READ_TO_END_CALL) {
+                    let before = &seg[..pos];
+                    let crosses_brace = before.contains('{') || before.contains('}');
+                    let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                    let bounded_inline = has_bounded_take(expr_prefix);
+                    let bounded_chain = !crosses_brace && self.in_take_chain;
+                    let bounded_var = extract_receiver_ident(expr_prefix)
+                        .is_some_and(|ident| self.bounded_vars.contains(ident));
+                    if !bounded_inline && !bounded_chain && !bounded_var {
                         violated = true;
+                    }
+                }
+
+                if !violated {
+                    if let Some(pos) = seg.find(READ_TO_STRING_CALL) {
+                        let before = &seg[..pos];
+                        let crosses_brace = before.contains('{') || before.contains('}');
+                        let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                        let bounded_inline = has_bounded_take(expr_prefix);
+                        let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let from_stdin_inline = expr_prefix.contains(STDIN_CALL);
+                        let from_stdin_chain = !crosses_brace && self.in_stdin_chain;
+                        let from_stdin_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.stdin_vars.contains(ident));
+                        if (from_stdin_inline || from_stdin_chain || from_stdin_var)
+                            && !bounded_inline
+                            && !bounded_chain
+                        {
+                            violated = true;
+                        }
                     }
                 }
             }
 
-            if violated {
-                push_unless_waived(
-                    violations,
-                    trimmed,
-                    None,
-                    InvariantViolation {
-                        rule_name: UNBOUNDED_STREAM_READ_RULE.to_string(),
-                        file_path: file_path.to_string(),
-                        line_number,
-                        snippet: format!(
-                            "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string"
-                        ),
-                    },
-                );
+            // Update tracker state across both context and added lines.
+            let active_let = seg_let_ident
+                .clone()
+                .or_else(|| self.pending_let_var.clone());
+            let has_take = has_bounded_take(seg);
+            let has_stdin = seg.contains(STDIN_CALL);
+
+            if let Some(ref var) = active_let {
+                if has_take || self.in_take_chain {
+                    self.bounded_vars.insert(var.clone());
+                    self.stdin_vars.remove(var);
+                } else if has_stdin || self.in_stdin_chain {
+                    self.stdin_vars.insert(var.clone());
+                    self.bounded_vars.remove(var);
+                } else if seg_let_ident.is_some() {
+                    self.bounded_vars.remove(var);
+                    self.stdin_vars.remove(var);
+                }
             }
-        }
 
-        // Update tracker state across both context and added lines.
-        let active_let = let_ident.or_else(|| self.pending_let_var.clone());
-        let tail_after_semi = code.rsplit(';').next().unwrap_or(&code);
-        let has_take = code.contains(".take(");
-        let has_stdin = code.contains(STDIN_CALL);
-
-        if let Some(ref var) = active_let {
-            if has_take || self.in_take_chain {
-                self.bounded_vars.insert(var.clone());
-                self.stdin_vars.remove(var);
-            } else if has_stdin || self.in_stdin_chain {
-                self.stdin_vars.insert(var.clone());
-                self.bounded_vars.remove(var);
-            }
-        }
-
-        if code.contains(';') || code.contains('{') || code.contains('}') {
-            self.in_take_chain = tail_after_semi.contains(".take(")
-                && !tail_after_semi.contains('{')
-                && !tail_after_semi.contains('}');
-            self.in_stdin_chain = tail_after_semi.contains(STDIN_CALL)
-                && !tail_after_semi.contains(".take(")
-                && !tail_after_semi.contains('{')
-                && !tail_after_semi.contains('}');
-            self.pending_let_var = extract_let_binding_ident(tail_after_semi);
-        } else {
-            if has_take {
-                self.in_take_chain = true;
+            if ends_stmt {
+                self.in_take_chain = false;
                 self.in_stdin_chain = false;
-            } else if has_stdin {
-                self.in_stdin_chain = true;
+                self.pending_let_var = None;
+            } else if seg.contains('{') || seg.contains('}') {
+                let tail = seg.rsplit(['{', '}']).next().unwrap_or(seg);
+                self.in_take_chain = has_bounded_take(tail);
+                self.in_stdin_chain = tail.contains(STDIN_CALL) && !self.in_take_chain;
+                self.pending_let_var = extract_let_binding_ident(tail);
+            } else {
+                if has_take {
+                    self.in_take_chain = true;
+                    self.in_stdin_chain = false;
+                } else if has_stdin {
+                    self.in_stdin_chain = true;
+                }
+                if active_let.is_some() {
+                    self.pending_let_var = active_let;
+                }
             }
-            if active_let.is_some() {
-                self.pending_let_var = active_let;
-            }
+        }
+
+        if violated {
+            push_unless_waived(
+                violations,
+                trimmed,
+                None,
+                InvariantViolation {
+                    rule_name: UNBOUNDED_STREAM_READ_RULE.to_string(),
+                    file_path: file_path.to_string(),
+                    line_number,
+                    snippet: format!(
+                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string"
+                    ),
+                },
+            );
         }
     }
 }

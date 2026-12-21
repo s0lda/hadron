@@ -2477,3 +2477,43 @@ diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/exampl
     assert!(violations[3].snippet.contains("bound_var_stdin"));
     assert!(violations[4].snippet.contains("second_stmt"));
 }
+
+#[test]
+fn test_unbounded_stream_read_guard_rejects_option_take_and_handles_same_line_let() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src/adapter/runner.rs
++++ b/crates/hadron-gluon/src/adapter/runner.rs
+@@ -400,1 +400,22 @@ fn stderr_examples()
++    // Zero-arg Option::take() must NOT satisfy the Read::take(limit) bound:
++    let _ = child.stderr.take().unwrap().read_to_end(&mut bypass_inline);
++    let _ = child.stderr.take(  ).unwrap().read_to_end(&mut bypass_ws);
++    let mut p = child.stderr.take().unwrap();
++    let _ = p.read_to_end(&mut bypass_var);
++    let mut p2 = child.stderr.take().unwrap(); p2.read_to_end(&mut bypass_same_line);
++    if let Some(mut p3) = child.stderr.take() { p3.read_to_end(&mut bypass_if_let); }
++    // Option::take() followed by an explicit Read::take(limit) MUST pass:
++    let _ = child.stderr.take().unwrap().take(MAX_BYTES as u64).read_to_end(&mut ok_double_take);
++    // Single-line bounded let + read_to_end MUST pass:
++    let mut r = f.take(MAX_BYTES as u64); r.read_to_end(&mut ok_same_line_var);
++    // Multi-line .take(\\n cap\\n) MUST pass:
++    let _ = f.take(
++        MAX_BYTES as u64,
++    ).read_to_end(&mut ok_multiline_take);
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Unbounded Stream Read Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        5,
+        "expected all 5 Option::take() bypass patterns blocked and all 3 bounded patterns allowed, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("bypass_inline"));
+    assert!(violations[1].snippet.contains("bypass_ws"));
+    assert!(violations[2].snippet.contains("bypass_var"));
+    assert!(violations[3].snippet.contains("bypass_same_line"));
+    assert!(violations[4].snippet.contains("bypass_if_let"));
+}
