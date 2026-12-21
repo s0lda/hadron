@@ -216,6 +216,55 @@ impl Drop for ChildProcessGuard {
     }
 }
 
+/// Maximum subprocess stderr tail bytes retained in memory.
+const MAX_SUBPROCESS_STDERR_BYTES: usize = 256 * 1024;
+const STDERR_TRUNCATED_PREFIX: &str = "[stderr truncated; showing tail]\n";
+
+/// Drain `pipe` completely (so the child cannot stall on a full pipe buffer) while
+/// retaining only the latest `max_bytes` tail bytes.
+async fn read_bounded_stderr_tail<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut chunk = [0u8; 8192];
+    let mut tail: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let data = &chunk[..n];
+                if max_bytes == 0 {
+                    truncated = true;
+                    continue;
+                }
+                if data.len() >= max_bytes {
+                    if !tail.is_empty() || data.len() > max_bytes {
+                        truncated = true;
+                    }
+                    tail.clear();
+                    tail.extend_from_slice(&data[data.len() - max_bytes..]);
+                } else {
+                    let new_len = tail.len() + data.len();
+                    if new_len > max_bytes {
+                        truncated = true;
+                        tail.drain(..new_len - max_bytes);
+                    }
+                    tail.extend_from_slice(data);
+                }
+            }
+        }
+    }
+    let body = String::from_utf8_lossy(&tail);
+    if truncated {
+        format!("{STDERR_TRUNCATED_PREFIX}{body}")
+    } else {
+        body.into_owned()
+    }
+}
+
 /// Timeout for reaping `HADRON_WSL_TAG` Linux descendants inside WSL.
 const WSL_REAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -350,17 +399,16 @@ impl CliRunner for ProcessRunner {
         }
 
         if let Some(stream_spec) = &inv.stream {
-            use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+            use tokio::io::AsyncBufReadExt;
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
             let stream_format = stream_spec.format.clone();
 
             let stderr_fut = async move {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = stderr_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
+                match stderr_pipe {
+                    Some(pipe) => read_bounded_stderr_tail(pipe, MAX_SUBPROCESS_STDERR_BYTES).await,
+                    None => String::new(),
                 }
-                String::from_utf8_lossy(&buf).into_owned()
             };
             let stdout_fut = async move {
                 let mut usage = None;
@@ -484,7 +532,7 @@ impl CliRunner for ProcessRunner {
         on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send),
     ) -> anyhow::Result<CliResult> {
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         let wsl_parsed = hadron_lattice::wsl::parse_wsl_unc_path(&inv.cwd);
         let (prog, args) = inv.resolve_execution_command();
@@ -563,11 +611,10 @@ impl CliRunner for ProcessRunner {
         let stderr_pipe = child.stderr.take();
 
         let stderr_handle = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf).await;
+            match stderr_pipe {
+                Some(pipe) => read_bounded_stderr_tail(pipe, MAX_SUBPROCESS_STDERR_BYTES).await,
+                None => String::new(),
             }
-            String::from_utf8_lossy(&buf).into_owned()
         });
         let stdout_fut = async move {
             let mut stdout_accumulated = String::new();
@@ -1290,6 +1337,26 @@ mod tests {
         assert_eq!(super::WSL_REAP_DEADLINE, std::time::Duration::from_secs(5));
         // Empty tag is a fast no-op.
         super::reap_wsl_tagged_processes("Ubuntu-24.04", "");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stderr_tail_handles_under_exact_and_over_cap() {
+        let under = super::read_bounded_stderr_tail(std::io::Cursor::new(b"short err"), 32).await;
+        assert_eq!(under, "short err");
+
+        let exact_bytes = vec![b'e'; 32];
+        let exact = super::read_bounded_stderr_tail(std::io::Cursor::new(exact_bytes), 32).await;
+        assert_eq!(exact, "e".repeat(32));
+        assert!(!exact.contains("truncated"));
+
+        // Over-cap multi-chunk input must drain completely and preserve the final tail bytes.
+        let mut big = vec![b'x'; 20_000];
+        let marker = b"TAIL-QUOTA-429";
+        big.extend_from_slice(marker);
+        let over = super::read_bounded_stderr_tail(std::io::Cursor::new(big), 64).await;
+        assert!(over.starts_with(super::STDERR_TRUNCATED_PREFIX), "got: {over}");
+        assert!(over.ends_with("TAIL-QUOTA-429"), "got: {over}");
+        assert_eq!(over.len(), super::STDERR_TRUNCATED_PREFIX.len() + 64);
     }
 }
 

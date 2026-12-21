@@ -190,9 +190,17 @@ impl RpcDispatcher {
                     Ok((events, next_offset, total_hint)) => {
                         let total_count = match total_hint {
                             Some(total) => total,
-                            None => hadron_lattice::io::read_events(field)
-                                .map(|e| e.len())
-                                .unwrap_or(0),
+                            None => match count_field_events(field) {
+                                Ok(total) => total,
+                                Err(e) => {
+                                    return JsonRpcResponse::error(
+                                        &request.id,
+                                        -32000,
+                                        e.to_string(),
+                                        None,
+                                    );
+                                }
+                            },
                         };
                         JsonRpcResponse::success(
                             &request.id,
@@ -216,17 +224,82 @@ impl RpcDispatcher {
     }
 }
 
+/// Maximum bytes read from `field.jsonl` per `field/poll` RPC request (and max single line length).
+pub(super) const MAX_FIELD_POLL_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Count complete JSONL events in `field` by streaming one line at a time without
+/// allocating a whole-file `Vec<Event>`. Returns `Ok(0)` when the file does not exist.
+pub(super) fn count_field_events(field: &std::path::Path) -> std::io::Result<usize> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let file = match std::fs::File::open(field) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line_bytes = Vec::new();
+    let mut count = 0usize;
+    loop {
+        line_bytes.clear();
+        let n = (&mut reader)
+            .take(MAX_FIELD_POLL_READ_BYTES.saturating_add(1))
+            .read_until(b'\n', &mut line_bytes)?;
+        if n == 0 {
+            break;
+        }
+        if line_bytes.len() as u64 > MAX_FIELD_POLL_READ_BYTES && !line_bytes.ends_with(b"\n") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("field event line exceeds {MAX_FIELD_POLL_READ_BYTES} byte read cap"),
+            ));
+        }
+        if !line_bytes.ends_with(b"\n") {
+            break;
+        }
+        let Ok(raw) = std::str::from_utf8(&line_bytes) else {
+            continue;
+        };
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<hadron_lattice::Event>(text).is_ok() {
+            count += 1;
+        } else {
+            let iter =
+                serde_json::Deserializer::from_str(text).into_iter::<hadron_lattice::Event>();
+            for item in iter {
+                if item.is_ok() {
+                    count += 1;
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
 /// Read a page of complete events from `field` starting at byte `offset`, returning
 /// `(events, next_offset, total_count_hint)`.
 ///
-/// When `limit` truncates the slice, `next_offset` advances only to the byte offset
-/// immediately after the last returned event so subsequent polls never skip unread
-/// events. When `offset == 0`, `total_count_hint` is computed in the same pass to
-/// avoid a redundant whole-file read.
+/// When `limit` or `MAX_FIELD_POLL_READ_BYTES` truncates the slice, `next_offset`
+/// advances only to the byte offset immediately after the last returned complete event
+/// so subsequent polls never skip unread events. When `offset == 0` and EOF was reached
+/// within the read cap, `total_count_hint` is computed in the same pass to avoid a
+/// redundant scan.
 fn poll_field_page(
     field: &std::path::Path,
     offset: u64,
     limit: Option<usize>,
+) -> std::io::Result<(Vec<hadron_lattice::Event>, u64, Option<usize>)> {
+    poll_field_page_bounded(field, offset, limit, MAX_FIELD_POLL_READ_BYTES)
+}
+
+pub(super) fn poll_field_page_bounded(
+    field: &std::path::Path,
+    offset: u64,
+    limit: Option<usize>,
+    max_read_bytes: u64,
 ) -> std::io::Result<(Vec<hadron_lattice::Event>, u64, Option<usize>)> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -239,9 +312,20 @@ fn poll_field_page(
     };
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    file.take(max_read_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    let hit_read_cap = buf.len() as u64 > max_read_bytes;
+    if hit_read_cap {
+        buf.truncate(max_read_bytes as usize);
+    }
 
     let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        if hit_read_cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("field event line at offset {offset} exceeds {max_read_bytes} byte poll read cap"),
+            ));
+        }
         let total_hint = if offset == 0 { Some(0) } else { None };
         return Ok((Vec::new(), offset, total_hint));
     };
@@ -303,7 +387,7 @@ fn poll_field_page(
     } else {
         offset + complete.len() as u64
     };
-    let total_hint = if offset == 0 {
+    let total_hint = if offset == 0 && !hit_read_cap {
         Some(total_in_slice)
     } else {
         None

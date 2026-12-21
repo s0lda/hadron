@@ -612,3 +612,119 @@ async fn test_rpc_server_daemon_subscribe_push_stream_and_disconnect() {
         .expect("server join");
 }
 
+#[test]
+fn test_poll_field_page_bounded_paginates_across_cap_and_rejects_oversized_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let field_path = tmp.path().join("field.jsonl");
+
+    let ev1 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "alpha payload 1".into() },
+    );
+    let ev2 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "beta payload 2".into() },
+    );
+    let ev3 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "gamma payload 3".into() },
+    );
+    hadron_lattice::io::append_events(&field_path, &[ev1.clone(), ev2.clone(), ev3.clone()]).unwrap();
+
+    let line1_len = serde_json::to_string(&ev1).unwrap().len() as u64 + 1;
+    let line2_len = serde_json::to_string(&ev2).unwrap().len() as u64 + 1;
+    // Cap fits ev1 and part of ev2, forcing pagination across the cap boundary.
+    let cap = line1_len + (line2_len / 2);
+
+    let (p1, off1, hint1) = poll_field_page_bounded(&field_path, 0, None, cap).unwrap();
+    assert_eq!(p1.len(), 1);
+    assert_eq!(p1[0].id, ev1.id);
+    assert_eq!(off1, line1_len);
+    assert_eq!(hint1, None, "cap-truncated page must not claim total_count");
+
+    let (p2, off2, hint2) = poll_field_page_bounded(&field_path, off1, None, cap).unwrap();
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0].id, ev2.id);
+    assert_eq!(off2, line1_len + line2_len);
+    assert_eq!(hint2, None);
+
+    let (p3, off3, hint3) = poll_field_page_bounded(&field_path, off2, None, cap).unwrap();
+    assert_eq!(p3.len(), 1);
+    assert_eq!(p3[0].id, ev3.id);
+    assert!(off3 > off2);
+    assert_eq!(hint3, None);
+
+    // A single event line exceeding the cap returns InvalidData instead of looping at offset 0.
+    let err = poll_field_page_bounded(&field_path, 0, None, line1_len - 5).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("exceeds"), "got: {err}");
+}
+
+#[tokio::test]
+async fn test_count_field_events_parity_missing_and_error_propagation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing.jsonl");
+    assert_eq!(count_field_events(&missing).unwrap(), 0);
+
+    let field_path = tmp.path().join("field.jsonl");
+    let ev1 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "one".into() },
+    );
+    let ev2 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "two".into() },
+    );
+    let ev3 = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "three".into() },
+    );
+    let mut raw = String::new();
+    raw.push_str(&serde_json::to_string(&ev1).unwrap());
+    raw.push('\n');
+    raw.push_str("not valid json\n");
+    // Concatenated objects on one line (matches poll_field_page fallback).
+    raw.push_str(&serde_json::to_string(&ev2).unwrap());
+    raw.push_str(&serde_json::to_string(&ev3).unwrap());
+    raw.push('\n');
+    std::fs::write(&field_path, raw).unwrap();
+
+    assert_eq!(count_field_events(&field_path).unwrap(), 3);
+
+    // Calling count_field_events on a directory returns Err rather than swallowing to 0.
+    let dir_path = tmp.path().join("as_dir");
+    std::fs::create_dir(&dir_path).unwrap();
+    assert!(count_field_events(&dir_path).is_err());
+
+    // Passing offset > 0 forces the dispatcher to call count_field_events and surface errors as -32000.
+    let bus = ActorBus::new(4);
+    let dispatcher = RpcDispatcher::new(bus).with_field_and_wake(field_path.clone(), mpsc::channel(1).0);
+    let line1_len = serde_json::to_string(&ev1).unwrap().len() as u64 + 1;
+    let res = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/poll",
+            serde_json::json!({ "offset": line1_len }),
+        ))
+        .await;
+    assert!(res.error.is_none());
+    let val = res.result.unwrap();
+    assert_eq!(val["total_count"], 3);
+    assert_eq!(val["events"].as_array().unwrap().len(), 2);
+
+    // Triggering error on a directory field_path surfaces JSON-RPC -32000.
+    let bad_dispatcher = RpcDispatcher::new(ActorBus::new(4)).with_field_and_wake(dir_path, mpsc::channel(1).0);
+    let bad_res = bad_dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/poll",
+            serde_json::json!({ "offset": 0 }),
+        ))
+        .await;
+    assert_eq!(bad_res.error.expect("expected RPC error").code, -32000);
+}
+

@@ -119,6 +119,26 @@ fn persist(payload: &str, out_env: Option<PathBuf>, cwd: Option<&Path>) -> Vec<P
     written
 }
 
+/// Maximum stdin bytes accepted by the `--statusline` shim before falling back cleanly.
+const MAX_STATUSLINE_STDIN_BYTES: usize = 256 * 1024;
+
+fn read_bounded_stdin<R: std::io::Read>(reader: R, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("statusline stdin exceeds {max_bytes} byte cap"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// The `hadron-gluon --statusline` entry point: read agy's payload from stdin, save
 /// it where the turn can find it, and print a status line (the human's own, if we
 /// displaced one).
@@ -127,10 +147,13 @@ fn persist(payload: &str, out_env: Option<PathBuf>, cwd: Option<&Path>) -> Vec<P
 /// terminal, and a shim that errors out would be hadron breaking a tool it does not
 /// own.
 pub fn run_shim() -> anyhow::Result<()> {
-    use std::io::Read;
-
-    let mut payload = String::new();
-    std::io::stdin().read_to_string(&mut payload)?;
+    let payload = match read_bounded_stdin(std::io::stdin(), MAX_STATUSLINE_STDIN_BYTES) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("hadron");
+            return Ok(());
+        }
+    };
 
     let telemetry = parse_agy_statusline(&payload).ok();
     // The payload names its own cwd; that is the key the adapter looks up.
@@ -413,5 +436,29 @@ mod tests {
             err.to_string().contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn read_bounded_stdin_accepts_empty_and_normal_and_rejects_oversized() {
+        let empty = read_bounded_stdin(std::io::Cursor::new(b""), 32).unwrap();
+        assert_eq!(empty, "");
+
+        let exact = "a".repeat(32);
+        assert_eq!(
+            read_bounded_stdin(std::io::Cursor::new(exact.as_bytes()), 32).unwrap(),
+            exact
+        );
+
+        let normal = read_bounded_stdin(std::io::Cursor::new(LIVE_PAYLOAD), MAX_STATUSLINE_STDIN_BYTES).unwrap();
+        assert_eq!(normal, LIVE_PAYLOAD);
+
+        let oversized = vec![b'x'; 33];
+        let err = read_bounded_stdin(std::io::Cursor::new(&oversized), 32).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("32 byte cap"), "got: {err}");
+
+        let invalid_utf8 = [0xff, 0xfe];
+        let utf8_err = read_bounded_stdin(std::io::Cursor::new(&invalid_utf8), 32).unwrap_err();
+        assert_eq!(utf8_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

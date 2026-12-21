@@ -76,6 +76,18 @@ fn should_skip_dir(name: &str, rel_prefix: &str) -> bool {
         || name == ".hadron"
 }
 
+fn read_bounded_scout_file<R: Read>(reader: R, max_bytes: u64, size_hint: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(size_hint.min(max_bytes) as usize);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn scan_repo_sync(repo_root: &Path, tokens: &[String]) -> (usize, Vec<(usize, String)>) {
     let mut files_scanned = 0usize;
     let mut scored_hits: Vec<(usize, String)> = Vec::new();
@@ -125,13 +137,12 @@ fn scan_repo_sync(repo_root: &Path, tokens: &[String]) -> (usize, Vec<(usize, St
                 continue;
             }
 
-            let Ok(mut file) = fs::File::open(&path) else {
+            let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            if file.read_to_end(&mut buf).is_err() {
+            let Some(buf) = read_bounded_scout_file(file, MAX_SCOUT_FILE_BYTES, meta.len()) else {
                 continue;
-            }
+            };
             let probe_len = buf.len().min(4096);
             if buf[..probe_len].contains(&0) {
                 continue;
@@ -222,4 +233,25 @@ pub async fn spawn_ephemeral_scout(
         findings,
         created_no_worktree: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_scout_file_rejects_post_stat_growth_past_cap() {
+        let exact = vec![b'a'; 16];
+        assert_eq!(
+            read_bounded_scout_file(std::io::Cursor::new(&exact), 16, 4).as_deref(),
+            Some(exact.as_slice())
+        );
+
+        // Simulates a file that grew between metadata() (`size_hint = 4`) and read_to_end().
+        let grown = vec![b'b'; 32];
+        assert_eq!(
+            read_bounded_scout_file(std::io::Cursor::new(&grown), 16, 4),
+            None
+        );
+    }
 }
