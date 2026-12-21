@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.16",
+        date: Some("2026-12-21"),
+        added: &[],
+        changed: &[
+            "Compatible Dependency Upgrades (deps): Applied 8 compatible updates including gpui-component/gpui-base/gpui-kit-assets 1.1.0, tokio 1.55.0, base62 2.3.0, notify-rust 4.19.1, and ordered-stream 0.2.1 while keeping gpui pinned at 0.3.0",
+            "Cross-Platform Home-Directory SSOT (workspace): Consolidated raw HOME/USERPROFILE env lookups onto hadron_lattice user_home_dir/user_hadron_dir across gluon, gatekeeper, forge-mcp, and chamber while keeping platform-specific sandbox and Cargo guards intact",
+        ],
+        fixed: &[
+            "ACP Registry Stale-Cache Precedence & Retryable Refresh (hadron-gluon): Added build-time HADRON_BUNDLED_ACP_REGISTRY_EPOCH precedence so pre-upgrade cached registries and older Zed fallbacks never shadow newer bundled snapshots, replaced the permanent one-shot refresh latch with a 10-minute retry cooldown + RAII guard, passed -fsSL to curl, and added cross-platform macOS/Windows/Linux Zed fallback paths",
+            "Claim Auditor Sentence-Period Parsing (hadron-gatekeeper): Stopped unquoted command prefix extraction at sentence-ending periods while preserving paths and globs like tests/test_foo.py and go test ./...",
+        ],
+    },
+    Release {
         version: "0.34.15",
         date: Some("2026-12-21"),
         added: &[],

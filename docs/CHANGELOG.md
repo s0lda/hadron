@@ -5,6 +5,21 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.16] - 2026-12-21
+
+### Changed
+- **Compatible Dependency Upgrades (`deps`, `Cargo.lock`)**:
+  - Applied 8 compatible crate updates (`gpui-base`, `gpui-component`, `gpui-component-macros`, and `gpui-kit-assets` `1.0.0 → 1.1.0`; `tokio` `1.54.2 → 1.55.0`; `base62` `2.2.6 → 2.3.0`; `notify-rust` `4.19.0 → 4.19.1`; `ordered-stream` `0.2.0 → 0.2.1`) while preserving exact `=0.3.0` pins for `gpui`, `gpui_platform`, and `gpui_renderer_wgpu`.
+- **Workspace Home-Directory SSOT Consolidation (`hadron-gluon`, `hadron-gatekeeper`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Consolidated remaining raw `HOME`/`USERPROFILE` environment lookups onto `hadron_lattice::user_home_dir()` and `user_hadron_dir()` across `engine/nucleus.rs`, `worktree.rs`, `adapter/cli_stream.rs`, `sandbox.rs`, `tools/semantic.rs`, `vcs/mod.rs`, and `sys.rs` while preserving `sandbox.rs`'s Linux `starts_with('/')` guard and Windows Cargo `%USERPROFILE%\.cargo` resolution.
+
+### Fixed
+- **ACP Registry Stale-Cache Precedence, Retryable Refresh & Cross-Platform Fallback (`hadron-gluon`)**:
+  - Emitted `HADRON_BUNDLED_ACP_REGISTRY_EPOCH` from `crates/hadron-gluon/build.rs` and added `bundled_registry_epoch()`, pure `select_registry_source()`, and bundle-aware `is_registry_cache_stale()` in `adapter/registry/loader.rs` so pre-upgrade `~/.hadron/acp_registry.json` caches and older Zed fallback copies never shadow newer bundled registry snapshots (preventing upgraded installs from serving withdrawn entries like `agoragentic-acp`).
+  - Replaced the permanent one-shot `REFRESH_STARTED` latch with a poison-resilient `Mutex<RefreshState>` (10-minute retry cooldown + RAII `InFlightGuard`), added `-f` (`-fsSL`) to `curl`, prevented refresh re-entrancy via `load_cached_registry_without_refresh()`, and made Zed fallback paths cross-platform across Linux, macOS, and Windows.
+- **Unquoted Command Sentence-Boundary Parsing (`hadron-gatekeeper`)**:
+  - Updated `claim_auditor::extract_unquoted_command_prefix` to stop at sentence-ending periods followed by whitespace or EOL while preserving file paths and globs (`tests/test_foo.py`, `go test ./...`, `pytest .`).
+
 ## [0.34.15] - 2026-12-21
 
 ### Security
