@@ -3219,8 +3219,134 @@ impl super::Chamber {
                     )
                     .when_some(red_gate_quark(m), |this, quark| {
                         this.child(self.gate_triage_card(ix, &quark, &m.body, chamber_entity.clone()))
+                    })
+                    .when_some(self.view.message_event_id(ix), |this, target_event_id| {
+                        this.child(self.render_reaction_bar(
+                            ix,
+                            target_event_id,
+                            chamber_entity.clone(),
+                        ))
                     }),
             )
+    }
+
+    /// Compact clickable reaction pills + subtle quick-react buttons beneath a chat
+    /// message. Reads strictly from in-memory `self.view.reactions_for_message(ix)`
+    /// (zero disk I/O, zero global statics) and dispatches non-waking `toggle_reaction`.
+    fn render_reaction_bar(
+        &self,
+        ix: usize,
+        target_event_id: hadron_lattice::Ulid,
+        chamber_entity: Entity<Self>,
+    ) -> impl IntoElement {
+        let chips = self.view.reactions_for_message(ix);
+        let quick_emojis = quick_react_candidates(chips);
+
+        let mut bar = h_flex()
+            .id(SharedString::from(format!("chat-reactions-{ix}")))
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .mt_0p5();
+
+        for (chip_ix, chip) in chips.iter().enumerate() {
+            let emoji_label = chip.emoji.clone();
+            let emoji_click = chip.emoji.clone();
+            let count_label = chip.count.to_string();
+            let human_reacted = chip.human_reacted;
+            let tip = SharedString::from(crate::model::format_reaction_tooltip(chip, |actor_id| {
+                self.resolve_identity(actor_id).name
+            }));
+            let ent = chamber_entity.clone();
+
+            let (bg, border, hover_bg, count_color): (gpui::Hsla, gpui::Hsla, gpui::Hsla, gpui::Hsla) =
+                if human_reacted {
+                    (
+                        theme::accent_soft().into(),
+                        theme::accent().opacity(0.45).into(),
+                        theme::accent().opacity(0.22).into(),
+                        theme::accent().into(),
+                    )
+                } else {
+                    (
+                        theme::bg_surface().into(),
+                        theme::glass_highlight(),
+                        theme::bg_surface_raised().into(),
+                        theme::text_secondary().into(),
+                    )
+                };
+
+            bar = bar.child(
+                h_flex()
+                    .id(SharedString::from(format!("chat-react-pill-{ix}-{chip_ix}")))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _window, cx| {
+                        let e = emoji_click.clone();
+                        ent.update(cx, |this, cx| {
+                            this.toggle_reaction(target_event_id, &e, cx);
+                        });
+                    })
+                    .child(div().text_xs().child(emoji_label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if human_reacted {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(count_color)
+                            .child(count_label),
+                    ),
+            );
+        }
+
+        for (q_ix, &emoji) in quick_emojis.iter().enumerate() {
+            let ent = chamber_entity.clone();
+            let tip = SharedString::from(format!("React with {emoji}"));
+            bar = bar.child(
+                h_flex()
+                    .id(SharedString::from(format!("chat-quick-react-{ix}-{q_ix}")))
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .opacity(0.45)
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.opacity(1.0)
+                            .bg(theme::bg_surface_raised())
+                            .border_color(theme::glass_highlight())
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _window, cx| {
+                        ent.update(cx, |this, cx| {
+                            this.toggle_reaction(target_event_id, emoji, cx);
+                        });
+                    })
+                    .child(div().text_xs().child(emoji)),
+            );
+        }
+
+        bar
     }
 
     /// Action bar under a red merge-gate notice. Every handler goes through an
@@ -3446,6 +3572,48 @@ fn promote_lesson_fields(text: &str, fallback_ts: i64) -> (String, String) {
             desc
         },
     )
+}
+
+/// Quick-react palette candidates for a message: [`hadron_lattice::DEFAULT_REACTION_EMOJIS`]
+/// excluding emojis that already have an active [`crate::model::ReactionChip`] on the row
+/// (clicking the active chip already toggles it).
+pub(super) fn quick_react_candidates(
+    active: &[crate::model::ReactionChip],
+) -> Vec<&'static str> {
+    hadron_lattice::DEFAULT_REACTION_EMOJIS
+        .iter()
+        .copied()
+        .filter(|&emoji| !active.iter().any(|chip| chip.emoji == emoji))
+        .collect()
+}
+
+#[cfg(test)]
+mod reaction_bar_tests {
+    use super::quick_react_candidates;
+    use crate::model::ReactionChip;
+
+    #[test]
+    fn quick_react_candidates_omits_already_active_emojis() {
+        let all = quick_react_candidates(&[]);
+        assert_eq!(all, hadron_lattice::DEFAULT_REACTION_EMOJIS);
+
+        let active = vec![
+            ReactionChip {
+                emoji: "🔥".into(),
+                count: 2,
+                actors: vec!["human".into(), "agy".into()],
+                human_reacted: true,
+            },
+            ReactionChip {
+                emoji: "❤️".into(),
+                count: 1,
+                actors: vec!["opus".into()],
+                human_reacted: false,
+            },
+        ];
+        let remaining = quick_react_candidates(&active);
+        assert_eq!(remaining, vec!["✨", "🎯", "🙌"]);
+    }
 }
 
 #[cfg(test)]

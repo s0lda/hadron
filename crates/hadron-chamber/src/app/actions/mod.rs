@@ -2624,6 +2624,22 @@ impl Chamber {
         cx.notify();
     }
 
+    /// Optimistically append a strictly non-waking [`Kind::Reaction`] event from the
+    /// human targeting `target_event_id` with `emoji`, serialized through
+    /// [`FieldWriteQueue`]. Repeating the same `(target, emoji)` toggles the chip off
+    /// by parity in [`ChamberView::reactions`].
+    pub(super) fn toggle_reaction(
+        &mut self,
+        target_event_id: hadron_lattice::Ulid,
+        emoji: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ev) = build_human_reaction_event(target_event_id, emoji) else {
+            return;
+        };
+        self.append_and_reload(ev, cx);
+    }
+
     /// Batch-append multiple events to the field on the background executor and
     /// immediately project them into the UI view.
     pub(super) fn append_events_and_reload(&mut self, evs: Vec<Event>, cx: &mut Context<Self>) {
@@ -3178,9 +3194,39 @@ pub(super) fn next_theme_polarity_preset(
     }
 }
 
+/// Build a validated, strictly non-waking [`Kind::Reaction`] event authored by
+/// [`Actor::Human`]. Returns `None` if `emoji` fails [`hadron_lattice::sanitize_reaction_emoji`].
+pub(super) fn build_human_reaction_event(
+    target_event_id: hadron_lattice::Ulid,
+    emoji: &str,
+) -> Option<Event> {
+    Event::new_reaction(Actor::Human, &target_event_id.to_string(), emoji).ok()
+}
+
 #[cfg(test)]
 mod workspace_search_tests {
     use super::*;
+
+    #[test]
+    fn build_human_reaction_event_constructs_non_waking_validated_reaction() {
+        let target = hadron_lattice::Ulid::new();
+        let ev = build_human_reaction_event(target, " ✨ ").expect("valid emoji");
+        assert_eq!(ev.from, Actor::Human);
+        assert_eq!(ev.to, None);
+        assert_eq!(
+            hadron_lattice::Channel::classify(&ev),
+            hadron_lattice::Channel::Ephemeral
+        );
+        assert_eq!(
+            ev.kind,
+            Kind::Reaction {
+                target,
+                emoji: "✨".to_string(),
+            }
+        );
+        assert!(build_human_reaction_event(target, "   ").is_none());
+        assert!(build_human_reaction_event(target, "bad\nline").is_none());
+    }
 
     #[test]
     fn workspace_search_delay_distinguishes_debounced_typing_from_immediate_triggers() {

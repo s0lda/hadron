@@ -2022,3 +2022,51 @@ fn a_structured_receipt_wins_over_a_leftover_footer_which_is_still_stripped() {
         Some(&hadron_lattice::GateVerdict::Passed)
     );
 }
+
+#[test]
+fn project_aligns_message_event_ids_and_folds_reaction_chips() {
+    let m0 = Event::new(
+        Actor::Quark(QuarkId::new("agy")),
+        None,
+        Kind::Message {
+            body: "Wave 2 ready".into(),
+        },
+    );
+    let m1 = Event::new(
+        Actor::Human,
+        None,
+        Kind::Message {
+            body: "Nice work".into(),
+        },
+    );
+    let r1 = Event::new_reaction(Actor::Human, &m0.id.to_string(), "🔥").unwrap();
+    let r2 = Event::new_reaction(
+        Actor::Quark(QuarkId::new("opus")),
+        &m0.id.to_string(),
+        "🔥",
+    )
+    .unwrap();
+    let r3 = Event::new_reaction(Actor::Human, &m0.id.to_string(), "✨").unwrap();
+    // Toggle human's ✨ back off via parity.
+    let r4 = Event::new_reaction(Actor::Human, &m0.id.to_string(), "✨").unwrap();
+
+    let view = project(&[m0.clone(), m1.clone(), r1, r2, r3, r4]);
+
+    assert_eq!(view.messages.len(), view.message_event_ids.len());
+    assert_eq!(view.message_event_id(0), Some(m0.id));
+    assert_eq!(view.message_event_id(1), Some(m1.id));
+
+    // Reaction rows stay out of the Chat tab (`is_chat() == false`).
+    assert_eq!(chat_message_indices(&view.messages), vec![0, 1]);
+
+    // m0 has only 🔥 (count 2, human_reacted = true); ✨ was toggled off.
+    let chips = view.reactions_for_message(0);
+    assert_eq!(chips.len(), 1);
+    assert_eq!(chips[0].emoji, "🔥");
+    assert_eq!(chips[0].count, 2);
+    assert_eq!(chips[0].actors, vec!["human", "opus"]);
+    assert!(chips[0].human_reacted);
+
+    // m1 has no reactions.
+    assert!(view.reactions_for_message(1).is_empty());
+}
