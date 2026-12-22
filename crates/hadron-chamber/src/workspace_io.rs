@@ -658,9 +658,14 @@ pub fn index_orphan_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::
     let hook = extract_note_description(&note_content, slug);
 
     let index_path = nucleus_dir.join("index.md");
-    let existing =
-        hadron_lattice::json_store::read_bounded_utf8(&index_path, MAX_NUCLEUS_DOC_BYTES)
-            .unwrap_or_default();
+    let existing = match hadron_lattice::json_store::read_bounded_utf8(
+        &index_path,
+        MAX_NUCLEUS_DOC_BYTES,
+    ) {
+        Ok(text) => text,
+        Err(e) if e.is_not_found() => String::new(),
+        Err(e) => return Err(e.into_io_error()),
+    };
     let target_marker = format!("(notes/{}.md)", slug);
     let wiki_marker = format!("[[{}]]", slug);
     if existing.contains(&target_marker) || existing.contains(&wiki_marker) {
@@ -2958,5 +2963,30 @@ mod tests {
         let err = remove_dead_link_from_note(tmp.path(), "huge-note", "dead-target")
             .expect_err("oversized note must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn index_orphan_note_preserves_oversized_index_md_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join("new-lesson.md"),
+            "---\ndescription: fresh lesson\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let index_path = tmp.path().join("index.md");
+        let oversized = vec![b'x'; MAX_NUCLEUS_DOC_BYTES + 1];
+        std::fs::write(&index_path, &oversized).unwrap();
+
+        let err = index_orphan_note(tmp.path(), "new-lesson")
+            .expect_err("oversized index.md must return InvalidData instead of wiping index.md");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::metadata(&index_path).unwrap().len() as usize,
+            oversized.len(),
+            "existing oversized index.md must remain intact on disk"
+        );
     }
 }

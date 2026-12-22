@@ -30,6 +30,15 @@ struct FileLockGuard {
     path: PathBuf,
 }
 
+/// On Windows NTFS, `create_new` against a lockfile that another thread/process just
+/// unlinked can transiently return `PermissionDenied` (`ERROR_ACCESS_DENIED` /
+/// `STATUS_DELETE_PENDING`) while the delete disposition drains. Retry it under the
+/// acquisition deadline alongside `AlreadyExists`.
+fn is_retryable_lock_create_error(kind: std::io::ErrorKind) -> bool {
+    kind == std::io::ErrorKind::AlreadyExists
+        || (cfg!(windows) && kind == std::io::ErrorKind::PermissionDenied)
+}
+
 impl FileLockGuard {
     fn acquire(target: &Path, timeout: Duration, stale_after: Duration) -> Result<Self, String> {
         let lock_path = sidecar_lock_path(target);
@@ -57,13 +66,15 @@ impl FileLockGuard {
                     drop(file);
                     return Ok(Self { path: lock_path });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if Self::try_evict_stale(&lock_path, stale_after) {
+                Err(e) if is_retryable_lock_create_error(e.kind()) => {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && Self::try_evict_stale(&lock_path, stale_after)
+                    {
                         continue;
                     }
                     if start.elapsed() >= timeout {
                         return Err(format!(
-                            "timed out waiting for intent lockfile {}",
+                            "timed out waiting for intent lockfile {} ({e})",
                             lock_path.display()
                         ));
                     }
@@ -395,7 +406,7 @@ mod tests {
         let threads = 8;
         let barrier = Arc::new(Barrier::new(threads));
 
-        let outcomes: Vec<(bool, bool)> = std::thread::scope(|s| {
+        let outcomes: Vec<(Result<(), String>, bool)> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..threads)
                 .map(|i| {
                     let path = Arc::clone(&path);
@@ -407,13 +418,12 @@ mod tests {
                         barrier.wait();
 
                         // Every worker acquires its own orthogonal path.
-                        let own_ok = IntentLockTable::update_file(&path, |table| {
+                        let own_res = IntentLockTable::update_file(&path, |table| {
                             table
                                 .try_acquire(quark.clone(), &[own_path], Duration::from_secs(60))
                                 .map(|_| ((), true))
                                 .map_err(|c| format!("conflict: {c:?}"))
-                        })
-                        .is_ok();
+                        });
 
                         // All workers race for the same shared path; exactly one must win.
                         let shared_ok = IntentLockTable::update_file(&path, |table| {
@@ -424,16 +434,23 @@ mod tests {
                         })
                         .is_ok();
 
-                        (own_ok, shared_ok)
+                        (own_res, shared_ok)
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        let own_wins = outcomes.iter().filter(|(own, _)| *own).count();
+        let own_errs: Vec<&str> = outcomes
+            .iter()
+            .filter_map(|(own, _)| own.as_ref().err().map(String::as_str))
+            .collect();
+        let own_wins = outcomes.iter().filter(|(own, _)| own.is_ok()).count();
         let shared_wins = outcomes.iter().filter(|(_, shared)| *shared).count();
-        assert_eq!(own_wins, threads, "every orthogonal lease acquisition must succeed");
+        assert_eq!(
+            own_wins, threads,
+            "every orthogonal lease acquisition must succeed; errors: {own_errs:?}"
+        );
         assert_eq!(shared_wins, 1, "exactly one worker may acquire the contested shared path");
 
         let final_table = IntentLockTable::try_load_from_file(&path).unwrap();

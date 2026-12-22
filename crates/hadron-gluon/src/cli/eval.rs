@@ -561,11 +561,11 @@ mod tests {
         init.args(["init", "-q"]);
         let out = hadron_lattice::sys::process::run_bounded(
             init,
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             "test git init",
         )
         .unwrap();
-        assert!(out.success());
+        assert!(out.success(), "git init failed: {out:?}");
 
         let hadron_field = hadron_dir.path().join(".hadron").join("field.jsonl");
         let drift = crate::eval::detect_binary_drift(repo_dir_for_field_path(&hadron_field))
