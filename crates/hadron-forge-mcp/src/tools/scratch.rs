@@ -28,6 +28,17 @@ pub struct ScratchReadArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScratchListArgs {}
 
+/// Hard cap on a single shared scratch entry read into memory (`16 MiB`).
+const MAX_SCRATCH_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_scratch_bounded(path: &Path, max_bytes: usize) -> Result<Option<String>, String> {
+    match hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(format!("Failed to read scratch: {}", e.into_io_error())),
+    }
+}
+
 fn scratch_dir_for_root(root: &Path) -> PathBuf {
     hadron_forge::nucleus::derive_shared_hadron_dir(root).join("scratch")
 }
@@ -127,9 +138,7 @@ impl ForgeMcpServer {
             if !file_path.is_file() {
                 return Ok::<Option<String>, String>(None);
             }
-            let content =
-                fs::read_to_string(&file_path).map_err(|e| format!("Failed to read scratch: {e}"))?;
-            Ok(Some(content))
+            read_scratch_bounded(&file_path, MAX_SCRATCH_FILE_BYTES)
         })
         .await;
 
@@ -271,5 +280,17 @@ mod tests {
             .await;
         assert!(ok_r.0.ok);
         assert_eq!(ok_r.0.blocks.unwrap(), "range diff notes");
+    }
+
+    #[test]
+    fn read_scratch_bounded_rejects_oversized_and_handles_missing() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("entry.md");
+        fs::write(&file, "0123456789").unwrap();
+
+        assert_eq!(read_scratch_bounded(&file, 10).unwrap().as_deref(), Some("0123456789"));
+        assert_eq!(read_scratch_bounded(&dir.path().join("missing.md"), 10).unwrap(), None);
+        let err = read_scratch_bounded(&file, 9).unwrap_err();
+        assert!(err.contains("exceeds 9 byte limit"), "unexpected error: {err}");
     }
 }

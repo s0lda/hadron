@@ -238,6 +238,18 @@ async fn run_lsp_reader_loop<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+async fn read_open_document_bounded(
+    abs: &std::path::Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<String, ForgeError> {
+    let path = abs.to_path_buf();
+    let rel = rel_path.to_string();
+    tokio::task::spawn_blocking(move || crate::file::read_bounded_text(&path, max_bytes))
+        .await
+        .map_err(|e| ForgeError::Io(format!("failed to join read task for {rel}: {e}")))?
+}
+
 impl GenericLspClient {
     /// Create a mock LSP client for fast unit tests without external binaries.
     #[cfg(test)]
@@ -356,9 +368,8 @@ impl GenericLspClient {
             return Ok(());
         }
         let abs = crate::file::resolve_jailed_path(&Root::new(&self.root_path), rel_path)?;
-        let text = tokio::fs::read_to_string(&abs)
-            .await
-            .map_err(|e| ForgeError::Io(format!("failed to read {rel_path}: {e}")))?;
+        let text =
+            read_open_document_bounded(&abs, rel_path, crate::file::MAX_FORGE_FILE_BYTES).await?;
         self.send_notification(
             "textDocument/didOpen",
             serde_json::json!({
@@ -930,6 +941,22 @@ mod tests {
         assert!(
             err3.contains("truncated mid-headers"),
             "expected truncation error, got: {err3}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_open_document_bounded_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let ok = read_open_document_bounded(&file, "doc.rs", 64).await.unwrap();
+        assert_eq!(ok, "fn main() {}\n");
+
+        let err = read_open_document_bounded(&file, "doc.rs", 4).await.unwrap_err();
+        assert!(
+            matches!(err, ForgeError::Rejected(ref msg) if msg.contains("exceeds 4 byte limit")),
+            "expected Rejected cap error, got: {err:?}"
         );
     }
 }

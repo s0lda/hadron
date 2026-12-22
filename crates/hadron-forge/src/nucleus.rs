@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use crate::file::{resolve_jailed_path, ForgeError, Root};
 
+const MAX_NUCLEUS_DOC_BYTES: usize = 8 * 1024 * 1024;
+
 /// Payload to author and register a new post-mortem note and 1-line index pointer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistillLessonInput {
@@ -41,6 +43,16 @@ pub fn distill_lesson(
     let note_rel = format!("notes/{clean_slug}.md");
     let note_file = resolve_jailed_path(nucleus_root, &note_rel)?;
 
+    let index_path = resolve_jailed_path(nucleus_root, "index.md")?;
+    let existing_index = match hadron_lattice::json_store::read_bounded_utf8(
+        &index_path,
+        MAX_NUCLEUS_DOC_BYTES,
+    ) {
+        Ok(text) => Some(text),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => return Err(ForgeError::Io(e.into_io_error().to_string())),
+    };
+
     // 1. Format note content with Standard Model YAML frontmatter
     let note_content = format!(
         "---\nname: {clean_slug}\ndescription: {}\nmetadata:\n  type: project\n---\n{}\n\n**Why:** {}\n\n**How to apply:** {}\n",
@@ -49,9 +61,6 @@ pub fn distill_lesson(
         input.why.trim(),
         input.how_to_apply.trim()
     );
-
-    hadron_lattice::json_store::write_text_atomic(&note_file, &note_content)
-        .map_err(ForgeError::Io)?;
 
     // 2. Format 1-line index pointer (hook capped at ~100 characters)
     let raw_hook = input.description.trim();
@@ -63,11 +72,8 @@ pub fn distill_lesson(
 
     let index_line = format!("- [{clean_slug}](notes/{clean_slug}.md) — {hook}");
 
-    let index_path = resolve_jailed_path(nucleus_root, "index.md")?;
     let mut index_appended = false;
-
-    let next_index_content = if index_path.exists() {
-        let index_content = std::fs::read_to_string(&index_path).unwrap_or_default();
+    let next_index_content = if let Some(index_content) = existing_index {
         let target_needle = format!("[{clean_slug}]");
 
         if index_content.contains(&target_needle) {
@@ -109,6 +115,8 @@ pub fn distill_lesson(
         index_appended = true;
         format!("# Memory index\n\n## Swarm Lessons\n{}\n", index_line)
     };
+    hadron_lattice::json_store::write_text_atomic(&note_file, &note_content)
+        .map_err(ForgeError::Io)?;
     hadron_lattice::json_store::write_text_atomic(&index_path, &next_index_content)
         .map_err(ForgeError::Io)?;
 
@@ -302,7 +310,14 @@ fn search_single_file(
     file_path: &Path,
     query: &str,
 ) -> Result<String, ForgeError> {
-    let content = std::fs::read_to_string(file_path).map_err(|e| ForgeError::Io(e.to_string()))?;
+    let content = match hadron_lattice::json_store::read_bounded_utf8(
+        file_path,
+        MAX_NUCLEUS_DOC_BYTES,
+    ) {
+        Ok(c) => c,
+        Err(e) if e.is_too_large() => return Ok(String::new()),
+        Err(e) => return Err(ForgeError::Io(e.into_io_error().to_string())),
+    };
     let query_lower = query.to_lowercase();
     let canonical_root = hadron_lattice::sys::paths::canonicalize(nucleus_root.path())
         .unwrap_or_else(|_| nucleus_root.path().to_path_buf());
@@ -518,6 +533,40 @@ mod tests {
                 expected_unc_main.join(".hadron").join("nucleus")
             );
         }
+    }
+
+    #[test]
+    fn distill_lesson_preserves_oversized_index_md_and_search_skips_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let index_path = dir.path().join("index.md");
+        let oversized = vec![b'z'; MAX_NUCLEUS_DOC_BYTES + 1];
+        std::fs::write(&index_path, &oversized).unwrap();
+
+        let input = DistillLessonInput {
+            slug: "must-not-wipe-index".to_string(),
+            description: "Should fail cleanly without overwriting index.md".to_string(),
+            fact: "Fact.".to_string(),
+            why: "Why.".to_string(),
+            how_to_apply: "How.".to_string(),
+            section: None,
+        };
+        let err = distill_lesson(&root, &input).unwrap_err();
+        assert!(matches!(err, ForgeError::Io(ref msg) if msg.contains("exceeds")), "unexpected err: {err:?}");
+        assert_eq!(std::fs::metadata(&index_path).unwrap().len() as usize, oversized.len());
+        assert!(!dir.path().join("notes").join("must-not-wipe-index.md").exists());
+
+        // Oversized files are cleanly skipped during query_nucleus search.
+        let notes = dir.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("small.md"), "needle-hit\n").unwrap();
+        let mut big_note = vec![b'a'; MAX_NUCLEUS_DOC_BYTES + 1];
+        big_note.extend_from_slice(b"needle-hit\n");
+        std::fs::write(notes.join("huge.md"), &big_note).unwrap();
+
+        let res = query_nucleus(&root, "needle-hit", None).unwrap();
+        assert!(res.contains("notes/small.md:1: needle-hit"), "got: {res}");
+        assert!(!res.contains("notes/huge.md"), "oversized note must be skipped");
     }
 }
 

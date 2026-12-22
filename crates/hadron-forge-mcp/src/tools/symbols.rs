@@ -93,13 +93,31 @@ pub struct AstSliceArgs {
     pub target_symbols: Vec<String>,
 }
 
+/// Hard cap on workspace source files read by MCP symbol tools (`16 MiB`).
+const MAX_MCP_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_source_bounded(path: &std::path::Path, max_bytes: usize) -> Result<String, String> {
+    hadron_lattice::json_store::read_bounded_utf8(path, max_bytes)
+        .map_err(|e| e.into_io_error().to_string())
+}
+
+async fn read_source_bounded_async(
+    path: std::path::PathBuf,
+    display_path: &str,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || read_source_bounded(&path, MAX_MCP_FILE_BYTES))
+        .await
+        .map_err(|e| format!("Failed to join read task for {display_path}: {e}"))?
+        .map_err(|e| format!("Failed to read {display_path}: {e}"))
+}
+
 /// Find the 1-indexed column of whole-word `symbol` on 1-indexed `line` in `rel_path`.
 fn find_identifier_col_on_line(root: &Root, rel_path: &str, line: usize, symbol: &str) -> Option<usize> {
     if symbol.is_empty() || line == 0 {
         return None;
     }
     let abs = resolve_jailed_path(root, rel_path).ok()?;
-    let source = std::fs::read_to_string(abs).ok()?;
+    let source = read_source_bounded(&abs, MAX_MCP_FILE_BYTES).ok()?;
     let line_text = source.lines().nth(line - 1)?;
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = line_text.as_bytes();
@@ -306,9 +324,9 @@ impl ForgeMcpServer {
             None => "no language server installed",
         };
 
-        let source = match tokio::fs::read_to_string(&abs_path).await {
+        let source = match read_source_bounded_async(abs_path, &args.path).await {
             Ok(s) => s,
-            Err(e) => return Json(ToolResponse::error(format!("Failed to read {}: {e}", args.path))),
+            Err(e) => return Json(ToolResponse::error(e)),
         };
         let Some(ident) = identifier_at(&source, args.line, args.col) else {
             return Json(ToolResponse::success(Some(format!(
@@ -534,9 +552,9 @@ impl ForgeMcpServer {
 
         // Tier 1 fallback: the identifier under the cursor, resolved against every AST
         // definition of that name in the workspace.
-        let source = match tokio::fs::read_to_string(&abs_path).await {
+        let source = match read_source_bounded_async(abs_path, &args.path).await {
             Ok(s) => s,
-            Err(e) => return Json(ToolResponse::error(format!("Failed to read {}: {e}", args.path))),
+            Err(e) => return Json(ToolResponse::error(e)),
         };
         let Some(ident) = identifier_at(&source, args.line, args.col) else {
             return Json(ToolResponse::success(Some(format!(
@@ -574,9 +592,9 @@ impl ForgeMcpServer {
             Ok(p) => p,
             Err(e) => return Json(ToolResponse::error(e.to_string())),
         };
-        let content = match std::fs::read_to_string(&abs_path) {
+        let content = match read_source_bounded_async(abs_path, &args.path).await {
             Ok(c) => c,
-            Err(e) => return Json(ToolResponse::error(format!("Failed to read {}: {e}", args.path))),
+            Err(e) => return Json(ToolResponse::error(e)),
         };
         let targets: Vec<&str> = args.target_symbols.iter().map(|s| s.as_str()).collect();
         let slices = hadron_forge::ast_slice::slice_source_by_symbols(&content, &targets);
@@ -943,5 +961,16 @@ impl Auth for User {
             .await;
         assert!(slice_res.0.ok);
         assert!(slice_res.0.blocks.unwrap().contains("User"));
+    }
+
+    #[test]
+    fn read_source_bounded_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("src.rs");
+        fs::write(&file, "pub fn alpha() {}\n").unwrap();
+
+        assert_eq!(read_source_bounded(&file, 64).unwrap(), "pub fn alpha() {}\n");
+        let err = read_source_bounded(&file, 4).unwrap_err();
+        assert!(err.contains("exceeds 4 byte limit"), "unexpected error: {err}");
     }
 }

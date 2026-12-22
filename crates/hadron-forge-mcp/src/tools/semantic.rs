@@ -186,6 +186,13 @@ fn context_snippet(lines: &[&str], one_based_line: usize) -> String {
     lines[start..end].join("\n")
 }
 
+/// Hard cap on a single workspace file indexed into the semantic graph (`16 MiB`).
+const MAX_SEMANTIC_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_semantic_source_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    hadron_lattice::json_store::read_bounded_bytes(path, max_bytes).ok()
+}
+
 fn char_prefix(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
@@ -244,7 +251,9 @@ impl ForgeMcpServer {
                 continue;
             }
 
-            let Ok(bytes) = std::fs::read(&candidate.abs_path) else {
+            let Some(bytes) =
+                read_semantic_source_bytes(&candidate.abs_path, MAX_SEMANTIC_FILE_BYTES)
+            else {
                 continue;
             };
             let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -557,5 +566,18 @@ mod tests {
             .await;
         let p3: serde_json::Value = serde_json::from_str(s3.0.blocks.as_deref().unwrap()).unwrap();
         assert_eq!(p3["updated_sources"], 1);
+    }
+
+    #[test]
+    fn read_semantic_source_bytes_skips_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.rs");
+        std::fs::write(&file, b"0123456789").unwrap();
+
+        assert_eq!(
+            read_semantic_source_bytes(&file, 10).as_deref(),
+            Some(b"0123456789".as_slice())
+        );
+        assert!(read_semantic_source_bytes(&file, 9).is_none());
     }
 }

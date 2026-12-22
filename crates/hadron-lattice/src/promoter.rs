@@ -9,6 +9,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const MAX_NUCLEUS_INDEX_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_existing_index(index_path: &Path) -> io::Result<String> {
+    match crate::json_store::read_bounded_utf8(index_path, MAX_NUCLEUS_INDEX_BYTES) {
+        Ok(text) => Ok(text),
+        Err(e) if e.is_not_found() => Ok(String::new()),
+        Err(e) => Err(e.into_io_error()),
+    }
+}
+
 /// Validates a nucleus note slug so filesystem operations under `.hadron/nucleus/notes/`
 /// can never escape via path traversal, empty names, or disallowed separators.
 pub fn validate_nucleus_slug(slug: &str) -> io::Result<&str> {
@@ -100,14 +110,14 @@ pub fn promote_to_note(
         req.fact.trim()
     );
 
-    crate::json_store::write_text_atomic(&note_path, &note_content).map_err(io::Error::other)?;
-
-    // Update index.md with pointer line if not already present
     let index_path = nucleus_dir.join("index.md");
+    let existing_index = read_existing_index(&index_path)?;
     let hook = truncate_hook(&req.description, 95);
     let pointer_line = format!("- [{slug}](notes/{slug}.md) — {hook}\n", slug = clean_slug);
 
-    let existing_index = fs::read_to_string(&index_path).unwrap_or_default();
+    crate::json_store::write_text_atomic(&note_path, &note_content).map_err(io::Error::other)?;
+
+    // Update index.md with pointer line if not already present
     if !existing_index.contains(&format!("[{}]", clean_slug)) {
         let mut new_index = existing_index;
         if !new_index.ends_with('\n') && !new_index.is_empty() {
@@ -198,10 +208,8 @@ pub fn promote_bug_postmortem(
     }
 
     let note_content = format!("{}{}", frontmatter, body);
-    crate::json_store::write_text_atomic(&note_path, &note_content).map_err(io::Error::other)?;
-
-    // Update index.md with pointer line if not already present
     let index_path = nucleus_dir.join("index.md");
+    let existing_index = read_existing_index(&index_path)?;
     let hook_raw = format!(
         "{} -> {}",
         postmortem.symptom.trim(),
@@ -210,7 +218,9 @@ pub fn promote_bug_postmortem(
     let hook = truncate_hook(&hook_raw, 95);
     let pointer_line = format!("- [{slug}](notes/{slug}.md) — {hook}\n", slug = clean_slug);
 
-    let existing_index = fs::read_to_string(&index_path).unwrap_or_default();
+    crate::json_store::write_text_atomic(&note_path, &note_content).map_err(io::Error::other)?;
+
+    // Update index.md with pointer line if not already present
     if !existing_index.contains(&format!("[{}]", clean_slug)) {
         let mut new_index = existing_index;
         if !new_index.ends_with('\n') && !new_index.is_empty() {
@@ -347,5 +357,47 @@ mod tests {
             promote_bug_postmortem(temp.path(), &bad_pm).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn test_promote_preserves_oversized_and_invalid_utf8_index_md() {
+        let temp = tempdir().unwrap();
+        let nucleus_dir = temp.path().join(".hadron").join("nucleus");
+        fs::create_dir_all(&nucleus_dir).unwrap();
+        let index_path = nucleus_dir.join("index.md");
+
+        let oversized = vec![b'x'; MAX_NUCLEUS_INDEX_BYTES + 1];
+        fs::write(&index_path, &oversized).unwrap();
+
+        let req = PromotionRequest {
+            slug: "must-not-wipe".to_string(),
+            description: "Should fail without overwriting index.md".to_string(),
+            fact: "Fact body.".to_string(),
+            note_type: Some("project".to_string()),
+        };
+        let err = promote_to_note(temp.path(), &req).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::metadata(&index_path).unwrap().len() as usize, oversized.len());
+        assert!(!nucleus_dir.join("notes").join("must-not-wipe.md").exists());
+
+        let pm = BugPostmortem {
+            slug: "must-not-wipe-pm".to_string(),
+            symptom: "s".to_string(),
+            root_cause: "r".to_string(),
+            prevention_invariant: "p".to_string(),
+            how_to_apply: None,
+            target_files: vec![],
+            regression_test: None,
+        };
+        let pm_err = promote_bug_postmortem(temp.path(), &pm).unwrap_err();
+        assert_eq!(pm_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::metadata(&index_path).unwrap().len() as usize, oversized.len());
+        assert!(!nucleus_dir.join("notes").join("bug-must-not-wipe-pm.md").exists());
+
+        let invalid_utf8 = vec![0xff, 0xfe, 0x00, 0x80];
+        fs::write(&index_path, &invalid_utf8).unwrap();
+        let utf8_err = promote_to_note(temp.path(), &req).unwrap_err();
+        assert_eq!(utf8_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&index_path).unwrap(), invalid_utf8);
     }
 }
