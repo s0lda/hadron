@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.21",
+        date: Some("2026-12-22"),
+        added: &[
+            "Surgical Forge MCP Tools (hadron-forge, hadron-forge-mcp): Added CAS-checked hadron_forge_replace, 1 MiB bounded regex/glob/max_matches hadron_forge_grep (skipping .hadron/ by default), and DiffScope-aware hadron_forge_git_diff (working_tree, staged, head/commit, branch, range)",
+            "Quark Personal Notebook & Non-Waking Reactions (hadron-lattice, hadron-gatekeeper, hadron-gluon, hadron-forge-mcp): Added atomic schema-v1 QuarkNotebook (Note to Self + mood, RW sandbox mount, prompt & RotationHandoff wiring, full /clear cleanup, MCP tools) and strictly non-waking Kind::Reaction events with hadron_forge_react",
+            "Receipt-Backed Quark Pride & Chat Reaction Pills (hadron-chamber): Folded WorkerReceipt verdicts into QuarkStats green streaks and pass rates, added receipt-first Quark Home milestones, off-thread notebook loading, Roster streak/mood pills, and interactive append-only chat reaction pills with quick-react buttons",
+        ],
+        changed: &[
+            "SSOT Exec Allowlist Copy (hadron-forge, hadron-forge-mcp): Derived hadron_forge_exec runtime allowlist messages and parity tests directly from hadron-forge::exec::Program::ALL",
+        ],
+        fixed: &[],
+    },
+    Release {
         version: "0.34.20",
         date: Some("2026-12-22"),
         added: &[],

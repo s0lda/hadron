@@ -5,6 +5,24 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.21] - 2026-12-22
+
+### Added
+- **Surgical Forge MCP Ergonomics (`hadron-forge`, `hadron-forge-mcp`)**:
+  - Added `replace_in_file` and `hadron_forge_replace` with pre-probe root-jail containment, optional CAS `expected_digest` checks, empty/missing/ambiguity guards (`replace_all` opt-in), atomic writes, and `GossipBus` `FileTouch` publication.
+  - Upgraded `inspect::grep` (`grep_with_options`) and `hadron_forge_grep` with `GrepOptions`: `1 MiB` bounded regex (`RegexBuilder`), `case_insensitive`, `include_glob`, `max_matches` cap (default `200`, max `2000`) with truncation notice, and default `.hadron/` skipping unless explicitly targeted.
+  - Wired SSOT `DiffScope` / `collect_scoped_diff` (`working_tree`, `staged`, `head`/`commit`, `branch`, `range`) into `hadron_forge_git_diff`.
+- **Quark Persistent Personal Notebook & Non-Waking Reactions (`hadron-lattice`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-forge-mcp`)**:
+  - Added schema-versioned `QuarkNotebook` persisted atomically at `<hadron_dir>/notebooks/<quark>.json` (`QUARK_STATE_SCHEMA_VERSION = 1`, `sanitize_state_key`, UTF-8-bounded prompt section), mounted `"notebooks"` RW in `SANDBOX_RW_HADRON_SUBDIRS` + worktree rescue (keeping `.hadron/state/` engine-private), wired `# Note to Self` into `Projection` (shed under tight prompt budgets) and `RotationHandoff.scratchpad`, cleared on full `/clear`, and exposed `hadron_forge_notebook_write` / `hadron_forge_notebook_read`.
+  - Added strictly non-waking `Kind::Reaction { target, emoji }` (`Channel::Ephemeral`, `sanitize_reaction_emoji`, `Event::new_reaction`, `DEFAULT_REACTION_EMOJIS`) and `hadron_forge_react`.
+- **Receipt-Backed Quark Pride, Streaks & Interactive Chat Reactions (`hadron-chamber`)**:
+  - Folded `MessageRow.receipt` (`GateVerdict`) into `QuarkStats` (`landed_commits`, `gate_attempts`, `gate_passes`, `green_streak`, `best_green_streak`, `gate_pass_rate_pct`), upgraded `QuarkTelemetrySnapshot` and Quark Home / Stats views with receipt-first milestones and live in-memory Mood + Note to Self (loaded strictly off-thread inside `FieldPoll::gather`), and added wrapping green-streak (`🔥 N`) and mood pills to active Roster cards.
+  - Added pure append-only reaction parity folding (`model/reactions.rs::fold_reactions`, `ReactionChip`) on `ChamberView`, optimistic non-waking `Chamber::toggle_reaction` (`FieldWriteQueue`), and interactive reaction pills + subtle quick-react buttons beneath chat messages.
+
+### Changed
+- **SSOT Exec Allowlist Copy (`hadron-forge`, `hadron-forge-mcp`)**:
+  - Added `Program::ALL` and `Program::allowed_names_display()` in `hadron-forge::exec` and derived `hadron_forge_exec` rejection messages and parity tests from that single source of truth.
+
 ## [0.34.20] - 2026-12-22
 
 ### Security
