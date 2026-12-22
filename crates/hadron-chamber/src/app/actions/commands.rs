@@ -417,6 +417,14 @@ impl Chamber {
                 }
                 true
             }
+            "note" => {
+                self.handle_quark_notebook_command(NotebookFieldKind::Note, args, cx);
+                true
+            }
+            "mood" => {
+                self.handle_quark_notebook_command(NotebookFieldKind::Mood, args, cx);
+                true
+            }
             "canvas" => {
                 for row in self.view.roster.iter().filter(|r| r.enabled && r.adopted) {
                     self.split_canvas.add_quark(&row.id);
@@ -2203,6 +2211,137 @@ impl Chamber {
         }
     }
 
+    fn handle_quark_notebook_command(
+        &mut self,
+        field: NotebookFieldKind,
+        args: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let parsed = match field {
+            NotebookFieldKind::Note => crate::text::parse_note_command(args),
+            NotebookFieldKind::Mood => crate::text::parse_mood_command(args),
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(usage) => {
+                self.post_chat_message(Actor::Gluon, usage, cx);
+                return;
+            }
+        };
+
+        let Some(row) = crate::app::mentions::seat_by_mention(&self.view.roster, &parsed.target)
+        else {
+            let safe_target = crate::text::sanitize_cli_code_token(&parsed.target);
+            let usage = match field {
+                NotebookFieldKind::Note => "`/note @Quark [text | clear]`",
+                NotebookFieldKind::Mood => "`/mood @Quark [mood | clear]`",
+            };
+            self.post_chat_message(
+                Actor::Gluon,
+                format!("Usage: {usage} (no roster seat matches `{safe_target}`)."),
+                cx,
+            );
+            return;
+        };
+
+        let quark_id = row.id.clone();
+        let display_name = self.resolve_identity(&quark_id).name;
+
+        if matches!(parsed.action, crate::text::QuarkNotebookAction::Show) {
+            let notice = format_notebook_show_notice(
+                field,
+                &display_name,
+                &quark_id,
+                self.quark_notebooks.get(&quark_id),
+            );
+            self.post_chat_message(Actor::Gluon, notice, cx);
+            return;
+        }
+
+        if let Err(err) = hadron_lattice::quark_state::sanitize_state_key(&quark_id) {
+            self.post_chat_message(
+                Actor::Gluon,
+                format!("Cannot update notebook for invalid seat id: {err}"),
+                cx,
+            );
+            return;
+        }
+
+        let previous = self.quark_notebooks.get(&quark_id).cloned();
+        let next = apply_notebook_update(previous.as_ref(), &quark_id, field, &parsed.action);
+
+        // Optimistically update in-memory notebook map on the UI thread (zero disk I/O).
+        match &next {
+            Some(nb) => {
+                self.quark_notebooks.insert(quark_id.clone(), nb.clone());
+            }
+            None => {
+                self.quark_notebooks.remove(&quark_id);
+            }
+        }
+        cx.notify();
+
+        let hadron_dir = hadron_lattice::hadron_dir_of(&self.path);
+        let bg_quark_id = quark_id.clone();
+        let bg_next = next.clone();
+        let notice_text = format_notebook_mutation_notice(
+            field,
+            &display_name,
+            &quark_id,
+            &parsed.action,
+            next.as_ref(),
+        );
+        let action_label = match field {
+            NotebookFieldKind::Note => "notebook",
+            NotebookFieldKind::Mood => "mood",
+        };
+
+        cx.spawn(async move |this, cx| {
+            let persist_res = cx
+                .background_executor()
+                .spawn(async move {
+                    match bg_next {
+                        Some(nb) => {
+                            hadron_lattice::quark_state::save_quark_notebook(&hadron_dir, &nb)
+                        }
+                        None => hadron_lattice::quark_state::clear_quark_notebook(
+                            &hadron_dir,
+                            &bg_quark_id,
+                        ),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |chamber, cx| match persist_res {
+                Ok(()) => {
+                    chamber.post_chat_message(Actor::Gluon, notice_text, cx);
+                }
+                Err(err) => {
+                    match previous {
+                        Some(prev) => {
+                            chamber.quark_notebooks.insert(quark_id.clone(), prev);
+                        }
+                        None => {
+                            chamber.quark_notebooks.remove(&quark_id);
+                        }
+                    }
+                    chamber.show_toast(
+                        ToastKind::Error,
+                        format!("Failed to save {action_label}: {err}"),
+                        Some(4),
+                        cx,
+                    );
+                    chamber.post_chat_message(
+                        Actor::Gluon,
+                        format!("Failed to persist {action_label} for `{quark_id}`: {err}"),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Run a scheduled job immediately by ID on the background executor.
     pub(in crate::app) fn run_scheduled_job(&mut self, id: &str, repo_root: &std::path::Path, cx: &mut Context<Self>) {
         let id_owned = id.to_string();
@@ -2574,9 +2713,226 @@ fn search_nucleus_notes(
     scored
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotebookFieldKind {
+    Note,
+    Mood,
+}
+
+/// Pure in-memory transition for `/note` and `/mood` mutations. Returns `None` when
+/// the resulting notebook has neither note nor mood content so the caller deletes the file.
+fn apply_notebook_update(
+    existing: Option<&hadron_lattice::quark_state::QuarkNotebook>,
+    quark_id: &str,
+    field: NotebookFieldKind,
+    action: &crate::text::QuarkNotebookAction,
+) -> Option<hadron_lattice::quark_state::QuarkNotebook> {
+    let mut note = existing.map(|nb| nb.note.clone()).unwrap_or_default();
+    let mut mood = existing.and_then(|nb| nb.mood.clone());
+
+    match (field, action) {
+        (_, crate::text::QuarkNotebookAction::Show) => {}
+        (NotebookFieldKind::Note, crate::text::QuarkNotebookAction::Clear) => {
+            note.clear();
+        }
+        (NotebookFieldKind::Note, crate::text::QuarkNotebookAction::Set(val)) => {
+            note = hadron_lattice::quark_state::sanitize_notebook_note(val);
+        }
+        (NotebookFieldKind::Mood, crate::text::QuarkNotebookAction::Clear) => {
+            mood = None;
+        }
+        (NotebookFieldKind::Mood, crate::text::QuarkNotebookAction::Set(val)) => {
+            mood = hadron_lattice::quark_state::sanitize_notebook_mood(Some(val));
+        }
+    }
+
+    let candidate = hadron_lattice::quark_state::QuarkNotebook::new(quark_id, note, mood);
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// Wrap arbitrary notebook text inside a markdown text fence wider than any backtick run
+/// in `body`, preventing fence breakout and ensuring no line outside a fence begins with `@`
+/// (preserving the "Printing Without Waking the Swarm" invariant).
+fn markdown_text_fence(body: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            current += 1;
+            max_run = max_run.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    format!("{fence}text\n{body}\n{fence}")
+}
+
+fn format_notebook_show_notice(
+    field: NotebookFieldKind,
+    display_name: &str,
+    quark_id: &str,
+    notebook: Option<&hadron_lattice::quark_state::QuarkNotebook>,
+) -> String {
+    let safe_name = crate::text::sanitize_cli_code_token(display_name);
+    let safe_id = crate::text::sanitize_cli_code_token(quark_id);
+    match field {
+        NotebookFieldKind::Note => {
+            let note = notebook
+                .map(|nb| nb.note.trim())
+                .filter(|s| !s.is_empty());
+            let mood_suffix = notebook
+                .and_then(|nb| nb.mood.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|m| format!(" (mood: `{}`)", crate::text::sanitize_cli_code_token(m)))
+                .unwrap_or_default();
+            match note {
+                Some(text) => format!(
+                    "Notebook for `{safe_name}` (`{safe_id}`){mood_suffix}:\n{}",
+                    markdown_text_fence(text)
+                ),
+                None => format!("Notebook for `{safe_name}` (`{safe_id}`){mood_suffix}: _(empty)_"),
+            }
+        }
+        NotebookFieldKind::Mood => {
+            let mood = notebook
+                .and_then(|nb| nb.mood.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match mood {
+                Some(m) => format!(
+                    "Mood for `{safe_name}` (`{safe_id}`): `{}`",
+                    crate::text::sanitize_cli_code_token(m)
+                ),
+                None => format!("Mood for `{safe_name}` (`{safe_id}`): _(none)_"),
+            }
+        }
+    }
+}
+
+fn format_notebook_mutation_notice(
+    field: NotebookFieldKind,
+    display_name: &str,
+    quark_id: &str,
+    action: &crate::text::QuarkNotebookAction,
+    next: Option<&hadron_lattice::quark_state::QuarkNotebook>,
+) -> String {
+    let safe_name = crate::text::sanitize_cli_code_token(display_name);
+    let safe_id = crate::text::sanitize_cli_code_token(quark_id);
+    match (field, action) {
+        (NotebookFieldKind::Note, crate::text::QuarkNotebookAction::Clear) => {
+            format!("Cleared notebook for `{safe_name}` (`{safe_id}`).")
+        }
+        (NotebookFieldKind::Note, crate::text::QuarkNotebookAction::Set(_)) => {
+            match next.map(|nb| nb.note.trim()).filter(|s| !s.is_empty()) {
+                Some(text) => format!(
+                    "Updated notebook for `{safe_name}` (`{safe_id}`):\n{}",
+                    markdown_text_fence(text)
+                ),
+                None => format!("Cleared notebook for `{safe_name}` (`{safe_id}`)."),
+            }
+        }
+        (NotebookFieldKind::Mood, crate::text::QuarkNotebookAction::Clear) => {
+            format!("Cleared mood for `{safe_name}` (`{safe_id}`).")
+        }
+        (NotebookFieldKind::Mood, crate::text::QuarkNotebookAction::Set(_)) => {
+            match next
+                .and_then(|nb| nb.mood.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(mood) => format!(
+                    "Updated mood for `{safe_name}` (`{safe_id}`) to `{}`.",
+                    crate::text::sanitize_cli_code_token(mood)
+                ),
+                None => format!("Cleared mood for `{safe_name}` (`{safe_id}`)."),
+            }
+        }
+        (_, crate::text::QuarkNotebookAction::Show) => {
+            format_notebook_show_notice(field, display_name, quark_id, next)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_notebook_update_preserves_other_field_and_deletes_when_both_empty() {
+        let initial = apply_notebook_update(
+            None,
+            "worker",
+            NotebookFieldKind::Note,
+            &crate::text::QuarkNotebookAction::Set("focus on tests".to_string()),
+        )
+        .expect("note set creates notebook");
+        assert_eq!(initial.note, "focus on tests");
+        assert_eq!(initial.mood, None);
+
+        let with_mood = apply_notebook_update(
+            Some(&initial),
+            "worker",
+            NotebookFieldKind::Mood,
+            &crate::text::QuarkNotebookAction::Set("energized".to_string()),
+        )
+        .expect("mood set preserves existing note");
+        assert_eq!(with_mood.note, "focus on tests");
+        assert_eq!(with_mood.mood.as_deref(), Some("energized"));
+
+        let note_cleared = apply_notebook_update(
+            Some(&with_mood),
+            "worker",
+            NotebookFieldKind::Note,
+            &crate::text::QuarkNotebookAction::Clear,
+        )
+        .expect("clearing note preserves mood");
+        assert!(note_cleared.note.is_empty());
+        assert_eq!(note_cleared.mood.as_deref(), Some("energized"));
+
+        let both_cleared = apply_notebook_update(
+            Some(&note_cleared),
+            "worker",
+            NotebookFieldKind::Mood,
+            &crate::text::QuarkNotebookAction::Clear,
+        );
+        assert!(both_cleared.is_none(), "clearing last field deletes notebook");
+    }
+
+    #[test]
+    fn notebook_notices_never_emit_unquoted_line_start_mentions() {
+        let nb = hadron_lattice::quark_state::QuarkNotebook::new(
+            "worker",
+            "@orchestrator do not wake\n```rust\n@worker\n```",
+            Some("@peer hyped".to_string()),
+        );
+        let note_notice = format_notebook_show_notice(
+            NotebookFieldKind::Note,
+            "@Worker",
+            "worker",
+            Some(&nb),
+        );
+        assert!(
+            crate::text::line_start_mentions(&note_notice).is_empty(),
+            "note notice must never wake the swarm: {note_notice}"
+        );
+        let mood_notice = format_notebook_mutation_notice(
+            NotebookFieldKind::Mood,
+            "@Worker",
+            "worker",
+            &crate::text::QuarkNotebookAction::Set("@peer hyped".to_string()),
+            Some(&nb),
+        );
+        assert!(
+            crate::text::line_start_mentions(&mood_notice).is_empty(),
+            "mood notice must never wake the swarm: {mood_notice}"
+        );
+    }
 
     #[test]
     fn search_nucleus_notes_skips_oversized_notes_and_matches_bounded_notes() {

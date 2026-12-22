@@ -157,6 +157,8 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 | `/projects` | `/projects` | Open the in-app Quick Project Switcher modal (`Ctrl+O`). | `/projects` |
 | `/open` | `/open [path]` | Open a project directory in a new Chamber window or invoke the project switcher if no path is given. | `/open ~/dev/my-app` |
 | `/home` | `/home [@Quark]` | Open Quark personal home & telemetry dashboard. | `/home @Agy` |
+| `/note` | `/note @Quark [text \| clear]` | View, set, or clear a Quark's persistent working notebook (`.hadron/notebooks/<quark>.json`) off-thread without waking the swarm. | `/note @Quark Keep merge gate fast` |
+| `/mood` | `/mood @Quark [mood \| clear]` | View, set, or clear a Quark's mood/vibe badge stored in `.hadron/notebooks/<quark>.json` off-thread without waking the swarm. | `/mood @Quark energized` |
 | `/canvas` | `/canvas` | Open interactive GPUI vector canvas preview. | `/canvas` |
 | `/intercom` | `/intercom [@Quark]` | Toggle sub-channel audio intercom voice bridge. | `/intercom` |
 | `/timelapse` | `/timelapse` | Generate visual architectural feature time-lapse from git history. | `/timelapse` |

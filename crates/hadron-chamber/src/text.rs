@@ -219,6 +219,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "grill-me", detail: "Interactive requirement alignment interview before plan synthesis", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "research", detail: "Research a topic or architecture and save findings to .hadron/docs/research/", arity: Arity::Body, arg: ArgSource::None, listed: true },
     Command { name: "home", detail: "Open Quark personal home & telemetry dashboard (e.g. /home @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
+    Command { name: "note", detail: "View, set, or clear a quark's persistent working notebook (e.g. /note @Quark [text | clear])", arity: Arity::Body, arg: ArgSource::Quark, listed: true },
+    Command { name: "mood", detail: "View, set, or clear a quark's mood/vibe badge (e.g. /mood @Quark [mood | clear])", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "canvas", detail: "Open interactive GPUI canvas preview", arity: Arity::None, arg: ArgSource::None, listed: true },
     Command { name: "intercom", detail: "Cycle local software intercom queue state (no OS audio I/O bridge yet; e.g. /intercom @Quark)", arity: Arity::Line, arg: ArgSource::Quark, listed: true },
     Command { name: "dream", detail: "Trigger an immediate idle workspace maintenance cycle", arity: Arity::None, arg: ArgSource::None, listed: true },
@@ -1957,6 +1959,63 @@ pub fn is_safe_session_arg(arg: &str) -> bool {
 
 /// Split an optional leading `@target` off a skill command's argument.
 ///
+/// Parsed action for `/note @Quark [text | clear]` and `/mood @Quark [mood | clear]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarkNotebookAction {
+    Show,
+    Clear,
+    Set(String),
+}
+
+/// Parsed target and action for `/note` and `/mood` slash commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuarkNotebookCommand {
+    pub target: String,
+    pub action: QuarkNotebookAction,
+}
+
+fn parse_quark_notebook_command(
+    args: &str,
+    usage: &str,
+) -> Result<ParsedQuarkNotebookCommand, String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Err(usage.to_string());
+    }
+    let (raw_target, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let target = raw_target
+        .trim_start_matches('@')
+        .trim_end_matches([',', ':', ';'])
+        .trim();
+    if target.is_empty() {
+        return Err(usage.to_string());
+    }
+    let action = if rest.is_empty() {
+        QuarkNotebookAction::Show
+    } else if rest.eq_ignore_ascii_case("clear") {
+        QuarkNotebookAction::Clear
+    } else {
+        QuarkNotebookAction::Set(rest.to_string())
+    };
+    Ok(ParsedQuarkNotebookCommand {
+        target: target.to_string(),
+        action,
+    })
+}
+
+/// Parse `/note @Quark [text | clear]`.
+pub fn parse_note_command(args: &str) -> Result<ParsedQuarkNotebookCommand, String> {
+    parse_quark_notebook_command(args, "Usage: `/note @Quark [text | clear]`")
+}
+
+/// Parse `/mood @Quark [mood | clear]`.
+pub fn parse_mood_command(args: &str) -> Result<ParsedQuarkNotebookCommand, String> {
+    parse_quark_notebook_command(args, "Usage: `/mood @Quark [mood | clear]`")
+}
+
 /// `/brainstorm @Sonnet the menu` → `(Some("Sonnet"), "the menu")`, and
 /// `/brainstorm the menu` → `(None, "the menu")`. The caller substitutes the
 /// orchestrator alias when there is no target, which is the default routing rule:
@@ -5020,6 +5079,58 @@ mod tests {
         assert!(exc.contains("Paused"));
         assert!(exc.contains("/budget <new_usd>"));
         assert!(exc.contains("/budget clear"));
+    }
+
+    #[test]
+    fn parse_note_and_mood_commands_cover_show_set_clear_and_usage_errors() {
+        assert_eq!(
+            parse_note_command("@Quark"),
+            Ok(ParsedQuarkNotebookCommand {
+                target: "Quark".to_string(),
+                action: QuarkNotebookAction::Show,
+            })
+        );
+        assert_eq!(
+            parse_note_command("Quark: line 1\nline 2"),
+            Ok(ParsedQuarkNotebookCommand {
+                target: "Quark".to_string(),
+                action: QuarkNotebookAction::Set("line 1\nline 2".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_note_command("@Quark CLEAR"),
+            Ok(ParsedQuarkNotebookCommand {
+                target: "Quark".to_string(),
+                action: QuarkNotebookAction::Clear,
+            })
+        );
+        assert!(parse_note_command("").is_err());
+        assert!(parse_note_command("@").is_err());
+        assert!(parse_note_command("@,").is_err());
+
+        assert_eq!(
+            parse_mood_command("@Quark"),
+            Ok(ParsedQuarkNotebookCommand {
+                target: "Quark".to_string(),
+                action: QuarkNotebookAction::Show,
+            })
+        );
+        assert_eq!(
+            parse_mood_command("@Quark energized"),
+            Ok(ParsedQuarkNotebookCommand {
+                target: "Quark".to_string(),
+                action: QuarkNotebookAction::Set("energized".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_mood_command("@Quark clear"),
+            Ok(ParsedQuarkNotebookCommand {
+                target: "Quark".to_string(),
+                action: QuarkNotebookAction::Clear,
+            })
+        );
+        assert!(parse_mood_command("   ").is_err());
+        assert!(parse_mood_command("@:").is_err());
     }
 }
 

@@ -1291,6 +1291,8 @@ mod tests {
             "grill-me",
             "research",
             "home",
+            "note",
+            "mood",
             "canvas",
             "intercom",
             "dream",
