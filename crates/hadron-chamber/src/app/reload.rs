@@ -203,10 +203,17 @@ impl WorkspaceScan {
             .map(|(_, body)| collect_plan_landed_commits(repo_root, body, &base_branch))
             .unwrap_or_default();
         let nucleus_dir = repo_root.join(".hadron").join("nucleus");
+        let max_doc = crate::workspace_io::MAX_NUCLEUS_DOC_BYTES;
         let nucleus_docs = (
-            std::fs::read_to_string(nucleus_dir.join("features.md")).ok(),
-            std::fs::read_to_string(nucleus_dir.join("invariants").join("always.md")).ok(),
-            std::fs::read_to_string(nucleus_dir.join("index.md")).ok(),
+            hadron_lattice::json_store::read_bounded_utf8(&nucleus_dir.join("features.md"), max_doc)
+                .ok(),
+            hadron_lattice::json_store::read_bounded_utf8(
+                &nucleus_dir.join("invariants").join("always.md"),
+                max_doc,
+            )
+            .ok(),
+            hadron_lattice::json_store::read_bounded_utf8(&nucleus_dir.join("index.md"), max_doc)
+                .ok(),
         );
         let nucleus_fingerprint =
             crate::app::render::visualizer::compute_nucleus_graph_fingerprint(repo_root);
@@ -531,6 +538,7 @@ pub(super) struct FieldPoll {
     pub(super) global_before: Team,
     pub(super) repo_team: Option<Team>,
     pub(super) global_team: Option<Team>,
+    pub(super) team_config_warning: Option<String>,
     pub(super) is_over_budget: bool,
     pub(super) nucleus_budget_kb: usize,
     pub(super) custom_skill_ids: Option<Vec<String>>,
@@ -579,6 +587,50 @@ pub(super) fn gather_skill_corpus_for_poll(
         .then(|| super::actions::resolve_skill_corpus_for_field(field_path))
 }
 
+/// Strictly load a `team.json` file off the UI thread with bounded I/O.
+/// Missing files return `Ok(Team::default())`; read, size-limit, or JSON parse failures
+/// return a user-facing diagnostic so Chamber can toast the error without clobbering the
+/// last valid in-memory team.
+pub(super) fn read_team_strict(path: &std::path::Path) -> Result<Team, String> {
+    match hadron_lattice::json_store::read_bounded_utf8(
+        path,
+        hadron_lattice::json_store::MAX_JSON_STORE_BYTES,
+    ) {
+        Ok(body) => hadron_lattice::parse_team(&body)
+            .map_err(|e| format!("Malformed team config `{}`: {e}", path.display())),
+        Err(e) if e.is_not_found() => Ok(Team::default()),
+        Err(e) if e.is_too_large() => Err(format!(
+            "Team config `{}` exceeds maximum allowed size ({} MiB)",
+            path.display(),
+            hadron_lattice::json_store::MAX_JSON_STORE_BYTES / (1024 * 1024),
+        )),
+        Err(e) => Err(format!(
+            "Failed to read team config `{}`: {}",
+            path.display(),
+            e.into_io_error()
+        )),
+    }
+}
+
+/// Deduplicate `team.json` load/parse warnings across background polls so a persistent
+/// syntax error toasts once until it changes or recovers.
+pub(super) fn reconcile_team_config_warning(
+    last: &mut Option<String>,
+    next: Option<String>,
+) -> Option<String> {
+    match next {
+        Some(msg) if last.as_deref() != Some(msg.as_str()) => {
+            *last = Some(msg.clone());
+            Some(msg)
+        }
+        Some(_) => None,
+        None => {
+            *last = None;
+            None
+        }
+    }
+}
+
 impl FieldPoll {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gather(
@@ -609,18 +661,28 @@ impl FieldPoll {
         graph_ticket: crate::app::GraphLoadTicket,
     ) -> Self {
         let (events, field_epoch) = field_write_queue.read_events_if_quiescent(path);
-        let read_strict = |p: &std::path::Path| -> Option<Team> {
-            if !p.exists() {
-                return Some(Team::default());
+        let mut team_warnings = Vec::new();
+        let repo_team = match read_team_strict(repo_team_path) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                team_warnings.push(err);
+                None
             }
-            std::fs::read_to_string(p)
-                .ok()
-                .and_then(|t| hadron_lattice::parse_team(&t).ok())
         };
-        let repo_team = read_strict(repo_team_path);
         let mut global_team = match hadron_lattice::team_config_path() {
-            Some(p) => read_strict(&p),
+            Some(p) => match read_team_strict(&p) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    team_warnings.push(err);
+                    None
+                }
+            },
             None => Some(Team::default()),
+        };
+        let team_config_warning = if team_warnings.is_empty() {
+            None
+        } else {
+            Some(team_warnings.join(" | "))
         };
         if let Some(ref mut gt) = global_team {
             hadron_lattice::merge_wsl_catalogue(gt, path);
@@ -701,6 +763,7 @@ impl FieldPoll {
             global_before,
             repo_team,
             global_team,
+            team_config_warning,
             is_over_budget,
             nucleus_budget_kb,
             custom_skill_ids,
@@ -1071,6 +1134,13 @@ impl super::Chamber {
                     changed = true;
                 }
             }
+        }
+        if let Some(warn_msg) = reconcile_team_config_warning(
+            &mut self.last_team_config_warning,
+            poll.team_config_warning,
+        ) {
+            self.toast_manager.push(ToastKind::Error, warn_msg, Some(8));
+            changed = true;
         }
 
         if poll.is_over_budget != self.nucleus_over_budget {
@@ -3088,5 +3158,72 @@ mod tests {
         assert!(!scan.display_env.server.is_empty());
         assert!(!scan.display_env.graphics_pipeline.is_empty());
         assert!(!scan.sandbox_platform.name().is_empty());
+    }
+
+    #[test]
+    fn read_team_strict_reports_malformed_json_and_reconciles_deduped_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-team.json");
+        assert!(read_team_strict(&missing).is_ok());
+
+        let malformed = dir.path().join("team.json");
+        std::fs::write(&malformed, "{ not valid json").unwrap();
+        let err = read_team_strict(&malformed).expect_err("malformed team.json must return Err");
+        assert!(
+            err.contains("Malformed team config") && err.contains("team.json"),
+            "unexpected error: {err}"
+        );
+
+        let mut last = None;
+        assert_eq!(
+            reconcile_team_config_warning(&mut last, Some(err.clone())),
+            Some(err.clone()),
+            "first occurrence must surface toast"
+        );
+        assert_eq!(
+            reconcile_team_config_warning(&mut last, Some(err.clone())),
+            None,
+            "identical repeat poll must not spam toasts"
+        );
+        assert_eq!(
+            reconcile_team_config_warning(&mut last, None),
+            None,
+            "recovery clears cached warning"
+        );
+        assert_eq!(
+            reconcile_team_config_warning(&mut last, Some(err.clone())),
+            Some(err),
+            "subsequent regression after recovery must surface toast again"
+        );
+    }
+
+    #[test]
+    fn workspace_scan_skips_oversized_nucleus_docs_above_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let nucleus = dir.path().join(".hadron").join("nucleus");
+        std::fs::create_dir_all(&nucleus).unwrap();
+        std::fs::write(nucleus.join("features.md"), "# Features\n").unwrap();
+        let oversized = vec![b'x'; crate::workspace_io::MAX_NUCLEUS_DOC_BYTES + 1];
+        std::fs::write(nucleus.join("index.md"), &oversized).unwrap();
+
+        let scan = WorkspaceScan::gather(
+            dir.path(),
+            &std::collections::HashSet::new(),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            crate::app::GraphLoadTicket::default(),
+        )
+        .expect("WorkspaceScan::gather should return Some");
+        assert_eq!(scan.nucleus_docs.0.as_deref(), Some("# Features\n"));
+        assert!(
+            scan.nucleus_docs.2.is_none(),
+            "oversized index.md above MAX_NUCLEUS_DOC_BYTES must be skipped"
+        );
     }
 }

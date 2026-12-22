@@ -15,6 +15,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// `"schema_version": 2` on next write.
 pub const VISUALIZER_GRAPHS_SCHEMA_VERSION: u32 = 2;
 
+/// Maximum byte size accepted when reading Chamber nucleus markdown documents
+/// (`features.md`, `invariants/always.md`, `index.md`, `notes/*.md`, `vocabulary.md`).
+pub const MAX_NUCLEUS_DOC_BYTES: usize = 8 * 1024 * 1024;
+
 fn default_visualizer_graphs_schema_version() -> u32 {
     VISUALIZER_GRAPHS_SCHEMA_VERSION
 }
@@ -451,7 +455,10 @@ impl VisualizerGraphsDiskCache {
     /// files return `Ok(Self::default())` so graphs rebuild cleanly.
     pub fn try_load(repo_root: &std::path::Path) -> Result<Self, String> {
         let path = Self::cache_path(repo_root);
-        let body = match std::fs::read_to_string(&path) {
+        let body = match hadron_lattice::json_store::read_bounded_utf8(
+            &path,
+            hadron_lattice::json_store::MAX_JSON_STORE_BYTES,
+        ) {
             Ok(body) => body,
             Err(_) => return Ok(Self::default()),
         };
@@ -617,7 +624,8 @@ pub fn remove_dead_link_from_note(
 ) -> std::io::Result<()> {
     hadron_lattice::promoter::validate_nucleus_slug(source_slug)?;
     let note_path = nucleus_dir.join("notes").join(format!("{}.md", source_slug));
-    let content = std::fs::read_to_string(&note_path)?;
+    let content = hadron_lattice::json_store::read_bounded_utf8(&note_path, MAX_NUCLEUS_DOC_BYTES)
+        .map_err(|e| e.into_io_error())?;
     let updated = remove_dead_link_from_markdown(&content, target_slug);
     if updated != content {
         hadron_lattice::json_store::write_text_atomic(&note_path, &updated)
@@ -644,11 +652,15 @@ fn extract_note_description(content: &str, slug: &str) -> String {
 pub fn index_orphan_note(nucleus_dir: &std::path::Path, slug: &str) -> std::io::Result<()> {
     hadron_lattice::promoter::validate_nucleus_slug(slug)?;
     let note_path = nucleus_dir.join("notes").join(format!("{}.md", slug));
-    let note_content = std::fs::read_to_string(&note_path).unwrap_or_default();
+    let note_content =
+        hadron_lattice::json_store::read_bounded_utf8(&note_path, MAX_NUCLEUS_DOC_BYTES)
+            .unwrap_or_default();
     let hook = extract_note_description(&note_content, slug);
 
     let index_path = nucleus_dir.join("index.md");
-    let existing = std::fs::read_to_string(&index_path).unwrap_or_default();
+    let existing =
+        hadron_lattice::json_store::read_bounded_utf8(&index_path, MAX_NUCLEUS_DOC_BYTES)
+            .unwrap_or_default();
     let target_marker = format!("(notes/{}.md)", slug);
     let wiki_marker = format!("[[{}]]", slug);
     if existing.contains(&target_marker) || existing.contains(&wiki_marker) {
@@ -828,7 +840,10 @@ impl CachedNucleusGraph {
                 orphaned_notes.push(slug.clone());
             }
 
-            if let Ok(body) = std::fs::read_to_string(nucleus_dir.join(&node.path)) {
+            if let Ok(body) = hadron_lattice::json_store::read_bounded_utf8(
+                &nucleus_dir.join(&node.path),
+                MAX_NUCLEUS_DOC_BYTES,
+            ) {
                 note_bodies.insert(slug.clone(), body);
             }
 
@@ -1823,7 +1838,9 @@ impl CachedFeatureGraph {
     /// Reads `.hadron/nucleus/features.md` off the UI thread and builds the feature graph.
     pub fn build(repo_root: &std::path::Path) -> Self {
         let features_path = repo_root.join(".hadron").join("nucleus").join("features.md");
-        let Ok(content) = std::fs::read_to_string(&features_path) else {
+        let Ok(content) =
+            hadron_lattice::json_store::read_bounded_utf8(&features_path, MAX_NUCLEUS_DOC_BYTES)
+        else {
             return Self::default();
         };
         let mut graph = parse_features_markdown(&content);
@@ -2213,7 +2230,9 @@ pub fn search_workspace_files_cancellable(
             }
 
             report.files_scanned += 1;
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(bytes) =
+                read_searchable_workspace_file(&path, WORKSPACE_SEARCH_MAX_FILE_BYTES as usize)
+            else {
                 continue;
             };
             // Defence-in-depth NUL-byte check for binary files without a known extension.
@@ -2266,6 +2285,12 @@ pub fn search_workspace_files_cancellable(
 
     report.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Some(report)
+}
+
+/// Read a workspace file strictly bounded to `max_bytes` via SSOT `read_bounded_bytes`,
+/// closing the post-`metadata()` TOCTOU growth window during workspace search.
+fn read_searchable_workspace_file(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+    hadron_lattice::json_store::read_bounded_bytes(path, max_bytes).ok()
 }
 
 /// Non-cancellable convenience wrapper around [`search_workspace_files_cancellable`].
@@ -2895,5 +2920,43 @@ mod tests {
         assert!(find_query_match_range(line, "   ", false, false).is_none());
         assert!(find_query_match_range(line, "[unclosed", false, true).is_none());
         assert!(find_query_match_range(line, "^", false, true).is_none());
+    }
+
+    #[test]
+    fn read_searchable_workspace_file_enforces_bound_without_stat_toctou() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exact = tmp.path().join("exact.txt");
+        std::fs::write(&exact, b"0123456789").unwrap();
+        assert_eq!(
+            read_searchable_workspace_file(&exact, 10).as_deref(),
+            Some(&b"0123456789"[..])
+        );
+        assert!(
+            read_searchable_workspace_file(&exact, 9).is_none(),
+            "bounded read must reject files exceeding max_bytes even without a prior metadata check"
+        );
+
+        let oversized = tmp.path().join("oversized.rs");
+        let mut big = vec![b'a'; (WORKSPACE_SEARCH_MAX_FILE_BYTES as usize) + 16];
+        big[..9].copy_from_slice(b"needle123");
+        std::fs::write(&oversized, &big).unwrap();
+        std::fs::write(tmp.path().join("small.rs"), "let x = \"needle123\";\n").unwrap();
+
+        let report = search_workspace_files(tmp.path(), &WorkspaceSearchOptions::new("needle123"));
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].rel_path, "small.rs");
+    }
+
+    #[test]
+    fn remove_dead_link_from_note_rejects_oversized_note_as_invalid_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let big = vec![b'x'; MAX_NUCLEUS_DOC_BYTES + 1];
+        std::fs::write(notes.join("huge-note.md"), &big).unwrap();
+
+        let err = remove_dead_link_from_note(tmp.path(), "huge-note", "dead-target")
+            .expect_err("oversized note must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

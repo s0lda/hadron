@@ -970,6 +970,8 @@ struct Chamber {
     pub(super) theme_color_picker: Entity<ColorPickerState>,
     /// Active in-app toast notification queue.
     pub(super) toast_manager: ToastManager,
+    /// Last surfaced `team.json` load/parse warning so polls deduplicate error toasts.
+    pub(super) last_team_config_warning: Option<String>,
     /// In-progress `agy` ACP bridge venv provisioning for the seat whose Settings are
     /// open, if any. `None` for any other kind of seat, before the first attempt, or
     /// once already provisioned — see `start_agy_bridge_provision`. This runs off the
@@ -1273,6 +1275,7 @@ impl Chamber {
         path: PathBuf,
         lock_file: Option<std::fs::File>,
         workspace_mode: WorkspaceMode,
+        startup_error_toasts: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2776,7 +2779,8 @@ impl Chamber {
             theme_selected_token: None,
             theme_category_tab: settings::ThemeCategoryTab::default(),
             theme_color_picker,
-            toast_manager: ToastManager::new(),
+            toast_manager: init_toast_manager_with_startup_errors(&startup_error_toasts),
+            last_team_config_warning: None,
             agy_bridge_probe: None,
             file_tree_paths: files,
             file_tree_refresh_seq: 0,
@@ -3678,6 +3682,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
     // per-quark identity (colour/name/avatar) onto the renamed keys and persist it.
     let mut prefs = config::load();
 
+    let mut startup_error_toasts: Vec<String> = Vec::new();
     // One-shot migration to the global-catalogue split: if the repo file still carries
     // legacy full seats and there is a separate catalogue, move each definition into the
     // catalogue and rewrite the repo file as role/state overrides. Idempotent (a repo
@@ -3691,7 +3696,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
         // appearance. Idempotent — safe on every launch.
         migrate_legacy_ids(rp, gp, &mut prefs);
         if let Err(e) = config::save(&prefs) {
-            eprintln!("chamber: failed to save migrated preferences: {e}");
+            startup_error_toasts.push(format_migration_save_error(&e));
         }
     }
 
@@ -3806,6 +3811,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
                         field_path.clone(),
                         chamber_lock_file,
                         workspace_mode,
+                        startup_error_toasts.clone(),
                         window,
                         cx,
                     )
@@ -3828,6 +3834,21 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
     });
 }
 
+
+/// Format a startup preference-migration save failure for user-visible toast surfacing.
+fn format_migration_save_error(err: &dyn std::fmt::Display) -> String {
+    format!("Failed to save migrated preferences: {err}")
+}
+
+/// Seed a [`ToastManager`] with any pre-window startup error messages (such as preference
+/// migration save failures) so errors are visible even on GUI subsystems without stderr.
+fn init_toast_manager_with_startup_errors(errors: &[String]) -> ToastManager {
+    let mut mgr = ToastManager::new();
+    for msg in errors {
+        mgr.push(ToastKind::Error, msg.clone(), Some(8));
+    }
+    mgr
+}
 
 /// Resolve the preferred default quark ID from the roster: an enabled+adopted orchestrator first,
 /// then any orchestrator seat (`Flavor::Orchestrator`), then the first enabled+adopted seat, then
@@ -4543,5 +4564,19 @@ mod tests {
             Chamber::apply_theme_and_typography(cx, &light_prefs);
             verify_tokens(cx, ThemeMode::Light);
         });
+    }
+
+    #[test]
+    fn init_toast_manager_surfaces_migration_save_errors_as_error_toasts() {
+        let empty = init_toast_manager_with_startup_errors(&[]);
+        assert!(empty.is_empty());
+
+        let msg = format_migration_save_error(&"permission denied");
+        assert_eq!(msg, "Failed to save migrated preferences: permission denied");
+        let mgr = init_toast_manager_with_startup_errors(&[msg.clone()]);
+        assert_eq!(mgr.len(), 1);
+        let toast = mgr.iter().next().expect("startup error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.message, msg);
     }
 }

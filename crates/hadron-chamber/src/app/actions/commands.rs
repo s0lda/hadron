@@ -71,7 +71,10 @@ pub(in crate::app) fn resolve_skill_corpus_for_field(
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("md") {
-                        if let Ok(content) = std::fs::read_to_string(&p) {
+                        if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                            &p,
+                            crate::workspace_io::MAX_NUCLEUS_DOC_BYTES,
+                        ) {
                             let (front, _) = hadron_gluon::skills::split_front_matter(&content);
                             if let Some(id) =
                                 front.and_then(|f| hadron_gluon::skills::front_matter_value(f, "name"))
@@ -733,9 +736,12 @@ impl Chamber {
                     .join("nucleus")
                     .join("vocabulary.md");
                 self.spawn_background_command_notice(
-                    move || match std::fs::read_to_string(&path) {
+                    move || match hadron_lattice::json_store::read_bounded_utf8(
+                        &path,
+                        crate::workspace_io::MAX_NUCLEUS_DOC_BYTES,
+                    ) {
                         Ok(text) => text,
-                        // Say which file is missing. "no vocabulary" with no path is
+                        // Say which file is missing or unreadable. "no vocabulary" with no path is
                         // indistinguishable from a broken command.
                         Err(e) => format!("No vocabulary at `{}` — {e}", path.display()),
                     },
@@ -1452,59 +1458,11 @@ impl Chamber {
                         if let Some(query) = trimmed.strip_prefix("search ") {
                             let query = query.trim();
                             let notes_dir = repo_root.join(".hadron").join("nucleus").join("notes");
-                            let terms: Vec<String> = query
-                                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-                                .filter(|t| t.len() >= 2)
-                                .map(|t| t.to_ascii_lowercase())
-                                .collect();
-                            let mut scored: Vec<(f32, String, String)> = Vec::new();
-                            if !terms.is_empty() {
-                                if let Ok(rd) = std::fs::read_dir(&notes_dir) {
-                                    for e in rd.flatten() {
-                                        let path = e.path();
-                                        if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                                            continue;
-                                        }
-                                        let slug = path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or_default()
-                                            .to_string();
-                                        let Ok(content) = std::fs::read_to_string(&path) else {
-                                            continue;
-                                        };
-                                        let desc = content
-                                            .lines()
-                                            .find_map(|l| l.trim().strip_prefix("description:"))
-                                            .map(|d| d.trim().trim_matches('"').trim_matches('\'').to_string())
-                                            .unwrap_or_else(|| slug.clone());
-                                        let slug_l = slug.to_ascii_lowercase();
-                                        let desc_l = desc.to_ascii_lowercase();
-                                        let body_l = content.to_ascii_lowercase();
-                                        let mut score = 0.0f32;
-                                        for term in &terms {
-                                            if slug_l.contains(term) {
-                                                score += 3.0;
-                                            }
-                                            if desc_l.contains(term) {
-                                                score += 2.0;
-                                            }
-                                            let body_hits = body_l.matches(term.as_str()).count();
-                                            if body_hits > 0 {
-                                                score += (body_hits.min(5) as f32) * 0.5;
-                                            }
-                                        }
-                                        if score > 0.0 {
-                                            scored.push((score, slug, desc));
-                                        }
-                                    }
-                                }
-                            }
-                            scored.sort_by(|a, b| {
-                                b.0.partial_cmp(&a.0)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                    .then_with(|| a.1.cmp(&b.1))
-                            });
+                            let scored = search_nucleus_notes(
+                                &notes_dir,
+                                query,
+                                crate::workspace_io::MAX_NUCLEUS_DOC_BYTES,
+                            );
                             let mut out = format!("**Nucleus Search for `{query}`**:\n\n");
                             if scored.is_empty() {
                                 out.push_str("_No matching nucleus notes found._\n");
@@ -2548,5 +2506,92 @@ impl Chamber {
                 .detach();
             }
         }
+    }
+}
+
+/// Score markdown notes in `notes_dir` against `query`, bounding every note read to
+/// `max_note_bytes` via SSOT `read_bounded_utf8` so oversized files are skipped cleanly.
+fn search_nucleus_notes(
+    notes_dir: &std::path::Path,
+    query: &str,
+    max_note_bytes: usize,
+) -> Vec<(f32, String, String)> {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| t.len() >= 2)
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let mut scored: Vec<(f32, String, String)> = Vec::new();
+    if !terms.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(notes_dir) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                    continue;
+                }
+                let slug = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let Ok(content) =
+                    hadron_lattice::json_store::read_bounded_utf8(&path, max_note_bytes)
+                else {
+                    continue;
+                };
+                let desc = content
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("description:"))
+                    .map(|d| d.trim().trim_matches('"').trim_matches('\'').to_string())
+                    .unwrap_or_else(|| slug.clone());
+                let slug_l = slug.to_ascii_lowercase();
+                let desc_l = desc.to_ascii_lowercase();
+                let body_l = content.to_ascii_lowercase();
+                let mut score = 0.0f32;
+                for term in &terms {
+                    if slug_l.contains(term) {
+                        score += 3.0;
+                    }
+                    if desc_l.contains(term) {
+                        score += 2.0;
+                    }
+                    let body_hits = body_l.matches(term.as_str()).count();
+                    if body_hits > 0 {
+                        score += (body_hits.min(5) as f32) * 0.5;
+                    }
+                }
+                if score > 0.0 {
+                    scored.push((score, slug, desc));
+                }
+            }
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    scored
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_nucleus_notes_skips_oversized_notes_and_matches_bounded_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("valid-note.md"),
+            "---\ndescription: bounded reader lesson\n---\nAlways bound reads.\n",
+        )
+        .unwrap();
+        let huge = format!("---\ndescription: bounded reader huge\n---\n{}", "a".repeat(256));
+        std::fs::write(dir.path().join("oversized-note.md"), huge).unwrap();
+
+        let hits = search_nucleus_notes(dir.path(), "bounded reader", 128);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "valid-note");
+        assert_eq!(hits[0].2, "bounded reader lesson");
     }
 }
