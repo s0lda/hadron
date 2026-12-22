@@ -140,6 +140,10 @@ pub struct Projection {
     /// Persistent `# Note to Self` personal notebook section for this quark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quark_notebook: Option<String>,
+    /// Compact `# Swarm Pulse` section showing this quark's own streak/kudos/badges/motto
+    /// and active peer moods/mottos (omitted when empty; shed under tight argv budgets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quark_pride: Option<String>,
     /// Active modified/ahead files across sibling quark worktrees `(peer_id, files)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_touched_files: Vec<(String, Vec<String>)>,
@@ -283,6 +287,7 @@ mod tests {
             roster: vec![QuarkCard {
                 id: QuarkId::new("agy"),
                 display_name: None,
+                motto: None,
                 flavor: Flavor::Worker,
                 energy: EnergyState::Available,
                 provider: String::new(),
@@ -316,6 +321,7 @@ mod tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             quark_notebook: None,
+            quark_pride: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };

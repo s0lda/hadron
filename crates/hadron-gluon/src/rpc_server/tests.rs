@@ -728,3 +728,66 @@ async fn test_count_field_events_parity_missing_and_error_propagation() {
     assert_eq!(bad_res.error.expect("expected RPC error").code, -32000);
 }
 
+#[tokio::test]
+async fn test_rpc_dispatcher_field_react_appends_non_waking_and_validates() {
+    let bus = ActorBus::new(8);
+    let tmp = tempfile::tempdir().unwrap();
+    let field_path = tmp.path().join("field.jsonl");
+    let seed = hadron_lattice::Event::new(
+        hadron_lattice::Actor::Human,
+        None,
+        hadron_lattice::Kind::Message { body: "ship it".into() },
+    );
+    hadron_lattice::io::append_event(&field_path, &seed).unwrap();
+
+    let (wake_tx, mut wake_rx) = mpsc::channel(4);
+    let dispatcher = RpcDispatcher::new(bus).with_field_and_wake(field_path.clone(), wake_tx);
+    let mut sub = dispatcher.subscribe();
+
+    let res = dispatcher
+        .dispatch(JsonRpcRequest::new(
+            "field/react",
+            serde_json::json!({
+                "quark_id": "cli-agy",
+                "target_event_id": seed.id.to_string(),
+                "emoji": "🔥",
+            }),
+        ))
+        .await;
+    assert!(res.error.is_none(), "unexpected RPC error: {:?}", res.error);
+    let result = res.result.unwrap();
+    assert_eq!(result["reacted"], true);
+    assert_eq!(result["quark_id"], "cli-agy");
+
+    // Strictly non-waking: daemon wake channel must NOT fire.
+    assert!(wake_rx.try_recv().is_err(), "field/react must not wake daemon");
+    // Subscribers get a FieldAppended push hint for immediate UI refresh.
+    let pushed = sub.try_recv().expect("expected FieldAppended push");
+    assert!(matches!(pushed, hadron_lattice::wire::RpcPushEvent::FieldAppended { count: 1, .. }));
+
+    let events = hadron_lattice::io::read_events(&field_path).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1].kind,
+        hadron_lattice::Kind::Reaction {
+            target: seed.id,
+            emoji: "🔥".into(),
+        }
+    );
+
+    // Invalid params rejected with -32602 without mutating field.
+    for (label, params) in [
+        ("bad quark_id", serde_json::json!({ "quark_id": "../evil", "target_event_id": seed.id.to_string(), "emoji": "🔥" })),
+        ("bad ulid", serde_json::json!({ "quark_id": "cli-agy", "target_event_id": "nope", "emoji": "🔥" })),
+        ("bad emoji", serde_json::json!({ "quark_id": "cli-agy", "target_event_id": seed.id.to_string(), "emoji": "two words" })),
+    ] {
+        let err = dispatcher
+            .dispatch(JsonRpcRequest::new("field/react", params))
+            .await
+            .error
+            .unwrap_or_else(|| panic!("{label}: expected error"));
+        assert_eq!(err.code, -32602, "{label}: {err:?}");
+    }
+    assert_eq!(hadron_lattice::io::read_events(&field_path).unwrap().len(), 2);
+}
+

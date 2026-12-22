@@ -7,6 +7,7 @@ fn test_roster() -> Vec<QuarkCard> {
         QuarkCard {
             id: QuarkId::new("orch"),
             display_name: Some("Agy".to_string()),
+            motto: None,
             flavor: Flavor::Orchestrator,
             energy: EnergyState::Available,
             provider: "agy".to_string(),
@@ -19,6 +20,7 @@ fn test_roster() -> Vec<QuarkCard> {
         QuarkCard {
             id: QuarkId::new("opus"),
             display_name: Some("Opus".to_string()),
+            motto: None,
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: "claude".to_string(),

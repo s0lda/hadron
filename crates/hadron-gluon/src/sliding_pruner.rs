@@ -329,6 +329,7 @@ mod tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             quark_notebook: None,
+            quark_pride: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };

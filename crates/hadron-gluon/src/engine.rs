@@ -600,6 +600,7 @@ impl Engine {
                 // from the team config at build time), so a re-seat rebuilds the card
                 // with the right name instead of silently dropping to id-only.
                 display_name: q.display_name(),
+                motto: None,
                 flavor: q.flavor(),
                 energy: q.energy(),
                 // Populated from the team config in the daemon bin (Task 6);
@@ -775,12 +776,15 @@ impl Engine {
                 global_team.quarks
             };
             for card in &mut self.roster {
-                if card.model.trim().is_empty() {
-                    if let Some(seat) = resolved_seats.iter().find(|s| s.id == card.id) {
+                if let Some(seat) = resolved_seats.iter().find(|s| s.id == card.id) {
+                    if card.model.trim().is_empty() {
                         card.model = seat.model.clone();
                         if card.provider.trim().is_empty() {
                             card.provider = seat.vendor.clone();
                         }
+                    }
+                    if card.motto.is_none() {
+                        card.motto = hadron_lattice::sanitize_seat_motto(seat.motto.as_deref());
                     }
                 }
             }
@@ -869,6 +873,7 @@ impl Engine {
             // The @mention name, carried on the quark (see `Engine::new`) so a runtime
             // re-seat keeps the seat routable by name, not only by id.
             display_name: quark.display_name(),
+            motto: None,
             flavor: quark.flavor(),
             energy: quark.energy(),
             // Left empty exactly as `new` leaves it — the daemon owns legibility, and

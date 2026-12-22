@@ -88,6 +88,7 @@ pub(super) fn cli_seat_from(
         // only touches `self.vendor`, so it has to run before the id can be derived from it.
         id: hadron_lattice::QuarkId::new(""),
         display_name: None,
+        motto: None,
         vendor: vendor.to_string(),
         model: model.to_string(),
         flavor: hadron_lattice::Flavor::Worker, // default flavor, same as the ACP path

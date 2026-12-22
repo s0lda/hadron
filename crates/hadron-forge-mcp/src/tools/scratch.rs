@@ -285,7 +285,7 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_react",
-        description = "Append a strictly non-waking emoji reaction/kudos event to .hadron/field.jsonl targeting a prior field event ULID (host-side MCP / unsandboxed sessions; .hadron/field.jsonl stays read-only inside OS sandboxes)"
+        description = "Append a strictly non-waking emoji reaction/kudos event targeting a prior field event ULID. Writes directly when .hadron/field.jsonl is writable and falls back to loopback JSON-RPC field/react when running inside an OS sandbox."
     )]
     pub async fn react(&self, Parameters(args): Parameters<ReactArgs>) -> Json<ToolResponse> {
         let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
@@ -301,12 +301,26 @@ impl ForgeMcpServer {
                 &emoji,
             )?;
             let field_path = hadron_dir.join("field.jsonl");
-            hadron_lattice::io::append_event(&field_path, &ev)
-                .map_err(|e| format!("append_event failed: {e}"))?;
-            Ok::<String, String>(format!(
-                "Reacted with {emoji} on {} as `{safe_id}`",
-                target_event_id.trim()
-            ))
+            match hadron_lattice::io::append_event(&field_path, &ev) {
+                Ok(()) => Ok::<String, String>(format!(
+                    "Reacted with {emoji} on {} as `{safe_id}`",
+                    target_event_id.trim()
+                )),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    append_reaction_via_rpc(&hadron_dir, safe_id, target_event_id.trim(), &emoji)?;
+                    Ok(format!(
+                        "Reacted with {emoji} on {} as `{safe_id}` (via daemon RPC)",
+                        target_event_id.trim()
+                    ))
+                }
+                Err(e) => Err(format!("append_event failed: {e}")),
+            }
         })
         .await;
 
@@ -316,6 +330,73 @@ impl ForgeMcpServer {
             Err(e) => Json(ToolResponse::error(format!("React task failed: {e}"))),
         }
     }
+}
+
+/// Forward a strictly non-waking reaction to the local `hadron-gluon` daemon over loopback
+/// JSON-RPC (`"field/react"`) when `.hadron/field.jsonl` is read-only inside an OS sandbox.
+fn append_reaction_via_rpc(
+    hadron_dir: &std::path::Path,
+    quark_id: &str,
+    target_event_id: &str,
+    emoji: &str,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let meta = hadron_lattice::wire::read_rpc_metadata(hadron_dir).ok_or_else(|| {
+        "field.jsonl is read-only and no active .hadron/gluon.rpc endpoint was found".to_string()
+    })?;
+    let rpc_addr = hadron_lattice::wire::LoopbackRpcAddr::parse(&meta.addr)?;
+    let timeout = Duration::from_secs(2);
+    let mut stream = TcpStream::connect_timeout(&rpc_addr.socket_addr(), timeout)
+        .map_err(|e| format!("failed to connect to daemon RPC {}: {e}", meta.addr))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = hadron_lattice::wire::JsonRpcRequest::new(
+        "field/react",
+        serde_json::json!({
+            "quark_id": quark_id,
+            "target_event_id": target_event_id,
+            "emoji": emoji,
+        }),
+    );
+    let mut payload =
+        serde_json::to_string(&req).map_err(|e| format!("encode RPC request failed: {e}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write RPC request failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line_buf = Vec::new();
+    let max_bytes = hadron_lattice::wire::MAX_RPC_FRAME_BYTES;
+    let n = (&mut reader)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', &mut line_buf)
+        .map_err(|e| format!("read RPC response failed: {e}"))?;
+    if n == 0 {
+        return Err("empty JSON-RPC response from daemon".to_string());
+    }
+    if line_buf.len() > max_bytes {
+        return Err(format!(
+            "JSON-RPC response exceeded {max_bytes} byte frame cap"
+        ));
+    }
+    if line_buf.last() != Some(&b'\n') {
+        return Err("unterminated JSON-RPC response from daemon".to_string());
+    }
+    let line = std::str::from_utf8(&line_buf)
+        .map_err(|e| format!("invalid UTF-8 in JSON-RPC response: {e}"))?;
+    let resp = hadron_lattice::wire::JsonRpcCodec::decode_response(line.trim(), Some(&req.id))
+        .map_err(|e| format!("invalid JSON-RPC response: {e}"))?;
+    if let Some(err) = resp.error {
+        return Err(format!("daemon RPC field/react error: {}", err.message));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -518,5 +599,50 @@ mod tests {
             }))
             .await;
         assert!(!bad_emoji.0.ok);
+    }
+
+    #[test]
+    fn append_reaction_via_rpc_round_trips_over_loopback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        fs::create_dir_all(&hadron_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let meta = hadron_lattice::wire::RpcEndpointMetadata {
+            addr: addr.to_string(),
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: std::env::consts::OS.to_string(),
+        };
+        hadron_lattice::wire::write_rpc_metadata(&hadron_dir, &meta).unwrap();
+
+        let target_ulid = hadron_lattice::Ulid::new().to_string();
+        let expected_target = target_ulid.clone();
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: hadron_lattice::wire::JsonRpcRequest =
+                serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.method, "field/react");
+            assert_eq!(req.params["quark_id"], "cli-agy");
+            assert_eq!(req.params["target_event_id"], expected_target);
+            assert_eq!(req.params["emoji"], "🎯");
+            let resp = hadron_lattice::wire::JsonRpcResponse::success(
+                &req.id,
+                serde_json::json!({ "reacted": true }),
+            );
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+        });
+
+        append_reaction_via_rpc(&hadron_dir, "cli-agy", &target_ulid, "🎯").unwrap();
+        server_thread.join().unwrap();
     }
 }

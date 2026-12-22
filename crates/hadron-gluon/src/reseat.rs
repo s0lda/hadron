@@ -154,6 +154,7 @@ mod tests {
         let new_seat = Seat {
             id: QuarkId::new("new-guy"),
             display_name: None,
+            motto: None,
             vendor: "claude".into(),
             model: "claude".into(),
             flavor: Flavor::Worker,
@@ -211,6 +212,7 @@ mod tests {
         let seat = |args: &[&str]| Seat {
             id: QuarkId::new("agent"),
             display_name: None,
+            motto: None,
             vendor: "agent".into(),
             model: "claude".into(),
             flavor: Flavor::Worker,
@@ -247,6 +249,7 @@ mod enabled_tests {
         Seat {
             id: QuarkId::new(id),
             display_name: None,
+            motto: None,
             vendor: "claude".into(),
             model: "claude".into(),
             flavor: Flavor::Worker,

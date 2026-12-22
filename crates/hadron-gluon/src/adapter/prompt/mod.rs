@@ -164,6 +164,7 @@ fn render_field_window_lines(
     field_window: &[hadron_lattice::Event],
     roster: &[QuarkCard],
 ) -> Vec<String> {
+    let reactions_by_target = hadron_lattice::reactions::fold_reactions(field_window);
     let msg_indices: Vec<usize> = field_window
         .iter()
         .enumerate()
@@ -177,7 +178,14 @@ fn render_field_window_lines(
             let is_recent_tail = msg_pos >= tail_cutoff;
             let compacted = compact_historical_field_body(&e.from, body, is_recent_tail);
             let with_receipt = append_structured_receipt(&compacted, e.receipt.as_ref());
-            lines.push(render_event_line(&e.from, &e.to, &with_receipt, roster));
+            let with_reactions = match reactions_by_target
+                .get(&e.id)
+                .and_then(|chips| hadron_lattice::reactions::format_inline_reactions(chips))
+            {
+                Some(suffix) => std::borrow::Cow::Owned(format!("{with_receipt} {suffix}")),
+                None => with_receipt,
+            };
+            lines.push(render_event_line(&e.from, &e.to, &with_reactions, roster));
         }
     }
     lines
@@ -272,7 +280,7 @@ pub(crate) const AVAILABLE_FORGE_TOOLS_DESCRIPTION: &str =
      - **Code Intelligence**: `hadron_forge_diagnostics`, `hadron_forge_cargo_tree`, `hadron_forge_symbol_find_callers` (Tier-2 LSP + AST fallback), `hadron_forge_symbol_references`, `hadron_forge_symbol_hierarchy`, `hadron_forge_symbol_document_outline`, `hadron_forge_symbol_definition`, `hadron_forge_lsp_query`, `hadron_forge_ast_slice`, `hadron_forge_semantic_search`, `hadron_forge_semantic_index_status`, `hadron_forge_trace_slicer`, `hadron_forge_blast_radius`\n\
      - **Testing & Verification**: `hadron_forge_audit_diff` (zero-cargo RedTeam/InvariantLinter/ProjectRules diff audit), `hadron_forge_preflight_gate`, `hadron_forge_acceptance_gate`, `hadron_forge_gate_baseline`, `hadron_forge_git_bisect`, `hadron_forge_mock_start`, `hadron_forge_mock_route_add`, `hadron_forge_mock_requests_list`, `hadron_forge_mock_assert`, `hadron_forge_mock_stop`, `hadron_forge_mock_list`, `hadron_forge_security_audit`, `hadron_forge_secret_vault`, `hadron_forge_service_watchdog`, `hadron_forge_vcr`\n\
      - **Preview & Screenshots**: `hadron_forge_screenshot_list`, `hadron_forge_screenshot_prune`, `hadron_forge_preview_launch`\n\
-     - **Nucleus & Swarm**: `hadron_forge_artifact_publish`, `hadron_forge_artifact_read`, `hadron_forge_artifact_list`, `hadron_forge_artifact_delete`, `hadron_forge_query_nucleus`, `hadron_forge_nucleus_distill_lesson`, `hadron_forge_nucleus_promote`, `hadron_forge_nucleus_semantic_search`, `hadron_forge_nucleus_lint`, `hadron_forge_nucleus_graph`, `hadron_forge_invariant_synthesize`, `hadron_forge_research_write`, `hadron_forge_research_list`, `hadron_forge_research_read`, `hadron_forge_scratch_write`, `hadron_forge_scratch_read`, `hadron_forge_scratch_list`, `hadron_forge_notebook_write`, `hadron_forge_notebook_read`, `hadron_forge_react`, `hadron_forge_clip_put`, `hadron_forge_clip_get`, `hadron_forge_clip_list`, `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts`, `hadron_forge_peers_acquire_lease`, `hadron_forge_peers_release_lease`, `hadron_forge_peers_list_leases`, `hadron_forge_topology_graph`, `hadron_forge_task_scheduler`, `hadron_forge_release_sync`, `hadron_forge_spec_compile`, `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export`, `hadron_forge_scaffold`\n\n";
+     - **Nucleus & Swarm**: `hadron_forge_artifact_publish`, `hadron_forge_artifact_read`, `hadron_forge_artifact_list`, `hadron_forge_artifact_delete`, `hadron_forge_query_nucleus`, `hadron_forge_nucleus_distill_lesson`, `hadron_forge_nucleus_promote`, `hadron_forge_nucleus_semantic_search`, `hadron_forge_nucleus_lint`, `hadron_forge_nucleus_graph`, `hadron_forge_invariant_synthesize`, `hadron_forge_research_write`, `hadron_forge_research_list`, `hadron_forge_research_read`, `hadron_forge_scratch_write`, `hadron_forge_scratch_read`, `hadron_forge_scratch_list`, `hadron_forge_notebook_write`, `hadron_forge_notebook_read`, `hadron_forge_react`, `hadron_forge_clip_put`, `hadron_forge_clip_get`, `hadron_forge_clip_list`, `hadron_forge_clip_delete`, `hadron_forge_clip_clear`, `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts`, `hadron_forge_peers_acquire_lease`, `hadron_forge_peers_release_lease`, `hadron_forge_peers_list_leases`, `hadron_forge_topology_graph`, `hadron_forge_task_scheduler`, `hadron_forge_release_sync`, `hadron_forge_spec_compile`, `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export`, `hadron_forge_scaffold`\n\n";
 
 /// Part A: Immutable, cache-stable prefix consisting of invariants, instructions, and tools.
 ///
@@ -695,6 +703,16 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
         }
     }
 
+    // Compact Swarm Pulse (own streak/kudos/badges/motto + peer moods/mottos)
+    if !slim_turn {
+        if let Some(ref pride) = projection.quark_pride {
+            if !pride.trim().is_empty() {
+                p.push_str(pride.trim());
+                p.push_str("\n\n");
+            }
+        }
+    }
+
     // Declarative Project Gate Rules (.hadron/rules.json) — zero token tax when empty
     if !projection.project_gate_rules.is_empty() {
         p.push_str("# Project Gate Rules\n");
@@ -722,11 +740,18 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
                     hadron_lattice::EnergyState::Depleted => "(depleted)",
                     hadron_lattice::EnergyState::Unknown => "unknown",
                 };
+                let motto_suffix = card
+                    .motto
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| format!(" · \"{m}\""))
+                    .unwrap_or_default();
                 if card.model.trim().is_empty() {
-                    p.push_str(&format!("- `@{name}` ({role}) — {status}\n"));
+                    p.push_str(&format!("- `@{name}` ({role}) — {status}{motto_suffix}\n"));
                 } else {
                     p.push_str(&format!(
-                        "- `@{name}` ({role}, {}) — {status}\n",
+                        "- `@{name}` ({role}, {}) — {status}{motto_suffix}\n",
                         card.model.trim()
                     ));
                 }
@@ -898,6 +923,8 @@ fn extract_injected_nucleus_slugs(rendered_prompt: &str) -> Vec<&str> {
                     | "# Peer Worktree Activity"
                     | "# Cached Gate Baseline"
                     | "# Last Turn Outcome"
+                    | "# Note to Self"
+                    | "# Swarm Pulse"
                     | "# Project Gate Rules"
                     | "# Roster"
                     | "# Peer Skill Restrictions"
@@ -1002,6 +1029,7 @@ mod roster_energy_tests {
                 QuarkCard {
                     id: QuarkId::new("orch"),
                     display_name: Some("Agy".into()),
+            motto: None,
                     flavor: Flavor::Orchestrator,
                     energy: EnergyState::Available,
                     provider: "agy".into(),
@@ -1014,6 +1042,7 @@ mod roster_energy_tests {
                 QuarkCard {
                     id: QuarkId::new("cli-agy-2"),
                     display_name: None,
+            motto: None,
                     flavor: Flavor::Worker,
                     energy: EnergyState::Depleted,
                     provider: "agy".into(),
@@ -1039,6 +1068,7 @@ mod roster_energy_tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             quark_notebook: None,
+            quark_pride: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };
@@ -1131,6 +1161,7 @@ mod roster_energy_tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             quark_notebook: None,
+            quark_pride: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };
@@ -1211,6 +1242,7 @@ mod roster_energy_tests {
             last_turn_outcome: None,
             rotation_handoff: None,
             quark_notebook: None,
+            quark_pride: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };

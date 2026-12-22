@@ -10,6 +10,7 @@ fn projection(task: &str) -> Projection {
         live_activities: vec![], roster: vec![QuarkCard {
             id: QuarkId::new("agy"),
             display_name: None,
+            motto: None,
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -42,6 +43,7 @@ fn projection(task: &str) -> Projection {
         last_turn_outcome: None,
         rotation_handoff: None,
         quark_notebook: None,
+            quark_pride: None,
         peer_touched_files: vec![],
         project_gate_rules: vec![],
     }
@@ -68,6 +70,7 @@ fn peers_are_named_by_display_name_not_raw_id() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("acp-claude"),
         display_name: Some("GoogleGirl".into()),
+            motto: None,
         flavor: Flavor::Worker,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -177,6 +180,7 @@ fn worker_is_told_to_escalate_to_the_orchestrator_role() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -206,6 +210,7 @@ fn a_finished_worker_reports_up_and_is_never_told_to_drop_the_mention() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -251,6 +256,7 @@ fn only_the_orchestrator_is_told_to_stay_available() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -280,6 +286,7 @@ fn orchestrator_is_told_to_delegate_before_implementing() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -303,6 +310,7 @@ fn worker_prompt_prescribes_hub_and_spoke_and_forbids_peer_delegation() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -337,6 +345,7 @@ fn a_broadcast_reached_worker_is_told_to_think_not_do() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -370,6 +379,7 @@ fn a_specifically_named_worker_gets_no_broadcast_clause() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -391,6 +401,7 @@ fn bypass_orchestrator_gets_autonomous_loop_directives() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -418,6 +429,7 @@ fn bypass_completion_gate_forbids_menus() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -486,6 +498,7 @@ fn the_orchestrator_must_verify_a_workers_claim_before_relaying_it() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -589,6 +602,7 @@ fn orchestrator_prompt_surfaces_peer_deny_skills() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("opus"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -1140,6 +1154,7 @@ fn direct_conversational_human_turn_emits_no_orchestrator_tag_instruction() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("orch"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -1184,6 +1199,7 @@ fn slim_broadcast_omits_bypass_loop_and_coding_report_template() {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("orch"),
         display_name: Some("Agy".to_string()),
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -1273,6 +1289,7 @@ fn format_peer_worktree_activity_formats_active_peers() {
     let roster = vec![QuarkCard {
         id: QuarkId::new("cli-agy-2"),
         display_name: Some("Opus".to_string()),
+            motto: None,
         flavor: Flavor::Worker,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -1428,6 +1445,7 @@ fn with_orchestrator(mut proj: Projection) -> Projection {
     proj.roster.push(QuarkCard {
         id: QuarkId::new("orch"),
         display_name: None,
+            motto: None,
         flavor: Flavor::Orchestrator,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -1655,4 +1673,59 @@ fn forge_tools_catalog_matches_real_mcp_tools_with_no_phantom_names() {
         rest = &after[end + 1..];
     }
     assert!(checked >= 40, "expected >=40 advertised forge tools checked, got {checked}");
+}
+
+#[test]
+fn recent_field_renders_inline_reactions_and_swarm_pulse_and_roster_motto() {
+    let mut proj = with_orchestrator(projection("ship follow-up polish"));
+    if let Some(agy) = proj.roster.iter_mut().find(|c| c.id.as_str() == "agy") {
+        agy.motto = Some("Zero drift".to_string());
+    }
+    let msg = Event::new(
+        Actor::Quark(QuarkId::new("agy")),
+        None,
+        Kind::Message {
+            body: "Done: clean patch".into(),
+        },
+    );
+    let r1 = Event::new(
+        Actor::Human,
+        None,
+        Kind::Reaction {
+            target: msg.id,
+            emoji: "🔥".into(),
+        },
+    );
+    let r2 = Event::new(
+        Actor::Quark(QuarkId::new("orch")),
+        None,
+        Kind::Reaction {
+            target: msg.id,
+            emoji: "🔥".into(),
+        },
+    );
+    let r3 = Event::new(
+        Actor::Human,
+        None,
+        Kind::Reaction {
+            target: msg.id,
+            emoji: "✨".into(),
+        },
+    );
+    proj.field_window = vec![msg, r1, r2, r3];
+    proj.quark_pride = Some("# Swarm Pulse\n- **Your pulse**: 3 landed · 🔥 3 streak".into());
+
+    let out = build(&proj, &QuarkId::new("orch"));
+    assert!(
+        out.contains("Done: clean patch [reactions: 🔥×2, ✨×1]"),
+        "expected inline reaction summary in Recent field:\n{out}"
+    );
+    assert!(out.contains("# Swarm Pulse\n- **Your pulse**: 3 landed · 🔥 3 streak"));
+    assert!(out.contains("· \"Zero drift\""), "expected seat motto on Roster line:\n{out}");
+
+    // Slim conversational turns omit `# Swarm Pulse`.
+    proj.task = "thanks!".into();
+    proj.from_human_directly = true;
+    let slim_out = build(&proj, &QuarkId::new("orch"));
+    assert!(!slim_out.contains("# Swarm Pulse"));
 }

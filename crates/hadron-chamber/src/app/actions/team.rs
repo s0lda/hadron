@@ -58,6 +58,7 @@ pub(in crate::app) fn roster_cards_from_team(team: &Team) -> Vec<hadron_lattice:
         .map(|s| hadron_lattice::QuarkCard {
             id: s.id.clone(),
             display_name: s.display_name.clone(),
+            motto: s.motto.clone(),
             flavor: s.flavor.clone(),
             energy: hadron_lattice::EnergyState::Available,
             provider: s.vendor.clone(),

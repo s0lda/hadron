@@ -761,6 +761,7 @@ fn skills_pair_with_expected_min_mode_and_select_for_target_isolates_segments() 
         QuarkCard {
             id: QuarkId::new("opus"),
             display_name: Some("Claude".into()),
+            motto: None,
             flavor: Flavor::Orchestrator,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -773,6 +774,7 @@ fn skills_pair_with_expected_min_mode_and_select_for_target_isolates_segments() 
         QuarkCard {
             id: QuarkId::new("agy"),
             display_name: Some("Antigravity".into()),
+            motto: None,
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -816,6 +818,7 @@ fn select_for_turn_maps_broadcast_brainstorm_to_team_brainstorm_while_honoring_e
         QuarkCard {
             id: QuarkId::new("agy"),
             display_name: Some("Agy".to_string()),
+            motto: None,
             flavor: Flavor::Orchestrator,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -828,6 +831,7 @@ fn select_for_turn_maps_broadcast_brainstorm_to_team_brainstorm_while_honoring_e
         QuarkCard {
             id: QuarkId::new("opus"),
             display_name: Some("Opus".to_string()),
+            motto: None,
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -964,6 +968,7 @@ fn hair_trigger_words_no_longer_select_a_skill() {
         hadron_lattice::QuarkCard {
             id: QuarkId::new("cli-agy"),
             display_name: Some("Agy".into()),
+            motto: None,
             flavor: hadron_lattice::Flavor::Orchestrator,
             energy: hadron_lattice::EnergyState::Available,
             provider: String::new(),
@@ -976,6 +981,7 @@ fn hair_trigger_words_no_longer_select_a_skill() {
         hadron_lattice::QuarkCard {
             id: QuarkId::new("acp-agy"),
             display_name: Some("Antigravity".into()),
+            motto: None,
             flavor: hadron_lattice::Flavor::Worker,
             energy: hadron_lattice::EnergyState::Available,
             provider: String::new(),

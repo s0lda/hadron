@@ -4712,6 +4712,7 @@ mod tests {
             QuarkCard {
                 id: QuarkId::new("cli-copilot"),
                 display_name: Some("Copilot".to_string()),
+            motto: None,
                 flavor: Flavor::Orchestrator,
                 energy: EnergyState::Available,
                 provider: "copilot".to_string(),
@@ -4724,6 +4725,7 @@ mod tests {
             QuarkCard {
                 id: QuarkId::new("cli-worker"),
                 display_name: Some("Worker".to_string()),
+            motto: None,
                 flavor: Flavor::Worker,
                 energy: EnergyState::Available,
                 provider: "claude".to_string(),

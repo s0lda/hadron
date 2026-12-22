@@ -27,6 +27,44 @@ impl SeatCommands {
     }
 }
 
+/// Maximum Unicode scalar values allowed in an optional [`Seat::motto`].
+pub const MAX_SEAT_MOTTO_CHARS: usize = 80;
+
+/// Normalize and bound a seat motto/flair string (single line, no control chars,
+/// trimmed, capped at [`MAX_SEAT_MOTTO_CHARS`]). Returns `None` when empty.
+pub fn sanitize_seat_motto(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut normalized = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                if !prev_space {
+                    normalized.push(' ');
+                    prev_space = true;
+                }
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(MAX_SEAT_MOTTO_CHARS).collect();
+    let clean = bounded.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 /// One seat: an identity bound to a provider (CLI/vendor) and a model. Same
 /// provider with a different model is a different seat (independent trust).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +73,9 @@ pub struct Seat {
     /// The human-readable name of the quark, e.g. "Google Girl".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional personal motto or flair shown on Roster, Quark Home, and prompts (<= 80 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motto: Option<String>,
     /// The pure vendor, e.g. "claude", "agy", "codex". WAS `provider`, which smeared
     /// vendor and transport ("acp-claude"); `transport` is now the authoritative axis.
     /// `#[serde(alias)]` keeps an un-migrated team.json (with `provider`) parsing; the
@@ -219,7 +260,7 @@ impl Seat {
     /// a field to `Seat` without deciding which side of this line it falls on will not
     /// compile.
     pub fn same_agent(&self, other: &Seat) -> bool {
-        let Seat { id, display_name: _, vendor, model, flavor, transport, command, cli, enabled: _, effort, mode_config, commands, secret_env, energy_limit, deny_skills, external_roots, http_base_url, model_params, sandbox } = self;
+        let Seat { id, display_name: _, motto: _, vendor, model, flavor, transport, command, cli, enabled: _, effort, mode_config, commands, secret_env, energy_limit, deny_skills, external_roots, http_base_url, model_params, sandbox } = self;
         id == &other.id
             && vendor == &other.vendor
             && model == &other.model
@@ -332,6 +373,7 @@ impl Seat {
         Seat {
             id,
             display_name: None,
+            motto: None,
             vendor: vendor.into(),
             model: model.into(),
             flavor,
@@ -616,6 +658,27 @@ mod tests {
                 args: vec!["{hadron}/bridges/agy/agy_acp.py".to_string()],
             })
         );
+    }
+
+    #[test]
+    fn sanitize_seat_motto_bounds_and_same_agent_ignores_motto() {
+        assert_eq!(sanitize_seat_motto(None), None);
+        assert_eq!(sanitize_seat_motto(Some("   \n\t  ")), None);
+        assert_eq!(
+            sanitize_seat_motto(Some("  Ship\tclean\ndiffs\x07!  ")),
+            Some("Ship clean diffs!".to_string())
+        );
+        let long = "🦀".repeat(MAX_SEAT_MOTTO_CHARS + 12);
+        let bounded = sanitize_seat_motto(Some(&long)).unwrap();
+        assert_eq!(bounded.chars().count(), MAX_SEAT_MOTTO_CHARS);
+
+        let a = Seat::cli(QuarkId::new("cli-agy"), "agy", "gemini-4-neon-high", Flavor::Orchestrator);
+        let mut b = a.clone();
+        b.motto = Some("Zero drift, fast gates".to_string());
+        assert!(a.same_agent(&b), "changing motto must not force ACP/CLI agent rebuild");
+        let json = serde_json::to_string(&b).unwrap();
+        let back: Seat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.motto.as_deref(), Some("Zero drift, fast gates"));
     }
 }
 

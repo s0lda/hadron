@@ -7563,6 +7563,7 @@ async fn slim_broadcast_omits_skill_catalog_and_filters_building_context_placeho
         engine.roster.push(hadron_lattice::QuarkCard {
             id: id.clone(),
             display_name: None,
+            motto: None,
             flavor: Flavor::Worker,
             energy: hadron_lattice::EnergyState::Available,
             provider: String::new(),

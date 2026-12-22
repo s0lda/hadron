@@ -39,6 +39,9 @@ pub struct QuarkCard {
     pub id: QuarkId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional seat motto/flair carried from [`crate::team::Seat::motto`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motto: Option<String>,
     pub flavor: Flavor,
     pub energy: EnergyState,
     #[serde(default)]
@@ -157,6 +160,7 @@ mod tests {
         let card = QuarkCard {
             id: QuarkId::new("claude"),
             display_name: Some("Claude".into()),
+            motto: None,
             flavor: Flavor::Orchestrator,
             energy: EnergyState::Available,
             provider: "claude".into(),
@@ -186,6 +190,7 @@ mod tests {
         let card = QuarkCard {
             id: QuarkId::new("claude"),
             display_name: None,
+            motto: None,
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: "claude".into(),

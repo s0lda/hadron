@@ -214,6 +214,74 @@ impl RpcDispatcher {
                     Err(e) => JsonRpcResponse::error(&request.id, -32000, e.to_string(), None),
                 }
             }
+            "field/react" => {
+                let Some(field) = &self.field_path else {
+                    return JsonRpcResponse::error(
+                        &request.id,
+                        -32000,
+                        "No field_path configured on dispatcher",
+                        None,
+                    );
+                };
+                let raw_quark = request
+                    .params
+                    .get("quark_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let safe_id = match hadron_lattice::quark_state::sanitize_state_key(raw_quark) {
+                    Ok(id) => id.to_string(),
+                    Err(reason) => {
+                        return JsonRpcResponse::error(&request.id, -32602, reason, None);
+                    }
+                };
+                let target_event_id = request
+                    .params
+                    .get("target_event_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let emoji = request
+                    .params
+                    .get("emoji")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ev = match hadron_lattice::Event::new_reaction(
+                    hadron_lattice::Actor::Quark(hadron_lattice::QuarkId::new(safe_id.clone())),
+                    target_event_id,
+                    emoji,
+                ) {
+                    Ok(ev) => ev,
+                    Err(reason) => {
+                        return JsonRpcResponse::error(&request.id, -32602, reason, None);
+                    }
+                };
+                let event_id = ev.id.to_string();
+                if let Err(e) = hadron_lattice::io::append_event(field, &ev) {
+                    return JsonRpcResponse::error(
+                        &request.id,
+                        -32000,
+                        format!("Failed to append reaction event to field: {e}"),
+                        None,
+                    );
+                }
+                // Strictly non-waking: never notify `wake_tx`/`wake_notify`, only publish
+                // a push hint so subscribed Chamber UIs refresh immediately.
+                let next_offset = std::fs::metadata(field).map(|m| m.len()).unwrap_or(0);
+                self.publish(RpcPushEvent::FieldAppended {
+                    next_offset,
+                    count: 1,
+                });
+                JsonRpcResponse::success(
+                    &request.id,
+                    serde_json::json!({
+                        "reacted": true,
+                        "event_id": event_id,
+                        "quark_id": safe_id,
+                        "target_event_id": target_event_id,
+                    }),
+                )
+            }
             _ => JsonRpcResponse::error(
                 &request.id,
                 -32601,

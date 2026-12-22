@@ -7,8 +7,8 @@ fn msg(from: Actor, to: Option<&str>, body: &str) -> Event {
 
 fn roster() -> Vec<QuarkCard> {
     vec![
-        QuarkCard { id: QuarkId::new("orch"), display_name: None, flavor: Flavor::Orchestrator, energy: EnergyState::Available, provider: String::new(), model: String::new(), commands: Default::default(), energy_limit: None, deny_skills: vec![], has_forge_tools: false },
-        QuarkCard { id: QuarkId::new("worker"), display_name: None, flavor: Flavor::Worker, energy: EnergyState::Available, provider: String::new(), model: String::new(), commands: Default::default(), energy_limit: None, deny_skills: vec![], has_forge_tools: false },
+        QuarkCard { id: QuarkId::new("orch"), display_name: None, motto: None, flavor: Flavor::Orchestrator, energy: EnergyState::Available, provider: String::new(), model: String::new(), commands: Default::default(), energy_limit: None, deny_skills: vec![], has_forge_tools: false },
+        QuarkCard { id: QuarkId::new("worker"), display_name: None, motto: None, flavor: Flavor::Worker, energy: EnergyState::Available, provider: String::new(), model: String::new(), commands: Default::default(), energy_limit: None, deny_skills: vec![], has_forge_tools: false },
     ]
 }
 
@@ -16,6 +16,7 @@ fn card(id: &str, _unused_roles: &[&str]) -> QuarkCard {
     QuarkCard {
         id: QuarkId::new(id),
         display_name: None,
+            motto: None,
         flavor: Flavor::Worker,
         energy: EnergyState::Available,
         provider: String::new(),
@@ -592,6 +593,7 @@ fn test_reserved_and_colliding_display_names_ignored() {
         QuarkCard {
             id: QuarkId::new("orch"),
             display_name: None,
+            motto: None,
             flavor: Flavor::Orchestrator,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -603,7 +605,8 @@ fn test_reserved_and_colliding_display_names_ignored() {
         },
         QuarkCard {
             id: QuarkId::new("worker-1"),
-            display_name: Some("orchestrator".to_string()), // reserved!
+            display_name: Some("orchestrator".to_string()),
+            motto: None, // reserved!
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: String::new(),
@@ -615,7 +618,8 @@ fn test_reserved_and_colliding_display_names_ignored() {
         },
         QuarkCard {
             id: QuarkId::new("worker-2"),
-            display_name: Some("worker-1".to_string()), // collides with worker-1 ID!
+            display_name: Some("worker-1".to_string()),
+            motto: None, // collides with worker-1 ID!
             flavor: Flavor::Worker,
             energy: EnergyState::Available,
             provider: String::new(),

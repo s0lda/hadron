@@ -976,6 +976,7 @@
                 Seat {
                     id: QuarkId::new("acp-claude"),
                     display_name: None,
+                    motto: None,
                     vendor: "acp-claude".into(),
                     model: "x".into(),
                     effort: None,
@@ -1000,6 +1001,7 @@
                 Seat {
                     id: QuarkId::new("opus"),
                     display_name: None,
+                    motto: None,
                     vendor: "claude".into(),
                     model: "opus".into(),
                     effort: None,

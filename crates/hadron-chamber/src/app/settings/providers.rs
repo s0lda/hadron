@@ -292,6 +292,7 @@ impl super::Chamber {
         let mut seat = hadron_lattice::Seat {
             id: hadron_lattice::QuarkId::new(&seat_id),
             display_name: None,
+            motto: None,
             vendor: desc.id.clone(),
             model: model.to_string(),
             flavor: hadron_lattice::Flavor::Worker,
@@ -370,6 +371,7 @@ impl super::Chamber {
         let mut seat = hadron_lattice::Seat {
             id: qid,
             display_name: None,
+            motto: None,
             vendor: vendor.code().to_string(),
             model: model.to_string(),
             flavor: hadron_lattice::Flavor::Worker,

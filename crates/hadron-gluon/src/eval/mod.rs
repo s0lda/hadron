@@ -1650,6 +1650,7 @@ fn roster_from_team(team: &Team) -> Vec<QuarkCard> {
         .map(|s| QuarkCard {
             id: s.id.clone(),
             display_name: s.display_name.clone(),
+            motto: s.motto.clone(),
             flavor: s.flavor.clone(),
             energy: EnergyState::Available,
             provider: s.vendor.clone(),
@@ -1694,6 +1695,7 @@ fn infer_roster_from_events(events: &[Event]) -> Vec<QuarkCard> {
         .map(|(id, flavor)| QuarkCard {
             id: QuarkId::new(id),
             display_name: None,
+            motto: None,
             flavor,
             energy: EnergyState::Available,
             provider: String::new(),

@@ -82,6 +82,7 @@ pub mod templates;
 pub mod json_store;
 pub mod gate_baseline;
 pub mod quark_state;
+pub mod reactions;
 pub mod evidence;
 pub mod dream;
 pub mod gate_rules;
