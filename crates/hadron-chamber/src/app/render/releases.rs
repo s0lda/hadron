@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.18",
+        date: Some("2026-12-22"),
+        added: &[],
+        changed: &[
+            "Compatible Patch Dependency Updates (deps): Applied compatible patch updates (cipher 0.5.3, rustix 1.1.7) while preserving exact gpui 0.3.0 pins",
+        ],
+        fixed: &[
+            "Jailed ACP & Forge Screenshot Paths and Bounded Image Reads (hadron-gluon, hadron-forge): Enforced canonical root containment on screenshot directories and files in ACP extract_screenshot_images and Forge browser_bridge (blocking symlinked directory escapes, absolute paths, and .. traversal) with 8 MiB per-image and 8-image per-turn bounds",
+            "Bounded MCP Oversized-Frame Drain, VCR Local-Origin Guard & Field Probe (hadron-gluon, hadron-forge, hadron-lattice): Bounded mcp_bridge oversized-frame draining (64 KiB chunks / 16 MiB ceiling / saturating_add frame limit), enforced is_allowed_local_origin SSRF guard, atomic cassette writes, and 32 MiB read caps in vcr.rs, and capped io.rs first-line fingerprinting at 64 KiB",
+            "Abnormal-Exit Gate Diagnostics & Watch-Channel Cancellation (hadron-gluon, hadron-gatekeeper): Preserved and clustered abnormal test exits and uncoded error lines while stripping passing test ... ok noise from failed gate tails, and replaced AtomicBool + Notify::notify_waiters cancellation with shared watch::channel helper run_with_watch_cancel across local.rs and cli.rs",
+        ],
+    },
+    Release {
         version: "0.34.17",
         date: Some("2026-12-21"),
         added: &[
