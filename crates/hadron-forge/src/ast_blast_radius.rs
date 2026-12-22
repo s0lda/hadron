@@ -159,7 +159,10 @@ pub(crate) fn member_packages_by_dir(root: &Path) -> Vec<(String, String)> {
 }
 
 fn read_workspace_members(root: &Path) -> Result<Vec<Member>, String> {
-    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let read = |p: &Path| {
+        hadron_lattice::json_store::read_bounded_utf8(p, crate::file::MAX_FORGE_FILE_BYTES)
+            .map_err(|e| format!("{}: {}", p.display(), e.into_io_error()))
+    };
     let root_manifest = read(&root.join("Cargo.toml"))?;
     let dirs = workspace_member_dirs(&root_manifest)?;
 

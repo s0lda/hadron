@@ -11,6 +11,8 @@ use crate::file::{resolve_jailed_path, ForgeError, Root};
 const DEFAULT_READ_LIMIT: usize = 2000;
 pub const DEFAULT_GREP_MAX_MATCHES: usize = 200;
 pub const MAX_GREP_MAX_MATCHES: usize = 2000;
+/// Maximum number of before/after context lines attached per grep match.
+pub const MAX_GREP_CONTEXT_LINES: usize = 10;
 /// Bounded regex compilation limits matching `.hadron/rules.json` (1 MiB).
 pub const GREP_REGEX_SIZE_LIMIT: usize = 1 << 20;
 const GREP_SKIP_DIRS: &[&str] = &["target", ".git", "node_modules", ".hadron"];
@@ -72,11 +74,15 @@ pub fn list_dir(root: &Root, rel_path: &str) -> Result<Vec<DirEntryInfo>, ForgeE
     Ok(entries)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GrepMatch {
     pub path: String,
     pub line: usize,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +91,9 @@ pub struct GrepOptions {
     pub regex: bool,
     pub case_insensitive: bool,
     pub include_glob: Option<String>,
+    /// Number of before/after context lines per match (default `0`, capped at
+    /// [`MAX_GREP_CONTEXT_LINES`]).
+    pub context_lines: usize,
 }
 
 impl Default for GrepOptions {
@@ -94,6 +103,7 @@ impl Default for GrepOptions {
             regex: false,
             case_insensitive: false,
             include_glob: None,
+            context_lines: 0,
         }
     }
 }
@@ -193,6 +203,7 @@ pub fn grep_with_options(
         .map_err(|e| ForgeError::Io(e.to_string()))?;
     let skip_hadron = !targets_hadron_dir(&start, &canonical_root);
     let max_matches = opts.max_matches.clamp(1, MAX_GREP_MAX_MATCHES);
+    let context_lines = opts.context_lines.min(MAX_GREP_CONTEXT_LINES);
     let mut report = GrepReport {
         matches: Vec::new(),
         truncated: false,
@@ -204,6 +215,7 @@ pub fn grep_with_options(
         opts.include_glob.as_deref(),
         skip_hadron,
         max_matches,
+        context_lines,
         &mut report,
     )?;
     Ok(report)
@@ -216,13 +228,22 @@ fn grep_walk(
     include_glob: Option<&str>,
     skip_hadron: bool,
     max_matches: usize,
+    context_lines: usize,
     report: &mut GrepReport,
 ) -> Result<(), ForgeError> {
     if report.truncated {
         return Ok(());
     }
     if dir.is_file() {
-        grep_file(dir, canonical_root, matcher, include_glob, max_matches, report);
+        grep_file(
+            dir,
+            canonical_root,
+            matcher,
+            include_glob,
+            max_matches,
+            context_lines,
+            report,
+        );
         return Ok(());
     }
     let read_dir = std::fs::read_dir(dir).map_err(|_| ForgeError::NotFound)?;
@@ -250,10 +271,19 @@ fn grep_walk(
                 include_glob,
                 skip_hadron,
                 max_matches,
+                context_lines,
                 report,
             )?;
         } else if file_type.is_file() {
-            grep_file(&path, canonical_root, matcher, include_glob, max_matches, report);
+            grep_file(
+                &path,
+                canonical_root,
+                matcher,
+                include_glob,
+                max_matches,
+                context_lines,
+                report,
+            );
         }
     }
     Ok(())
@@ -266,6 +296,7 @@ fn grep_file_bounded(
     include_glob: Option<&str>,
     max_bytes: usize,
     max_matches: usize,
+    context_lines: usize,
     report: &mut GrepReport,
 ) {
     let rel = path
@@ -279,16 +310,29 @@ fn grep_file_bounded(
     let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) else {
         return;
     };
-    for (i, line) in content.lines().enumerate() {
+    let lines: Vec<&str> = content.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         if matcher.is_match(line) {
             if report.matches.len() >= max_matches {
                 report.truncated = true;
                 return;
             }
+            let (context_before, context_after) = if context_lines > 0 {
+                let start = i.saturating_sub(context_lines);
+                let end = (i + 1 + context_lines).min(lines.len());
+                (
+                    lines[start..i].iter().map(|s| (*s).to_string()).collect(),
+                    lines[i + 1..end].iter().map(|s| (*s).to_string()).collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             report.matches.push(GrepMatch {
                 path: rel.clone(),
                 line: i + 1,
-                text: line.to_string(),
+                text: (*line).to_string(),
+                context_before,
+                context_after,
             });
         }
     }
@@ -300,6 +344,7 @@ fn grep_file(
     matcher: &GrepMatcher,
     include_glob: Option<&str>,
     max_matches: usize,
+    context_lines: usize,
     report: &mut GrepReport,
 ) {
     grep_file_bounded(
@@ -309,6 +354,7 @@ fn grep_file(
         include_glob,
         crate::file::MAX_FORGE_FILE_BYTES,
         max_matches,
+        context_lines,
         report,
     );
 }
@@ -400,15 +446,52 @@ mod tests {
             truncated: false,
         };
         let matcher = GrepMatcher::compile("needle", &GrepOptions::default()).unwrap();
-        grep_file_bounded(&file, dir.path(), &matcher, None, 8, DEFAULT_GREP_MAX_MATCHES, &mut skipped);
+        grep_file_bounded(&file, dir.path(), &matcher, None, 8, DEFAULT_GREP_MAX_MATCHES, 0, &mut skipped);
         assert!(skipped.matches.is_empty());
 
         let mut matched = GrepReport {
             matches: Vec::new(),
             truncated: false,
         };
-        grep_file_bounded(&file, dir.path(), &matcher, None, 64, DEFAULT_GREP_MAX_MATCHES, &mut matched);
+        grep_file_bounded(&file, dir.path(), &matcher, None, 64, DEFAULT_GREP_MAX_MATCHES, 0, &mut matched);
         assert_eq!(matched.matches.len(), 1);
+    }
+
+    #[test]
+    fn grep_with_options_attaches_and_caps_context_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let body = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.path().join("ctx.txt"), format!("{body}\n")).unwrap();
+
+        // Default context_lines == 0 leaves context empty and omitted in JSON
+        let plain = grep_with_options(&root, "line 15", None, &GrepOptions::default()).unwrap();
+        assert_eq!(plain.matches.len(), 1);
+        assert!(plain.matches[0].context_before.is_empty());
+        assert!(plain.matches[0].context_after.is_empty());
+        let json = serde_json::to_string(&plain.matches[0]).unwrap();
+        assert!(!json.contains("context_before"));
+        assert!(!json.contains("context_after"));
+
+        // Requested context_lines == 2 attaches exact before/after slices
+        let ctx2 = grep_with_options(&root, "line 15", None, &GrepOptions {
+            context_lines: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(ctx2.matches[0].context_before, vec!["line 13", "line 14"]);
+        assert_eq!(ctx2.matches[0].context_after, vec!["line 16", "line 17"]);
+
+        // Values above MAX_GREP_CONTEXT_LINES are clamped to 10
+        let capped = grep_with_options(&root, "line 15", None, &GrepOptions {
+            context_lines: 99,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(capped.matches[0].context_before.len(), MAX_GREP_CONTEXT_LINES);
+        assert_eq!(capped.matches[0].context_after.len(), MAX_GREP_CONTEXT_LINES);
+        assert_eq!(capped.matches[0].context_before[0], "line 5");
+        assert_eq!(capped.matches[0].context_after[9], "line 25");
     }
 
     #[test]

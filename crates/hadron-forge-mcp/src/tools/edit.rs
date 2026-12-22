@@ -48,8 +48,20 @@ pub struct ReadBlocksArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchEditItem {
     pub path: String,
+    #[serde(default)]
     pub expected_hash: Option<String>,
-    pub new_content: String,
+    /// Full replacement file content (mutually exclusive with `old_text`/`new_text`).
+    #[serde(default)]
+    pub new_content: Option<String>,
+    /// Exact substring to replace (must be paired with `new_text`).
+    #[serde(default)]
+    pub old_text: Option<String>,
+    /// Replacement substring paired with `old_text`.
+    #[serde(default)]
+    pub new_text: Option<String>,
+    /// Replace all occurrences of `old_text` instead of requiring a unique match.
+    #[serde(default)]
+    pub replace_all: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -68,6 +80,23 @@ pub struct ReplaceArgs {
     pub replace_all: Option<bool>,
 }
 
+impl ForgeMcpServer {
+    fn publish_file_touch(&self, path: &str) {
+        let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
+        if let Ok(bus) = hadron_lattice::GossipBus::new(&hadron_dir) {
+            let msg = hadron_lattice::GossipMessage {
+                quark: "mcp-forge".to_string(),
+                timestamp: chrono::Utc::now(),
+                payload: hadron_lattice::GossipPayload::FileTouch {
+                    path: path.to_string(),
+                    is_edit: true,
+                },
+            };
+            let _ = bus.publish(&msg);
+        }
+    }
+}
+
 #[tool_router(router = edit_router, vis = "pub(super)")]
 impl ForgeMcpServer {
     #[tool(
@@ -77,18 +106,7 @@ impl ForgeMcpServer {
     pub async fn edit(&self, Parameters(args): Parameters<EditArgs>) -> Json<ToolResponse> {
         let res = apply_block_edit(&self.root, &args.path, &args.target_hash, &args.new_text);
         if res.is_ok() {
-            let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
-            if let Ok(bus) = hadron_lattice::GossipBus::new(&hadron_dir) {
-                let msg = hadron_lattice::GossipMessage {
-                    quark: "mcp-forge".to_string(),
-                    timestamp: chrono::Utc::now(),
-                    payload: hadron_lattice::GossipPayload::FileTouch {
-                        path: args.path.clone(),
-                        is_edit: true,
-                    },
-                };
-                let _ = bus.publish(&msg);
-            }
+            self.publish_file_touch(&args.path);
         }
         match res {
             Ok(rep) => Json(ToolResponse::success(Some(rep.blocks))),
@@ -121,18 +139,7 @@ impl ForgeMcpServer {
 
         let res = write_file_cas(&self.root, &args.path, &args.content, args.expected_hash.as_deref());
         if res.is_ok() {
-            let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
-            if let Ok(bus) = hadron_lattice::GossipBus::new(&hadron_dir) {
-                let msg = hadron_lattice::GossipMessage {
-                    quark: "mcp-forge".to_string(),
-                    timestamp: chrono::Utc::now(),
-                    payload: hadron_lattice::GossipPayload::FileTouch {
-                        path: args.path.clone(),
-                        is_edit: true,
-                    },
-                };
-                let _ = bus.publish(&msg);
-            }
+            self.publish_file_touch(&args.path);
         }
         match res {
             Ok(rep) => Json(ToolResponse::success(Some(rep.blocks))),
@@ -142,11 +149,12 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_batch_edit",
-        description = "Execute an atomic multi-file batch edit transaction with rollback on failure"
+        description = "Execute an atomic multi-file batch edit transaction with rollback on failure. Each operation accepts either full-file new_content or surgical old_text + new_text (optional replace_all)."
     )]
     pub async fn batch_edit(&self, Parameters(args): Parameters<BatchEditArgs>) -> Json<ToolResponse> {
         let mut guard = hadron_forge::tree_guard::TreeGuard::new();
         let mut tx = hadron_forge::transaction::BatchEditTransaction::new();
+        let mut touched_paths = Vec::with_capacity(args.operations.len());
 
         for op in args.operations {
             let full_path = match resolve_jailed_path_for_write(&self.root, &op.path) {
@@ -158,6 +166,22 @@ impl ForgeMcpServer {
                     )));
                 }
             };
+            let has_full = op.new_content.is_some();
+            let has_surgical =
+                op.old_text.is_some() || op.new_text.is_some() || op.replace_all.is_some();
+            if has_full && has_surgical {
+                return Json(ToolResponse::error(format!(
+                    "Operation on `{}` rejected: specify either new_content or old_text+new_text, not both",
+                    op.path
+                )));
+            }
+            if !has_full && (op.old_text.is_none() || op.new_text.is_none()) {
+                return Json(ToolResponse::error(format!(
+                    "Operation on `{}` rejected: specify either new_content or both old_text and new_text",
+                    op.path
+                )));
+            }
+
             if full_path.exists() {
                 if let Ok(hash) = guard.watch_file(&full_path) {
                     if let Some(expected) = &op.expected_hash {
@@ -170,19 +194,60 @@ impl ForgeMcpServer {
                     }
                 }
             }
+
+            let resolved_content = match (op.new_content, op.old_text, op.new_text) {
+                (Some(content), None, None) => content,
+                (None, Some(old_text), Some(new_text)) => {
+                    let current = match hadron_lattice::json_store::read_bounded_utf8(
+                        &full_path,
+                        16 * 1024 * 1024,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return Json(ToolResponse::error(format!(
+                                "Operation on `{}` failed to read file: {}",
+                                op.path,
+                                e.into_io_error()
+                            )));
+                        }
+                    };
+                    match hadron_forge::file::apply_substring_replacement(
+                        &current,
+                        &old_text,
+                        &new_text,
+                        op.replace_all.unwrap_or(false),
+                    ) {
+                        Ok((updated, _count)) => updated,
+                        Err(e) => {
+                            return Json(ToolResponse::error(format!(
+                                "Operation on `{}` rejected: {e}",
+                                op.path
+                            )));
+                        }
+                    }
+                }
+                _ => unreachable!("validated above"),
+            };
+
+            touched_paths.push(op.path);
             tx.add_edit(hadron_forge::transaction::FileEditOp {
                 path: full_path,
                 expected_hash: op.expected_hash,
-                new_content: op.new_content,
+                new_content: resolved_content,
             });
         }
 
         match tx.validate_and_apply() {
-            Ok(report) => Json(ToolResponse::success(Some(format!(
-                "Committed batch transaction: {} file(s) modified, {} bytes written",
-                report.files_modified.len(),
-                report.total_bytes_written
-            )))),
+            Ok(report) => {
+                for rel in &touched_paths {
+                    self.publish_file_touch(rel);
+                }
+                Json(ToolResponse::success(Some(format!(
+                    "Committed batch transaction: {} file(s) modified, {} bytes written",
+                    report.files_modified.len(),
+                    report.total_bytes_written
+                ))))
+            }
             Err(e) => Json(ToolResponse::error(format!(
                 "Batch transaction rolled back: {e}"
             ))),
@@ -226,18 +291,7 @@ impl ForgeMcpServer {
             replace_all,
         );
         if res.is_ok() {
-            let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
-            if let Ok(bus) = hadron_lattice::GossipBus::new(&hadron_dir) {
-                let msg = hadron_lattice::GossipMessage {
-                    quark: "mcp-forge".to_string(),
-                    timestamp: chrono::Utc::now(),
-                    payload: hadron_lattice::GossipPayload::FileTouch {
-                        path: args.path.clone(),
-                        is_edit: true,
-                    },
-                };
-                let _ = bus.publish(&msg);
-            }
+            self.publish_file_touch(&args.path);
         }
         match res {
             Ok(rep) => Json(ToolResponse::success(Some(format!(
@@ -318,12 +372,18 @@ mod tests {
                 BatchEditItem {
                     path: "batch_a.rs".into(),
                     expected_hash: None,
-                    new_content: "pub fn a() {}".into(),
+                    new_content: Some("pub fn a() {}".into()),
+                    old_text: None,
+                    new_text: None,
+                    replace_all: None,
                 },
                 BatchEditItem {
                     path: "batch_b.rs".into(),
                     expected_hash: None,
-                    new_content: "pub fn b() {}".into(),
+                    new_content: Some("pub fn b() {}".into()),
+                    old_text: None,
+                    new_text: None,
+                    replace_all: None,
                 },
             ],
         })).await;
@@ -373,7 +433,10 @@ mod tests {
                 operations: vec![BatchEditItem {
                     path: "../secret.txt".into(),
                     expected_hash: None,
-                    new_content: "pwned".into(),
+                    new_content: Some("pwned".into()),
+                    old_text: None,
+                    new_text: None,
+                    replace_all: None,
                 }],
             }))
             .await;
@@ -386,7 +449,10 @@ mod tests {
                 operations: vec![BatchEditItem {
                     path: outside_file.to_string_lossy().into_owned(),
                     expected_hash: None,
-                    new_content: "pwned".into(),
+                    new_content: Some("pwned".into()),
+                    old_text: None,
+                    new_text: None,
+                    replace_all: None,
                 }],
             }))
             .await;
@@ -429,7 +495,10 @@ mod tests {
                 operations: vec![BatchEditItem {
                     path: "a.rs".into(),
                     expected_hash: Some(String::new()),
-                    new_content: "bad".into(),
+                    new_content: Some("bad".into()),
+                    old_text: None,
+                    new_text: None,
+                    replace_all: None,
                 }],
             }))
             .await;
@@ -446,12 +515,18 @@ mod tests {
                     BatchEditItem {
                         path: "a.rs".into(),
                         expected_hash: Some(short_a),
-                        new_content: "pub fn a() -> i32 { 10 }\n".into(),
+                        new_content: Some("pub fn a() -> i32 { 10 }\n".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
                     },
                     BatchEditItem {
                         path: "b.rs".into(),
                         expected_hash: Some(full_b),
-                        new_content: "pub fn b() -> i32 { 20 }\n".into(),
+                        new_content: Some("pub fn b() -> i32 { 20 }\n".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
                     },
                 ],
             }))
@@ -474,17 +549,26 @@ mod tests {
                     BatchEditItem {
                         path: "a.rs".into(),
                         expected_hash: Some(short_a2),
-                        new_content: "pub fn a() -> i32 { 999 }\n".into(),
+                        new_content: Some("pub fn a() -> i32 { 999 }\n".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
                     },
                     BatchEditItem {
                         path: "new_temp.rs".into(),
                         expected_hash: None,
-                        new_content: "pub fn temp() {}\n".into(),
+                        new_content: Some("pub fn temp() {}\n".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
                     },
                     BatchEditItem {
                         path: "blocker/child.rs".into(),
                         expected_hash: None,
-                        new_content: "fails mkdir".into(),
+                        new_content: Some("fails mkdir".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
                     },
                 ],
             }))
@@ -632,6 +716,141 @@ mod tests {
         assert!(msg.contains("Replaced 1 occurrence(s)"));
         assert!(msg.contains("digest:"));
         assert!(repo.path().join(".hadron/gossip/bus.ndjson").is_file());
+        assert!(!wt.join(".hadron").exists());
+    }
+
+    #[tokio::test]
+    async fn batch_edit_supports_surgical_ops_validation_rollback_and_gossip() {
+        let repo = tempfile::tempdir().unwrap();
+        let wt = repo.path().join(".hadron").join("trees").join("acp-agy");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("a.rs"), "pub fn a() -> i32 { 1 }\npub fn a2() -> i32 { 1 }\n").unwrap();
+        std::fs::write(wt.join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(wt.join("blocker"), "not a dir").unwrap();
+        let server = ForgeMcpServer::new(&wt);
+
+        // Reject neither
+        let neither = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![BatchEditItem {
+                    path: "b.rs".into(),
+                    expected_hash: None,
+                    new_content: None,
+                    old_text: None,
+                    new_text: None,
+                    replace_all: None,
+                }],
+            }))
+            .await;
+        assert!(!neither.0.ok);
+        assert!(neither.0.reason.unwrap_or_default().contains("either new_content or both"));
+
+        // Reject both
+        let both = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![BatchEditItem {
+                    path: "b.rs".into(),
+                    expected_hash: None,
+                    new_content: Some("full".into()),
+                    old_text: Some("2".into()),
+                    new_text: Some("3".into()),
+                    replace_all: None,
+                }],
+            }))
+            .await;
+        assert!(!both.0.ok);
+        assert!(both.0.reason.unwrap_or_default().contains("not both"));
+
+        // Reject ambiguous surgical match without modifying b.rs
+        let amb = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![
+                    BatchEditItem {
+                        path: "b.rs".into(),
+                        expected_hash: None,
+                        new_content: None,
+                        old_text: Some("-> i32 { 2 }".into()),
+                        new_text: Some("-> i32 { 9 }".into()),
+                        replace_all: None,
+                    },
+                    BatchEditItem {
+                        path: "a.rs".into(),
+                        expected_hash: None,
+                        new_content: None,
+                        old_text: Some("-> i32 { 1 }".into()),
+                        new_text: Some("-> i32 { 8 }".into()),
+                        replace_all: Some(false),
+                    },
+                ],
+            }))
+            .await;
+        assert!(!amb.0.ok);
+        assert!(amb.0.reason.unwrap_or_default().contains("ambiguous"));
+        assert_eq!(
+            std::fs::read_to_string(wt.join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 2 }\n"
+        );
+
+        // Surgical rollback on later mkdir failure
+        let rb = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![
+                    BatchEditItem {
+                        path: "b.rs".into(),
+                        expected_hash: None,
+                        new_content: None,
+                        old_text: Some("-> i32 { 2 }".into()),
+                        new_text: Some("-> i32 { 99 }".into()),
+                        replace_all: None,
+                    },
+                    BatchEditItem {
+                        path: "blocker/child.rs".into(),
+                        expected_hash: None,
+                        new_content: Some("boom".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
+                    },
+                ],
+            }))
+            .await;
+        assert!(!rb.0.ok);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 2 }\n"
+        );
+
+        // Mixed surgical (replace_all) + full-file commit publishes GossipBus FileTouch for all files
+        let ok = server
+            .batch_edit(Parameters(BatchEditArgs {
+                operations: vec![
+                    BatchEditItem {
+                        path: "a.rs".into(),
+                        expected_hash: None,
+                        new_content: None,
+                        old_text: Some("-> i32 { 1 }".into()),
+                        new_text: Some("-> i32 { 7 }".into()),
+                        replace_all: Some(true),
+                    },
+                    BatchEditItem {
+                        path: "c.rs".into(),
+                        expected_hash: None,
+                        new_content: Some("pub fn c() {}\n".into()),
+                        old_text: None,
+                        new_text: None,
+                        replace_all: None,
+                    },
+                ],
+            }))
+            .await;
+        assert!(ok.0.ok, "surgical batch_edit failed: {:?}", ok.0.reason);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 7 }\npub fn a2() -> i32 { 7 }\n"
+        );
+        let bus = std::fs::read_to_string(repo.path().join(".hadron/gossip/bus.ndjson")).unwrap();
+        assert!(bus.contains("\"a.rs\""), "{bus}");
+        assert!(bus.contains("\"c.rs\""), "{bus}");
         assert!(!wt.join(".hadron").exists());
     }
 }

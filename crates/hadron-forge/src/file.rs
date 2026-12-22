@@ -310,6 +310,38 @@ pub struct ReplaceReport {
     pub full_digest: String,
 }
 
+/// Pure SSOT substring replacement rule shared by `replace_in_file` and `batch_edit`.
+///
+/// Rejects empty `old_text`, missing matches, and ambiguous multiple matches unless
+/// `replace_all` is `true`. Returns `(updated_content, replacement_count)`.
+pub fn apply_substring_replacement(
+    current: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> Result<(String, usize), ForgeError> {
+    if old_text.is_empty() {
+        return Err(ForgeError::Rejected("old_text must not be empty".to_string()));
+    }
+    let count = current.matches(old_text).count();
+    if count == 0 {
+        return Err(ForgeError::Rejected(
+            "old_text not found in file".to_string(),
+        ));
+    }
+    if count > 1 && !replace_all {
+        return Err(ForgeError::Rejected(format!(
+            "ambiguous match: old_text appears {count} times — add surrounding context or set replace_all: true"
+        )));
+    }
+    let updated = if replace_all {
+        current.replace(old_text, new_text)
+    } else {
+        current.replacen(old_text, new_text, 1)
+    };
+    Ok((updated, count))
+}
+
 /// Surgically replace `old_text` with `new_text` inside a jailed file under optional CAS.
 ///
 /// Validates the path jail before probing file existence or digest (avoiding a hash oracle
@@ -336,22 +368,7 @@ pub fn replace_in_file(
             )));
         }
     }
-    let count = current.matches(old_text).count();
-    if count == 0 {
-        return Err(ForgeError::Rejected(
-            "old_text not found in file".to_string(),
-        ));
-    }
-    if count > 1 && !replace_all {
-        return Err(ForgeError::Rejected(format!(
-            "ambiguous match: old_text appears {count} times — add surrounding context or set replace_all: true"
-        )));
-    }
-    let updated = if replace_all {
-        current.replace(old_text, new_text)
-    } else {
-        current.replacen(old_text, new_text, 1)
-    };
+    let (updated, count) = apply_substring_replacement(&current, old_text, new_text, replace_all)?;
     atomic_write(&full_path, &updated)?;
     let full_digest = blake3::hash(updated.as_bytes()).to_hex().to_string();
     let digest = short_hash(&updated);

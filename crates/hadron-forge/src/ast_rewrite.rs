@@ -126,7 +126,10 @@ pub fn rewrite_ast(
             continue;
         }
 
-        let source = match fs::read_to_string(&abs_path) {
+        let source = match hadron_lattice::json_store::read_bounded_utf8(
+            &abs_path,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        ) {
             Ok(s) => s,
             Err(_) => continue,
         };

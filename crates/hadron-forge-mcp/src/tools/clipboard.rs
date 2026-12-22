@@ -4,7 +4,7 @@
 //! clips in `.hadron/clipboard/clips.json` without cluttering the field transcript.
 
 use super::{ForgeMcpServer, ToolResponse};
-use hadron_lattice::clipboard::{get_clip, list_clips, put_clip};
+use hadron_lattice::clipboard::{clear_clips, delete_clip, get_clip, list_clips, put_clip};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
 use rmcp::{tool, tool_router};
@@ -28,7 +28,16 @@ pub struct ClipGetArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ClipDeleteArgs {
+    /// Clip key to delete
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ClipListArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ClipClearArgs {}
 
 #[tool_router(router = clipboard_router, vis = "pub(super)")]
 impl ForgeMcpServer {
@@ -110,6 +119,54 @@ impl ForgeMcpServer {
             Err(e) => Json(ToolResponse::error(format!("Clipboard list task failed: {e}"))),
         }
     }
+
+    #[tool(
+        name = "hadron_forge_clip_delete",
+        description = "Delete a single named clip from the shared inter-quark artifact clipboard (.hadron/clipboard/clips.json)"
+    )]
+    pub async fn clip_delete(
+        &self,
+        Parameters(args): Parameters<ClipDeleteArgs>,
+    ) -> Json<ToolResponse> {
+        let root = self.root.path().to_path_buf();
+        let key = args.key;
+
+        let res = tokio::task::spawn_blocking(move || {
+            let trimmed = key.trim().to_string();
+            delete_clip(&root, &trimmed).map(|removed| (trimmed, removed))
+        })
+        .await;
+        match res {
+            Ok(Ok((key, true))) => {
+                Json(ToolResponse::success(Some(format!("Deleted clip `{key}`"))))
+            }
+            Ok(Ok((key, false))) => {
+                Json(ToolResponse::error(format!("Clip `{key}` not found")))
+            }
+            Ok(Err(e)) => Json(ToolResponse::error(format!("Failed to delete clip: {e}"))),
+            Err(e) => Json(ToolResponse::error(format!("Clipboard delete task failed: {e}"))),
+        }
+    }
+
+    #[tool(
+        name = "hadron_forge_clip_clear",
+        description = "Clear all clips from the shared inter-quark artifact clipboard (.hadron/clipboard/clips.json)"
+    )]
+    pub async fn clip_clear(
+        &self,
+        Parameters(_args): Parameters<ClipClearArgs>,
+    ) -> Json<ToolResponse> {
+        let root = self.root.path().to_path_buf();
+
+        let res = tokio::task::spawn_blocking(move || clear_clips(&root)).await;
+        match res {
+            Ok(Ok(count)) => {
+                Json(ToolResponse::success(Some(format!("Cleared {count} clip(s)"))))
+            }
+            Ok(Err(e)) => Json(ToolResponse::error(format!("Failed to clear clips: {e}"))),
+            Err(e) => Json(ToolResponse::error(format!("Clipboard clear task failed: {e}"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +199,38 @@ mod tests {
         let list_res = server.clip_list(Parameters(ClipListArgs {})).await;
         assert!(list_res.0.ok);
         assert!(list_res.0.blocks.unwrap().contains("schema-v1"));
+
+        let del_res = server
+            .clip_delete(Parameters(ClipDeleteArgs {
+                key: "schema-v1".into(),
+            }))
+            .await;
+        assert!(del_res.0.ok);
+        let del_missing = server
+            .clip_delete(Parameters(ClipDeleteArgs {
+                key: "schema-v1".into(),
+            }))
+            .await;
+        assert!(!del_missing.0.ok);
+
+        server
+            .clip_put(Parameters(ClipPutArgs {
+                key: "a".into(),
+                content: "1".into(),
+                author: None,
+            }))
+            .await;
+        server
+            .clip_put(Parameters(ClipPutArgs {
+                key: "b".into(),
+                content: "2".into(),
+                author: None,
+            }))
+            .await;
+        let clr_res = server.clip_clear(Parameters(ClipClearArgs {})).await;
+        assert!(clr_res.0.ok);
+        assert!(clr_res.0.blocks.unwrap().contains("Cleared 2 clip(s)"));
+        let empty = server.clip_list(Parameters(ClipListArgs {})).await;
+        assert_eq!(empty.0.blocks.as_deref(), Some("[]"));
     }
 }

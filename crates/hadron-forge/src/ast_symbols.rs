@@ -587,7 +587,7 @@ fn walk_callers(
 /// Extract symbols from a file within the workspace root.
 pub fn extract_file_symbols(root: &Root, rel_path: &str) -> Result<Vec<SymbolDefinition>, ForgeError> {
     let abs_path = resolve_jailed_path(root, rel_path)?;
-    let content = fs::read_to_string(&abs_path).map_err(|_| ForgeError::NotFound)?;
+    let content = crate::file::read_bounded_text(&abs_path, crate::file::MAX_FORGE_FILE_BYTES)?;
     let lang = lang_for_path(rel_path);
     Ok(extract_source_symbols(lang, rel_path, &content))
 }
@@ -603,7 +603,7 @@ pub fn query_type_hierarchy(root: &Root, type_name: &str) -> Result<Option<TypeH
 
     for rel in files_to_scan {
         let abs = base_path.join(&rel);
-        let Ok(content) = fs::read_to_string(&abs) else { continue };
+        let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&abs, crate::file::MAX_FORGE_FILE_BYTES) else { continue };
         let lang = lang_for_path(&rel);
 
         if found_type.is_none() {
@@ -672,7 +672,7 @@ pub fn find_symbol_definitions(root: &Root, name: &str) -> Result<Vec<SymbolDefi
     collect_code_files(base_path, base_path, &mut files)?;
     let mut defs = Vec::new();
     for rel in files {
-        let Ok(content) = fs::read_to_string(base_path.join(&rel)) else { continue };
+        let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&base_path.join(&rel), crate::file::MAX_FORGE_FILE_BYTES) else { continue };
         defs.extend(
             extract_source_symbols(lang_for_path(&rel), &rel, &content)
                 .into_iter()
@@ -737,7 +737,7 @@ fn walk_dir_callers(
                 .replace('\\', "/");
             let lang = lang_for_path(&rel);
             if lang != Lang::Opaque {
-                if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&path, crate::file::MAX_FORGE_FILE_BYTES) {
                     let mut sites = find_callers_in_source(lang, &rel, &content, symbol);
                     out.append(&mut sites);
                 }

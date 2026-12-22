@@ -5,10 +5,12 @@
 //! diffs, and structured payloads without polluting `field.jsonl`.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// Current on-disk schema version for `.hadron/clipboard/clips.json`.
+pub const CLIPBOARD_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardEntry {
@@ -18,10 +20,23 @@ pub struct ClipboardEntry {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClipboardFile {
+    /// Missing (`0`) in legacy unversioned `clips.json` files; written as
+    /// [`CLIPBOARD_SCHEMA_VERSION`] on save.
+    #[serde(default)]
+    schema_version: u32,
     #[serde(default)]
     clips: BTreeMap<String, ClipboardEntry>,
+}
+
+impl Default for ClipboardFile {
+    fn default() -> Self {
+        Self {
+            schema_version: CLIPBOARD_SCHEMA_VERSION,
+            clips: BTreeMap::new(),
+        }
+    }
 }
 
 /// Resolve the shared `<repo>/.hadron` directory from any path (whether `<repo>`,
@@ -51,16 +66,29 @@ pub fn clipboard_file_path(cwd_or_hadron: &Path) -> PathBuf {
 }
 
 fn load_store(path: &Path) -> std::io::Result<ClipboardFile> {
-    match fs::read_to_string(path) {
-        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-        Ok(_) => Ok(ClipboardFile::default()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ClipboardFile::default()),
-        Err(e) => Err(e),
+    let raw = match crate::json_store::read_bounded_utf8(
+        path,
+        crate::json_store::MAX_JSON_STORE_BYTES,
+    ) {
+        Ok(raw) => raw,
+        Err(e) if e.is_not_found() => return Ok(ClipboardFile::default()),
+        Err(e) => return Err(e.into_io_error()),
+    };
+    if raw.trim().is_empty() {
+        return Ok(ClipboardFile::default());
     }
+    let store: ClipboardFile = serde_json::from_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // Allow legacy unversioned files (`schema_version == 0`) while rejecting forward versions.
+    if store.schema_version != 0 {
+        crate::json_store::check_schema_version(path, store.schema_version, CLIPBOARD_SCHEMA_VERSION)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    }
+    Ok(store)
 }
 
-fn save_store(path: &Path, store: &ClipboardFile) -> std::io::Result<()> {
+fn save_store(path: &Path, store: &mut ClipboardFile) -> std::io::Result<()> {
+    store.schema_version = CLIPBOARD_SCHEMA_VERSION;
     crate::json_store::write_json_atomic(path, store).map_err(std::io::Error::other)
 }
 
@@ -91,8 +119,27 @@ pub fn put_clip(
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
     store.clips.insert(clean_key.to_string(), entry.clone());
-    save_store(&path, &store)?;
+    save_store(&path, &mut store)?;
     Ok(entry)
+}
+
+/// Delete a single named entry from the shared `.hadron/clipboard/clips.json`.
+/// Returns `Ok(true)` if the entry existed and was removed, `Ok(false)` if missing.
+pub fn delete_clip(cwd_or_hadron: &Path, key: &str) -> std::io::Result<bool> {
+    let clean_key = key.trim();
+    if clean_key.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "clipboard key must not be empty",
+        ));
+    }
+    let path = clipboard_file_path(cwd_or_hadron);
+    let mut store = load_store(&path)?;
+    let removed = store.clips.remove(clean_key).is_some();
+    if removed {
+        save_store(&path, &mut store)?;
+    }
+    Ok(removed)
 }
 
 /// Retrieve a named clipboard entry from the shared `.hadron/clipboard/clips.json`.
@@ -115,13 +162,14 @@ pub fn clear_clips(cwd_or_hadron: &Path) -> std::io::Result<usize> {
     let mut store = load_store(&path)?;
     let count = store.clips.len();
     store.clips.clear();
-    save_store(&path, &store)?;
+    save_store(&path, &mut store)?;
     Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -146,5 +194,49 @@ mod tests {
         let cleared = clear_clips(&wt_b).unwrap();
         assert_eq!(cleared, 1);
         assert!(list_clips(&wt_a).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clipboard_migrates_legacy_unversioned_and_rejects_forward_schema() {
+        let repo = tempdir().unwrap();
+        let path = clipboard_file_path(repo.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"clips":{"legacy":{"key":"legacy","content":"hi","author":"a","updated_at":"2026-01-01T00:00:00Z"}}}"#,
+        )
+        .unwrap();
+
+        let loaded = get_clip(repo.path(), "legacy").unwrap().expect("legacy clip");
+        assert_eq!(loaded.content, "hi");
+
+        // Writing upgrades the persisted file to CLIPBOARD_SCHEMA_VERSION.
+        put_clip(repo.path(), "next", "v1", "b").unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.get("schema_version").and_then(|v| v.as_u64()),
+            Some(CLIPBOARD_SCHEMA_VERSION as u64)
+        );
+
+        // Forward schema_version > 1 must be rejected.
+        fs::write(&path, r#"{"schema_version":99,"clips":{}}"#).unwrap();
+        let err = list_clips(repo.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("schema_version 99"));
+    }
+
+    #[test]
+    fn delete_clip_removes_single_entry_and_validates_key() {
+        let repo = tempdir().unwrap();
+        assert!(delete_clip(repo.path(), "   ").is_err());
+        assert_eq!(delete_clip(repo.path(), "missing").unwrap(), false);
+
+        put_clip(repo.path(), "a", "1", "q").unwrap();
+        put_clip(repo.path(), "b", "2", "q").unwrap();
+        assert_eq!(delete_clip(repo.path(), "a").unwrap(), true);
+        assert_eq!(delete_clip(repo.path(), "a").unwrap(), false);
+        assert!(get_clip(repo.path(), "a").unwrap().is_none());
+        assert_eq!(get_clip(repo.path(), "b").unwrap().unwrap().content, "2");
     }
 }

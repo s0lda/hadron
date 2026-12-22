@@ -144,7 +144,10 @@ pub fn list_checkpoints(root: &Root) -> Result<Vec<CheckpointMeta>, ForgeError> 
         if path.is_dir() {
             let meta_file = path.join("meta.json");
             if meta_file.is_file() {
-                if let Ok(content) = fs::read_to_string(&meta_file) {
+                if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                    &meta_file,
+                    crate::file::MAX_FORGE_FILE_BYTES,
+                ) {
                     if let Ok(meta) = serde_json::from_str::<CheckpointMeta>(&content) {
                         list.push(meta);
                     }
@@ -216,8 +219,16 @@ pub fn diff_checkpoint(root: &Root, id: &str) -> Result<String, ForgeError> {
             continue;
         }
 
-        let ckpt_content = fs::read_to_string(cf).unwrap_or_default();
-        let curr_content = fs::read_to_string(&curr_path).unwrap_or_default();
+        let ckpt_content = hadron_lattice::json_store::read_bounded_utf8(
+            cf,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )
+        .unwrap_or_default();
+        let curr_content = hadron_lattice::json_store::read_bounded_utf8(
+            &curr_path,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )
+        .unwrap_or_default();
 
         if ckpt_content != curr_content {
             diff_output.push(format!(

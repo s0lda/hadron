@@ -129,7 +129,10 @@ pub fn build_nucleus_graph(nucleus_dir: &Path) -> (BTreeMap<String, NucleusNode>
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let slug = stem.to_string();
                     all_slugs.insert(slug.clone());
-                    if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                        &path,
+                        crate::file::MAX_FORGE_FILE_BYTES,
+                    ) {
                         let outgoing = extract_note_links(&content);
                         nodes.insert(
                             slug.clone(),
@@ -166,7 +169,10 @@ pub fn build_nucleus_graph(nucleus_dir: &Path) -> (BTreeMap<String, NucleusNode>
     }
 
     for inv_file in invariant_files {
-        if let Ok(inv_content) = fs::read_to_string(&inv_file) {
+        if let Ok(inv_content) = hadron_lattice::json_store::read_bounded_utf8(
+            &inv_file,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        ) {
             let inv_links = extract_note_links(&inv_content);
             for target in inv_links {
                 if let Some(node) = nodes.get_mut(&target) {
@@ -191,7 +197,10 @@ pub fn build_nucleus_graph(nucleus_dir: &Path) -> (BTreeMap<String, NucleusNode>
 
     // Parse index.md to capture pointers and hook descriptions from the index
     let index_file = nucleus_dir.join("index.md");
-    if let Ok(index_content) = fs::read_to_string(&index_file) {
+    if let Ok(index_content) = hadron_lattice::json_store::read_bounded_utf8(
+        &index_file,
+        crate::file::MAX_FORGE_FILE_BYTES,
+    ) {
         let index_links = extract_note_links(&index_content);
         for target in index_links {
             if let Some(node) = nodes.get_mut(&target) {

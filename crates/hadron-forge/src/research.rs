@@ -188,7 +188,11 @@ pub fn list_research(root: &Root) -> Result<Vec<ResearchDocSummary>, ForgeError>
             let rel_path = format!(".hadron/docs/research/{filename}");
             let metadata = entry.metadata().ok();
             let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
-            let content = fs::read_to_string(&path).unwrap_or_default();
+            let content = hadron_lattice::json_store::read_bounded_utf8(
+                &path,
+                crate::file::MAX_FORGE_FILE_BYTES,
+            )
+            .unwrap_or_default();
             let title = parse_research_title(&content).unwrap_or_else(|| filename.clone());
 
             results.push(ResearchDocSummary {
@@ -215,7 +219,7 @@ pub fn read_research(root: &Root, rel_or_abs_path: &str) -> Result<String, Forge
         return Err(ForgeError::NotFound);
     }
 
-    fs::read_to_string(&path).map_err(|e| ForgeError::Io(e.to_string()))
+    crate::file::read_bounded_text(&path, crate::file::MAX_FORGE_FILE_BYTES)
 }
 
 #[cfg(test)]

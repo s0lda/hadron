@@ -172,7 +172,10 @@ pub fn lint_nucleus(
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                    &path,
+                    crate::file::MAX_FORGE_FILE_BYTES,
+                ) {
                     for err in validate_note_frontmatter(&file_stem, &content) {
                         frontmatter_errors.push(NoteLintError {
                             note_file: format!("notes/{file_stem}.md"),
