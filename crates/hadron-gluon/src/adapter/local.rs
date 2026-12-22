@@ -887,7 +887,7 @@ impl Quark for LocalQuark {
             });
         }
 
-        let res = run_with_watch_cancel(&mut cancel_rx, run_rounds).await;
+        let res = super::run_with_watch_cancel(&mut cancel_rx, run_rounds).await;
         drop(cancel_tx);
         match res {
             None => {
@@ -914,32 +914,6 @@ impl Quark for LocalQuark {
                 res
             }
         }
-    }
-}
-
-/// Runs `fut` until completion or until `cancel_rx` observes `true`.
-/// Uses `watch::Receiver::wait_for` (and checks current value first) so
-/// cancellations sent before entering `select!` are never lost.
-async fn run_with_watch_cancel<F, T>(
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    fut: F,
-) -> Option<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    if *cancel_rx.borrow() {
-        return None;
-    }
-    tokio::select! {
-        biased;
-        () = wait_for_watch_cancel(cancel_rx) => None,
-        res = fut => Some(res),
-    }
-}
-
-async fn wait_for_watch_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
-    if cancel_rx.wait_for(|&c| c).await.is_err() {
-        std::future::pending::<()>().await;
     }
 }
 
@@ -1846,7 +1820,7 @@ mod tests {
         tx.send_replace(true);
         let out = tokio::time::timeout(
             Duration::from_secs(2),
-            run_with_watch_cancel(&mut rx, async move {
+            super::super::run_with_watch_cancel(&mut rx, async move {
                 ran_inner.store(true, std::sync::atomic::Ordering::SeqCst);
                 42usize
             }),

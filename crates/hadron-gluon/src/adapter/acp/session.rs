@@ -619,7 +619,11 @@ fn resolve_jailed_screenshot_in_cwd(cwd: &Path, rel: &str) -> Option<PathBuf> {
     } else {
         return None;
     };
+    let canon_cwd = hadron_lattice::sys::paths::canonicalize(cwd).ok()?;
     let canon_allowed = hadron_lattice::sys::paths::canonicalize(&allowed_dir).ok()?;
+    if !canon_allowed.starts_with(&canon_cwd) {
+        return None;
+    }
     let canon_file = hadron_lattice::sys::paths::canonicalize(&cwd.join(rel_path)).ok()?;
     if !canon_file.starts_with(&canon_allowed) || !canon_file.is_file() {
         return None;
@@ -2047,6 +2051,26 @@ mod tests {
         let many = ".hadron/screenshots/cap_0.png .hadron/screenshots/cap_1.png .hadron/screenshots/cap_2.png .hadron/screenshots/cap_3.png .hadron/screenshots/cap_4.png";
         let capped = extract_screenshot_images_from_texts(cwd, &[many], 64, 3);
         assert_eq!(capped.len(), 3, "must cap attached screenshots per turn");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_screenshot_images_rejects_symlinked_screenshot_dir_escaping_cwd() {
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.png"), b"outside-secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("screenshots")).unwrap();
+
+        let imgs = extract_screenshot_images_from_texts(
+            repo.path(),
+            &["Check screenshots/secret.png"],
+            1024,
+            8,
+        );
+        assert!(
+            imgs.is_empty(),
+            "symlinked screenshots/ dir pointing outside cwd must be rejected"
+        );
     }
 }
 

@@ -1490,7 +1490,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                     );
                     crate::adapter::telemetry::TurnTelemetrySink::publish_activity(dir, &mut retry_act);
                 }
-                if run_with_watch_cancel(
+                if super::run_with_watch_cancel(
                     &mut cancel_rx,
                     tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64))),
                 )
@@ -1582,7 +1582,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                         result.map(|r| reply_to_outcome(&r))
                     }
                 };
-                run_with_watch_cancel(&mut cancel_rx, run_fut).await
+                super::run_with_watch_cancel(&mut cancel_rx, run_fut).await
             };
 
             let Some(res) = run_opt else {
@@ -1661,27 +1661,6 @@ impl<R: CliRunner> Quark for CliQuark<R> {
 
         self.resident = false;
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("CliQuark turn execution failed")))
-    }
-}
-
-async fn run_with_watch_cancel<F, T>(
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    fut: F,
-) -> Option<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    if *cancel_rx.borrow() {
-        return None;
-    }
-    tokio::select! {
-        biased;
-        () = async {
-            if cancel_rx.wait_for(|&c| c).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        } => None,
-        res = fut => Some(res),
     }
 }
 
@@ -3810,7 +3789,7 @@ AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.
         tx.send_replace(true);
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            run_with_watch_cancel(&mut rx, async move {
+            super::super::run_with_watch_cancel(&mut rx, async move {
                 ran_inner.store(true, std::sync::atomic::Ordering::SeqCst);
                 7usize
             }),

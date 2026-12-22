@@ -104,7 +104,7 @@ where
     loop {
         raw.clear();
         let n = (&mut reader)
-            .take((max_frame_bytes + 1) as u64)
+            .take((max_frame_bytes as u64).saturating_add(1))
             .read_until(b'\n', &mut raw)
             .await?;
         if n == 0 {

@@ -114,10 +114,16 @@ fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn is_jailed_screenshot_path(repo_root: &Path, candidate: &Path) -> bool {
+    let Some(canon_root) = canonicalize_deepest_ancestor(repo_root) else {
+        return false;
+    };
     let allowed_dir = repo_root.join(".hadron/screenshots");
     let Some(canon_allowed) = canonicalize_deepest_ancestor(&allowed_dir) else {
         return false;
     };
+    if !canon_allowed.starts_with(&canon_root) {
+        return false;
+    }
     let Some(canon_cand) = canonicalize_deepest_ancestor(candidate) else {
         return false;
     };
@@ -154,6 +160,22 @@ mod tests {
         assert!(is_jailed_screenshot_path(root, &valid));
         assert!(!is_jailed_screenshot_path(root, &escape));
         assert!(!is_jailed_screenshot_path(root, &sibling_prefix));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_screenshot_jail_rejects_symlinked_screenshots_dir_escaping_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".hadron")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".hadron/screenshots"))
+            .unwrap();
+
+        let escaped = repo.path().join(".hadron/screenshots/leak.png");
+        assert!(
+            !is_jailed_screenshot_path(repo.path(), &escaped),
+            "symlinked .hadron/screenshots escaping repo_root must be rejected"
+        );
     }
 
     #[test]
