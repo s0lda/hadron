@@ -429,7 +429,7 @@ mod tests {
         let err = chain_to_with_timeout(
             "sleep 10",
             "{}",
-            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(500),
         )
         .unwrap_err();
         assert!(

@@ -321,21 +321,7 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
     };
     report.binary_drift = binary_drift;
     let delta = if let Some(baseline_path) = &parsed.baseline {
-        let baseline_text = std::fs::read_to_string(baseline_path).map_err(|e| {
-            anyhow::anyhow!("reading baseline report {}: {e}", baseline_path.display())
-        })?;
-        let baseline_report: crate::eval::TrajectoryEvalReport =
-            serde_json::from_str(&baseline_text).map_err(|e| {
-                anyhow::anyhow!("parsing baseline JSON {}: {e}", baseline_path.display())
-            })?;
-        if baseline_report.schema_version > crate::eval::EVAL_SCHEMA_VERSION {
-            anyhow::bail!(
-                "{} has schema_version {}; this build supports up to {}",
-                baseline_path.display(),
-                baseline_report.schema_version,
-                crate::eval::EVAL_SCHEMA_VERSION
-            );
-        }
+        let baseline_report = load_baseline_report_bounded(baseline_path, MAX_EVAL_BASELINE_BYTES)?;
         Some(crate::eval::EvalDelta::diff(&baseline_report, &report))
     } else {
         None
@@ -365,8 +351,33 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         for breach in &breaches {
             term::error(Source::Gluon, &format!("eval --check [eval]: {breach}"));
         }
-        Ok(1)
+        return Ok(1);
     }
+}
+
+/// Hard ceiling (`32 MiB`) on a `--baseline` JSON report loaded by `hadron-gluon eval`.
+const MAX_EVAL_BASELINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Load and validate a `--baseline` trajectory evaluation JSON report using SSOT bounded I/O.
+fn load_baseline_report_bounded(
+    baseline_path: &Path,
+    max_bytes: usize,
+) -> anyhow::Result<crate::eval::TrajectoryEvalReport> {
+    let baseline_text =
+        hadron_lattice::json_store::read_bounded_utf8(baseline_path, max_bytes).map_err(|e| {
+            anyhow::anyhow!("reading baseline report {}: {e}", baseline_path.display())
+        })?;
+    let baseline_report: crate::eval::TrajectoryEvalReport = serde_json::from_str(&baseline_text)
+        .map_err(|e| anyhow::anyhow!("parsing baseline JSON {}: {e}", baseline_path.display()))?;
+    if baseline_report.schema_version > crate::eval::EVAL_SCHEMA_VERSION {
+        anyhow::bail!(
+            "{} has schema_version {}; this build supports up to {}",
+            baseline_path.display(),
+            baseline_report.schema_version,
+            crate::eval::EVAL_SCHEMA_VERSION
+        );
+    }
+    Ok(baseline_report)
 }
 
 #[cfg(test)]
@@ -579,6 +590,37 @@ mod tests {
         assert_eq!(
             crate::eval::detect_binary_drift(repo_dir_for_field_path(&other_field)),
             None
+        );
+    }
+
+    #[test]
+    fn load_baseline_report_bounded_rejects_oversized_and_forward_schema() {
+        let dir = tempdir().unwrap();
+        let empty_field = dir.path().join("empty.jsonl");
+        std::fs::write(&empty_field, "").unwrap();
+        let ok_path = dir.path().join("baseline.json");
+        let sample = crate::eval::evaluate_field_file(&empty_field, None).unwrap();
+        let json = sample.to_json_pretty().unwrap();
+        std::fs::write(&ok_path, &json).unwrap();
+
+        let loaded = load_baseline_report_bounded(&ok_path, MAX_EVAL_BASELINE_BYTES).unwrap();
+        assert_eq!(loaded.schema_version, crate::eval::EVAL_SCHEMA_VERSION);
+
+        let err = load_baseline_report_bounded(&ok_path, 32).unwrap_err();
+        assert!(
+            err.to_string().contains("reading baseline report")
+                && err.to_string().contains("exceeds 32 byte limit"),
+            "unexpected oversized baseline error: {err}"
+        );
+
+        let forward_path = dir.path().join("forward.json");
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["schema_version"] = serde_json::json!(crate::eval::EVAL_SCHEMA_VERSION + 1);
+        std::fs::write(&forward_path, serde_json::to_string(&v).unwrap()).unwrap();
+        let err = load_baseline_report_bounded(&forward_path, MAX_EVAL_BASELINE_BYTES).unwrap_err();
+        assert!(
+            err.to_string().contains("schema_version"),
+            "unexpected forward schema error: {err}"
         );
     }
 }

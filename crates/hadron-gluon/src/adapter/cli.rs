@@ -2309,7 +2309,7 @@ mod tests {
             update_cmd: None,
         };
         let started = std::time::Instant::now();
-        let err = probe_cli_models_with_timeout(&spec, std::time::Duration::from_millis(120))
+        let err = probe_cli_models_with_timeout(&spec, std::time::Duration::from_millis(500))
             .expect_err("hanging model probe must time out");
         assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));

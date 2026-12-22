@@ -1091,7 +1091,7 @@ mod tests {
         let mut spec = CliSpec::generic("sleep".into(), vec![]);
         spec.version_args = Some(vec!["30".into()]);
         let started = std::time::Instant::now();
-        let report = probe_cli_version_with_timeout(&spec, Path::new("."), Duration::from_millis(120));
+        let report = probe_cli_version_with_timeout(&spec, Path::new("."), Duration::from_millis(500));
         assert_eq!(report.status, CliVersionStatus::NotFound);
         assert!(
             report

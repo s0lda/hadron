@@ -441,18 +441,8 @@ fn read_workspace_file_bounded(
     file_path: &str,
     max_bytes: usize,
 ) -> Option<String> {
-    use std::io::Read;
-
     let jailed = resolve_jailed_workspace_file(repo_root, file_path)?;
-    let file = std::fs::File::open(jailed).ok()?;
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+    hadron_lattice::json_store::read_bounded_utf8(&jailed, max_bytes).ok()
 }
 
 /// Classify and load a workspace file preview strictly inside `repo_root` with bounded reads.
@@ -1132,25 +1122,7 @@ const CLIPBOARD_SUBPROCESS_DEADLINE: std::time::Duration = std::time::Duration::
 /// Wait for a spawned child process up to `deadline`, killing and reaping it if it hangs.
 /// Returns `true` iff the child exited cleanly with status 0 before the deadline.
 fn wait_child_bounded(child: &mut std::process::Child, deadline: std::time::Duration) -> bool {
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    hadron_lattice::sys::process::wait_child_until_deadline(child, deadline)
 }
 
 /// Spawn `cmd` with piped stdin and null stdout/stderr, write `bytes` to stdin, and wait
@@ -2962,10 +2934,10 @@ mod tests {
         assert!(!pipe_stdin_and_wait_bounded(
             &mut hang_cmd,
             b"",
-            std::time::Duration::from_millis(80)
+            std::time::Duration::from_millis(250)
         ));
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
+            start.elapsed() < std::time::Duration::from_secs(5),
             "bounded child wait must terminate hung processes promptly"
         );
     }

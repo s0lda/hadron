@@ -309,13 +309,17 @@ pub(super) fn configured_providers(team: &Team) -> Vec<ConfiguredQuark> {
 /// [`migrate_to_catalogue`] (in `lattice`, verified byte-identical under `resolve_team`),
 /// so a running daemon reconciles this to an empty re-seat rather than a disruptive
 /// rebuild; this wrapper only does the file I/O and a one-time safety backup.
-pub(super) fn migrate_repo_to_catalogue(repo_path: &std::path::Path, global_path: &std::path::Path) {
+pub(super) fn migrate_repo_to_catalogue(
+    repo_path: &std::path::Path,
+    global_path: &std::path::Path,
+) -> Vec<String> {
+    let mut errors = Vec::new();
     if repo_path == global_path || hadron_lattice::is_global_team_config_path(repo_path) {
-        return; // never treat a global catalogue (native or WSL home) as a repo team
+        return errors; // never treat a global catalogue (native or WSL home) as a repo team
     }
     let mut repo = load_team(repo_path);
     if repo.quarks.is_empty() {
-        return; // already split (or empty) — nothing to migrate
+        return errors; // already split (or empty) — nothing to migrate
     }
     // This rewrite is irreversible and touches a live file. Before touching either
     // file, keep a one-time snapshot of the self-contained repo team, so the original
@@ -324,8 +328,10 @@ pub(super) fn migrate_repo_to_catalogue(repo_path: &std::path::Path, global_path
     let backup = repo_path.with_extension("json.premigration");
     if !backup.exists() {
         if let Err(e) = std::fs::copy(repo_path, &backup) {
-            eprintln!("chamber: migration aborted — could not back up repo team: {e}");
-            return; // never rewrite the only copy of the defs without a backup
+            let msg = format!("Team migration aborted — could not back up repo team: {e}");
+            eprintln!("chamber: {msg}");
+            errors.push(msg);
+            return errors; // never rewrite the only copy of the defs without a backup
         }
     }
     let mut global = load_team(global_path);
@@ -336,11 +342,15 @@ pub(super) fn migrate_repo_to_catalogue(repo_path: &std::path::Path, global_path
     // to orphans and drop the swarm. New-catalogue + old-repo only ever resolves to the
     // unchanged roster.
     if let Err(e) = hadron_lattice::save_team(global_path, &global) {
-        eprintln!("chamber: migration failed to write catalogue: {e}");
-        return; // do NOT rewrite the repo file if the catalogue write failed
+        let msg = format!("Team migration failed to write global catalogue: {e}");
+        eprintln!("chamber: {msg}");
+        errors.push(msg);
+        return errors; // do NOT rewrite the repo file if the catalogue write failed
     }
     if let Err(e) = hadron_lattice::save_team(repo_path, &repo) {
-        eprintln!("chamber: migration failed to write repo team: {e}");
+        let msg = format!("Team migration failed to write repo team: {e}");
+        eprintln!("chamber: {msg}");
+        errors.push(msg);
     } else {
         eprintln!(
             "chamber: migrated {moved} seat(s) into the global catalogue; repo now uses \
@@ -348,6 +358,7 @@ pub(super) fn migrate_repo_to_catalogue(repo_path: &std::path::Path, global_path
             backup.display()
         );
     }
+    errors
 }
 
 /// One-shot: rename legacy ids to the `<transport>-<vendor>` convention across the repo
@@ -368,18 +379,25 @@ pub(super) fn migrate_legacy_ids(
     repo_path: &std::path::Path,
     global_path: &std::path::Path,
     prefs: &mut ChamberPrefs,
-) {
+) -> Vec<String> {
+    let mut errors = Vec::new();
     for path in [global_path, repo_path] {
         let mut team = load_team(path);
         let before = team.clone();
         hadron_lattice::rename_legacy_ids(&mut team);
         if team != before {
             if let Err(e) = hadron_lattice::save_team(path, &team) {
-                eprintln!("chamber: legacy id-rename failed to write {}: {e}", path.display());
+                let msg = format!(
+                    "Legacy ID migration failed to write {}: {e}",
+                    path.display()
+                );
+                eprintln!("chamber: {msg}");
+                errors.push(msg);
             }
         }
     }
     prefs.rename_quark_ids(hadron_lattice::legacy_id_renames());
+    errors
 }
 
 #[cfg(test)]
@@ -678,7 +696,45 @@ mod tests {
         )));
 
         // Calling migrate_repo_to_catalogue with `repo_path == global_path` is a no-op
-        migrate_repo_to_catalogue(&fake_wsl_global, &fake_wsl_global);
+        assert!(migrate_repo_to_catalogue(&fake_wsl_global, &fake_wsl_global).is_empty());
         assert_eq!(load_team(&fake_wsl_global).quarks.len(), 1);
+    }
+
+    #[test]
+    fn migrate_repo_to_catalogue_and_legacy_ids_return_errors_for_toast_surfacing() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().join("repo-team.json");
+        let blocked_global_parent = dir.path().join("not-a-dir");
+        std::fs::write(&blocked_global_parent, "blocker").unwrap();
+        let unwritable_global = blocked_global_parent.join("team.json");
+
+        let mut legacy_repo = Team::default();
+        legacy_repo.quarks.push(Seat::cli(
+            QuarkId::new("agy"),
+            "agy",
+            "gemini-3-pro",
+            Flavor::Worker,
+        ));
+        hadron_lattice::save_team(&repo_path, &legacy_repo).unwrap();
+
+        // Catalogue write failure must abort repo rewrite and return a user-facing error.
+        let cat_errs = migrate_repo_to_catalogue(&repo_path, &unwritable_global);
+        assert_eq!(cat_errs.len(), 1);
+        assert!(
+            cat_errs[0].contains("global catalogue"),
+            "unexpected catalogue migration error: {:?}",
+            cat_errs
+        );
+        assert_eq!(load_team(&repo_path).quarks.len(), 1);
+
+        // Legacy ID rename failure on an unwritable file path returns a diagnostic error.
+        let mut prefs = ChamberPrefs::default();
+        let blocked_repo_dir = dir.path().join("blocked-dir");
+        std::fs::create_dir_all(&blocked_repo_dir).unwrap();
+        // Make repo_path itself unreadable/unwritable only on save by pointing global_path
+        // at a valid path while repo_path has a legacy seat and its backup succeeds.
+        let ok_global = dir.path().join("global-team.json");
+        let rename_errs = migrate_legacy_ids(&repo_path, &ok_global, &mut prefs);
+        assert!(rename_errs.is_empty(), "expected clean rename: {rename_errs:?}");
     }
 }

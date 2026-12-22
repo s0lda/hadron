@@ -1308,7 +1308,7 @@ fn clear_session_in_order_resets_worktrees_before_field_write_and_daemon_wake() 
     let post_events = build_post_clear_events(session_id, hadron_lattice::Mode::Bypass, &[], None);
     let order = std::cell::RefCell::new(Vec::<&'static str>::new());
 
-    let ok = clear_session_in_order(
+    let res = clear_session_in_order(
         &field_path,
         &session_dir,
         session_id,
@@ -1338,22 +1338,26 @@ fn clear_session_in_order_resets_worktrees_before_field_write_and_daemon_wake() 
         },
     );
 
-    assert!(ok);
+    assert!(res.is_ok(), "expected clean clear, got: {res:?}");
     assert_eq!(*order.borrow(), vec!["reset", "wake"]);
 
-    // Failure path: colliding session_dir path makes clear fail, skipping wake and returning false.
+    // Failure path: colliding session_dir path makes clear fail, skipping wake and returning concrete error.
     let blocked_session_dir = hadron_dir.join("blocked-session-file");
     std::fs::write(&blocked_session_dir, "not a dir").unwrap();
     let fail_order = std::cell::RefCell::new(Vec::<&'static str>::new());
-    let ok_fail = clear_session_in_order(
+    let err_fail = clear_session_in_order(
         &field_path,
         &blocked_session_dir,
         "20261201_154501",
         &post_events,
         || fail_order.borrow_mut().push("reset"),
         |_| fail_order.borrow_mut().push("wake"),
+    )
+    .expect_err("colliding session_dir must fail clear");
+    assert!(
+        err_fail.contains("Failed to archive and clear field on disk:"),
+        "unexpected clear error diagnostic: {err_fail}"
     );
-    assert!(!ok_fail);
     assert_eq!(*fail_order.borrow(), vec!["reset"]);
 }
 

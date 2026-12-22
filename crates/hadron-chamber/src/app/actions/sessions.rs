@@ -105,7 +105,7 @@ pub(in crate::app) fn clear_session_in_order<R, N>(
     post_events: &[Event],
     reset_worktrees: R,
     wake_daemon: N,
-) -> bool
+) -> Result<(), String>
 where
     R: FnOnce(),
     N: FnOnce(&std::path::Path),
@@ -113,12 +113,13 @@ where
     reset_worktrees();
     match perform_clear_field_with_events(field_path, session_dir, session_id, post_events) {
         Err(e) => {
-            eprintln!("chamber: failed to clear session: {e}");
-            false
+            let msg = format!("Failed to archive and clear field on disk: {e}");
+            eprintln!("chamber: {msg}");
+            Err(msg)
         }
         Ok(()) => {
             wake_daemon(field_path);
-            true
+            Ok(())
         }
     }
 }
@@ -234,9 +235,9 @@ impl Chamber {
         self.resync_lists_to_projection();
         cx.notify();
 
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         self.field_write_queue.enqueue(cx, move || {
-            let ok = clear_session_in_order(
+            let res = clear_session_in_order(
                 &field_path,
                 &session_dir,
                 &session_id,
@@ -252,7 +253,7 @@ impl Chamber {
                     crate::rpc_client::notify_daemon_wake(path);
                 },
             );
-            let _ = done_tx.send(ok);
+            let _ = done_tx.send(res);
             Ok(())
         });
 
@@ -261,22 +262,28 @@ impl Chamber {
             let archived_and_sessions = cx
                 .background_executor()
                 .spawn(async move {
-                    let ok = done_rx.recv().unwrap_or(false);
-                    ok.then(|| crate::model::load_archives_and_sessions(&sessions_dir))
+                    match done_rx.recv() {
+                        Ok(Ok(())) => Ok(crate::model::load_archives_and_sessions(&sessions_dir)),
+                        Ok(Err(msg)) => Err(msg),
+                        Err(_) => Err("Failed to archive and clear field on disk".to_string()),
+                    }
                 })
                 .await;
             let _ = this.update(cx, |chamber, cx| {
-                if let Some((archived_messages, sessions)) = archived_and_sessions {
-                    chamber.archived_messages = archived_messages;
-                    chamber.sessions = sessions;
-                    chamber.cached_stats.borrow_mut().clear();
-                } else {
-                    chamber.show_toast(
-                        toasts::ToastKind::Error,
-                        "Failed to archive and clear field on disk",
-                        Some(5),
-                        cx,
-                    );
+                match archived_and_sessions {
+                    Ok((archived_messages, sessions)) => {
+                        chamber.archived_messages = archived_messages;
+                        chamber.sessions = sessions;
+                        chamber.cached_stats.borrow_mut().clear();
+                    }
+                    Err(msg) => {
+                        chamber.show_toast(
+                            toasts::ToastKind::Error,
+                            msg,
+                            Some(6),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });

@@ -28,6 +28,9 @@ pub const FEATURE_ROW_MAX_CHARS: usize = 600;
 /// Single source of truth enforcing Standard Model Rule 9 (`~100 chars`).
 pub const INDEX_HOOK_MAX_CHARS: usize = 100;
 
+/// Maximum size (`8 MiB`) of a single nucleus markdown file read by [`NucleusIntegrityLinter`].
+pub const MAX_NUCLEUS_LINT_DOC_BYTES: usize = 8 * 1024 * 1024;
+
 /// Return formatted labels (`line <n>: <slug> (<chars> chars)`) for every `index.md`
 /// lesson pointer (`- [slug](notes/slug.md) — hook`, `- [slug](notes/slug.md) - hook`,
 /// or `[[slug]]` variants) whose hook exceeds [`INDEX_HOOK_MAX_CHARS`] chars.
@@ -285,6 +288,12 @@ impl NucleusIntegrityLinter {
 
     /// Lints the given nucleus directory containing `index.md` and `notes/`.
     pub fn lint(&self, nucleus_dir: &Path) -> NucleusHealthReport {
+        self.lint_with_doc_cap(nucleus_dir, MAX_NUCLEUS_LINT_DOC_BYTES)
+    }
+
+    /// Internal lint implementation parameterized by the per-file read ceiling so unit tests
+    /// can exercise oversized-file bounds without allocating 8 MiB fixtures.
+    fn lint_with_doc_cap(&self, nucleus_dir: &Path, max_doc_bytes: usize) -> NucleusHealthReport {
         let index_path = nucleus_dir.join("index.md");
         let notes_dir = nucleus_dir.join("notes");
 
@@ -298,7 +307,9 @@ impl NucleusIntegrityLinter {
             if let Ok(metadata) = std::fs::metadata(&index_path) {
                 index_bytes = metadata.len() as usize;
             }
-            if let Ok(content) = std::fs::read_to_string(&index_path) {
+            if let Ok(content) =
+                hadron_lattice::json_store::read_bounded_utf8(&index_path, max_doc_bytes)
+            {
                 oversized_index_hooks = find_oversized_index_hooks(&content);
                 let re_md = index_md_link_re();
                 let re_wiki = index_wiki_link_re();
@@ -375,7 +386,9 @@ impl NucleusIntegrityLinter {
         }
 
         for inv_file in invariant_files {
-            if let Ok(inv_content) = std::fs::read_to_string(&inv_file) {
+            if let Ok(inv_content) =
+                hadron_lattice::json_store::read_bounded_utf8(&inv_file, max_doc_bytes)
+            {
                 for cap in inv_re.captures_iter(&inv_content) {
                     let note_filename = cap[1].to_string();
                     if note_filename.contains('<') || note_filename.contains('>') {
@@ -418,7 +431,9 @@ impl NucleusIntegrityLinter {
 
         // Scan existing note bodies for broken wiki-links and markdown links
         for note_path in &existing_notes {
-            if let Ok(note_content) = std::fs::read_to_string(note_path) {
+            if let Ok(note_content) =
+                hadron_lattice::json_store::read_bounded_utf8(note_path, max_doc_bytes)
+            {
                 let note_links = extract_note_slugs_from_markdown(&note_content);
                 for target_slug in note_links {
                     let target_filename = format!("{target_slug}.md");
@@ -446,9 +461,12 @@ impl NucleusIntegrityLinter {
         broken_links.sort();
         broken_links.dedup();
 
-        let oversized_feature_rows = std::fs::read_to_string(nucleus_dir.join("features.md"))
-            .map(|md| find_oversized_feature_rows(&md))
-            .unwrap_or_default();
+        let oversized_feature_rows = hadron_lattice::json_store::read_bounded_utf8(
+            &nucleus_dir.join("features.md"),
+            max_doc_bytes,
+        )
+        .map(|md| find_oversized_feature_rows(&md))
+        .unwrap_or_default();
 
         NucleusHealthReport {
             index_bytes,
@@ -686,6 +704,45 @@ mod tests {
             .warnings()
             .iter()
             .any(|w| w.contains("index.md hook exceeds 100-char cap: line 2: over-em (101 chars)")));
+    }
+
+    #[test]
+    fn test_nucleus_linter_respects_per_file_byte_cap() {
+        let dir = tempdir().unwrap();
+        let nucleus = dir.path();
+        let notes = nucleus.join("notes");
+        let invariants = nucleus.join("invariants");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&invariants).unwrap();
+
+        // All four markdown files exceed the 64-byte test cap; metadata still records
+        // index.md's real size so budget_exceeded stays true while oversized bodies are
+        // skipped cleanly without unbounded reads.
+        let huge_index = format!("- [a](notes/a.md) — {}\n", "x".repeat(200));
+        std::fs::write(nucleus.join("index.md"), &huge_index).unwrap();
+        std::fs::write(
+            invariants.join("always.md"),
+            format!("notes/missing.md {}\n", "y".repeat(200)),
+        )
+        .unwrap();
+        std::fs::write(
+            notes.join("a.md"),
+            format!("See [[missing-note]] {}\n", "z".repeat(200)),
+        )
+        .unwrap();
+        std::fs::write(
+            nucleus.join("features.md"),
+            format!("| **Huge** | {} |\n", "w".repeat(700)),
+        )
+        .unwrap();
+
+        let linter = NucleusIntegrityLinter::new(64);
+        let report = linter.lint_with_doc_cap(nucleus, 64);
+        assert_eq!(report.index_bytes, huge_index.len());
+        assert!(report.budget_exceeded);
+        assert!(report.oversized_index_hooks.is_empty());
+        assert!(report.oversized_feature_rows.is_empty());
+        assert!(report.broken_links.is_empty());
     }
 }
 

@@ -1670,7 +1670,7 @@ HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
         };
         cmd.current_dir(std::env::temp_dir());
 
-        let outcome = run_baseline_command_bounded(cmd, std::time::Duration::from_millis(120));
+        let outcome = run_baseline_command_bounded(cmd, std::time::Duration::from_millis(500));
         let (success, code, raw) = outcome.clone().expect("timeout returns Ok((false, None, ...))");
         assert!(!success, "timed out baseline command must not succeed");
         assert_eq!(code, None, "killed baseline command must report None exit code");

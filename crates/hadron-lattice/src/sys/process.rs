@@ -163,27 +163,24 @@ pub fn reap_child_bounded(child: &mut std::process::Child, timeout: Duration, la
 }
 
 /// Poll a spawned child with `try_wait()` until it exits or `deadline` expires,
-/// killing and reaping the child on timeout.
+/// killing and reaping the child on timeout via [`reap_child_bounded`].
 ///
-/// Used by [`kill_process_group`] so `taskkill` cannot hang indefinitely without
-/// recursing back through [`run_bounded`].
-#[cfg(any(windows, test))]
-fn wait_child_until_deadline(child: &mut std::process::Child, deadline: Duration) -> bool {
+/// Used by [`kill_process_group`] and Chamber subprocess helpers so child waits cannot
+/// hang indefinitely without recursing back through [`run_bounded`].
+pub fn wait_child_until_deadline(child: &mut std::process::Child, deadline: Duration) -> bool {
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) => {
                 if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = reap_child_bounded(child, Duration::from_secs(2), "wait-child-timeout");
                     return false;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = reap_child_bounded(child, Duration::from_secs(2), "wait-child-err");
                 return false;
             }
         }
@@ -400,7 +397,7 @@ mod tests {
 
             let mut slow_cmd = Command::new("sleep");
             slow_cmd.arg("10");
-            let slow = run_bounded(slow_cmd, Duration::from_millis(120), "test-slow").unwrap();
+            let slow = run_bounded(slow_cmd, Duration::from_millis(500), "test-slow").unwrap();
             assert!(slow.timed_out);
             assert!(!slow.success());
             assert_eq!(slow.code, None);
@@ -448,7 +445,7 @@ mod tests {
             let slow = run_bounded_with_stdin(
                 slow_cmd,
                 b"{}",
-                Duration::from_millis(120),
+                Duration::from_millis(500),
                 "test-stdin-slow",
             )
             .unwrap();
@@ -471,7 +468,7 @@ mod tests {
             assert!(!wait_child_until_deadline(&mut fail_child, Duration::from_secs(2)));
 
             let mut slow_child = Command::new("sleep").arg("10").spawn().unwrap();
-            assert!(!wait_child_until_deadline(&mut slow_child, Duration::from_millis(80)));
+            assert!(!wait_child_until_deadline(&mut slow_child, Duration::from_millis(250)));
             assert!(
                 slow_child.try_wait().unwrap().is_some(),
                 "timed out child must be killed and reaped"

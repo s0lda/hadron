@@ -3689,12 +3689,12 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
     // with no legacy seats is a no-op), and the resolved seats are byte-identical to the
     // originals, so the running daemon reconciles to a no-op re-seat.
     if let (Some(rp), Some(gp)) = (repo_path.as_deref(), global_path.as_deref()) {
-        migrate_repo_to_catalogue(rp, gp);
+        startup_error_toasts.extend(migrate_repo_to_catalogue(rp, gp));
         // One-shot: rename legacy ids (`agy` → `cli-agy`, `opus` → `cli-claude`) to the
         // `<transport>-<vendor>` convention in both team files, and move the chamber's own
         // per-quark identity onto the new keys so a rename doesn't reset a quark's
         // appearance. Idempotent — safe on every launch.
-        migrate_legacy_ids(rp, gp, &mut prefs);
+        startup_error_toasts.extend(migrate_legacy_ids(rp, gp, &mut prefs));
         if let Err(e) = config::save(&prefs) {
             startup_error_toasts.push(format_migration_save_error(&e));
         }
