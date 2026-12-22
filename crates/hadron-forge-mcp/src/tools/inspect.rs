@@ -2,7 +2,7 @@
 //! the tree — everything a quark needs to look around without a shell.
 
 use super::{ForgeMcpServer, ToolResponse};
-use hadron_forge::inspect::{self, DirEntryInfo, FileSlice, GrepMatch};
+use hadron_forge::inspect::{self, DirEntryInfo, FileSlice, GrepOptions, GrepReport};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
 use rmcp::{tool, tool_router};
@@ -24,6 +24,18 @@ pub struct ListDirArgs {
 pub struct GrepArgs {
     pub pattern: String,
     pub path: Option<String>,
+    /// Maximum number of matching lines to return (default 200, max 2000).
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+    /// Treat `pattern` as a bounded regex (1 MiB compile/DFA limits).
+    #[serde(default)]
+    pub regex: Option<bool>,
+    /// Match case-insensitively.
+    #[serde(default)]
+    pub case_insensitive: Option<bool>,
+    /// Optional glob filter (e.g. `*.rs` or `crates/**/*.rs`).
+    #[serde(default)]
+    pub include_glob: Option<String>,
 }
 
 fn format_file_slice(slice: FileSlice) -> String {
@@ -41,15 +53,23 @@ fn format_dir_entries(entries: Vec<DirEntryInfo>) -> String {
         .join("\n")
 }
 
-fn format_grep_matches(matches: Vec<GrepMatch>) -> String {
-    if matches.is_empty() {
+fn format_grep_report(report: GrepReport) -> String {
+    if report.matches.is_empty() {
         return "no matches".to_string();
     }
-    matches
+    let count = report.matches.len();
+    let mut out = report
+        .matches
         .into_iter()
         .map(|m| format!("{}:{}: {}", m.path, m.line, m.text))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if report.truncated {
+        out.push_str(&format!(
+            "\n[truncated at {count} matches — narrow path, include_glob, or pattern, or raise max_matches]"
+        ));
+    }
+    out
 }
 
 impl ForgeMcpServer {
@@ -96,11 +116,17 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_grep",
-        description = "Search file contents for a literal substring, recursively from a path (default: worktree root)"
+        description = "Search file contents recursively from a path (default: worktree root). Supports bounded regex (1 MiB limit), case_insensitive, include_glob, and max_matches (default 200, max 2000). Skips .hadron/ unless path explicitly targets it."
     )]
     pub async fn grep(&self, Parameters(args): Parameters<GrepArgs>) -> Json<ToolResponse> {
-        match inspect::grep(&self.root, &args.pattern, args.path.as_deref()) {
-            Ok(matches) => Json(ToolResponse::success(Some(format_grep_matches(matches)))),
+        let opts = GrepOptions {
+            max_matches: args.max_matches.unwrap_or(inspect::DEFAULT_GREP_MAX_MATCHES),
+            regex: args.regex.unwrap_or(false),
+            case_insensitive: args.case_insensitive.unwrap_or(false),
+            include_glob: args.include_glob,
+        };
+        match inspect::grep_with_options(&self.root, &args.pattern, args.path.as_deref(), &opts) {
+            Ok(report) => Json(ToolResponse::success(Some(format_grep_report(report)))),
             Err(e) => Json(ToolResponse::error(e.to_string())),
         }
     }
@@ -130,10 +156,54 @@ mod tests {
         assert!(listing.contains("sub/"));
 
         let res = server
-            .grep(Parameters(GrepArgs { pattern: "needle".into(), path: None }))
+            .grep(Parameters(GrepArgs {
+                pattern: "needle".into(),
+                path: None,
+                max_matches: None,
+                regex: None,
+                case_insensitive: None,
+                include_glob: None,
+            }))
             .await;
         assert!(res.0.ok);
         assert!(res.0.blocks.unwrap().contains("f.txt:3:"));
+    }
+
+    #[tokio::test]
+    async fn grep_tool_supports_options_truncation_and_hadron_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ForgeMcpServer::new(dir.path());
+        std::fs::write(dir.path().join("a.rs"), "Needle 1\nneedle 2\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".hadron")).unwrap();
+        std::fs::write(dir.path().join(".hadron/secret.md"), "needle inside hadron\n").unwrap();
+
+        let res = server
+            .grep(Parameters(GrepArgs {
+                pattern: r"needle\s+\d+".into(),
+                path: None,
+                max_matches: Some(1),
+                regex: Some(true),
+                case_insensitive: Some(true),
+                include_glob: Some("*.rs".into()),
+            }))
+            .await;
+        assert!(res.0.ok);
+        let body = res.0.blocks.unwrap();
+        assert!(body.contains("a.rs:1: Needle 1"), "{body}");
+        assert!(body.contains("[truncated at 1 matches"), "{body}");
+
+        let opted = server
+            .grep(Parameters(GrepArgs {
+                pattern: "inside hadron".into(),
+                path: Some(".hadron".into()),
+                max_matches: None,
+                regex: None,
+                case_insensitive: None,
+                include_glob: None,
+            }))
+            .await;
+        assert!(opted.0.ok);
+        assert!(opted.0.blocks.unwrap().contains(".hadron/secret.md:1:"));
     }
 
     #[tokio::test]

@@ -6,8 +6,8 @@
 
 use super::{ForgeMcpServer, ToolResponse};
 use hadron_forge::file::{
-    apply_block_edit, create_file, delete_file_cas, read_blocks, resolve_jailed_path_for_write,
-    write_file_cas,
+    apply_block_edit, create_file, delete_file_cas, read_blocks, replace_in_file,
+    resolve_jailed_path_for_write, write_file_cas,
 };
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::JsonSchema;
@@ -55,6 +55,17 @@ pub struct BatchEditItem {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchEditArgs {
     pub operations: Vec<BatchEditItem>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplaceArgs {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub expected_digest: Option<String>,
+    #[serde(default)]
+    pub replace_all: Option<bool>,
 }
 
 #[tool_router(router = edit_router, vis = "pub(super)")]
@@ -196,6 +207,43 @@ impl ForgeMcpServer {
     pub async fn delete_file(&self, Parameters(args): Parameters<DeleteFileArgs>) -> Json<ToolResponse> {
         match delete_file_cas(&self.root, &args.path, args.expected_hash.as_deref()) {
             Ok(()) => Json(ToolResponse::success(None)),
+            Err(e) => Json(ToolResponse::error(e.to_string())),
+        }
+    }
+
+    #[tool(
+        name = "hadron_forge_replace",
+        description = "Surgically replace an exact substring inside a jailed file under optional CAS digest check. Rejects empty, missing, or ambiguous multiple matches unless replace_all is true."
+    )]
+    pub async fn replace(&self, Parameters(args): Parameters<ReplaceArgs>) -> Json<ToolResponse> {
+        let replace_all = args.replace_all.unwrap_or(false);
+        let res = replace_in_file(
+            &self.root,
+            &args.path,
+            &args.old_text,
+            &args.new_text,
+            args.expected_digest.as_deref(),
+            replace_all,
+        );
+        if res.is_ok() {
+            let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
+            if let Ok(bus) = hadron_lattice::GossipBus::new(&hadron_dir) {
+                let msg = hadron_lattice::GossipMessage {
+                    quark: "mcp-forge".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    payload: hadron_lattice::GossipPayload::FileTouch {
+                        path: args.path.clone(),
+                        is_edit: true,
+                    },
+                };
+                let _ = bus.publish(&msg);
+            }
+        }
+        match res {
+            Ok(rep) => Json(ToolResponse::success(Some(format!(
+                "Replaced {} occurrence(s) in {} (digest: {}, full_digest: {})",
+                rep.replacements, args.path, rep.digest, rep.full_digest
+            )))),
             Err(e) => Json(ToolResponse::error(e.to_string())),
         }
     }
@@ -532,5 +580,58 @@ mod tests {
             .await;
         assert!(del_short.0.ok, "delete_file with short_hash failed: {:?}", del_short.0.reason);
         assert!(!dir.path().join("cas2.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn replace_tool_applies_cas_publishes_gossip_and_rejects_bad_calls() {
+        let repo = tempfile::tempdir().unwrap();
+        let wt = repo.path().join(".hadron").join("trees").join("acp-agy");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("lib.rs"), "pub fn v() -> i32 { 1 }\npub fn w() -> i32 { 1 }\n").unwrap();
+        let server = ForgeMcpServer::new(&wt);
+
+        // Ambiguous rejected
+        let amb = server
+            .replace(Parameters(ReplaceArgs {
+                path: "lib.rs".into(),
+                old_text: "-> i32 { 1 }".into(),
+                new_text: "-> i32 { 2 }".into(),
+                expected_digest: None,
+                replace_all: Some(false),
+            }))
+            .await;
+        assert!(!amb.0.ok);
+        assert!(amb.0.reason.unwrap_or_default().contains("ambiguous"));
+
+        // Escape rejected before hash oracle
+        let esc = server
+            .replace(Parameters(ReplaceArgs {
+                path: "../evil.rs".into(),
+                old_text: "a".into(),
+                new_text: "b".into(),
+                expected_digest: Some("00000000".into()),
+                replace_all: None,
+            }))
+            .await;
+        assert!(!esc.0.ok);
+        assert!(esc.0.reason.unwrap_or_default().contains("escapes root"));
+
+        // Unique CAS replace succeeds and publishes gossip to shared repo .hadron
+        let digest = hadron_forge::block::short_hash(&std::fs::read_to_string(wt.join("lib.rs")).unwrap());
+        let ok = server
+            .replace(Parameters(ReplaceArgs {
+                path: "lib.rs".into(),
+                old_text: "pub fn v() -> i32 { 1 }".into(),
+                new_text: "pub fn v() -> i32 { 9 }".into(),
+                expected_digest: Some(digest),
+                replace_all: None,
+            }))
+            .await;
+        assert!(ok.0.ok, "replace failed: {:?}", ok.0.reason);
+        let msg = ok.0.blocks.unwrap();
+        assert!(msg.contains("Replaced 1 occurrence(s)"));
+        assert!(msg.contains("digest:"));
+        assert!(repo.path().join(".hadron/gossip/bus.ndjson").is_file());
+        assert!(!wt.join(".hadron").exists());
     }
 }

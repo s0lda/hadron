@@ -2923,6 +2923,7 @@ dependencies = [
  "hadron-gatekeeper",
  "hadron-lattice",
  "libc",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -303,6 +303,65 @@ pub fn delete_file_cas(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceReport {
+    pub replacements: usize,
+    pub digest: String,
+    pub full_digest: String,
+}
+
+/// Surgically replace `old_text` with `new_text` inside a jailed file under optional CAS.
+///
+/// Validates the path jail before probing file existence or digest (avoiding a hash oracle
+/// on paths outside root). Rejects empty `old_text`, missing matches, and ambiguous multiple
+/// matches unless `replace_all` is `true`.
+pub fn replace_in_file(
+    root: &Root,
+    rel_path: &str,
+    old_text: &str,
+    new_text: &str,
+    expected_digest: Option<&str>,
+    replace_all: bool,
+) -> Result<ReplaceReport, ForgeError> {
+    if old_text.is_empty() {
+        return Err(ForgeError::Rejected("old_text must not be empty".to_string()));
+    }
+    let full_path = resolve_jailed_path_for_write(root, rel_path)?;
+    let current = read_bounded_text(&full_path, MAX_FORGE_FILE_BYTES)?;
+    if let Some(expected) = expected_digest {
+        if !cas_hash_matches(&current, expected) {
+            let cur_hash = short_hash(&current);
+            return Err(ForgeError::Rejected(format!(
+                "stale file digest {expected}: current file hashes to {cur_hash}"
+            )));
+        }
+    }
+    let count = current.matches(old_text).count();
+    if count == 0 {
+        return Err(ForgeError::Rejected(
+            "old_text not found in file".to_string(),
+        ));
+    }
+    if count > 1 && !replace_all {
+        return Err(ForgeError::Rejected(format!(
+            "ambiguous match: old_text appears {count} times — add surrounding context or set replace_all: true"
+        )));
+    }
+    let updated = if replace_all {
+        current.replace(old_text, new_text)
+    } else {
+        current.replacen(old_text, new_text, 1)
+    };
+    atomic_write(&full_path, &updated)?;
+    let full_digest = blake3::hash(updated.as_bytes()).to_hex().to_string();
+    let digest = short_hash(&updated);
+    Ok(ReplaceReport {
+        replacements: count,
+        digest,
+        full_digest,
+    })
+}
+
 pub fn read_blocks(root: &Root, rel_path: &str) -> Result<EditReport, ForgeError> {
     let full_path = resolve_jailed_path(root, rel_path)?;
     let current = read_bounded_text(&full_path, MAX_FORGE_FILE_BYTES)?;
@@ -715,5 +774,81 @@ mod tests {
             read_bounded_text(&dir.path().join("missing.txt"), 10).unwrap_err(),
             ForgeError::NotFound
         );
+    }
+
+    #[test]
+    fn replace_in_file_handles_cas_ambiguity_replace_all_and_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let file = dir.path().join("sample.rs");
+        let original = "fn demo() {\n    let x = 1;\n    let y = 1;\n}\n";
+        std::fs::write(&file, original).unwrap();
+        let orig_short = short_hash(original);
+        let orig_full = blake3::hash(original.as_bytes()).to_hex().to_string();
+
+        // Empty old_text rejected
+        assert!(matches!(
+            replace_in_file(&root, "sample.rs", "", "z", None, false),
+            Err(ForgeError::Rejected(msg)) if msg.contains("empty")
+        ));
+
+        // Not-found rejected
+        assert!(matches!(
+            replace_in_file(&root, "sample.rs", "missing_needle", "z", None, false),
+            Err(ForgeError::Rejected(msg)) if msg.contains("not found")
+        ));
+
+        // Ambiguous match rejected when replace_all == false
+        assert!(matches!(
+            replace_in_file(&root, "sample.rs", "= 1;", "= 2;", None, false),
+            Err(ForgeError::Rejected(msg)) if msg.contains("ambiguous")
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // Stale CAS digest rejected
+        assert!(matches!(
+            replace_in_file(&root, "sample.rs", "let x = 1;", "let x = 2;", Some("deadbeef"), false),
+            Err(ForgeError::Rejected(msg)) if msg.contains("stale file digest")
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // Unique match with valid 8-hex digest succeeds
+        let rep = replace_in_file(&root, "sample.rs", "let x = 1;", "let x = 2;", Some(&orig_short), false).unwrap();
+        assert_eq!(rep.replacements, 1);
+        let after_first = std::fs::read_to_string(&file).unwrap();
+        assert!(after_first.contains("let x = 2;"));
+        assert!(after_first.contains("let y = 1;"));
+        assert_eq!(rep.digest, short_hash(&after_first));
+        assert_eq!(rep.full_digest, blake3::hash(after_first.as_bytes()).to_hex().as_str());
+        assert_ne!(orig_full, rep.full_digest);
+
+        // Full 64-hex digest + replace_all replaces all matches
+        let rep_all = replace_in_file(&root, "sample.rs", "let ", "let mut ", Some(&rep.full_digest), true).unwrap();
+        assert_eq!(rep_all.replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn demo() {\n    let mut x = 2;\n    let mut y = 1;\n}\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_in_file_rejects_escape_and_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("ext")).unwrap();
+
+        let root = Root::new(dir.path());
+        assert!(matches!(
+            replace_in_file(&root, "../secret.txt", "top-secret", "pwned", Some("00000000"), false),
+            Err(ForgeError::OutsideRoot)
+        ));
+        assert!(matches!(
+            replace_in_file(&root, "ext/secret.txt", "top-secret", "pwned", Some("00000000"), false),
+            Err(ForgeError::OutsideRoot)
+        ));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "top-secret");
     }
 }

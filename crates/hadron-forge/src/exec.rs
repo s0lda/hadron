@@ -56,6 +56,33 @@ pub enum Program {
 }
 
 impl Program {
+    /// All allowed programs in canonical display order (single source of truth).
+    pub const ALL: &'static [Self] = &[
+        Program::Cargo,
+        Program::Git,
+        Program::Node,
+        Program::Npm,
+        Program::Npx,
+        Program::Pnpm,
+        Program::Yarn,
+        Program::Bun,
+        Program::Deno,
+        Program::Python,
+        Program::Python3,
+        Program::Pytest,
+        Program::Ruff,
+        Program::Go,
+    ];
+
+    /// Comma-separated list of allowed program names, derived from [`Self::ALL`].
+    pub fn allowed_names_display() -> String {
+        Self::ALL
+            .iter()
+            .map(|p| format!("`{}`", p.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Program::Cargo => "cargo",

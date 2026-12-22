@@ -143,7 +143,7 @@ pub(crate) fn refresh_modified_crate_entrypoints(root: &Root) -> usize {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExecArgs {
-    /// The program to run. Only `cargo` and `git` are allowed.
+    /// The program to run. Must be on `hadron_forge::exec::Program`'s allowlist (`cargo`, `git`, `node`, `npm`, `npx`, `pnpm`, `yarn`, `bun`, `deno`, `python`, `python3`, `pytest`, `ruff`, `go`).
     pub program: String,
     /// Arguments, already split — this is not a shell command line.
     #[serde(default)]
@@ -185,7 +185,7 @@ fn evidence_tail_summary(stdout: &str, stderr: &str, code: Option<i32>, timed_ou
 impl ForgeMcpServer {
     #[tool(
         name = "hadron_forge_exec",
-        description = "Run `cargo` or `git` inside the worktree. Arguments are a list, not a \
+        description = "Run an allowlisted toolchain program (`cargo`, `git`, `node`, `npm`, `npx`, `pnpm`, `yarn`, `bun`, `deno`, `python`, `python3`, `pytest`, `ruff`, `go`) inside the worktree. Arguments are a list, not a \
                        shell command line: no pipes, redirects or globbing, and no argument \
                        may name a path outside the worktree. Bounded by a deadline; the \
                        output is the tail, capped, and a cut is always announced."
@@ -193,8 +193,9 @@ impl ForgeMcpServer {
     pub async fn exec(&self, Parameters(args): Parameters<ExecArgs>) -> Json<ToolResponse> {
         let Some(program) = Program::parse(&args.program) else {
             return Json(ToolResponse::error(format!(
-                "{:?} is not a program a quark may run — only `cargo` and `git`",
-                args.program
+                "{:?} is not a program a quark may run — allowed: {}",
+                args.program,
+                Program::allowed_names_display()
             )));
         };
         if program == Program::Cargo {
@@ -314,7 +315,28 @@ mod tests {
             }))
             .await;
         assert!(!res.0.ok);
-        assert!(res.0.reason.as_ref().unwrap().contains("only `cargo` and `git`"));
+        let reason = res.0.reason.as_ref().unwrap();
+        assert!(reason.contains(&Program::allowed_names_display()), "{reason}");
+        for prog in Program::ALL {
+            assert_eq!(Program::parse(prog.as_str()), Some(*prog));
+            assert!(
+                reason.contains(&format!("`{}`", prog.as_str())),
+                "rejection error missing `{}`: {reason}",
+                prog.as_str()
+            );
+        }
+        let route = server
+            .tool_router
+            .get("hadron_forge_exec")
+            .expect("hadron_forge_exec route missing");
+        let desc = route.description.as_deref().unwrap_or("");
+        for prog in Program::ALL {
+            assert!(
+                desc.contains(&format!("`{}`", prog.as_str())),
+                "tool description missing `{}`: {desc}",
+                prog.as_str()
+            );
+        }
         assert!(!dir.path().join("pwned").exists(), "nothing may have run");
     }
 
