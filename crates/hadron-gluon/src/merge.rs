@@ -335,6 +335,41 @@ fn compact_long_lines(s: &str) -> String {
     out
 }
 
+fn is_passing_test_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("test ") && trimmed.ends_with(" ... ok")
+}
+
+fn strip_passing_test_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(TAIL_BYTES * 2));
+    let mut wrote = false;
+    for line in s.lines() {
+        if is_passing_test_line(line) {
+            continue;
+        }
+        if wrote {
+            out.push('\n');
+        }
+        out.push_str(line);
+        wrote = true;
+    }
+    if s.ends_with('\n') && wrote {
+        out.push('\n');
+    }
+    out
+}
+
+fn is_abnormal_exit_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("process didn't exit successfully")
+        || trimmed.starts_with("note: test exited abnormally")
+        || trimmed.starts_with("test failed, to rerun pass")
+        || trimmed.starts_with("signal:")
+        || trimmed.starts_with("status: exit status:")
+        || line.contains("(exit status:")
+        || line.contains("(signal:")
+}
+
 fn extract_failure_sections(s: &str) -> Vec<String> {
     let lines: Vec<&str> = s.lines().collect();
     let mut sections = Vec::new();
@@ -440,6 +475,39 @@ fn extract_failure_sections(s: &str) -> Vec<String> {
             continue;
         }
 
+        if is_abnormal_exit_header(line) {
+            let mut end = i + 1;
+            while end < lines.len() && end < i + 5 {
+                let raw_next = lines[end];
+                let next = raw_next.trim();
+                if next.is_empty()
+                    || is_passing_test_line(raw_next)
+                    || next.starts_with("---- ")
+                    || next == "failures:"
+                    || next.starts_with("test result:")
+                    || next.starts_with("error[E")
+                    || next.starts_with("error:")
+                    || next.starts_with("Caused by:")
+                {
+                    break;
+                }
+                if raw_next.starts_with(' ')
+                    || raw_next.starts_with('\t')
+                    || next.starts_with("note:")
+                    || next.starts_with("signal:")
+                    || next.starts_with("status:")
+                    || next.starts_with("test failed, to rerun pass")
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            sections.push(lines[i..end].join("\n"));
+            i = end;
+            continue;
+        }
+
         if trimmed.starts_with("test result: FAILED") {
             sections.push(line.to_string());
         }
@@ -468,9 +536,19 @@ fn combine_raw_tails(stdout: &str, stderr: &str, max_bytes: usize) -> String {
     tail_str(&text, max_bytes).to_string()
 }
 
-fn combine_output_tails(stdout: &str, stderr: &str) -> String {
-    let stdout_c = compact_long_lines(stdout);
-    let stderr_c = compact_long_lines(stderr);
+fn combine_output_tails_for_status(stdout: &str, stderr: &str, passed: bool) -> String {
+    let stdout_compact = compact_long_lines(stdout);
+    let stderr_compact = compact_long_lines(stderr);
+    let stdout_c = if passed {
+        stdout_compact
+    } else {
+        strip_passing_test_lines(&stdout_compact)
+    };
+    let stderr_c = if passed {
+        stderr_compact
+    } else {
+        strip_passing_test_lines(&stderr_compact)
+    };
 
     let sep_len = usize::from(!stdout_c.is_empty() && !stderr_c.is_empty() && !stdout_c.ends_with('\n'));
     if stdout_c.len() + stderr_c.len() + sep_len <= TAIL_BYTES {
@@ -520,11 +598,16 @@ fn combine_output_tails(stdout: &str, stderr: &str) -> String {
     tail(&preserved)
 }
 
+#[cfg(test)]
+fn combine_output_tails(stdout: &str, stderr: &str) -> String {
+    combine_output_tails_for_status(stdout, stderr, false)
+}
+
 /// Formats completed gate runner output, running [`hadron_gatekeeper::TestFailureMinimizer`]
 /// over the FULL untruncated output when `!passed` so clustered root causes survive
 /// `TAIL_BYTES` truncation, while preserving raw tail fallback when 0 clusters are found.
 pub(crate) fn format_gate_output(passed: bool, stdout: &str, stderr: &str) -> String {
-    let raw_tail = combine_output_tails(stdout, stderr);
+    let raw_tail = combine_output_tails_for_status(stdout, stderr, passed);
     if passed {
         return raw_tail;
     }
@@ -2500,8 +2583,8 @@ mod tests {
         assert_eq!(streamed.failures(), ["beta::broken".to_string()]);
         assert_eq!(GateTestTally::from_output(&out), streamed);
 
-        // The bounded tail loses earlier crates' summaries — the regression this replaces.
-        let tail_only = GateTestTally::from_output(&combine_output_tails(&out, ""));
+        // A raw bounded tail loses earlier crates' summaries — the regression this replaces.
+        let tail_only = GateTestTally::from_output(&tail(&out));
         let tail_passed = tail_only.totals().map_or(0, |t| t.passed);
         assert!(tail_passed < 1854, "tail must undercount (got {tail_passed}); else the fixture is too small");
 
@@ -3284,6 +3367,42 @@ mod tests {
         assert!(fallback.contains("custom runner exploded"), "{fallback}");
         assert!(fallback.contains("boom"), "{fallback}");
         assert!(!fallback.contains("Test Failure Minimizer"), "{fallback}");
+    }
+
+    #[test]
+    fn format_gate_output_preserves_abnormal_exit_and_strips_passing_noise() {
+        let ok_lines = (0..40)
+            .map(|n| format!("test worktree::tests::case_{n} ... ok\n"))
+            .collect::<String>();
+        let stdout = format!("{ok_lines}test result: ok. 40 passed; 0 failed; 0 ignored\n");
+        let giant_cmd = format!(
+            "process didn't exit successfully: `rustc --crate-name hadron {}` (exit status: 1)\n",
+            "-L dependency=/home/dev/hadron/target/debug/deps/foo ".repeat(150)
+        );
+        let stderr = format!(
+            "{giant_cmd}note: test exited abnormally; to see the full output pass --no-capture to the harness.\n"
+        );
+
+        let failed_out = format_gate_output(false, &stdout, &stderr);
+        assert!(failed_out.len() <= TAIL_BYTES, "len={}", failed_out.len());
+        assert!(!failed_out.contains("worktree::tests::case_0 ... ok"), "{failed_out}");
+        assert!(failed_out.contains("process didn't exit successfully"), "{failed_out}");
+        assert!(failed_out.contains("(exit status: 1)"), "{failed_out}");
+        assert!(failed_out.contains("note: test exited abnormally"), "{failed_out}");
+        assert!(failed_out.contains("Test Failure Minimizer"), "{failed_out}");
+
+        // Passing runs keep passing test lines intact.
+        let passed_out = format_gate_output(true, &stdout, "");
+        assert!(passed_out.contains("worktree::tests::case_39 ... ok"), "{passed_out}");
+
+        // Raw fallback with unrecognized failure also strips passing `test ... ok` lines.
+        let raw_fallback = format_gate_output(
+            false,
+            &format!("{ok_lines}signal: 11 (SIGSEGV)\n"),
+            "",
+        );
+        assert!(!raw_fallback.contains("worktree::tests::case_0 ... ok"), "{raw_fallback}");
+        assert!(raw_fallback.contains("signal: 11 (SIGSEGV)"), "{raw_fallback}");
     }
 
     #[test]

@@ -707,14 +707,11 @@ impl Quark for LocalQuark {
     }
 
     async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
-        let cancel_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        let cancelled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         if let Some(slot) = &self.cancel_slot {
-            let notify = cancel_notify.clone();
-            let flag = cancelled_flag.clone();
+            let tx = cancel_tx.clone();
             slot.set(Some(std::sync::Arc::new(move || {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                notify.notify_waiters();
+                tx.send_replace(true);
                 true
             })));
         }
@@ -727,6 +724,16 @@ impl Quark for LocalQuark {
             }
         }
         let _cancel_guard = ClearCancelSlot(self.cancel_slot.clone());
+        if *cancel_rx.borrow() {
+            if let Some(dir) = &self.live_dir {
+                crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
+            }
+            return Ok(TurnOutcome {
+                message: None,
+                cancelled: true,
+                ..Default::default()
+            });
+        }
 
         let system_prompt = crate::adapter::prompt::build_cache_stable_prefix(&turn);
         let mut user_prompt = crate::adapter::prompt::build_dynamic_suffix(&turn, &self.id);
@@ -869,9 +876,21 @@ impl Quark for LocalQuark {
             })
         };
 
-        tokio::select! {
-            biased;
-            _ = cancel_notify.notified() => {
+        if *cancel_rx.borrow() {
+            if let Some(dir) = &self.live_dir {
+                crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
+            }
+            return Ok(TurnOutcome {
+                message: None,
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+
+        let res = run_with_watch_cancel(&mut cancel_rx, run_rounds).await;
+        drop(cancel_tx);
+        match res {
+            None => {
                 if let Some(dir) = &self.live_dir {
                     crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
                 }
@@ -881,8 +900,8 @@ impl Quark for LocalQuark {
                     ..Default::default()
                 })
             }
-            res = run_rounds => {
-                if cancelled_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(res) => {
+                if *cancel_rx.borrow() {
                     if let Some(dir) = &self.live_dir {
                         crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
                     }
@@ -895,6 +914,32 @@ impl Quark for LocalQuark {
                 res
             }
         }
+    }
+}
+
+/// Runs `fut` until completion or until `cancel_rx` observes `true`.
+/// Uses `watch::Receiver::wait_for` (and checks current value first) so
+/// cancellations sent before entering `select!` are never lost.
+async fn run_with_watch_cancel<F, T>(
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_watch_cancel(cancel_rx) => None,
+        res = fut => Some(res),
+    }
+}
+
+async fn wait_for_watch_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if cancel_rx.wait_for(|&c| c).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -1790,6 +1835,70 @@ mod tests {
             .expect("prompt cost must be saved on disk");
         assert!(breakdown.standard_model > 0, "standard_model must be positive");
         assert!(breakdown.task > 0, "task bytes must be positive");
+    }
+
+    #[tokio::test]
+    async fn watch_cancel_triggered_before_select_returns_immediately_without_running() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_inner = ran.clone();
+
+        tx.send_replace(true);
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_with_watch_cancel(&mut rx, async move {
+                ran_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                42usize
+            }),
+        )
+        .await
+        .expect("pre-triggered watch cancel must not hang");
+
+        assert_eq!(out, None);
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn local_quark_cancel_slot_cancels_in_flight_turn() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = HttpTarget {
+            vendor: HttpVendor::OpenAiCompatible,
+            base_url: format!("http://{addr}"),
+            api_key: None,
+        };
+        let slot = crate::quark::CancelSlot::default();
+        let mut q = LocalQuark::new(QuarkId::new("cancel_q"), Flavor::Worker, "m", target);
+        q.attach_cancel_slot(slot.clone());
+
+        let slot_bg = slot.clone();
+        let cancel_task = tokio::spawn(async move {
+            while !slot_bg.is_filled() {
+                tokio::task::yield_now().await;
+            }
+            assert!(slot_bg.request_cancel());
+        });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            q.excite(tool_loop_turn(dir.path().to_path_buf())),
+        )
+        .await
+        .expect("cancel must resolve before server sleeps out")
+        .expect("cancel returns Ok(TurnOutcome)");
+
+        cancel_task.await.unwrap();
+        assert!(outcome.cancelled);
+        assert!(outcome.message.is_none());
+        drop(server);
     }
 }
 

@@ -1446,14 +1446,11 @@ impl<R: CliRunner> Quark for CliQuark<R> {
         let mode = turn.mode;
         let cwd = turn.cwd.clone();
 
-        let cancel_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        let cancelled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         if let Some(slot) = &self.cancel_slot {
-            let notify = cancel_notify.clone();
-            let flag = cancelled_flag.clone();
+            let tx = cancel_tx.clone();
             slot.set(Some(std::sync::Arc::new(move || {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                notify.notify_waiters();
+                tx.send_replace(true);
                 true
             })));
         }
@@ -1472,7 +1469,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
         let mut stale_session_fallback_used = false;
 
         for attempt in 0..max_attempts {
-            if cancelled_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            if *cancel_rx.borrow() {
                 if let Some(dir) = &self.live_dir {
                     crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
                 }
@@ -1493,18 +1490,21 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                     );
                     crate::adapter::telemetry::TurnTelemetrySink::publish_activity(dir, &mut retry_act);
                 }
-                tokio::select! {
-                    _ = cancel_notify.notified() => {
-                        if let Some(dir) = &self.live_dir {
-                            crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
-                        }
-                        return Ok(TurnOutcome {
-                            message: None,
-                            cancelled: true,
-                            ..Default::default()
-                        });
+                if run_with_watch_cancel(
+                    &mut cancel_rx,
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64))),
+                )
+                .await
+                .is_none()
+                {
+                    if let Some(dir) = &self.live_dir {
+                        crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64))) => {}
+                    return Ok(TurnOutcome {
+                        message: None,
+                        cancelled: true,
+                        ..Default::default()
+                    });
                 }
             }
 
@@ -1582,11 +1582,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                         result.map(|r| reply_to_outcome(&r))
                     }
                 };
-                tokio::select! {
-                    biased;
-                    _ = cancel_notify.notified() => None,
-                    res = run_fut => Some(res),
-                }
+                run_with_watch_cancel(&mut cancel_rx, run_fut).await
             };
 
             let Some(res) = run_opt else {
@@ -1602,7 +1598,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                     ..Default::default()
                 });
             };
-            if cancelled_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            if *cancel_rx.borrow() {
                 if let Some(dir) = &self.live_dir {
                     crate::adapter::telemetry::TurnTelemetrySink::clear_live(dir, &self.id);
                 }
@@ -1612,6 +1608,7 @@ impl<R: CliRunner> Quark for CliQuark<R> {
                     ..Default::default()
                 });
             }
+            let _keep_tx_alive = &cancel_tx;
 
             match res {
                 Ok(mut outcome) => {
@@ -1664,6 +1661,27 @@ impl<R: CliRunner> Quark for CliQuark<R> {
 
         self.resident = false;
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("CliQuark turn execution failed")))
+    }
+}
+
+async fn run_with_watch_cancel<F, T>(
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = async {
+            if cancel_rx.wait_for(|&c| c).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } => None,
+        res = fut => Some(res),
     }
 }
 
@@ -3781,5 +3799,73 @@ AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.
             .await
             .expect("tool recovery must clear stale hard-quota hint");
         assert!(result.message.is_none());
+    }
+
+    #[tokio::test]
+    async fn watch_cancel_triggered_before_select_returns_immediately_without_running() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_inner = ran.clone();
+
+        tx.send_replace(true);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_with_watch_cancel(&mut rx, async move {
+                ran_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                7usize
+            }),
+        )
+        .await
+        .expect("pre-triggered watch cancel must not hang");
+
+        assert_eq!(out, None);
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn cli_quark_cancel_slot_cancels_before_runner_executes_round() {
+        use crate::adapter::runner::CliResult;
+        struct BlockingRunner(crate::quark::CancelSlot);
+        #[async_trait::async_trait]
+        impl CliRunner for BlockingRunner {
+            async fn run(&self, _inv: CliInvocation) -> anyhow::Result<CliResult> {
+                self.0.request_cancel();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(CliResult {
+                    stdout: "should not finish".into(),
+                    exit: 0,
+                    usage: None,
+                })
+            }
+            async fn run_streaming(
+                &self,
+                inv: CliInvocation,
+                _on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send),
+            ) -> anyhow::Result<CliResult> {
+                self.run(inv).await
+            }
+        }
+
+        let slot = crate::quark::CancelSlot::default();
+        let mut quark = CliQuark::new(
+            QuarkId::new("cli-cancel"),
+            Flavor::Worker,
+            "model",
+            CliSpec::generic("fake".into(), vec![]),
+            BlockingRunner(slot.clone()),
+        );
+        quark.attach_cancel_slot(slot);
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            quark.excite(projection("cancel me")),
+        )
+        .await
+        .expect("cancel slot must abort BlockingRunner immediately")
+        .expect("cancelled turn returns Ok");
+
+        assert!(outcome.cancelled);
+        assert!(outcome.message.is_none());
     }
 }

@@ -15,6 +15,58 @@ pub struct ClusteredFailure {
 
 pub struct TestFailureMinimizer;
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    let mut idx = min_bytes.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn compact_diagnostic_line(line: &str) -> String {
+    const MAX_LINE: usize = 240;
+    if line.len() <= MAX_LINE {
+        return line.to_string();
+    }
+    let head_end = floor_char_boundary(line, 150);
+    let tail_start = ceil_char_boundary(line, line.len().saturating_sub(70));
+    format!("{} ... {}", &line[..head_end], &line[tail_start..])
+}
+
+fn extract_exit_status_location(line: &str) -> String {
+    for marker in ["(exit status: ", "(signal: "] {
+        if let Some((_, rest)) = line.split_once(marker) {
+            if let Some((value, _)) = rest.split_once(')') {
+                let prefix = marker.trim_start_matches('(');
+                return format!("{prefix}{value}");
+            }
+        }
+    }
+    "abnormal exit".to_string()
+}
+
+fn extract_abnormal_exit_label(line: &str) -> String {
+    if let Some((_, after_tick)) = line.split_once('`') {
+        if let Some((cmd, _)) = after_tick.split_once('`') {
+            if let Some(bin) = cmd.split_whitespace().next() {
+                let base = bin.rsplit(['/', '\\']).next().unwrap_or(bin).trim();
+                if !base.is_empty() {
+                    return format!("abnormal exit ({base})");
+                }
+            }
+        }
+    }
+    "abnormal exit".to_string()
+}
+
 impl TestFailureMinimizer {
     /// Minimizes raw cargo test / rustc output into clustered failures and a
     /// deterministic concise markdown summary.
@@ -97,6 +149,83 @@ impl TestFailureMinimizer {
                     test_name: code,
                     panic_location: loc,
                     assertion_diff: err_header.to_string(),
+                });
+                i = if j > i + 1 && j < lines.len() && lines[j].trim().starts_with("--> ") {
+                    j + 1
+                } else {
+                    i + 1
+                };
+                continue;
+            }
+
+            // Abnormal test binary / compiler process exit.
+            if line.starts_with("process didn't exit successfully") {
+                let test_name = extract_abnormal_exit_label(line);
+                let panic_location = extract_exit_status_location(line);
+                let mut diff = compact_diagnostic_line(line);
+                let mut j = i + 1;
+                while j < lines.len() && j < i + 4 {
+                    let next_trimmed = lines[j].trim();
+                    if next_trimmed.starts_with("note: test exited abnormally")
+                        || next_trimmed.starts_with("signal:")
+                        || next_trimmed.starts_with("status:")
+                    {
+                        diff.push(' ');
+                        diff.push_str(next_trimmed);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                failures.push(ClusteredFailure {
+                    test_name,
+                    panic_location,
+                    assertion_diff: diff,
+                });
+                i = j;
+                continue;
+            }
+
+            if line.starts_with("note: test exited abnormally") {
+                failures.push(ClusteredFailure {
+                    test_name: "abnormal exit".to_string(),
+                    panic_location: "abnormal exit".to_string(),
+                    assertion_diff: compact_diagnostic_line(line),
+                });
+                i += 1;
+                continue;
+            }
+
+            // Uncoded compiler / cargo / rustdoc error header: "error: ...".
+            // Skip cargo's trailing "error: test failed, to rerun pass ..." wrapper when
+            // at least one concrete failure was already captured.
+            if line.starts_with("error:") {
+                if line.starts_with("error: test failed, to rerun pass") && !failures.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut loc = "unknown".to_string();
+                let mut j = i + 1;
+                while j < lines.len() && j < i + 8 {
+                    let next_trimmed = lines[j].trim();
+                    if let Some(arrow_loc) = next_trimmed.strip_prefix("--> ") {
+                        loc = arrow_loc.trim().to_string();
+                        break;
+                    }
+                    if next_trimmed.starts_with("error[E")
+                        || next_trimmed.starts_with("error:")
+                        || next_trimmed.starts_with("process didn't exit successfully")
+                        || (next_trimmed.starts_with("---- ")
+                            && next_trimmed.ends_with(" stdout ----"))
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                failures.push(ClusteredFailure {
+                    test_name: "error".to_string(),
+                    panic_location: loc,
+                    assertion_diff: compact_diagnostic_line(line),
                 });
                 i = if j > i + 1 && j < lines.len() && lines[j].trim().starts_with("--> ") {
                     j + 1
@@ -224,5 +353,44 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored\n";
         assert!(summary.contains("### Test Failure Minimizer (3 failed):"));
         assert!(summary.contains("crates/foo/src/lib.rs:12:5"));
         assert!(summary.contains("crates/foo/src/tests.rs:5:9:"));
+    }
+
+    #[test]
+    fn test_minimize_abnormal_exit_and_uncoded_errors() {
+        let giant_rustc = format!(
+            "process didn't exit successfully: `/usr/bin/rustc --crate-name foo {}` (exit status: 1)\n",
+            "-L dependency=/target/debug/deps/libbar ".repeat(20)
+        );
+        let sample = format!(
+            "{giant_rustc}\
+note: test exited abnormally; to see the full output pass --no-capture to the harness.\n\
+error: doctest failed, to rerun pass `-p foo --doc`\n\
+error: linking with `cc` failed: exit status: 1\n\
+  --> crates/foo/src/main.rs:1:1\n\
+error: test failed, to rerun pass `-p foo --lib`\n"
+        );
+
+        let (failures, summary) = TestFailureMinimizer::minimize(&sample);
+        assert_eq!(failures.len(), 3, "got: {failures:?}");
+        assert_eq!(failures[0].test_name, "abnormal exit (rustc)");
+        assert_eq!(failures[0].panic_location, "exit status: 1");
+        assert!(failures[0].assertion_diff.contains("note: test exited abnormally"));
+        assert!(failures[0].assertion_diff.contains(" ... "), "expected compaction: {}", failures[0].assertion_diff);
+        assert_eq!(failures[1].test_name, "error");
+        assert!(failures[1].assertion_diff.contains("error: doctest failed"));
+        assert_eq!(failures[2].test_name, "error");
+        assert_eq!(failures[2].panic_location, "crates/foo/src/main.rs:1:1");
+        assert!(summary.contains("### Test Failure Minimizer (3 failed):"));
+        assert!(!summary.contains("error: test failed, to rerun pass"));
+    }
+
+    #[test]
+    fn test_minimize_standalone_note_exited_abnormally() {
+        let sample = "note: test exited abnormally; signal: 11 (SIGSEGV)\n";
+        let (failures, summary) = TestFailureMinimizer::minimize(sample);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].test_name, "abnormal exit");
+        assert_eq!(failures[0].panic_location, "abnormal exit");
+        assert!(summary.contains("SIGSEGV"));
     }
 }
