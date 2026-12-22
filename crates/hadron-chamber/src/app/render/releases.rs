@@ -23,6 +23,22 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.19",
+        date: Some("2026-12-22"),
+        added: &[
+            "SSOT Bounded File Readers & Streaming field.jsonl Reads (hadron-lattice): Added typed BoundedReadError and read_bounded_bytes/read_bounded_utf8 in json_store.rs (32 MiB JSON store cap) and switched io.rs::read_new to streaming BufReader bounded line reads (8 MiB max line, preserving exact byte offsets and torn-line retries)",
+            "Index Hook-Length Lint & .read_line( Stream Guard (hadron-gatekeeper, hadron-forge): Added Rule 9 INDEX_HOOK_MAX_CHARS = 100 checks across NucleusHealthReport, RepoMonitor, and nucleus_lint, and extended UnboundedStreamReadTracker to guard production .read_line( calls without .take(limit)",
+        ],
+        changed: &[
+            "Cross-Crate SSOT Bounded-Reader Migration & VCR Symlink Jail (hadron-gluon, hadron-forge, hadron-chamber): Consolidated scout.rs, acp/session.rs, and vcr.rs onto read_bounded_*; capped cli_stream (32 MiB), ACP registry loader (8 MiB), Forge file/inspect/audit (16 MiB), and Chamber search/nucleus reads (closing workspace search TOCTOU); canonically jailed VCR cassette files and split VcrUpstream authority on ['/', '?', '#']",
+        ],
+        fixed: &[
+            "LSP EOF Pending-Request Drain (hadron-forge, hadron-forge-mcp): Drained and failed all in-flight LSP pending_requests immediately on reader EOF or frame error instead of waiting 10s for timeout",
+            "Chamber index.md Preservation & Error Toasts (hadron-chamber): Preserved oversized/unreadable index.md in index_orphan_note instead of overwriting, and surfaced malformed team.json and startup migration save errors as deduplicated ToastKind::Error toasts",
+            "Windows NTFS Lockfile Retry & Eval Test Timeout (hadron-lattice, hadron-gluon): Retried transient Windows NTFS PermissionDenied (STATUS_DELETE_PENDING) on create_new lockfile acquisition within the lock deadline and widened cli/eval.rs git init test timeout to 30s",
+        ],
+    },
+    Release {
         version: "0.34.18",
         date: Some("2026-12-22"),
         added: &[],
