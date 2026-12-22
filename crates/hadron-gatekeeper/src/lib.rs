@@ -114,6 +114,14 @@ pub fn nucleus_health_warnings_for_repo(
             snippet: format!("features.md row exceeds {FEATURE_ROW_MAX_CHARS}-char cap: {row}"),
         });
     }
+    for hook in &health.oversized_index_hooks {
+        out.push(InvariantViolation {
+            rule_name: "NucleusIntegrity".to_string(),
+            file_path: ".hadron/nucleus/index.md".to_string(),
+            line_number: 0,
+            snippet: format!("index.md hook exceeds {INDEX_HOOK_MAX_CHARS}-char cap: {hook}"),
+        });
+    }
     out
 }
 
@@ -133,25 +141,29 @@ mod nucleus_warning_tests {
         std::fs::write(nucleus.join("index.md"), "- [ok](notes/ok.md) — valid\n").unwrap();
         assert!(nucleus_health_warnings_for_repo(repo.path()).is_empty());
 
-        // Introduce an oversized features.md row and a broken link; also verify worktree resolution.
+        // Introduce an oversized features.md row, an oversized index.md hook, and a broken link;
+        // also verify worktree resolution.
         let big = "x".repeat(FEATURE_ROW_MAX_CHARS);
         std::fs::write(
             nucleus.join("features.md"),
             format!("| **Huge** | {big} | Live | `a.rs` |\n"),
         )
         .unwrap();
+        let long_hook = "h".repeat(INDEX_HOOK_MAX_CHARS + 1);
         std::fs::write(
             nucleus.join("index.md"),
-            "- [ok](notes/ok.md) — valid\n- [missing](notes/missing.md) — broken\n",
+            format!("- [ok](notes/ok.md) — {long_hook}\n- [missing](notes/missing.md) — broken\n"),
         )
         .unwrap();
         let worktree = repo.path().join(".hadron").join("trees").join("q1");
         std::fs::create_dir_all(&worktree).unwrap();
 
         let warnings = nucleus_health_warnings_for_repo(&worktree);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.file_path == ".hadron/nucleus/index.md"
             && w.snippet.contains("broken nucleus link: notes/missing.md")));
+        assert!(warnings.iter().any(|w| w.file_path == ".hadron/nucleus/index.md"
+            && w.snippet.contains("index.md hook exceeds 100-char cap: line 1: ok (101 chars)")));
         assert!(warnings.iter().any(|w| w.file_path == ".hadron/nucleus/features.md"
             && w.snippet.contains("features.md row exceeds 600-char cap: Huge")));
     }

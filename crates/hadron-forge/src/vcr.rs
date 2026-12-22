@@ -101,11 +101,19 @@ impl VcrUpstream {
                 "target_url {url:?} must target a local loopback origin (localhost, 127.0.0.1, [::1], or 0.0.0.0)"
             )));
         }
-        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let tail = &rest[authority_end..];
+        if tail.contains(['?', '#']) {
+            return Err(ForgeError::Rejected(format!(
+                "target_url {url:?} must not include a query (?) or fragment (#) component"
+            )));
+        }
         let (host, port) = parse_authority(authority, url)?;
         if host.is_empty() {
             return Err(ForgeError::Rejected(format!("target_url {url:?} has no host")));
         }
+        let path = tail.strip_prefix('/').unwrap_or(tail);
         let prefix = path.trim_end_matches('/');
         Ok(Self {
             host: host.to_string(),
@@ -191,14 +199,38 @@ fn read_bounded_cassette_json(path: &std::path::Path, name: &str, max_bytes: usi
         .map_err(|e| ForgeError::Rejected(format!("Cassette '{name}' is not valid UTF-8: {e}")))
 }
 
+fn canonical_cassette_file(
+    canon_dir: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let canon_file = hadron_lattice::sys::paths::canonicalize(candidate).ok()?;
+    if canon_file.starts_with(canon_dir) && canon_file != canon_dir && canon_file.is_file() {
+        Some(canon_file)
+    } else {
+        None
+    }
+}
+
 pub fn load_cassette(root: &Root, name: &str) -> Result<VcrCassette, ForgeError> {
     validate_cassette_name(name)?;
     let cassettes_dir = resolve_jailed_path(root, ".hadron/cassettes")?;
     let path = cassettes_dir.join(format!("{}.json", name));
-    if !path.exists() {
+    if path.symlink_metadata().is_err() {
         return Err(ForgeError::Rejected(format!("Cassette '{}' not found", name)));
     }
-    let content = read_bounded_cassette_json(&path, name, MAX_CASSETTE_BYTES)?;
+    let canon_dir = hadron_lattice::sys::paths::canonicalize(&cassettes_dir)
+        .map_err(|e| ForgeError::Io(format!("Failed resolving cassettes dir: {e}")))?;
+    let canon_file = hadron_lattice::sys::paths::canonicalize(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ForgeError::Rejected(format!("Cassette '{}' not found or dangling symlink", name))
+        } else {
+            ForgeError::Io(format!("Failed resolving cassette {name}: {e}"))
+        }
+    })?;
+    if !canon_file.starts_with(&canon_dir) || canon_file == canon_dir || !canon_file.is_file() {
+        return Err(ForgeError::OutsideRoot);
+    }
+    let content = read_bounded_cassette_json(&canon_file, name, MAX_CASSETTE_BYTES)?;
     serde_json::from_str::<VcrCassette>(&content)
         .map_err(|e| ForgeError::Rejected(format!("Failed parsing cassette {name}: {e}")))
 }
@@ -217,26 +249,33 @@ pub fn list_cassettes(root: &Root) -> Result<Vec<VcrCassetteSummary>, ForgeError
     if !cassettes_dir.exists() {
         return Ok(Vec::new());
     }
+    let Ok(canon_dir) = hadron_lattice::sys::paths::canonicalize(&cassettes_dir) else {
+        return Ok(Vec::new());
+    };
     let mut list = Vec::new();
-    let Ok(entries) = fs::read_dir(&cassettes_dir) else {
+    let Ok(entries) = fs::read_dir(&canon_dir) else {
         return Ok(Vec::new());
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_file() && p.extension().map_or(false, |ext| ext == "json") {
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("cassette");
-            if let Ok(content) = read_bounded_cassette_json(&p, stem, MAX_CASSETTE_BYTES) {
-                if let Ok(c) = serde_json::from_str::<VcrCassette>(&content) {
-                    list.push(VcrCassetteSummary {
-                        name: c.name,
-                        interactions_count: c.interactions.len(),
-                        created_at_ms: c.created_at_ms,
-                    });
-                }
+        if p.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(canon_file) = canonical_cassette_file(&canon_dir, &p) else {
+            continue;
+        };
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("cassette");
+        if let Ok(content) = read_bounded_cassette_json(&canon_file, stem, MAX_CASSETTE_BYTES) {
+            if let Ok(c) = serde_json::from_str::<VcrCassette>(&content) {
+                list.push(VcrCassetteSummary {
+                    name: c.name,
+                    interactions_count: c.interactions.len(),
+                    created_at_ms: c.created_at_ms,
+                });
             }
         }
     }
-    list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| a.name.cmp(&b.name)));
     Ok(list)
 }
 
@@ -738,13 +777,17 @@ mod tests {
             VcrUpstream { host: "::1".into(), port: 8080, prefix: String::new() }.host_header(),
             "[::1]:8080"
         );
-        // External / SSRF origins must be rejected.
+        // External / SSRF / query-or-fragment origins must be rejected.
         for ssrf in [
             "http://example.com",
             "http://169.254.169.254/latest/meta-data",
             "http://127.0.0.1:80@evil.com/api",
             "http://localhost\\@evil.com/api",
             "http://localhost.evil.com/api",
+            "http://127.0.0.1:8080?x=1",
+            "http://localhost?x=1",
+            "http://localhost#frag",
+            "http://127.0.0.1:8080/api?x=1",
             "https://localhost:8080",
             "file:///etc/passwd",
         ] {
@@ -848,5 +891,55 @@ mod tests {
             "prefix-hit"
         );
         assert!(find_replay_interaction(&list, "POST", "/v1/users").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_list_cassettes_reject_external_symlinks() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.json");
+        let secret_cassette = VcrCassette {
+            name: "escape".into(),
+            created_at_ms: 99,
+            interactions: Vec::new(),
+        };
+        fs::write(&outside_file, serde_json::to_string(&secret_cassette).unwrap()).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Root::new(temp.path());
+        save_cassette(
+            &root,
+            &VcrCassette {
+                name: "valid_b".into(),
+                created_at_ms: 10,
+                interactions: Vec::new(),
+            },
+        )
+        .unwrap();
+        save_cassette(
+            &root,
+            &VcrCassette {
+                name: "valid_a".into(),
+                created_at_ms: 10,
+                interactions: Vec::new(),
+            },
+        )
+        .unwrap();
+        let cassettes_dir = temp.path().join(".hadron/cassettes");
+        std::os::unix::fs::symlink(&outside_file, cassettes_dir.join("escape.json")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing.json"),
+            cassettes_dir.join("dangling.json"),
+        )
+        .unwrap();
+
+        assert_eq!(load_cassette(&root, "escape").unwrap_err(), ForgeError::OutsideRoot);
+        assert!(matches!(
+            load_cassette(&root, "dangling"),
+            Err(ForgeError::Rejected(_))
+        ));
+        let listed = list_cassettes(&root).unwrap();
+        let names: Vec<&str> = listed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["valid_a", "valid_b"]);
     }
 }

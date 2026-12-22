@@ -59,6 +59,8 @@ pub struct NucleusLintReport {
     pub orphan_notes: Vec<String>,
     #[serde(default)]
     pub oversized_feature_rows: Vec<String>,
+    #[serde(default)]
+    pub oversized_index_hooks: Vec<String>,
     pub frontmatter_errors: Vec<NoteLintError>,
     pub warnings: Vec<String>,
     pub summary: String,
@@ -127,55 +129,19 @@ pub fn validate_note_frontmatter(slug: &str, content: &str) -> Vec<String> {
     errors
 }
 
-fn collect_hook_length_warnings(index_content: &str, warnings: &mut Vec<String>) {
-    for (line_no, line) in index_content.lines().enumerate() {
-        let l = line.trim();
-        if (!l.starts_with("- [") && !l.starts_with("* ["))
-            || l.starts_with("- [`")
-            || l.contains("<slug>")
-        {
-            continue;
-        }
-        if let (Some(start_brack), Some(end_brack)) = (l.find('['), l.find(']')) {
-            if start_brack < end_brack {
-                let slug = l[start_brack + 1..end_brack]
-                    .trim_matches(|c| c == '[' || c == ']');
-                if let Some(hook_pos) = l.find('—') {
-                    let hook = l[hook_pos + '—'.len_utf8()..].trim();
-                    if hook.len() > 140 {
-                        warnings.push(format!(
-                            "Line {}: hook for [{}] is long ({} chars, recommended ~100)",
-                            line_no + 1,
-                            slug,
-                            hook.len()
-                        ));
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Lint the nucleus index and notes against budget and Standard Model invariants.
 ///
-/// Core index budget, pointer/link integrity, orphan detection, and oversized `features.md`
-/// row scanning are delegated to SSOT [`hadron_gatekeeper::nucleus_linter::NucleusIntegrityLinter`].
+/// Core index budget, pointer/link integrity, orphan detection, oversized `features.md`
+/// row scanning, and oversized `index.md` hook scanning are delegated to SSOT
+/// [`hadron_gatekeeper::nucleus_linter::NucleusIntegrityLinter`].
 pub fn lint_nucleus(
     nucleus_root: &Root,
     budget_kb: Option<usize>,
 ) -> Result<NucleusLintReport, ForgeError> {
     let root_path = nucleus_root.path();
-    let index_path = root_path.join("index.md");
     let notes_dir = root_path.join("notes");
 
     let index_budget_bytes = resolve_nucleus_budget_bytes(root_path, budget_kb);
-
-    let index_content = if index_path.exists() {
-        let bytes = std::fs::read(&index_path).map_err(|e| ForgeError::Io(e.to_string()))?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        None
-    };
 
     let health =
         hadron_gatekeeper::nucleus_linter::NucleusIntegrityLinter::new(index_budget_bytes)
@@ -188,10 +154,7 @@ pub fn lint_nucleus(
         0.0
     };
 
-    let mut warnings = health.warnings();
-    if let Some(content) = index_content.as_deref() {
-        collect_hook_length_warnings(content, &mut warnings);
-    }
+    let warnings = health.warnings();
 
     // Validate note frontmatter for notes on disk (extra check beyond gatekeeper linter).
     let mut frontmatter_errors = Vec::new();
@@ -234,6 +197,7 @@ pub fn lint_nucleus(
         })
         .collect();
     let oversized_feature_rows = health.oversized_feature_rows;
+    let oversized_index_hooks = health.oversized_index_hooks;
 
     let ok = !health.budget_exceeded
         && broken_pointers.is_empty()
@@ -248,6 +212,12 @@ pub fn lint_nucleus(
             s.push_str(&format!(
                 " ({} oversized features.md row(s))",
                 oversized_feature_rows.len()
+            ));
+        }
+        if !oversized_index_hooks.is_empty() {
+            s.push_str(&format!(
+                " ({} oversized index.md hook(s))",
+                oversized_index_hooks.len()
             ));
         }
         s
@@ -268,6 +238,7 @@ pub fn lint_nucleus(
         broken_pointers,
         orphan_notes,
         oversized_feature_rows,
+        oversized_index_hooks,
         frontmatter_errors,
         warnings,
         summary,
@@ -411,9 +382,12 @@ mod tests {
         std::fs::write(notes.join("inv-only.md"), valid_note("inv-only")).unwrap();
         std::fs::write(notes.join("orphan.md"), valid_note("orphan")).unwrap();
 
-        let index_content = "- [indexed](notes/indexed.md) — valid hook\n\
-             - [missing](notes/missing.md) — broken target\n";
-        std::fs::write(nucleus.join("index.md"), index_content).unwrap();
+        let long_hook = "h".repeat(hadron_gatekeeper::nucleus_linter::INDEX_HOOK_MAX_CHARS + 1);
+        let index_content = format!(
+            "- [indexed](notes/indexed.md) — {long_hook}\n\
+             - [missing](notes/missing.md) — broken target\n"
+        );
+        std::fs::write(nucleus.join("index.md"), &index_content).unwrap();
         std::fs::write(
             invariants.join("always.md"),
             "- Enforce invariant -> notes/inv-only.md\n",
@@ -471,6 +445,11 @@ mod tests {
             forge_report.oversized_feature_rows,
             gk_report.oversized_feature_rows
         );
+        assert_eq!(
+            forge_report.oversized_index_hooks,
+            gk_report.oversized_index_hooks
+        );
+        assert_eq!(forge_report.oversized_index_hooks.len(), 1);
         assert_eq!(forge_report.orphan_notes, vec!["notes/orphan.md".to_string()]);
         assert_eq!(
             forge_report.broken_pointers,

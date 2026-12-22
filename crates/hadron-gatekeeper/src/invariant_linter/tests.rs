@@ -2517,3 +2517,52 @@ diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src
     assert!(violations[3].snippet.contains("bypass_same_line"));
     assert!(violations[4].snippet.contains("bypass_if_let"));
 }
+
+#[test]
+fn test_unbounded_stream_read_guard_blocks_unbounded_read_line_and_allows_take_chains() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-forge/src/lsp_example.rs b/crates/hadron-forge/src/lsp_example.rs
++++ b/crates/hadron-forge/src/lsp_example.rs
+@@ -10,1 +10,30 @@ fn read_lines_examples()
++    // Unbounded .read_line( calls must be flagged:
++    let _ = reader.read_line(&mut raw_line)?;
++    let _ = std::io::stdin().read_line(&mut stdin_line)?;
++    let _ = child.stdout.take().unwrap().read_line(&mut opt_take_bypass)?;
++    let mut p = child.stdout.take().unwrap(); p.read_line(&mut opt_take_var)?;
++    let _ = x.take(16); y.read_line(&mut second_stmt_line)?;
++    // Bounded .read_line( calls, comments, strings, and tests must pass:
++    let _ = reader.take(MAX_BYTES as u64).read_line(&mut ok_inline)?;
++    let _ = reader
++        .take((MAX_BYTES as u64).saturating_add(1))
++        .read_line(&mut ok_multiline)
++        .await?;
++    let mut limited = reader.take(MAX_BYTES as u64);
++    let _ = limited.read_line(&mut ok_var)?;
++    let _note = \"reader.read_line(&mut s)\";
++    // Context-line .take( followed by added .read_line( must pass:
+     ctx_reader.take(1024)
++        .read_line(&mut ok_ctx_line)?;
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _ = reader.read_line(&mut test_line);
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Unbounded Stream Read Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        5,
+        "expected exactly 5 unbounded read_line violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("raw_line"));
+    assert!(violations[1].snippet.contains("stdin_line"));
+    assert!(violations[2].snippet.contains("opt_take_bypass"));
+    assert!(violations[3].snippet.contains("opt_take_var"));
+    assert!(violations[4].snippet.contains("second_stmt_line"));
+}

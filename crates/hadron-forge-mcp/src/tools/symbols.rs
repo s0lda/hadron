@@ -756,10 +756,14 @@ while True:
         )
         .unwrap();
 
+        let script_dir = tempfile::tempdir().unwrap();
+        let script_path = script_dir.path().join("fake_lsp.py");
+        fs::write(&script_path, FAKE_LSP_PY).unwrap();
+        let script_str = script_path.to_string_lossy();
         let python_bin = if cfg!(windows) { "python" } else { "python3" };
         let daemon = hadron_forge::lsp_daemon::LspDaemon::spawn(
             python_bin,
-            &["-c", FAKE_LSP_PY],
+            &["-u", script_str.as_ref()],
             &Root::new(dir.path()),
         )
         .await

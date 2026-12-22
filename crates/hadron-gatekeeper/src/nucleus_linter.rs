@@ -23,6 +23,71 @@ fn invariant_note_re() -> &'static Regex {
 /// Single source of truth shared by `hadron-gatekeeper`, `hadron-forge`, and `hadron-gluon`.
 pub const FEATURE_ROW_MAX_CHARS: usize = 600;
 
+/// Per-hook cap (in chars) for `.hadron/nucleus/index.md` lesson pointer lines.
+///
+/// Single source of truth enforcing Standard Model Rule 9 (`~100 chars`).
+pub const INDEX_HOOK_MAX_CHARS: usize = 100;
+
+/// Return formatted labels (`line <n>: <slug> (<chars> chars)`) for every `index.md`
+/// lesson pointer (`- [slug](notes/slug.md) — hook`, `- [slug](notes/slug.md) - hook`,
+/// or `[[slug]]` variants) whose hook exceeds [`INDEX_HOOK_MAX_CHARS`] chars.
+pub fn find_oversized_index_hooks(index_md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (line_idx, line) in index_md.lines().enumerate() {
+        let trimmed = line.trim();
+        if (!trimmed.starts_with("- [")
+            && !trimmed.starts_with("* [")
+            && !trimmed.starts_with("- [[")
+            && !trimmed.starts_with("* [["))
+            || trimmed.starts_with("- [`")
+            || trimmed.starts_with("* [`")
+            || trimmed.contains("<slug>")
+        {
+            continue;
+        }
+        let (slug, tail) = if let Some(rest) = trimmed
+            .strip_prefix("- [[")
+            .or_else(|| trimmed.strip_prefix("* [["))
+        {
+            let Some((slug, after_wiki)) = rest.split_once("]]") else {
+                continue;
+            };
+            (slug.trim(), after_wiki.trim_start())
+        } else {
+            let Some(open) = trimmed.find('[') else {
+                continue;
+            };
+            let Some(close_rel) = trimmed[open + 1..].find(']') else {
+                continue;
+            };
+            let slug = trimmed[open + 1..open + 1 + close_rel].trim();
+            let after_bracket = &trimmed[open + 1 + close_rel + 1..];
+            let Some(rest) = after_bracket.strip_prefix('(') else {
+                continue;
+            };
+            let Some((_, after_paren)) = rest.split_once(')') else {
+                continue;
+            };
+            (slug, after_paren.trim_start())
+        };
+        let hook = if let Some(rest) = tail.strip_prefix('—') {
+            rest.trim()
+        } else if let Some(rest) = tail
+            .strip_prefix('-')
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            rest.trim()
+        } else {
+            continue;
+        };
+        let hook_chars = hook.chars().count();
+        if hook_chars > INDEX_HOOK_MAX_CHARS {
+            out.push(format!("line {}: {slug} ({hook_chars} chars)", line_idx + 1));
+        }
+    }
+    out
+}
+
 /// Whether one `features.md` line exceeds [`FEATURE_ROW_MAX_CHARS`].
 pub fn is_oversized_feature_row(line: &str) -> bool {
     line.trim().chars().count() > FEATURE_ROW_MAX_CHARS
@@ -62,6 +127,7 @@ pub struct NucleusHealthReport {
     pub orphaned_notes: Vec<PathBuf>,
     pub broken_links: Vec<String>,
     pub oversized_feature_rows: Vec<String>,
+    pub oversized_index_hooks: Vec<String>,
     pub total_notes: usize,
     pub indexed_notes: usize,
     pub index_pointers: usize,
@@ -69,16 +135,18 @@ pub struct NucleusHealthReport {
 
 impl NucleusHealthReport {
     /// Returns true if the nucleus is fully healthy (no broken links, no orphans,
-    /// no oversized `features.md` rows, and under budget).
+    /// no oversized `features.md` rows, no oversized `index.md` hooks, and under budget).
     pub fn is_healthy(&self) -> bool {
         !self.budget_exceeded
             && self.orphaned_notes.is_empty()
             && self.broken_links.is_empty()
             && self.oversized_feature_rows.is_empty()
+            && self.oversized_index_hooks.is_empty()
     }
 
     /// Return human-readable health warnings for all detected nucleus violations,
-    /// including `.hadron/nucleus/features.md` rows exceeding [`FEATURE_ROW_MAX_CHARS`].
+    /// including `.hadron/nucleus/features.md` rows exceeding [`FEATURE_ROW_MAX_CHARS`]
+    /// and `.hadron/nucleus/index.md` hooks exceeding [`INDEX_HOOK_MAX_CHARS`].
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.budget_exceeded {
@@ -100,6 +168,11 @@ impl NucleusHealthReport {
         for row in &self.oversized_feature_rows {
             out.push(format!(
                 "features.md row exceeds {FEATURE_ROW_MAX_CHARS}-char cap: {row}"
+            ));
+        }
+        for hook in &self.oversized_index_hooks {
+            out.push(format!(
+                "index.md hook exceeds {INDEX_HOOK_MAX_CHARS}-char cap: {hook}"
             ));
         }
         out
@@ -219,12 +292,14 @@ impl NucleusIntegrityLinter {
         let mut index_pointers = 0;
         let mut referenced_notes = HashSet::new();
         let mut broken_links = Vec::new();
+        let mut oversized_index_hooks = Vec::new();
 
         if index_path.exists() {
             if let Ok(metadata) = std::fs::metadata(&index_path) {
                 index_bytes = metadata.len() as usize;
             }
             if let Ok(content) = std::fs::read_to_string(&index_path) {
+                oversized_index_hooks = find_oversized_index_hooks(&content);
                 let re_md = index_md_link_re();
                 let re_wiki = index_wiki_link_re();
                 for line in content.lines() {
@@ -382,6 +457,7 @@ impl NucleusIntegrityLinter {
             orphaned_notes,
             broken_links,
             oversized_feature_rows,
+            oversized_index_hooks,
             total_notes: existing_notes.len(),
             indexed_notes: referenced_notes.len(),
             index_pointers,
@@ -560,6 +636,56 @@ mod tests {
         let status_hits = find_oversized_feature_rows(&over_status);
         assert_eq!(status_hits.len(), 1);
         assert!(status_hits[0].contains("Status:"));
+    }
+
+    #[test]
+    fn test_find_oversized_index_hooks_boundary_and_formats() {
+        let exact = "é".repeat(INDEX_HOOK_MAX_CHARS);
+        let over = "é".repeat(INDEX_HOOK_MAX_CHARS + 1);
+        let index_md = format!(
+            "# Memory index\n\
+             Shape: `- [<slug>](notes/<slug>.md) — {over}`\n\
+             - [`code`](notes/code.md) — {over}\n\
+             - [exact-em](notes/exact-em.md) — {exact}\n\
+             - [over-em](notes/over-em.md) — {over}\n\
+             - [over-hyphen](notes/over-hyphen.md) - {over}\n\
+             * [[over-wiki]] — {over}\n\
+             - [short-with-dash](notes/short-with-dash.md) — ok - still short\n"
+        );
+        let hits = find_oversized_index_hooks(&index_md);
+        assert_eq!(
+            hits,
+            vec![
+                format!("line 5: over-em ({} chars)", INDEX_HOOK_MAX_CHARS + 1),
+                format!("line 6: over-hyphen ({} chars)", INDEX_HOOK_MAX_CHARS + 1),
+                format!("line 7: over-wiki ({} chars)", INDEX_HOOK_MAX_CHARS + 1),
+            ]
+        );
+
+        let dir = tempdir().unwrap();
+        let nucleus = dir.path();
+        let notes = nucleus.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("exact-em.md"), "ok").unwrap();
+        std::fs::write(notes.join("over-em.md"), "ok").unwrap();
+        std::fs::write(
+            nucleus.join("index.md"),
+            format!(
+                "- [exact-em](notes/exact-em.md) — {exact}\n\
+                 - [over-em](notes/over-em.md) — {over}\n"
+            ),
+        )
+        .unwrap();
+        let report = NucleusIntegrityLinter::default_budget().lint(nucleus);
+        assert!(!report.is_healthy());
+        assert_eq!(
+            report.oversized_index_hooks,
+            vec![format!("line 2: over-em ({} chars)", INDEX_HOOK_MAX_CHARS + 1)]
+        );
+        assert!(report
+            .warnings()
+            .iter()
+            .any(|w| w.contains("index.md hook exceeds 100-char cap: line 2: over-em (101 chars)")));
     }
 }
 

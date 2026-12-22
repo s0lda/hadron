@@ -14,6 +14,8 @@ pub struct RepoHealthReport {
     #[serde(default)]
     pub nucleus_oversized_feature_rows: Vec<String>,
     #[serde(default)]
+    pub nucleus_oversized_index_hooks: Vec<String>,
+    #[serde(default)]
     pub nucleus_warnings: Vec<String>,
     #[serde(default)]
     pub nucleus_budget_exceeded: bool,
@@ -37,6 +39,7 @@ fn count_nucleus_issues(report: &crate::nucleus_linter::NucleusHealthReport) -> 
         + report.broken_links.len()
         + report.orphaned_notes.len()
         + report.oversized_feature_rows.len()
+        + report.oversized_index_hooks.len()
 }
 
 /// Periodic repository diagnostics runner (drift, stale trees, nucleus health).
@@ -101,6 +104,7 @@ impl RepoMonitor {
             nucleus_broken_links,
             nucleus_orphaned_notes,
             nucleus_oversized_feature_rows,
+            nucleus_oversized_index_hooks,
             nucleus_warnings,
             nucleus_budget_exceeded,
             nucleus_index_bytes,
@@ -115,6 +119,7 @@ impl RepoMonitor {
                 report.broken_links,
                 report.orphaned_notes,
                 report.oversized_feature_rows,
+                report.oversized_index_hooks,
                 warnings,
                 report.budget_exceeded,
                 report.index_bytes,
@@ -123,6 +128,7 @@ impl RepoMonitor {
         } else {
             (
                 0,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -145,6 +151,7 @@ impl RepoMonitor {
             nucleus_broken_links,
             nucleus_orphaned_notes,
             nucleus_oversized_feature_rows,
+            nucleus_oversized_index_hooks,
             nucleus_warnings,
             nucleus_budget_exceeded,
             nucleus_index_bytes,
@@ -274,6 +281,38 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("features.md row exceeds") && w.contains("Bloated Row (")),
             "expected NucleusHealthReport::warnings() oversized row in report: {:?}",
+            report.nucleus_warnings
+        );
+    }
+
+    #[test]
+    fn test_repo_monitor_detects_oversized_index_hooks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let nucleus = root.join(".hadron").join("nucleus");
+        let notes = nucleus.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("ok.md"), "fact\n").unwrap();
+        let long_hook = "h".repeat(crate::nucleus_linter::INDEX_HOOK_MAX_CHARS + 1);
+        std::fs::write(
+            nucleus.join("index.md"),
+            format!("- [ok](notes/ok.md) — {long_hook}\n"),
+        )
+        .unwrap();
+
+        let issues = RepoMonitor::check_nucleus(root);
+        assert_eq!(issues, 1);
+
+        let report = RepoMonitor::check_repo(root);
+        assert!(!report.is_healthy());
+        assert_eq!(report.nucleus_issues, 1);
+        assert_eq!(report.nucleus_oversized_index_hooks.len(), 1);
+        assert!(
+            report
+                .nucleus_warnings
+                .iter()
+                .any(|w| w.contains("index.md hook exceeds 100-char cap: line 1: ok (101 chars)")),
+            "expected oversized index hook warning in report: {:?}",
             report.nucleus_warnings
         );
     }

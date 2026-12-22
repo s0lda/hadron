@@ -1449,8 +1449,8 @@ fn has_bounded_take(code: &str) -> bool {
 }
 
 /// Tracks `.take(...)` bounds and `stdin()` chains across single- and multi-line Rust
-/// expressions to block newly added unbounded `.read_to_end(` or `stdin().read_to_string(`
-/// calls in production code.
+/// expressions to block newly added unbounded `.read_to_end(`, `.read_line(`, or
+/// `stdin().read_to_string(` calls in production code.
 #[derive(Default)]
 pub(super) struct UnboundedStreamReadTracker {
     in_take_chain: bool,
@@ -1478,6 +1478,7 @@ impl UnboundedStreamReadTracker {
         violations: &mut Vec<InvariantViolation>,
     ) {
         const READ_TO_END_CALL: &str = concat!(".read_", "to_end(");
+        const READ_LINE_CALL: &str = concat!(".read_", "line(");
         const READ_TO_STRING_CALL: &str = concat!(".read_", "to_string(");
         const STDIN_CALL: &str = concat!("std", "in()");
 
@@ -1491,16 +1492,19 @@ impl UnboundedStreamReadTracker {
             let seg_let_ident = extract_let_binding_ident(seg);
 
             if is_added && !violated {
-                if let Some(pos) = seg.find(READ_TO_END_CALL) {
-                    let before = &seg[..pos];
-                    let crosses_brace = before.contains('{') || before.contains('}');
-                    let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
-                    let bounded_inline = has_bounded_take(expr_prefix);
-                    let bounded_chain = !crosses_brace && self.in_take_chain;
-                    let bounded_var = extract_receiver_ident(expr_prefix)
-                        .is_some_and(|ident| self.bounded_vars.contains(ident));
-                    if !bounded_inline && !bounded_chain && !bounded_var {
-                        violated = true;
+                for call in [READ_TO_END_CALL, READ_LINE_CALL] {
+                    if let Some(pos) = seg.find(call) {
+                        let before = &seg[..pos];
+                        let crosses_brace = before.contains('{') || before.contains('}');
+                        let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                        let bounded_inline = has_bounded_take(expr_prefix);
+                        let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let bounded_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.bounded_vars.contains(ident));
+                        if !bounded_inline && !bounded_chain && !bounded_var {
+                            violated = true;
+                            break;
+                        }
                     }
                 }
 
@@ -1577,7 +1581,7 @@ impl UnboundedStreamReadTracker {
                     file_path: file_path.to_string(),
                     line_number,
                     snippet: format!(
-                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string"
+                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string/read_line"
                     ),
                 },
             );
