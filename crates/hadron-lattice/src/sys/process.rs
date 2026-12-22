@@ -180,6 +180,7 @@ pub fn wait_child_until_deadline(child: &mut std::process::Child, deadline: Dura
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
+                let _ = child.kill();
                 let _ = reap_child_bounded(child, Duration::from_secs(2), "wait-child-err");
                 return false;
             }

@@ -727,14 +727,31 @@ mod tests {
         );
         assert_eq!(load_team(&repo_path).quarks.len(), 1);
 
-        // Legacy ID rename failure on an unwritable file path returns a diagnostic error.
+        // Clean legacy ID rename succeeds when both targets are writable.
         let mut prefs = ChamberPrefs::default();
-        let blocked_repo_dir = dir.path().join("blocked-dir");
-        std::fs::create_dir_all(&blocked_repo_dir).unwrap();
-        // Make repo_path itself unreadable/unwritable only on save by pointing global_path
-        // at a valid path while repo_path has a legacy seat and its backup succeeds.
         let ok_global = dir.path().join("global-team.json");
         let rename_errs = migrate_legacy_ids(&repo_path, &ok_global, &mut prefs);
         assert!(rename_errs.is_empty(), "expected clean rename: {rename_errs:?}");
+
+        // Legacy ID rename failure on an unwritable directory returns a diagnostic error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = dir.path().join("locked-dir");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let locked_repo = locked_dir.join("team.json");
+            hadron_lattice::save_team(&locked_repo, &legacy_repo).unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let write_blocked = std::fs::File::create(locked_dir.join(".write-probe")).is_err();
+            let locked_errs = migrate_legacy_ids(&locked_repo, &ok_global, &mut prefs);
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if write_blocked {
+                assert_eq!(locked_errs.len(), 1);
+                assert!(
+                    locked_errs[0].contains("Legacy ID migration failed"),
+                    "unexpected legacy rename error: {locked_errs:?}"
+                );
+            }
+        }
     }
 }

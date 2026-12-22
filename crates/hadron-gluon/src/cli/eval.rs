@@ -351,7 +351,7 @@ pub fn run_eval_cli<I: IntoIterator<Item = String>>(args: I) -> anyhow::Result<i
         for breach in &breaches {
             term::error(Source::Gluon, &format!("eval --check [eval]: {breach}"));
         }
-        return Ok(1);
+        Ok(1)
     }
 }
 
