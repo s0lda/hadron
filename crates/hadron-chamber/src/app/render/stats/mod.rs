@@ -84,10 +84,11 @@ impl super::Chamber {
         };
         let q_stats = stats
             .per_quark
-            .into_iter()
+            .iter()
             .find(|(id, _)| id == &qid)
-            .map(|(_, s)| s)
+            .map(|(_, s)| s.clone())
             .unwrap_or_default();
+        let leaderboard = self.build_swarm_leaderboard_entries(&stats.per_quark);
 
         // Effort + session mode live on the resolved seat, not the roster row.
         let seat = resolve_team(&self.team, &self.global)
@@ -350,6 +351,7 @@ impl super::Chamber {
                 &q_stats,
                 &self.view.messages,
                 self.quark_notebooks.get(&qid),
+                seat.as_ref().and_then(|s| s.motto.as_deref()),
             );
         let mut home_section = v_flex()
             .gap_1p5()
@@ -365,6 +367,26 @@ impl super::Chamber {
             ))
             .when_some(home_snap.mood.clone(), |this, mood| {
                 this.child(kv_row("Mood", mood))
+            })
+            .when_some(home_snap.motto.clone(), |this, motto| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .gap_4()
+                        .text_sm()
+                        .child(div().flex_none().text_color(theme::text_muted()).child("Motto"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .italic()
+                                .text_color(theme::text_secondary())
+                                .child(format!("“{motto}”")),
+                        ),
+                )
             })
             // Restart lives here on Home alongside Identity status; ACP-only, else None.
             .children(restart_action)
@@ -384,11 +406,24 @@ impl super::Chamber {
                 format_quark_green_streak(home_snap.green_streak),
             ))
             .child(kv_row("Best streak", home_snap.best_green_streak.to_string()))
+            .child(kv_row(
+                "Kudos received",
+                format_kudos_value(home_snap.kudos_received),
+            ))
             .child(kv_row("Fresh spent", format!("{} tokens", format_num(q_stats.fresh))))
             .child(kv_row(
                 "Cache efficiency",
                 format!("{:.1}% hit rate ({} tokens)", home_snap.cache_hit_rate_pct, format_num(q_stats.cached)),
             ));
+
+        if !home_snap.achievements.is_empty() {
+            home_section = home_section
+                .child(div().mt_1().child(panel_eyebrow("ACHIEVEMENTS")))
+                .child(render_achievement_badges(
+                    &home_snap.achievements,
+                    &format!("info-ach-{qid}"),
+                ));
+        }
 
         if !home_snap.favorite_tools.is_empty() {
             let tools_str = home_snap
@@ -438,6 +473,17 @@ impl super::Chamber {
                         )
                         .child(div().flex_1().min_w_0().child(m.clone()))
                 }));
+        }
+
+        if !leaderboard.is_empty() {
+            home_section = home_section.child(
+                div().mt_2().child(self.swarm_leaderboard_card(
+                    &leaderboard,
+                    Some(&qid),
+                    "info-leaderboard",
+                    cx,
+                )),
+            );
         }
 
         // --- Session stats ---
@@ -975,6 +1021,23 @@ impl super::Chamber {
         }
 
         let now = chrono::Utc::now();
+        let motto_by_quark: std::collections::HashMap<String, String> = resolved_team
+            .quarks
+            .iter()
+            .filter_map(|s| {
+                hadron_lattice::sanitize_seat_motto(s.motto.as_deref())
+                    .map(|m| (s.id.as_str().to_string(), m))
+            })
+            .collect();
+        let leaderboard = self.build_swarm_leaderboard_entries(&stats.per_quark);
+        if !leaderboard.is_empty() {
+            col = col.child(self.swarm_leaderboard_card(
+                &leaderboard,
+                None,
+                "stats-swarm-leaderboard",
+                cx,
+            ));
+        }
         let mut active_quarks = Vec::new();
         let mut idle_quarks = Vec::new();
         for (q, s) in &stats.per_quark {
@@ -1002,9 +1065,11 @@ impl super::Chamber {
 
         for (q, s, q_color, resolved, latest_ctx, quota, quota_shared) in active_quarks {
             let streak_pill = (s.green_streak >= 2).then(|| format!("🔥 {}", s.green_streak));
+            let kudos_pill = format_kudos_badge(s.kudos_received);
             let mood_badge = self.quark_notebooks.get(q).and_then(|nb| {
                 hadron_lattice::quark_state::sanitize_notebook_mood(nb.mood.as_deref())
             });
+            let motto = motto_by_quark.get(q).cloned();
             let pass_rate = s.gate_pass_rate_pct();
             let mut block = session_card().child(
                 h_flex()
@@ -1049,6 +1114,27 @@ impl super::Chamber {
                                         .child(lbl),
                                 )
                             })
+                            .when_some(kudos_pill, |this, lbl| {
+                                let tip = format_kudos_tooltip(s.kudos_received);
+                                this.child(
+                                    div()
+                                        .id(SharedString::from(format!("stats-kudos-{q}")))
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::accent().opacity(0.15))
+                                        .border_1()
+                                        .border_color(theme::accent().opacity(0.4))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent())
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(lbl),
+                                )
+                            })
                             .when_some(mood_badge, |this, mood| {
                                 this.child(
                                     div()
@@ -1075,6 +1161,23 @@ impl super::Chamber {
                             .child(format!("{} turns", s.turns)),
                     ),
             );
+            if let Some(m) = motto {
+                block = block.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .italic()
+                        .text_color(theme::text_muted())
+                        .child(format!("“{m}”")),
+                );
+            }
+            if !s.achievements.is_empty() {
+                block = block.child(render_achievement_badges(
+                    &s.achievements,
+                    &format!("stats-ach-{q}"),
+                ));
+            }
             block = block.child(
                 div()
                     .w_full()
@@ -1292,6 +1395,263 @@ impl super::Chamber {
 
         card.into_any_element()
     }
+
+    fn build_swarm_leaderboard_entries(
+        &self,
+        per_quark: &[(String, crate::model::QuarkStats)],
+    ) -> Vec<LeaderboardEntry> {
+        let items: Vec<(String, String, crate::model::QuarkStats)> = per_quark
+            .iter()
+            .map(|(id, stats)| {
+                let name = self.resolve_identity(id).name;
+                (id.clone(), name, stats.clone())
+            })
+            .collect();
+        build_swarm_leaderboard(&items)
+    }
+
+    fn swarm_leaderboard_card(
+        &self,
+        entries: &[LeaderboardEntry],
+        highlight_qid: Option<&str>,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mut card = session_card()
+            .id(SharedString::from(format!("{id_prefix}-card")))
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::text())
+                            .child("Swarm Leaderboard"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("landed · kudos · streak · badges"),
+                    ),
+            );
+
+        for entry in entries.iter().take(8) {
+            let qid = entry.id.clone();
+            let q_color = self.color_for(&entry.id);
+            let is_highlighted = highlight_qid == Some(entry.id.as_str());
+            let mut metrics = Vec::new();
+            if entry.landed_commits > 0 {
+                metrics.push(format!("{} landed", entry.landed_commits));
+            }
+            if let Some(pct) = entry.gate_pass_rate_pct {
+                metrics.push(format!("{pct:.0}% pass"));
+            }
+            if entry.green_streak >= 2 {
+                metrics.push(format!("🔥 {}", entry.green_streak));
+            }
+            if entry.kudos_received > 0 {
+                metrics.push(format!("✨ {}", entry.kudos_received));
+            }
+            if metrics.is_empty() && entry.turns > 0 {
+                metrics.push(format!("{} turns", entry.turns));
+            }
+
+            let mut row = h_flex()
+                .id(SharedString::from(format!("{id_prefix}-row-{}", entry.id)))
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if is_highlighted {
+                    q_color.opacity(0.14)
+                } else {
+                    theme::bg_surface().into()
+                })
+                .border_1()
+                .border_color(if is_highlighted {
+                    q_color.opacity(0.45)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .hover(|s| s.bg(theme::surface_hover()))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.open_quark_info(qid.clone(), InfoTab::Home, cx);
+                }))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::text_muted())
+                                .child(format!("#{}", entry.rank)),
+                        )
+                        .child(div().flex_shrink_0().size(px(7.0)).rounded_full().bg(q_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(q_color)
+                                .child(entry.display_name.clone()),
+                        ),
+                );
+
+            let mut right = h_flex().min_w_0().flex_wrap().items_center().gap_1p5();
+            if !metrics.is_empty() {
+                right = right.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(metrics.join(" · ")),
+                );
+            }
+            for (bi, badge) in entry.achievements.iter().enumerate() {
+                let tip = format!("{} {} — {}", badge.icon(), badge.label(), badge.description());
+                right = right.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-b-{}-{bi}",
+                            entry.id
+                        )))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(badge.icon()),
+                );
+            }
+            row = row.child(right);
+            card = card.child(row);
+        }
+
+        card.into_any_element()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LeaderboardEntry {
+    pub rank: usize,
+    pub id: String,
+    pub display_name: String,
+    pub landed_commits: u64,
+    pub gate_pass_rate_pct: Option<f64>,
+    pub green_streak: u64,
+    pub best_green_streak: u64,
+    pub kudos_received: usize,
+    pub turns: u64,
+    pub achievements: Vec<crate::model::QuarkAchievement>,
+}
+
+pub(super) fn build_swarm_leaderboard(
+    per_quark: &[(String, String, crate::model::QuarkStats)],
+) -> Vec<LeaderboardEntry> {
+    let mut ranked: Vec<&(String, String, crate::model::QuarkStats)> = per_quark
+        .iter()
+        .filter(|(_, _, s)| {
+            s.landed_commits > 0
+                || s.gate_attempts > 0
+                || s.kudos_received > 0
+                || s.best_green_streak > 0
+                || s.turns > 0
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.landed_commits
+            .cmp(&a.2.landed_commits)
+            .then_with(|| b.2.kudos_received.cmp(&a.2.kudos_received))
+            .then_with(|| b.2.best_green_streak.cmp(&a.2.best_green_streak))
+            .then_with(|| b.2.turns.cmp(&a.2.turns))
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (id, display_name, s))| LeaderboardEntry {
+            rank: ix + 1,
+            id: id.clone(),
+            display_name: display_name.clone(),
+            landed_commits: s.landed_commits,
+            gate_pass_rate_pct: s.gate_pass_rate_pct(),
+            green_streak: s.green_streak,
+            best_green_streak: s.best_green_streak,
+            kudos_received: s.kudos_received,
+            turns: s.turns,
+            achievements: s.achievements.clone(),
+        })
+        .collect()
+}
+
+fn format_kudos_value(kudos: usize) -> String {
+    if kudos > 0 {
+        format!("✨ {kudos}")
+    } else {
+        "0".to_string()
+    }
+}
+
+fn format_kudos_badge(kudos: usize) -> Option<String> {
+    (kudos > 0).then(|| format!("✨ {kudos}"))
+}
+
+fn format_kudos_tooltip(kudos: usize) -> String {
+    format!(
+        "{kudos} kudos reaction{} received",
+        if kudos == 1 { "" } else { "s" }
+    )
+}
+
+fn format_achievement_badge(badge: crate::model::QuarkAchievement) -> String {
+    format!("{} {}", badge.icon(), badge.label())
+}
+
+fn render_achievement_badges(
+    badges: &[crate::model::QuarkAchievement],
+    id_prefix: &str,
+) -> gpui::Div {
+    let mut row = h_flex().w_full().min_w_0().flex_wrap().gap_1p5();
+    for (ix, &badge) in badges.iter().enumerate() {
+        let label = format_achievement_badge(badge);
+        let tip = badge.description().to_string();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-{ix}")))
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme::accent().opacity(0.12))
+                .border_1()
+                .border_color(theme::accent().opacity(0.35))
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::accent())
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(label),
+        );
+    }
+    row
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1405,6 +1765,7 @@ fn is_stats_quark_active(
         || stats.cached > 0
         || stats.gate_attempts > 0
         || stats.landed_commits > 0
+        || stats.kudos_received > 0
         || has_live_context
         || has_live_quota
 }

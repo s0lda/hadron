@@ -17,7 +17,10 @@ pub mod repl;
 #[cfg(test)]
 mod tests;
 
-pub use reactions::{fold_reactions, format_reaction_tooltip, ReactionChip};
+pub use reactions::{
+    compute_quark_achievements, fold_reactions, format_reaction_tooltip,
+    kudos_received_by_quark, QuarkAchievement, ReactionChip,
+};
 pub use repl::{evaluate_repl_input, ReplResult};
 pub use stats::{downsample_context_points, downsample_spend_points, downsample_turn_spend};
 pub use tasks::{SwarmTask, TaskState};
@@ -1044,6 +1047,11 @@ pub struct QuarkStats {
     pub gate_passes: u64,
     pub green_streak: u64,
     pub best_green_streak: u64,
+    /// Active non-self kudos reactions received on this quark's messages.
+    pub kudos_received: usize,
+    /// Earned milestone badges derived from receipts and kudos via SSOT
+    /// [`hadron_lattice::reactions::compute_quark_achievements`].
+    pub achievements: Vec<QuarkAchievement>,
     pub cost_usd: Option<f64>,
     pub context: Option<hadron_lattice::ContextUsage>,
     pub quota: Vec<hadron_lattice::QuotaBucket>,
@@ -1176,6 +1184,9 @@ pub struct ChamberView {
     /// Active reaction chips folded from append-only [`Kind::Reaction`] events, keyed by
     /// target event ULID.
     pub reactions: HashMap<hadron_lattice::Ulid, Vec<ReactionChip>>,
+    /// Active non-self kudos reactions received per quark ID, computed from SSOT
+    /// [`hadron_lattice::reactions::kudos_received_by_quark`].
+    pub kudos_by_quark: HashMap<String, usize>,
 }
 
 impl ChamberView {
@@ -1190,6 +1201,11 @@ impl ChamberView {
             .and_then(|id| self.reactions.get(&id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Active non-self kudos reactions received by `quark_id` on the live field.
+    pub fn kudos_received(&self, quark_id: &str) -> usize {
+        self.kudos_by_quark.get(quark_id).copied().unwrap_or(0)
     }
 }
 
@@ -1590,6 +1606,7 @@ pub fn project_with_team(events: &[Event], team: &Team, global: &Team) -> Chambe
         tasks: tasks::swarm_tasks(events),
         message_event_ids,
         reactions: reactions::fold_reactions(events),
+        kudos_by_quark: reactions::kudos_received_by_quark(events),
     }
 }
 

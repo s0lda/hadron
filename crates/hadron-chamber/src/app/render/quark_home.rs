@@ -30,25 +30,24 @@ pub struct QuarkTelemetrySnapshot {
     #[serde(default)]
     pub best_green_streak: u64,
     #[serde(default)]
+    pub kudos_received: usize,
+    #[serde(default)]
+    pub achievements: Vec<hadron_lattice::reactions::QuarkAchievement>,
+    #[serde(default)]
     pub mood: Option<String>,
+    #[serde(default)]
+    pub motto: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
 }
 
 impl QuarkTelemetrySnapshot {
-    pub fn from_stats_and_messages(
-        quark_name: &str,
-        stats: &crate::model::QuarkStats,
-        messages: &[crate::model::MessageRow],
-    ) -> Self {
-        Self::from_stats_messages_and_notebook(quark_name, stats, messages, None)
-    }
-
     pub fn from_stats_messages_and_notebook(
         quark_name: &str,
         stats: &crate::model::QuarkStats,
         messages: &[crate::model::MessageRow],
         notebook: Option<&hadron_lattice::quark_state::QuarkNotebook>,
+        motto: Option<&str>,
     ) -> Self {
         let mut tool_counts = HashMap::new();
         if stats.total_edits > 0 {
@@ -126,13 +125,16 @@ impl QuarkTelemetrySnapshot {
             gate_pass_rate_pct: stats.gate_pass_rate_pct(),
             green_streak: stats.green_streak,
             best_green_streak: stats.best_green_streak,
+            kudos_received: stats.kudos_received,
+            achievements: stats.achievements.clone(),
             mood,
+            motto: hadron_lattice::sanitize_seat_motto(motto),
             note,
         }
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_string(),
@@ -280,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn test_quark_telemetry_snapshot_from_stats_and_messages() {
+    fn test_quark_telemetry_snapshot_from_stats_messages_and_notebook() {
         let stats = crate::model::QuarkStats {
             turns: 5,
             fresh: 1000,
@@ -293,12 +295,23 @@ mod tests {
             gate_passes: 3,
             green_streak: 2,
             best_green_streak: 2,
+            kudos_received: 4,
+            achievements: vec![
+                hadron_lattice::reactions::QuarkAchievement::FirstLand,
+                hadron_lattice::reactions::QuarkAchievement::CrowdFavorite,
+            ],
             ..Default::default()
         };
         let messages = vec![
             msg("cli-agy", "Done: Implemented Wayland diagnostic card in Quark Info", None),
         ];
-        let snap = QuarkTelemetrySnapshot::from_stats_and_messages("cli-agy", &stats, &messages);
+        let snap = QuarkTelemetrySnapshot::from_stats_messages_and_notebook(
+            "cli-agy",
+            &stats,
+            &messages,
+            None,
+            Some("  Zero drift\nfast gates  "),
+        );
         assert_eq!(snap.total_turns, 5);
         assert_eq!(snap.cache_hit_rate_pct, 80.0);
         assert_eq!(snap.landed_commits, 3);
@@ -307,7 +320,16 @@ mod tests {
         assert_eq!(snap.gate_pass_rate_pct, Some(75.0));
         assert_eq!(snap.green_streak, 2);
         assert_eq!(snap.best_green_streak, 2);
+        assert_eq!(snap.kudos_received, 4);
+        assert_eq!(
+            snap.achievements,
+            vec![
+                hadron_lattice::reactions::QuarkAchievement::FirstLand,
+                hadron_lattice::reactions::QuarkAchievement::CrowdFavorite,
+            ]
+        );
         assert_eq!(snap.mood, None);
+        assert_eq!(snap.motto.as_deref(), Some("Zero drift fast gates"));
         assert_eq!(snap.note, None);
         assert_eq!(snap.completed_milestones.len(), 1);
         assert!(snap.completed_milestones[0].contains("Implemented Wayland"));
@@ -370,6 +392,7 @@ mod tests {
             &stats,
             &messages,
             Some(&nb),
+            None,
         );
         assert_eq!(snap.mood.as_deref(), Some("locked in 🔥"));
         assert_eq!(

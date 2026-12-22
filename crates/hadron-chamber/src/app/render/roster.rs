@@ -35,17 +35,30 @@ impl super::Chamber {
         });
 
         let green_streaks = self.view.green_streaks_by_quark();
+        let mottos: std::collections::HashMap<String, String> =
+            resolve_team(&self.team, &self.global)
+                .quarks
+                .into_iter()
+                .filter_map(|s| {
+                    hadron_lattice::sanitize_seat_motto(s.motto.as_deref())
+                        .map(|m| (s.id.as_str().to_string(), m))
+                })
+                .collect();
         let mut rows = v_flex().w_full().min_w_0().gap_2();
         for (orig_ix, r, _) in &sorted_quarks {
             let is_selected = self.selected_quark_ix == Some(*orig_ix);
             let activity = self.last_live_activities.get(&r.id).and_then(|a| a.clone());
             let green_streak = green_streaks.get(r.id.as_str()).copied().unwrap_or(0);
+            let kudos_received = self.view.kudos_received(&r.id);
+            let motto = mottos.get(&r.id).map(String::as_str);
             rows = rows.child(self.render_quark_card(
                 r,
                 *orig_ix,
                 is_selected,
                 activity,
                 green_streak,
+                kudos_received,
+                motto,
                 cx,
             ));
         }
@@ -193,6 +206,8 @@ impl super::Chamber {
         is_selected: bool,
         activity: Option<hadron_lattice::live::Activity>,
         green_streak: u64,
+        kudos_received: usize,
+        motto: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let identity = self.resolve_identity(&r.id);
@@ -304,6 +319,12 @@ impl super::Chamber {
         let streak_badge = is_active_card
             .then(|| green_streak_badge_label(green_streak))
             .flatten();
+        let kudos_badge = is_active_card
+            .then(|| roster_kudos_badge_copy(kudos_received))
+            .flatten();
+        let motto_line = is_active_card
+            .then(|| roster_motto_copy(motto))
+            .flatten();
         let mood_badge = is_active_card
             .then(|| roster_mood_badge_copy(self.quark_notebooks.get(&r.id)))
             .flatten();
@@ -348,6 +369,15 @@ impl super::Chamber {
                     roster_status_pill(streak_label, theme::success().into(), 0.4)
                         .id(SharedString::from(format!("streak-badge-{}", r.id)))
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                )
+            })
+            .when_some(kudos_badge, |this, (kudos_label, kudos_tip)| {
+                this.child(
+                    roster_status_pill(kudos_label, theme::accent().into(), 0.4)
+                        .id(SharedString::from(format!("kudos-badge-{}", r.id)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(kudos_tip.clone()).build(window, cx)
+                        }),
                 )
             })
             .when_some(mood_badge, |this, (mood_label, mood_tip)| {
@@ -700,6 +730,21 @@ impl super::Chamber {
                     .min_w_0()
                     .gap_1p5()
                     .child(header_row)
+                    .when_some(motto_line, |this, (motto_label, motto_tip)| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("motto-line-{}", r.id)))
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .italic()
+                                .text_color(theme::text_muted())
+                                .child(format!("“{motto_label}”"))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(motto_tip.clone()).build(window, cx)
+                                }),
+                        )
+                    })
                     .child(badges_row)
                     .when_some(live_activity_row, |this, row| this.child(row))
                     .child(telemetry_row)
@@ -807,9 +852,28 @@ impl super::Chamber {
 const MODEL_BADGE_MAX_W: f32 = 160.0;
 const MOOD_BADGE_MAX_W: f32 = 120.0;
 const MOOD_BADGE_MAX_CHARS: usize = 20;
+const MOTTO_DISPLAY_MAX_CHARS: usize = 48;
 
 fn green_streak_badge_label(green_streak: u64) -> Option<String> {
     (green_streak >= 2).then(|| format!("🔥 {green_streak}"))
+}
+
+fn roster_kudos_badge_copy(kudos_received: usize) -> Option<(String, String)> {
+    (kudos_received > 0).then(|| {
+        let label = format!("✨ {kudos_received}");
+        let tip = format!(
+            "{kudos_received} kudos reaction{} received",
+            if kudos_received == 1 { "" } else { "s" }
+        );
+        (label, tip)
+    })
+}
+
+fn roster_motto_copy(motto: Option<&str>) -> Option<(String, String)> {
+    let full = hadron_lattice::sanitize_seat_motto(motto)?;
+    let display = super::quark_home::truncate_chars(&full, MOTTO_DISPLAY_MAX_CHARS);
+    let tip = format!("Motto: {full}");
+    Some((display, tip))
 }
 
 fn roster_mood_badge_copy(
@@ -817,10 +881,7 @@ fn roster_mood_badge_copy(
 ) -> Option<(String, String)> {
     let nb = notebook?;
     let mood = hadron_lattice::quark_state::sanitize_notebook_mood(nb.mood.as_deref())?;
-    let label = match mood.char_indices().nth(MOOD_BADGE_MAX_CHARS) {
-        Some((cut, _)) => format!("{}…", &mood[..cut]),
-        None => mood.clone(),
-    };
+    let label = super::quark_home::truncate_chars(&mood, MOOD_BADGE_MAX_CHARS);
     let note = hadron_lattice::quark_state::sanitize_notebook_note(&nb.note);
     let tooltip = if note.is_empty() {
         format!("Mood: {mood}")
@@ -1245,6 +1306,27 @@ mod tests {
         assert!(label.ends_with('…'));
         assert!(tip.contains(&format!("Mood: {long_mood}")));
         assert!(tip.contains("Note: Keeping diffs crisp"));
+    }
+
+    #[test]
+    fn kudos_and_motto_helpers_format_and_truncate_safely() {
+        assert_eq!(roster_kudos_badge_copy(0), None);
+        let (k1, t1) = roster_kudos_badge_copy(1).unwrap();
+        assert_eq!(k1, "✨ 1");
+        assert_eq!(t1, "1 kudos reaction received");
+        let (k3, t3) = roster_kudos_badge_copy(3).unwrap();
+        assert_eq!(k3, "✨ 3");
+        assert_eq!(t3, "3 kudos reactions received");
+
+        assert_eq!(roster_motto_copy(None), None);
+        assert_eq!(roster_motto_copy(Some("   \n\t  ")), None);
+
+        let long_motto = "🚀".repeat(60);
+        let (display, tip) = roster_motto_copy(Some(&long_motto)).unwrap();
+        assert_eq!(display.chars().count(), MOTTO_DISPLAY_MAX_CHARS + 1);
+        assert!(display.ends_with('…'));
+        assert!(tip.starts_with("Motto: "));
+        assert!(tip.contains(&long_motto));
     }
 }
 

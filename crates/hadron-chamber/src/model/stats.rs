@@ -280,10 +280,16 @@ impl super::ChamberView {
             .roster
             .iter()
             .map(|r| {
-                (
-                    r.id.clone(),
-                    stats.remove(r.id.as_str()).unwrap_or_default(),
-                )
+                let mut qs = stats.remove(r.id.as_str()).unwrap_or_default();
+                qs.kudos_received = self.kudos_received(r.id.as_str());
+                qs.achievements = super::reactions::compute_quark_achievements(
+                    qs.landed_commits,
+                    qs.gate_attempts,
+                    qs.gate_passes,
+                    qs.best_green_streak,
+                    qs.kudos_received,
+                );
+                (r.id.clone(), qs)
             })
             .collect();
         out
@@ -528,5 +534,64 @@ mod tests {
 
         let streaks = view.green_streaks_by_quark();
         assert_eq!(streaks.get("agy").copied(), Some(2));
+    }
+
+    #[test]
+    fn project_and_stats_populate_kudos_and_achievements_from_lattice_ssot() {
+        use hadron_lattice::{Actor, Event, Flavor, GateVerdict, Kind, QuarkId, Seat, Team, WorkerReceipt};
+        use crate::model::{project_with_team, QuarkAchievement};
+
+        let mut team = Team::default();
+        team.quarks.push(Seat::cli(QuarkId::new("cli-agy"), "agy", "gemini", Flavor::Worker));
+        team.quarks.push(Seat::cli(QuarkId::new("acp-agy"), "agy", "gemini", Flavor::Worker));
+
+        let mut events = Vec::new();
+        let mut landed_ids = Vec::new();
+        for i in 0..5 {
+            let mut ev = Event::new(
+                Actor::Quark(QuarkId::new("cli-agy")),
+                None,
+                Kind::Message { body: format!("land {i}") },
+            );
+            ev = ev.with_receipt(WorkerReceipt::from_parts(
+                "quark/cli-agy/01X",
+                Some("deadbeef"),
+                &["src/lib.rs".to_string()],
+                GateVerdict::Passed,
+                Some(1.0),
+            ));
+            landed_ids.push(ev.id);
+            events.push(ev);
+        }
+        let react = |from: Actor, target, emoji: &str| {
+            Event::new(from, None, Kind::Reaction { target, emoji: emoji.to_string() })
+        };
+        // 3 non-self kudos on cli-agy + 1 self reaction (excluded) + 1 toggled off (excluded).
+        events.push(react(Actor::Human, landed_ids[0], "🔥"));
+        events.push(react(Actor::Human, landed_ids[1], "✨"));
+        events.push(react(Actor::Quark(QuarkId::new("acp-agy")), landed_ids[2], "🎯"));
+        events.push(react(Actor::Quark(QuarkId::new("cli-agy")), landed_ids[0], "❤️"));
+        events.push(react(Actor::Human, landed_ids[3], "👏"));
+        events.push(react(Actor::Human, landed_ids[3], "👏"));
+
+        let view = project_with_team(&events, &team, &team);
+        assert_eq!(view.kudos_received("cli-agy"), 3);
+        assert_eq!(view.kudos_received("acp-agy"), 0);
+
+        let stats = view.stats_for(&[], StatsWindow::Session, Utc::now());
+        let cli = &stats.per_quark.iter().find(|(id, _)| id == "cli-agy").unwrap().1;
+        assert_eq!(cli.kudos_received, 3);
+        assert_eq!(
+            cli.achievements,
+            vec![
+                QuarkAchievement::FirstLand,
+                QuarkAchievement::HotStreak,
+                QuarkAchievement::IronGate,
+                QuarkAchievement::CrowdFavorite,
+            ]
+        );
+        let acp = &stats.per_quark.iter().find(|(id, _)| id == "acp-agy").unwrap().1;
+        assert_eq!(acp.kudos_received, 0);
+        assert!(acp.achievements.is_empty());
     }
 }
