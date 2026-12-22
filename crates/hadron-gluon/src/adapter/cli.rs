@@ -307,6 +307,13 @@ pub fn fit_projection_to_budget(
             return (p, out);
         }
     }
+    if p.quark_notebook.is_some() {
+        p.quark_notebook = None;
+        out = render(&p);
+        if out.len() <= max_bytes {
+            return (p, out);
+        }
+    }
     if p.active_skill.is_some() {
         p.active_skill = None;
         out = render(&p);
@@ -2959,6 +2966,28 @@ AGY_ERROR: {"short_error":"print timeout after 29m0s while the agent was waiting
         );
         assert!(!prompt.contains("nothing has been recorded here yet"));
         assert!(prompt.contains("SKILL-CANARY"), "the skill is shed only after the index");
+    }
+
+    #[test]
+    fn tight_budget_sheds_quark_notebook_before_active_skill() {
+        let (mut p, base) = tight_index_projection(0);
+        p.nucleus_index.clear();
+        p.quark_notebook = hadron_lattice::quark_state::format_notebook_prompt_section(
+            &hadron_lattice::quark_state::QuarkNotebook::new(
+                "agy",
+                "x".repeat(1000),
+                Some("focused".to_string()),
+            ),
+        );
+        let max = base + 120;
+        assert!(
+            crate::adapter::prompt::build(&p, &QuarkId::new("agy")).len() > max,
+            "precondition: notebook pushes prompt over budget"
+        );
+        let (fitted, prompt) = fit_projection_to_budget(&p, &QuarkId::new("agy"), max);
+        assert!(prompt.len() <= max);
+        assert!(fitted.quark_notebook.is_none());
+        assert!(prompt.contains("SKILL-CANARY"));
     }
 
     /// Invariants are trimmed on a line boundary: no rule is left cut mid-sentence.

@@ -238,17 +238,11 @@ impl ForgeMcpServer {
                 hadron_lattice::quark_state::clear_quark_notebook(&hadron_dir, &safe_id)?;
                 return Ok::<String, String>(format!("Cleared personal notebook for `{safe_id}`"));
             }
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let nb = hadron_lattice::quark_state::QuarkNotebook {
-                schema_version: hadron_lattice::quark_state::QUARK_STATE_SCHEMA_VERSION,
-                quark: safe_id.clone(),
-                note: clean_note,
-                mood: clean_mood,
-                updated_at_epoch_secs: now_secs,
-            };
+            let nb = hadron_lattice::quark_state::QuarkNotebook::new(
+                safe_id.clone(),
+                clean_note,
+                clean_mood,
+            );
             hadron_lattice::quark_state::save_quark_notebook(&hadron_dir, &nb)?;
             Ok(format!("Saved personal notebook for `{safe_id}`"))
         })
@@ -291,7 +285,7 @@ impl ForgeMcpServer {
 
     #[tool(
         name = "hadron_forge_react",
-        description = "Append a strictly non-waking emoji reaction/kudos event to .hadron/field.jsonl targeting a prior field event ULID"
+        description = "Append a strictly non-waking emoji reaction/kudos event to .hadron/field.jsonl targeting a prior field event ULID (host-side MCP / unsandboxed sessions; .hadron/field.jsonl stays read-only inside OS sandboxes)"
     )]
     pub async fn react(&self, Parameters(args): Parameters<ReactArgs>) -> Json<ToolResponse> {
         let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());

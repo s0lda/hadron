@@ -94,6 +94,21 @@ pub(in crate::app) fn perform_clear_field_with_events(
     Ok(())
 }
 
+/// Remove all personal quark notebooks under `<hadron_dir>/notebooks/` during a full
+/// `/clear` (`keep_context == false`). Preserves notebooks when `/clear --keep-context`
+/// is used.
+pub(in crate::app) fn clear_notebooks_for_full_clear(
+    field_path: &std::path::Path,
+    keep_context: bool,
+) -> Result<usize, String> {
+    if keep_context {
+        return Ok(0);
+    }
+    hadron_lattice::quark_state::clear_all_quark_notebooks(&hadron_lattice::hadron_dir_of(
+        field_path,
+    ))
+}
+
 /// Execute a full `/clear` disk transition in strict causal order:
 /// 1. Reset/detach worktrees first so no stale `quark/*` branch lingers when Gluon wakes.
 /// 2. Archive and replace `field_path` with `post_events`.
@@ -215,6 +230,7 @@ impl Chamber {
             self.last_plan_path = None;
             let _ = self.next_mission_plan_refresh_seq();
             *self.cached_plan_dag.borrow_mut() = None;
+            self.quark_notebooks.clear();
             None
         };
 
@@ -236,6 +252,7 @@ impl Chamber {
         cx.notify();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let notebooks_field_path = field_path.clone();
         self.field_write_queue.enqueue(cx, move || {
             let res = clear_session_in_order(
                 &field_path,
@@ -247,6 +264,11 @@ impl Chamber {
                         hadron_gluon::worktree::reset_worktrees_on_clear(&repo_root)
                     {
                         eprintln!("chamber: failed to reset worktrees on /clear: {e}");
+                    }
+                    if let Err(e) =
+                        clear_notebooks_for_full_clear(&notebooks_field_path, keep_context)
+                    {
+                        eprintln!("chamber: failed to clear quark notebooks on /clear: {e}");
                     }
                 },
                 |path| {
@@ -464,5 +486,34 @@ impl Chamber {
             })
             .detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod notebook_clear_tests {
+    use super::clear_notebooks_for_full_clear;
+    use hadron_lattice::quark_state::{
+        load_all_quark_notebooks, save_quark_notebook, QuarkNotebook,
+    };
+
+    #[test]
+    fn full_clear_removes_notebooks_while_keep_context_preserves_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let hadron_dir = dir.path().join(".hadron");
+        let field_path = hadron_dir.join("field.jsonl");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        save_quark_notebook(
+            &hadron_dir,
+            &QuarkNotebook::new("cli-agy", "remember edge case", Some("focused".into())),
+        )
+        .unwrap();
+
+        // `/clear --keep-context` preserves notebooks.
+        assert_eq!(clear_notebooks_for_full_clear(&field_path, true).unwrap(), 0);
+        assert_eq!(load_all_quark_notebooks(&hadron_dir).len(), 1);
+
+        // Full `/clear` deletes all notebooks cleanly.
+        assert_eq!(clear_notebooks_for_full_clear(&field_path, false).unwrap(), 1);
+        assert!(load_all_quark_notebooks(&hadron_dir).is_empty());
     }
 }

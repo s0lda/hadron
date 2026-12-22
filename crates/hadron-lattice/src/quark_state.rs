@@ -87,6 +87,25 @@ pub struct QuarkNotebook {
 }
 
 impl QuarkNotebook {
+    /// Construct a new schema-v1 [`QuarkNotebook`] stamped with the current UTC epoch seconds.
+    pub fn new(
+        quark: impl Into<String>,
+        note: impl Into<String>,
+        mood: Option<String>,
+    ) -> Self {
+        let updated_at_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            schema_version: QUARK_STATE_SCHEMA_VERSION,
+            quark: quark.into(),
+            note: note.into(),
+            mood,
+            updated_at_epoch_secs,
+        }
+    }
+
     /// True when neither note nor mood carries visible content.
     pub fn is_empty(&self) -> bool {
         self.note.trim().is_empty()
@@ -205,9 +224,36 @@ pub fn load_all_quark_notebooks(hadron_dir: &Path) -> HashMap<String, QuarkNoteb
     out
 }
 
-/// Delete a quark's personal notebook (used on `/clear`).
+/// Delete a quark's personal notebook (used on `/clear` or empty write).
 pub fn clear_quark_notebook(hadron_dir: &Path, quark: &str) -> Result<(), String> {
     remove_if_exists(&quark_notebook_path(hadron_dir, quark)?)
+}
+
+/// Delete all quark notebooks under `<hadron_dir>/notebooks/*.json` (used on full `/clear`).
+/// Returns the number of notebook files removed; missing directory returns `Ok(0)`.
+pub fn clear_all_quark_notebooks(hadron_dir: &Path) -> Result<usize, String> {
+    let dir = notebooks_dir(hadron_dir);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("read notebooks dir {}: {e}", dir.display())),
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if sanitize_state_key(stem).is_err() {
+            continue;
+        }
+        clear_quark_notebook(hadron_dir, stem)?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// Format a compact `# Note to Self` prompt section from a [`QuarkNotebook`].
@@ -437,6 +483,22 @@ mod tests {
 
         clear_quark_notebook(dir.path(), "cli-agy").unwrap();
         assert_eq!(load_quark_notebook(dir.path(), "cli-agy").unwrap(), None);
+
+        // clear_all_quark_notebooks clears every valid notebook file and is idempotent on missing/empty dir
+        save_quark_notebook(
+            dir.path(),
+            &QuarkNotebook::new("cli-agy", "note a", Some("calm".to_string())),
+        )
+        .unwrap();
+        save_quark_notebook(
+            dir.path(),
+            &QuarkNotebook::new("acp-agy", "note b", None),
+        )
+        .unwrap();
+        assert_eq!(load_all_quark_notebooks(dir.path()).len(), 2);
+        assert_eq!(clear_all_quark_notebooks(dir.path()).unwrap(), 2);
+        assert!(load_all_quark_notebooks(dir.path()).is_empty());
+        assert_eq!(clear_all_quark_notebooks(dir.path()).unwrap(), 0);
     }
 
     #[test]
