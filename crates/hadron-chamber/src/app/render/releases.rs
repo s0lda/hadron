@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.22",
+        date: Some("2026-12-22"),
+        added: &[
+            "Quark-Visible Kudos, Achievements, Mottos & Loopback field/react (hadron-lattice, hadron-gluon, hadron-forge-mcp): Lifted reaction folding, kudos tally, and QuarkAchievement badges into SSOT hadron_lattice::reactions; added Seat.motto, inline prompt [reactions], # Swarm Pulse (budget-shed), and non-waking loopback JSON-RPC field/react fallback for sandboxed hadron_forge_react",
+            "Swarm Leaderboard, Hover Quick-React & /note + /mood Commands (hadron-chamber, docs/): Surfaced Kudos Received, Achievement Badges, Seat.motto, and clickable Swarm Leaderboard in Stats/Quark Home/Roster; gated chat quick-react buttons behind GPUI row hover; added off-thread /note and /mood slash commands with docs/commands.md parity",
+            "Surgical Batch Edit, Grep Context, Numbered Reads & Schema-v1 Clipboard (hadron-forge, hadron-forge-mcp, hadron-lattice): Added surgical old_text+new_text and GossipBus publishing to hadron_forge_batch_edit, context_lines (<=10) to hadron_forge_grep, optional line_numbers to hadron_forge_read_file, and bounded schema-v1 clipboard with hadron_forge_clip_delete/clip_clear",
+        ],
+        changed: &[
+            "Bounded Forge Reads & quark_home Warning Cleanup (hadron-forge, hadron-chamber): Migrated remaining raw fs::read_to_string calls across 7 Forge modules onto SSOT read_bounded_utf8 (MAX_FORGE_FILE_BYTES) and removed the unused QuarkTelemetrySnapshot::from_stats_and_messages wrapper",
+        ],
+        fixed: &[],
+    },
+    Release {
         version: "0.34.21",
         date: Some("2026-12-22"),
         added: &[
