@@ -1730,11 +1730,14 @@ impl super::Engine {
                         ),
                     };
 
-                    self.append(Event::new(
-                        Actor::Gluon,
-                        nudge_to,
-                        Kind::Message { body: nudge_body },
-                    ))
+                    self.append(
+                        Event::new(
+                            Actor::Gluon,
+                            nudge_to,
+                            Kind::Message { body: nudge_body },
+                        )
+                        .with_severity(hadron_lattice::Severity::Info),
+                    )
                     .await?;
                 }
 

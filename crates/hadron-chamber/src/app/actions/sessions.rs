@@ -25,13 +25,16 @@ pub(in crate::app) fn build_post_clear_events(
     ));
 
     if let Some(plan_name) = keep_context_plan {
-        post_events.push(Event::new(
-            Actor::Gluon,
-            None,
-            Kind::Message {
-                body: format!("Mission context preserved for active plan: {}", plan_name),
-            },
-        ));
+        post_events.push(
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: format!("Mission context preserved for active plan: {}", plan_name),
+                },
+            )
+            .with_severity(hadron_lattice::Severity::Info),
+        );
     }
 
     if let Some(seed) = crate::model::default_mode_seed(default_mode) {

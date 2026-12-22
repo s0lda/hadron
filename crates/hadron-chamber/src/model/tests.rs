@@ -1506,6 +1506,70 @@ fn attention_required_renders_in_chat_with_error_severity() {
 }
 
 #[test]
+fn gluon_messages_default_to_info_severity_without_affecting_other_events() {
+    let unlabelled_gluon = Event::new(
+        Actor::Gluon,
+        None,
+        Kind::Message {
+            body: "gating `quark/cli-agy/01TEST` (a previous assignment of `cli-agy`) before its next turn — this can take minutes.".into(),
+        },
+    );
+    let warn_gluon = Event::new(
+        Actor::Gluon,
+        None,
+        Kind::Message {
+            body: "warning notice".into(),
+        },
+    )
+    .with_severity(hadron_lattice::Severity::Warning);
+    let err_gluon = Event::new(
+        Actor::Gluon,
+        None,
+        Kind::Message {
+            body: "error notice".into(),
+        },
+    )
+    .with_severity(hadron_lattice::Severity::Error);
+    let gluon_session_name = Event::new(
+        Actor::Gluon,
+        None,
+        Kind::SessionName {
+            name: "sprint".into(),
+        },
+    );
+    let human_msg = Event::new(
+        Actor::Human,
+        None,
+        Kind::Message {
+            body: "hello".into(),
+        },
+    );
+    let quark_msg = Event::new(
+        Actor::Quark(QuarkId::new("agy")),
+        None,
+        Kind::Message {
+            body: "reply".into(),
+        },
+    );
+
+    let view = project(&[
+        unlabelled_gluon,
+        warn_gluon,
+        err_gluon,
+        gluon_session_name,
+        human_msg,
+        quark_msg,
+    ]);
+    assert_eq!(view.messages.len(), 6);
+    assert_eq!(view.messages[0].severity, Some(hadron_lattice::Severity::Info));
+    assert_eq!(view.messages[1].severity, Some(hadron_lattice::Severity::Warning));
+    assert_eq!(view.messages[2].severity, Some(hadron_lattice::Severity::Error));
+    assert_eq!(view.messages[3].severity, None);
+    assert_eq!(view.messages[4].severity, None);
+    assert_eq!(view.messages[5].severity, None);
+}
+
+#[test]
 fn stats_aggregates_multi_protocol_and_activity_metrics() {
     let now = Utc.with_ymd_and_hms(2026, 8, 16, 12, 0, 0).unwrap();
     let ev1 = ev(Actor::Human, Some("opus"), Kind::Message { body: "task 1".into() });

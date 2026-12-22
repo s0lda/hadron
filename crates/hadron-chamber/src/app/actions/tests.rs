@@ -1742,6 +1742,33 @@ fn perform_clear_field_with_events_surfaces_pre_clear_append_error() {
 }
 
 #[test]
+fn chamber_gluon_chat_and_post_clear_messages_stamp_info_severity() {
+    let gluon_ev = build_chat_message_event(Actor::Gluon, "notice".into());
+    assert_eq!(gluon_ev.severity, Some(hadron_lattice::Severity::Info));
+
+    let human_ev = build_chat_message_event(Actor::Human, "hello".into());
+    assert_eq!(human_ev.severity, None);
+
+    let quark_ev = build_chat_message_event(Actor::Quark(QuarkId::new("agy")), "done".into());
+    assert_eq!(quark_ev.severity, None);
+
+    let post_events = build_post_clear_events(
+        "20261222_205000",
+        hadron_lattice::Mode::Bypass,
+        &[],
+        Some("plan.md".to_string()),
+    );
+    let preserved = post_events
+        .iter()
+        .find(|e| {
+            e.from == Actor::Gluon
+                && matches!(&e.kind, Kind::Message { body } if body.contains("Mission context preserved"))
+        })
+        .expect("expected preserved-plan Gluon notice");
+    assert_eq!(preserved.severity, Some(hadron_lattice::Severity::Info));
+}
+
+#[test]
 fn perform_clear_field_with_events_stamps_inferred_name_without_overwriting_explicit() {
     let tmp = tempfile::tempdir().unwrap();
     let hadron_dir = tmp.path().join(".hadron");

@@ -411,6 +411,7 @@ impl super::Engine {
                         ),
                     },
                 )
+                .with_severity(hadron_lattice::Severity::Info)
                 .with_turn(turn)
                 .answering(assignment);
                 self.append(event).await?;

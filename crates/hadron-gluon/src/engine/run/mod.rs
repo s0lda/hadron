@@ -1096,17 +1096,20 @@ impl super::Engine {
                                                 assignment: old_assignment,
                                             };
                                             if self.merge.is_some() {
-                                                self.append(Event::new(
-                                                    Actor::Gluon,
-                                                    None,
-                                                    Kind::Message {
-                                                        body: format!(
-                                                            "gating `{old_branch}` (a previous assignment of `{}`) \
-                                                             before its next turn — this can take minutes.",
-                                                            target.as_str(),
-                                                        ),
-                                                    },
-                                                ))
+                                                self.append(
+                                                    Event::new(
+                                                        Actor::Gluon,
+                                                        None,
+                                                        Kind::Message {
+                                                            body: format!(
+                                                                "gating `{old_branch}` (a previous assignment of `{}`) \
+                                                                 before its next turn — this can take minutes.",
+                                                                target.as_str(),
+                                                            ),
+                                                        },
+                                                    )
+                                                    .with_severity(hadron_lattice::Severity::Info),
+                                                )
                                                 .await?;
                                                 match self.merge_gate(&target, &old_turn_tree).await {
                                                     Ok(true) => {

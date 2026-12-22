@@ -35,6 +35,19 @@ pub(super) use team::{
 #[cfg(test)]
 use team::{TeamSaveCoordinator, TeamSaveLane};
 
+/// Build a chat `Kind::Message` event, defaulting `Actor::Gluon` notices to
+/// `Severity::Info` so Chamber-generated system replies always render with the
+/// semantic info card background.
+pub(super) fn build_chat_message_event(from: Actor, body: String) -> Event {
+    let is_gluon = from == Actor::Gluon;
+    let event = Event::new(from, None, Kind::Message { body });
+    if is_gluon {
+        event.with_severity(hadron_lattice::Severity::Info)
+    } else {
+        event
+    }
+}
+
 /// Execute an async gluon future on a shared chamber Tokio runtime from a background
 /// thread, avoiding per-command runtime construction/teardown.
 pub(super) fn block_on_shared_tokio<F, T>(fut: F) -> std::io::Result<T>
@@ -968,7 +981,7 @@ impl Chamber {
     /// (via [`Self::sync_view`]) is also the one place that keeps
     /// `chat_message_ixs`/`chat_list_state` in step with it.
     pub(super) fn post_chat_message(&mut self, from: Actor, body: String, cx: &mut Context<Self>) {
-        self.post_chat_event(Event::new(from, None, Kind::Message { body }), cx);
+        self.post_chat_event(build_chat_message_event(from, body), cx);
     }
 
     /// A human message posted by a skill slash command, carrying the skill id as data

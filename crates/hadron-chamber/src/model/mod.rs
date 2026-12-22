@@ -1315,6 +1315,8 @@ fn render_row(e: &Event, turn_usages: &HashMap<String, hadron_lattice::Usage>) -
             Some(hadron_lattice::Severity::Error)
         } else if matches!(e.kind, Kind::PermissionReq { .. }) {
             Some(hadron_lattice::Severity::Warning)
+        } else if e.from == Actor::Gluon && matches!(e.kind, Kind::Message { .. }) {
+            Some(hadron_lattice::Severity::Info)
         } else {
             None
         }
