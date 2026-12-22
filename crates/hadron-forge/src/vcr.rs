@@ -84,13 +84,23 @@ pub struct VcrUpstream {
 }
 
 impl VcrUpstream {
-    /// Parse a plain-HTTP upstream URL. `https://` is rejected: the proxy speaks no TLS.
+    /// Parse a plain-HTTP local-origin upstream URL.
+    ///
+    /// Rejects `https://` (the proxy speaks no TLS) and any non-local origin
+    /// (enforced via SSOT [`crate::browser_bridge::is_allowed_local_origin`]) so
+    /// the VCR recording proxy cannot be used as an SSRF relay.
     pub fn parse(url: &str) -> Result<Self, ForgeError> {
-        let rest = url.trim().strip_prefix("http://").ok_or_else(|| {
+        let trimmed = url.trim();
+        let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
             ForgeError::Rejected(format!(
                 "target_url {url:?} must start with http:// (the VCR proxy does not speak TLS)"
             ))
         })?;
+        if !crate::browser_bridge::is_allowed_local_origin(trimmed) {
+            return Err(ForgeError::Rejected(format!(
+                "target_url {url:?} must target a local loopback origin (localhost, 127.0.0.1, [::1], or 0.0.0.0)"
+            )));
+        }
         let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
         let (host, port) = parse_authority(authority, url)?;
         if host.is_empty() {
@@ -161,6 +171,26 @@ fn validate_cassette_name(name: &str) -> Result<(), ForgeError> {
     }
 }
 
+/// Maximum on-disk cassette JSON size accepted by `load_cassette` / `list_cassettes`.
+const MAX_CASSETTE_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_bounded_cassette_json(path: &std::path::Path, name: &str, max_bytes: usize) -> Result<String, ForgeError> {
+    use std::io::Read;
+    let file = fs::File::open(path)
+        .map_err(|e| ForgeError::Io(format!("Failed reading cassette {name}: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| ForgeError::Io(format!("Failed reading cassette {name}: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(ForgeError::Rejected(format!(
+            "Cassette '{name}' exceeds {max_bytes} byte limit"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| ForgeError::Rejected(format!("Cassette '{name}' is not valid UTF-8: {e}")))
+}
+
 pub fn load_cassette(root: &Root, name: &str) -> Result<VcrCassette, ForgeError> {
     validate_cassette_name(name)?;
     let cassettes_dir = resolve_jailed_path(root, ".hadron/cassettes")?;
@@ -168,8 +198,7 @@ pub fn load_cassette(root: &Root, name: &str) -> Result<VcrCassette, ForgeError>
     if !path.exists() {
         return Err(ForgeError::Rejected(format!("Cassette '{}' not found", name)));
     }
-    let content = fs::read_to_string(&path)
-        .map_err(|e| ForgeError::Io(format!("Failed reading cassette {name}: {e}")))?;
+    let content = read_bounded_cassette_json(&path, name, MAX_CASSETTE_BYTES)?;
     serde_json::from_str::<VcrCassette>(&content)
         .map_err(|e| ForgeError::Rejected(format!("Failed parsing cassette {name}: {e}")))
 }
@@ -177,12 +206,8 @@ pub fn load_cassette(root: &Root, name: &str) -> Result<VcrCassette, ForgeError>
 pub fn save_cassette(root: &Root, cassette: &VcrCassette) -> Result<(), ForgeError> {
     validate_cassette_name(&cassette.name)?;
     let cassettes_dir = resolve_jailed_path(root, ".hadron/cassettes")?;
-    fs::create_dir_all(&cassettes_dir)
-        .map_err(|e| ForgeError::Io(format!("Failed creating cassettes directory: {e}")))?;
     let path = cassettes_dir.join(format!("{}.json", cassette.name));
-    let content = serde_json::to_string_pretty(cassette)
-        .map_err(|e| ForgeError::Io(format!("Failed serializing cassette: {e}")))?;
-    fs::write(path, content)
+    hadron_lattice::json_store::write_json_atomic(&path, cassette)
         .map_err(|e| ForgeError::Io(format!("Failed writing cassette: {e}")))?;
     Ok(())
 }
@@ -199,7 +224,8 @@ pub fn list_cassettes(root: &Root) -> Result<Vec<VcrCassetteSummary>, ForgeError
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file() && p.extension().map_or(false, |ext| ext == "json") {
-            if let Ok(content) = fs::read_to_string(&p) {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("cassette");
+            if let Ok(content) = read_bounded_cassette_json(&p, stem, MAX_CASSETTE_BYTES) {
                 if let Ok(c) = serde_json::from_str::<VcrCassette>(&content) {
                     list.push(VcrCassetteSummary {
                         name: c.name,
@@ -698,8 +724,8 @@ mod tests {
             VcrUpstream { host: "localhost".into(), port: 8080, prefix: "/api".into() }
         );
         assert_eq!(
-            VcrUpstream::parse("http://example.com").unwrap(),
-            VcrUpstream { host: "example.com".into(), port: 80, prefix: String::new() }
+            VcrUpstream::parse("http://127.0.0.1:9000").unwrap(),
+            VcrUpstream { host: "127.0.0.1".into(), port: 9000, prefix: String::new() }
         );
         assert_eq!(
             VcrUpstream::parse("http://[::1]:8080/api/").unwrap(),
@@ -712,7 +738,18 @@ mod tests {
             VcrUpstream { host: "::1".into(), port: 8080, prefix: String::new() }.host_header(),
             "[::1]:8080"
         );
-        assert!(VcrUpstream::parse("https://example.com").is_err());
+        // External / SSRF origins must be rejected.
+        for ssrf in [
+            "http://example.com",
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:80@evil.com/api",
+            "http://localhost\\@evil.com/api",
+            "http://localhost.evil.com/api",
+            "https://localhost:8080",
+            "file:///etc/passwd",
+        ] {
+            assert!(VcrUpstream::parse(ssrf).is_err(), "{ssrf:?} must be rejected");
+        }
         assert!(VcrUpstream::parse("http://:80").is_err());
         assert!(VcrUpstream::parse("http://[::1").is_err());
         assert!(VcrUpstream::parse("http://[::1]:notaport").is_err());
@@ -722,6 +759,32 @@ mod tests {
         for bad in ["", "../escape", "a/b", r"a\b", ".hidden"] {
             assert!(validate_cassette_name(bad).is_err(), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn save_cassette_is_atomic_and_read_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Root::new(temp.path());
+        let cassette = VcrCassette {
+            name: "atomic_roundtrip".into(),
+            created_at_ms: 42,
+            interactions: Vec::new(),
+        };
+        save_cassette(&root, &cassette).unwrap();
+        let loaded = load_cassette(&root, "atomic_roundtrip").unwrap();
+        assert_eq!(loaded, cassette);
+
+        let dir = temp.path().join(".hadron/cassettes");
+        let stray_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
+        assert!(!stray_tmp, "save_cassette must not leave .tmp files behind");
+
+        let oversized_path = dir.join("atomic_roundtrip.json");
+        let err = read_bounded_cassette_json(&oversized_path, "atomic_roundtrip", 8)
+            .expect_err("cassette exceeding max_bytes must be rejected");
+        assert!(matches!(err, ForgeError::Rejected(_)), "got {err:?}");
     }
 
     #[tokio::test]

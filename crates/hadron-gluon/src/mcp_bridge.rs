@@ -26,6 +26,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Hard timeout applied to every loopback TCP round-trip to `hadron-gluon`.
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Chunk size when draining the tail of an oversized NDJSON frame.
+const OVERSIZED_DRAIN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum additional bytes drained after an oversized NDJSON frame before
+/// closing the stream to prevent unbounded memory/CPU consumption.
+const MAX_OVERSIZED_DRAIN_BYTES: usize = MAX_RPC_FRAME_BYTES;
+
 /// Run the headless MCP bridge over process `stdin` / `stdout` targeting the
 /// `hadron-gluon` daemon managing `field_path`.
 pub async fn run_stdio(field_path: &Path) -> anyhow::Result<()> {
@@ -35,9 +42,60 @@ pub async fn run_stdio(field_path: &Path) -> anyhow::Result<()> {
     run_io(&field_dir, stdin, stdout).await
 }
 
+/// Drain the remainder of an oversized NDJSON line in bounded chunks up to
+/// `max_drain_bytes`. Returns `Ok(true)` if the terminating `\n` was consumed
+/// within the cap, or `Ok(false)` on EOF or ceiling breach (caller must stop).
+async fn drain_oversized_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    chunk_limit: usize,
+    max_drain_bytes: usize,
+) -> anyhow::Result<bool> {
+    let mut discard = Vec::new();
+    let mut drained = 0usize;
+    loop {
+        discard.clear();
+        let remaining = max_drain_bytes.saturating_sub(drained);
+        if remaining == 0 {
+            return Ok(false);
+        }
+        let step = chunk_limit.min(remaining).max(1) as u64;
+        let n = (&mut *reader).take(step).read_until(b'\n', &mut discard).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        drained = drained.saturating_add(n);
+        if discard.last() == Some(&b'\n') {
+            return Ok(true);
+        }
+    }
+}
+
 /// Serve NDJSON MCP JSON-RPC 2.0 requests from `reader` and write responses to
 /// `writer`, bridging tool calls to the loopback daemon registered in `field_dir`.
-pub async fn run_io<R, W>(field_dir: &Path, mut reader: R, mut writer: W) -> anyhow::Result<()>
+pub async fn run_io<R, W>(field_dir: &Path, reader: R, writer: W) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_io_with_limits(
+        field_dir,
+        reader,
+        writer,
+        MAX_RPC_FRAME_BYTES,
+        OVERSIZED_DRAIN_CHUNK_BYTES,
+        MAX_OVERSIZED_DRAIN_BYTES,
+    )
+    .await
+}
+
+async fn run_io_with_limits<R, W>(
+    field_dir: &Path,
+    mut reader: R,
+    mut writer: W,
+    max_frame_bytes: usize,
+    drain_chunk_bytes: usize,
+    max_drain_bytes: usize,
+) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -46,29 +104,25 @@ where
     loop {
         raw.clear();
         let n = (&mut reader)
-            .take((MAX_RPC_FRAME_BYTES + 1) as u64)
+            .take((max_frame_bytes + 1) as u64)
             .read_until(b'\n', &mut raw)
             .await?;
         if n == 0 {
             break;
         }
-        if raw.len() > MAX_RPC_FRAME_BYTES {
+        if raw.len() > max_frame_bytes {
             let err = json_rpc_error(
                 Value::Null,
                 -32700,
-                format!("Parse error: frame exceeds {MAX_RPC_FRAME_BYTES} byte limit"),
+                format!("Parse error: frame exceeds {max_frame_bytes} byte limit"),
             );
             write_json_line(&mut writer, &err).await?;
-            // Drain remainder of oversized line so framing stays aligned.
-            if raw.last() != Some(&b'\n') {
-                let mut discard = Vec::new();
-                while reader.read_until(b'\n', &mut discard).await? > 0 {
-                    let done = discard.last() == Some(&b'\n');
-                    discard.clear();
-                    if done {
-                        break;
-                    }
-                }
+            // Drain remainder of oversized line in bounded chunks so framing stays aligned
+            // without allowing an unterminated giant payload to exhaust memory.
+            if raw.last() != Some(&b'\n')
+                && !drain_oversized_line(&mut reader, drain_chunk_bytes, max_drain_bytes).await?
+            {
+                break;
             }
             continue;
         }
@@ -715,5 +769,66 @@ mod tests {
         assert_eq!(r1["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(r2["id"], 2);
         assert_eq!(r2["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn run_io_resyncs_after_oversized_line_within_drain_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = "x".repeat(90);
+        input.push('\n');
+        input.push_str(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        input.push('\n');
+
+        let mut output = Vec::new();
+        run_io_with_limits(
+            dir.path(),
+            BufReader::new(input.as_bytes()),
+            &mut output,
+            64,
+            16,
+            128,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "expected -32700 error then ping response: {text}");
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r1["error"]["code"], -32700);
+        assert_eq!(r2["id"], 7);
+        assert_eq!(r2["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn run_io_closes_when_oversized_line_exceeds_drain_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = "y".repeat(300);
+        input.push('\n');
+        input.push_str(r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#);
+        input.push('\n');
+
+        let mut output = Vec::new();
+        run_io_with_limits(
+            dir.path(),
+            BufReader::new(input.as_bytes()),
+            &mut output,
+            64,
+            16,
+            64,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "session must terminate once oversized drain ceiling is breached: {text}"
+        );
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r1["error"]["code"], -32700);
     }
 }

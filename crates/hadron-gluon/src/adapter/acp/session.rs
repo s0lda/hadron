@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -600,44 +600,99 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<String> {
+const MAX_SCREENSHOT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCREENSHOT_IMAGES: usize = 8;
+
+fn resolve_jailed_screenshot_in_cwd(cwd: &Path, rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let allowed_dir = if rel.starts_with(".hadron/screenshots/") {
+        cwd.join(".hadron").join("screenshots")
+    } else if rel.starts_with("screenshots/") {
+        cwd.join("screenshots")
+    } else {
+        return None;
+    };
+    let canon_allowed = hadron_lattice::sys::paths::canonicalize(&allowed_dir).ok()?;
+    let canon_file = hadron_lattice::sys::paths::canonicalize(&cwd.join(rel_path)).ok()?;
+    if !canon_file.starts_with(&canon_allowed) || !canon_file.is_file() {
+        return None;
+    }
+    if !canon_file
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return None;
+    }
+    Some(canon_file)
+}
+
+fn read_bounded_screenshot_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn extract_screenshot_images_from_texts(
+    cwd: &Path,
+    texts: &[&str],
+    max_bytes: usize,
+    max_images: usize,
+) -> Vec<String> {
     static SCREENSHOT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = SCREENSHOT_RE.get_or_init(|| {
         regex::Regex::new(r#"(\.hadron/screenshots/[^\s\)\]'"\`]+|screenshots/[^\s\)\]'"\`]+)"#)
             .expect("static screenshot path regex")
     });
     let mut images = Vec::new();
-    let mut candidates = Vec::new();
-    for cap in re.captures_iter(&turn.task) {
-        if let Some(m) = cap.get(1) {
-            candidates.push(m.as_str().to_string());
-        }
-    }
-    for ev in turn.field_window.iter().rev().take(5) {
-        if let Kind::Message { body } = &ev.kind {
-            for cap in re.captures_iter(body) {
-                if let Some(m) = cap.get(1) {
-                    candidates.push(m.as_str().to_string());
-                }
+    for text in texts {
+        for cap in re.captures_iter(text) {
+            if images.len() >= max_images {
+                return images;
             }
-        }
-    }
-    for rel in candidates {
-        let full = if std::path::Path::new(&rel).is_absolute() {
-            PathBuf::from(&rel)
-        } else {
-            turn.cwd.join(&rel)
-        };
-        if full.exists() && full.extension().is_some_and(|ext| ext == "png") {
-            if let Ok(bytes) = std::fs::read(&full) {
-                let b64 = base64_encode(&bytes);
-                if !images.contains(&b64) {
-                    images.push(b64);
-                }
+            let Some(m) = cap.get(1) else { continue };
+            let Some(canon_file) = resolve_jailed_screenshot_in_cwd(cwd, m.as_str()) else {
+                continue;
+            };
+            let Some(bytes) = read_bounded_screenshot_bytes(&canon_file, max_bytes) else {
+                continue;
+            };
+            let b64 = base64_encode(&bytes);
+            if !images.contains(&b64) {
+                images.push(b64);
             }
         }
     }
     images
+}
+
+pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<String> {
+    let mut texts: Vec<&str> = Vec::with_capacity(6);
+    texts.push(&turn.task);
+    for ev in turn.field_window.iter().rev().take(5) {
+        if let Kind::Message { body } = &ev.kind {
+            texts.push(body);
+        }
+    }
+    extract_screenshot_images_from_texts(
+        &turn.cwd,
+        &texts,
+        MAX_SCREENSHOT_IMAGE_BYTES,
+        MAX_SCREENSHOT_IMAGES,
+    )
 }
 
 /// One turn, handed to the resident pump.
@@ -1941,6 +1996,57 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "missing binary error must not wait for ACP_BOOT_TIMEOUT, got {err:#}"
         );
+    }
+
+    #[test]
+    fn extract_screenshot_images_enforces_jail_size_and_count_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path();
+        let hadron_shots = cwd.join(".hadron").join("screenshots");
+        let local_shots = cwd.join("screenshots");
+        std::fs::create_dir_all(&hadron_shots).unwrap();
+        std::fs::create_dir_all(&local_shots).unwrap();
+
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let secret_png = outside_dir.path().join("secret.png");
+        std::fs::write(&secret_png, b"secret-png-bytes").unwrap();
+
+        // Also place a file inside cwd root outside screenshots/ to test `..` traversal.
+        let root_escape = cwd.join("escape.png");
+        std::fs::write(&root_escape, b"root-escape").unwrap();
+
+        std::fs::write(hadron_shots.join("ok1.png"), b"img-1").unwrap();
+        std::fs::write(local_shots.join("ok2.png"), b"img-2").unwrap();
+        std::fs::write(hadron_shots.join("too_big.png"), vec![b'x'; 32]).unwrap();
+        std::fs::write(hadron_shots.join("not_png.jpg"), b"jpg").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret_png, hadron_shots.join("link.png")).unwrap();
+        }
+
+        let prompt = concat!(
+            "Valid: .hadron/screenshots/ok1.png and screenshots/ok2.png ",
+            "Traversal: .hadron/screenshots/../../escape.png ",
+            "Nested traversal: screenshots/../escape.png ",
+            "Oversized: .hadron/screenshots/too_big.png ",
+            "Non-png: .hadron/screenshots/not_png.jpg ",
+            "Symlink: .hadron/screenshots/link.png"
+        );
+        let imgs = extract_screenshot_images_from_texts(cwd, &[prompt], 16, 8);
+        assert_eq!(
+            imgs,
+            vec![base64_encode(b"img-1"), base64_encode(b"img-2")],
+            "only valid in-jail PNGs within size limit may attach"
+        );
+
+        // Verify per-turn image cap.
+        for i in 0..5 {
+            std::fs::write(hadron_shots.join(format!("cap_{i}.png")), format!("p{i}")).unwrap();
+        }
+        let many = ".hadron/screenshots/cap_0.png .hadron/screenshots/cap_1.png .hadron/screenshots/cap_2.png .hadron/screenshots/cap_3.png .hadron/screenshots/cap_4.png";
+        let capped = extract_screenshot_images_from_texts(cwd, &[many], 64, 3);
+        assert_eq!(capped.len(), 3, "must cap attached screenshots per turn");
     }
 }
 

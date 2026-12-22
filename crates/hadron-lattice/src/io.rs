@@ -10,11 +10,23 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::Event;
 
+/// Cap the leading-line cache fingerprint read in [`read_events`] so a malformed
+/// or unterminated first line in `field.jsonl` cannot trigger unbounded allocation.
+const MAX_FIRST_LINE_FINGERPRINT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug)]
 struct CachedField {
     offset: u64,
-    first_line: String,
+    first_line: Vec<u8>,
     events: Vec<Event>,
+}
+
+fn read_bounded_first_line_fingerprint(file: File, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut first_line = Vec::new();
+    let _ = BufReader::new(file)
+        .take(max_bytes as u64)
+        .read_until(b'\n', &mut first_line)?;
+    Ok(first_line)
 }
 
 fn field_cache() -> &'static Mutex<HashMap<PathBuf, CachedField>> {
@@ -120,8 +132,7 @@ pub fn read_events(path: &Path) -> std::io::Result<Vec<Event>> {
         Err(e) => return Err(e),
     };
     let file_len = file.metadata()?.len();
-    let mut first_line = String::new();
-    let _ = BufReader::new(file).read_line(&mut first_line)?;
+    let first_line = read_bounded_first_line_fingerprint(file, MAX_FIRST_LINE_FINGERPRINT_BYTES)?;
 
     let cached_hit = field_cache().lock().ok().and_then(|guard| {
         let entry = guard.get(path)?;
@@ -545,5 +556,28 @@ mod tests {
             concat_warnings.is_empty(),
             "valid concatenated events must not warn: {concat_warnings:?}"
         );
+    }
+
+    #[test]
+    fn first_line_fingerprint_is_bounded_and_tolerates_non_utf8_first_line() {
+        let dir = tempdir().unwrap();
+        let big_path = dir.path().join("big_first_line.jsonl");
+        std::fs::write(&big_path, vec![b'a'; 1024]).unwrap();
+        let fp = read_bounded_first_line_fingerprint(File::open(&big_path).unwrap(), 64).unwrap();
+        assert_eq!(fp.len(), 64, "fingerprint read must cap at max_bytes");
+
+        // Non-UTF-8 corrupt first line must not crash read_events; subsequent valid events load.
+        let path = dir.path().join("corrupt_first.jsonl");
+        let valid = Event::new(Actor::Human, None, Kind::Message { body: "survives".into() });
+        let mut raw = vec![0xff, 0xfe, b'\n'];
+        raw.extend_from_slice(serde_json::to_string(&valid).unwrap().as_bytes());
+        raw.push(b'\n');
+        std::fs::write(&path, &raw).unwrap();
+
+        let events = read_events(&path).unwrap();
+        assert_eq!(events, vec![valid.clone()]);
+        // Second call hits the cache cleanly with matching bounded byte fingerprint.
+        let cached = read_events(&path).unwrap();
+        assert_eq!(cached, vec![valid]);
     }
 }
