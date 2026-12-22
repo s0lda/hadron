@@ -5,6 +5,23 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.20] - 2026-12-22
+
+### Security
+- **Nucleus `index.md` Write Preservation & Forge/LSP/MCP/Linter/Eval Bounded Reads (`hadron-lattice`, `hadron-forge`, `hadron-forge-mcp`, `hadron-gatekeeper`, `hadron-gluon`)**:
+  - Guarded `promoter.rs` (`promote_to_note`, `promote_bug_postmortem`) and `hadron-forge/src/nucleus.rs` (`distill_lesson`) via SSOT `read_bounded_utf8` (`8 MiB`), returning an empty string only on `NotFound` and propagating `TooLarge`/UTF-8/I/O errors before writing notes so oversized or unreadable `index.md` files are never wiped.
+  - Migrated remaining unbounded file reads onto SSOT bounded readers: `nucleus.rs::search_single_file` (`8 MiB`), `lsp.rs::ensure_open` (`16 MiB` via `spawn_blocking` + `file::read_bounded_text`), `hadron-forge-mcp` tools (`symbols.rs`, `scratch.rs`, `semantic.rs`, `16 MiB`), `nucleus_linter.rs` (`8 MiB`, preserving metadata `index_bytes`/`budget_exceeded` on oversized `index.md`), and `hadron-gluon` `cli/eval.rs` `--baseline` JSON loading (`32 MiB`).
+
+### Changed
+- **Chamber `sys.rs` SSOT Consolidation (`hadron-lattice`, `hadron-chamber`)**:
+  - Exported `hadron_lattice::sys::process::wait_child_until_deadline` (killing and reaping timed-out/errored children via `reap_child_bounded` instead of unbounded `child.wait()`) and deduplicated `hadron-chamber/src/sys.rs::{read_workspace_file_bounded, wait_child_bounded}` onto `hadron-lattice` SSOT helpers.
+
+### Fixed
+- **Windows GUI Startup Migration & `/clear` Error Toasts (`hadron-chamber`)**:
+  - Returned concrete error diagnostics (`Vec<String>`) from `providers.rs::{migrate_repo_to_catalogue, migrate_legacy_ids}` into `init_toast_manager_with_startup_errors` (`ToastKind::Error`), and propagated `Result<(), String>` from `sessions.rs::clear_session_in_order` so `/clear` failure toasts surface the underlying I/O reason on Windows GUI.
+- **Real-Process Timeout Test Stability (`hadron-lattice`, `hadron-chamber`, `hadron-gluon`)**:
+  - Widened `80ms`/`120ms` real-process kill test deadlines (running against `sleep 5/10/30`) to `250ms`/`500ms` across `process.rs`, `sys.rs`, `command_helpers.rs`, `cli.rs`, `cli_version.rs`, and `statusline.rs` to prevent loaded/Windows CI flakes.
+
 ## [0.34.19] - 2026-12-22
 
 ### Added

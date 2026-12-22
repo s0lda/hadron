@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.20",
+        date: Some("2026-12-22"),
+        added: &[],
+        changed: &[
+            "SSOT Bounded Reads & sys.rs Consolidation (hadron-lattice, hadron-forge, hadron-forge-mcp, hadron-gatekeeper, hadron-gluon, hadron-chamber): Migrated nucleus search, LSP ensure_open, MCP tools (symbols/scratch/semantic), nucleus_linter (8 MiB), and eval --baseline (32 MiB) onto SSOT read_bounded_*; deduplicated Chamber sys.rs::{read_workspace_file_bounded, wait_child_bounded} onto hadron-lattice SSOTs with bounded child reaping",
+        ],
+        fixed: &[
+            "Nucleus index.md Write Preservation (hadron-lattice, hadron-forge): Guarded promoter.rs (promote_to_note, promote_bug_postmortem) and nucleus.rs (distill_lesson) against wiping oversized or unreadable index.md files by reading via read_bounded_utf8 before writing notes and propagating non-NotFound errors",
+            "Windows GUI Startup Migration & /clear Error Toasts (hadron-chamber): Routed migrate_repo_to_catalogue and migrate_legacy_ids failures into startup ToastKind::Error notifications and propagated concrete Result<(), String> I/O errors from clear_session_in_order into /clear error toasts",
+            "Real-Process Timeout Test Stability (hadron-lattice, hadron-chamber, hadron-gluon): Widened 80ms/120ms real-process kill test deadlines (against sleep 5/10/30) to 250ms/500ms to prevent loaded/Windows CI flakes",
+        ],
+    },
+    Release {
         version: "0.34.19",
         date: Some("2026-12-22"),
         added: &[
