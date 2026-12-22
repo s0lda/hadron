@@ -442,6 +442,7 @@ async fn build_seat_watched_wires_a_streaming_cli_seat_and_leaves_a_plain_one_al
         gate_baseline_summary: None,
         last_turn_outcome: None,
         rotation_handoff: None,
+        quark_notebook: None,
         peer_touched_files: vec![],
         project_gate_rules: vec![],
     };
@@ -549,6 +550,7 @@ fn http_turn() -> hadron_lattice::Projection {
         gate_baseline_summary: None,
         last_turn_outcome: None,
         rotation_handoff: None,
+        quark_notebook: None,
         peer_touched_files: vec![],
         project_gate_rules: vec![],
     }

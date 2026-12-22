@@ -609,6 +609,7 @@ fn projection() -> Projection {
         gate_baseline_summary: None,
         last_turn_outcome: None,
         rotation_handoff: None,
+        quark_notebook: None,
         peer_touched_files: vec![],
         project_gate_rules: vec![],
     }
@@ -1727,6 +1728,7 @@ fn prepare_acp_turn_prompt_strips_static_prefix_on_resumed_session_and_prunes_ov
         gate_baseline_summary: None,
         last_turn_outcome: None,
         rotation_handoff: None,
+        quark_notebook: None,
         peer_touched_files: vec![],
         project_gate_rules: vec![],
     };

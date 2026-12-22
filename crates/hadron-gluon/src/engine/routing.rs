@@ -1072,6 +1072,25 @@ impl super::Engine {
                 }
             };
 
+        let quark_notebook = if slim_turn {
+            None
+        } else {
+            match hadron_lattice::quark_state::load_quark_notebook(&hadron_dir, target.as_str()) {
+                Ok(Some(nb)) => hadron_lattice::quark_state::format_notebook_prompt_section(&nb),
+                Ok(None) => None,
+                Err(e) => {
+                    super::merge::warn_state_io_failure_sync(
+                        &self.field_path,
+                        &format!(
+                            "loading personal notebook for {} failed (non-fatal): {e}",
+                            target.as_str()
+                        ),
+                    );
+                    None
+                }
+            }
+        };
+
         let has_forge_tools = self
             .quarks
             .get(target)
@@ -1141,6 +1160,7 @@ impl super::Engine {
             gate_baseline_summary,
             last_turn_outcome,
             rotation_handoff,
+            quark_notebook,
             peer_touched_files,
             project_gate_rules,
         }

@@ -23,6 +23,7 @@ pub const SANDBOX_RW_HADRON_SUBDIRS: &[&str] = &[
     "artifacts",
     "cache",
     "screenshots",
+    "notebooks",
 ];
 
 pub fn is_bwrap_available() -> bool {
@@ -856,7 +857,7 @@ mod tests {
         assert!(bwrap_args.contains(&"/home/user/dev/my-cloud/target".to_string()));
 
         let macos_profile = build_macos_sandbox_profile(wt, SandboxMode::WorktreeOnly, false);
-        assert_eq!(SANDBOX_RW_HADRON_SUBDIRS.len(), 10);
+        assert_eq!(SANDBOX_RW_HADRON_SUBDIRS.len(), 11);
         for sub in SANDBOX_RW_HADRON_SUBDIRS {
             let expected_path = format!("/home/user/dev/my-cloud/.hadron/{sub}");
             assert!(

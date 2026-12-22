@@ -267,12 +267,12 @@ pub fn frame_error_recovery_resumption(
 pub(crate) const AVAILABLE_FORGE_TOOLS_DESCRIPTION: &str =
     "# Available Hadron Forge Tools\n\
      The `hadron-forge-mcp` suite provides tools across inspect, edit, execution, code intelligence, verification, browser/UI, nucleus, and swarm coordination:\n\
-     - **Inspect, Git & Edit**: `hadron_forge_read_file`, `hadron_forge_list_dir`, `hadron_forge_grep`, `hadron_forge_edit`, `hadron_forge_batch_edit`, `hadron_forge_write_file`, `hadron_forge_create_file`, `hadron_forge_delete_file`, `hadron_forge_read_blocks`, `hadron_forge_ast_rewrite`, `hadron_forge_tree_checkpoint`, `hadron_forge_git_diff`, `hadron_forge_git_log`\n\
+     - **Inspect, Git & Edit**: `hadron_forge_read_file`, `hadron_forge_list_dir`, `hadron_forge_grep`, `hadron_forge_edit`, `hadron_forge_replace`, `hadron_forge_batch_edit`, `hadron_forge_write_file`, `hadron_forge_create_file`, `hadron_forge_delete_file`, `hadron_forge_read_blocks`, `hadron_forge_ast_rewrite`, `hadron_forge_tree_checkpoint`, `hadron_forge_git_diff`, `hadron_forge_git_log`\n\
      - **Exec, PTY & Profiling**: `hadron_forge_exec` (returns verifiable `[ev-N]` evidence IDs), `hadron_forge_evidence_list`, `hadron_forge_pty_start`, `hadron_forge_pty_write`, `hadron_forge_pty_read`, `hadron_forge_pty_resize`, `hadron_forge_pty_kill`, `hadron_forge_pty_list`, `hadron_forge_process_start`, `hadron_forge_process_logs`, `hadron_forge_process_list`, `hadron_forge_process_send_stdin`, `hadron_forge_process_kill`, `hadron_forge_flamegraph`, `hadron_forge_profile_runner`, `hadron_forge_binary_bloat`, `hadron_forge_benchmark_guard`\n\
      - **Code Intelligence**: `hadron_forge_diagnostics`, `hadron_forge_cargo_tree`, `hadron_forge_symbol_find_callers` (Tier-2 LSP + AST fallback), `hadron_forge_symbol_references`, `hadron_forge_symbol_hierarchy`, `hadron_forge_symbol_document_outline`, `hadron_forge_symbol_definition`, `hadron_forge_lsp_query`, `hadron_forge_ast_slice`, `hadron_forge_semantic_search`, `hadron_forge_semantic_index_status`, `hadron_forge_trace_slicer`, `hadron_forge_blast_radius`\n\
      - **Testing & Verification**: `hadron_forge_audit_diff` (zero-cargo RedTeam/InvariantLinter/ProjectRules diff audit), `hadron_forge_preflight_gate`, `hadron_forge_acceptance_gate`, `hadron_forge_gate_baseline`, `hadron_forge_git_bisect`, `hadron_forge_mock_start`, `hadron_forge_mock_route_add`, `hadron_forge_mock_requests_list`, `hadron_forge_mock_assert`, `hadron_forge_mock_stop`, `hadron_forge_mock_list`, `hadron_forge_security_audit`, `hadron_forge_secret_vault`, `hadron_forge_service_watchdog`, `hadron_forge_vcr`\n\
      - **Preview & Screenshots**: `hadron_forge_screenshot_list`, `hadron_forge_screenshot_prune`, `hadron_forge_preview_launch`\n\
-     - **Nucleus & Swarm**: `hadron_forge_artifact_publish`, `hadron_forge_artifact_read`, `hadron_forge_artifact_list`, `hadron_forge_artifact_delete`, `hadron_forge_query_nucleus`, `hadron_forge_nucleus_distill_lesson`, `hadron_forge_nucleus_promote`, `hadron_forge_nucleus_semantic_search`, `hadron_forge_nucleus_lint`, `hadron_forge_nucleus_graph`, `hadron_forge_invariant_synthesize`, `hadron_forge_research_write`, `hadron_forge_research_list`, `hadron_forge_research_read`, `hadron_forge_scratch_write`, `hadron_forge_scratch_read`, `hadron_forge_scratch_list`, `hadron_forge_clip_put`, `hadron_forge_clip_get`, `hadron_forge_clip_list`, `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts`, `hadron_forge_peers_acquire_lease`, `hadron_forge_peers_release_lease`, `hadron_forge_peers_list_leases`, `hadron_forge_topology_graph`, `hadron_forge_task_scheduler`, `hadron_forge_release_sync`, `hadron_forge_spec_compile`, `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export`, `hadron_forge_scaffold`\n\n";
+     - **Nucleus & Swarm**: `hadron_forge_artifact_publish`, `hadron_forge_artifact_read`, `hadron_forge_artifact_list`, `hadron_forge_artifact_delete`, `hadron_forge_query_nucleus`, `hadron_forge_nucleus_distill_lesson`, `hadron_forge_nucleus_promote`, `hadron_forge_nucleus_semantic_search`, `hadron_forge_nucleus_lint`, `hadron_forge_nucleus_graph`, `hadron_forge_invariant_synthesize`, `hadron_forge_research_write`, `hadron_forge_research_list`, `hadron_forge_research_read`, `hadron_forge_scratch_write`, `hadron_forge_scratch_read`, `hadron_forge_scratch_list`, `hadron_forge_notebook_write`, `hadron_forge_notebook_read`, `hadron_forge_react`, `hadron_forge_clip_put`, `hadron_forge_clip_get`, `hadron_forge_clip_list`, `hadron_forge_peer_inspect`, `hadron_forge_peers_detect_conflicts`, `hadron_forge_peers_acquire_lease`, `hadron_forge_peers_release_lease`, `hadron_forge_peers_list_leases`, `hadron_forge_topology_graph`, `hadron_forge_task_scheduler`, `hadron_forge_release_sync`, `hadron_forge_spec_compile`, `hadron_forge_sqlite_query`, `hadron_forge_sqlite_schema`, `hadron_forge_sqlite_migrate`, `hadron_forge_sqlite_export`, `hadron_forge_scaffold`\n\n";
 
 /// Part A: Immutable, cache-stable prefix consisting of invariants, instructions, and tools.
 ///
@@ -685,6 +685,16 @@ pub fn build_dynamic_suffix(projection: &Projection, self_id: &QuarkId) -> Strin
         }
     }
 
+    // Persistent personal working notebook (`# Note to Self`)
+    if !slim_turn {
+        if let Some(ref notebook) = projection.quark_notebook {
+            if !notebook.trim().is_empty() {
+                p.push_str(notebook.trim());
+                p.push_str("\n\n");
+            }
+        }
+    }
+
     // Declarative Project Gate Rules (.hadron/rules.json) — zero token tax when empty
     if !projection.project_gate_rules.is_empty() {
         p.push_str("# Project Gate Rules\n");
@@ -1028,6 +1038,7 @@ mod roster_energy_tests {
             gate_baseline_summary: None,
             last_turn_outcome: None,
             rotation_handoff: None,
+            quark_notebook: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };
@@ -1119,6 +1130,7 @@ mod roster_energy_tests {
             gate_baseline_summary: None,
             last_turn_outcome: None,
             rotation_handoff: None,
+            quark_notebook: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };
@@ -1198,6 +1210,7 @@ mod roster_energy_tests {
             gate_baseline_summary: None,
             last_turn_outcome: None,
             rotation_handoff: None,
+            quark_notebook: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };

@@ -1458,7 +1458,7 @@ pub fn reconcile_worktree_dot_hadron(wt_path: &Path) -> anyhow::Result<()> {
         return Ok(());
     };
     let shared_hadron = repo_root.join(".hadron");
-    for sub in ["nucleus", "docs", "skills", "preons", "screenshots", "scratch", "artifacts"] {
+    for sub in ["nucleus", "docs", "skills", "preons", "screenshots", "scratch", "artifacts", "notebooks"] {
         let src = nested_hadron.join(sub);
         if let Ok(sub_meta) = std::fs::symlink_metadata(&src) {
             if sub_meta.file_type().is_dir() {

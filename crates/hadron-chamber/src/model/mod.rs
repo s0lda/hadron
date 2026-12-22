@@ -1037,6 +1037,11 @@ pub struct QuarkStats {
     pub total_edits: u64,
     pub total_commands: u64,
     pub total_snapshots: u64,
+    pub landed_commits: u64,
+    pub gate_attempts: u64,
+    pub gate_passes: u64,
+    pub green_streak: u64,
+    pub best_green_streak: u64,
     pub cost_usd: Option<f64>,
     pub context: Option<hadron_lattice::ContextUsage>,
     pub quota: Vec<hadron_lattice::QuotaBucket>,
@@ -1247,6 +1252,10 @@ fn render_row(e: &Event, turn_usages: &HashMap<String, hadron_lattice::Usage>) -
             (format!("force-restart requested{target}"), "reboot")
         }
         Kind::SessionName { name } => (format!("session renamed to \"{name}\""), "session_name"),
+        Kind::Reaction { target, emoji } => {
+            let short: String = target.to_string().chars().take(8).collect();
+            (format!("reacted {emoji} to {short}"), "reaction")
+        }
         Kind::Unknown { kind, .. } => (format!("unrecognized event: {kind}"), "unrecognized"),
     };
     // Always lift a legacy footer out of a message body; a structured receipt wins.

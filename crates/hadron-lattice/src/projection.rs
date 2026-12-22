@@ -137,6 +137,9 @@ pub struct Projection {
     /// One-shot `# Rotation Handoff` section injected once after a context rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_handoff: Option<String>,
+    /// Persistent `# Note to Self` personal notebook section for this quark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quark_notebook: Option<String>,
     /// Active modified/ahead files across sibling quark worktrees `(peer_id, files)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_touched_files: Vec<(String, Vec<String>)>,
@@ -312,6 +315,7 @@ mod tests {
             gate_baseline_summary: None,
             last_turn_outcome: None,
             rotation_handoff: None,
+            quark_notebook: None,
             peer_touched_files: vec![],
             project_gate_rules: vec![],
         };

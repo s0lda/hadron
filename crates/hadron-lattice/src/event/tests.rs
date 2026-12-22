@@ -213,6 +213,39 @@ mod event_tests {
     }
 
     #[test]
+    fn reaction_round_trips_and_sanitizes_emoji() {
+        let target = Ulid::new();
+        let ev = Event::new(
+            Actor::Quark(QuarkId::new("cli-agy")),
+            None,
+            Kind::Reaction {
+                target,
+                emoji: "🔥".into(),
+            },
+        );
+        let line = serde_json::to_string(&ev).unwrap();
+        assert!(line.contains(r#""kind":"reaction""#));
+        assert!(line.contains(r#""emoji":"🔥""#));
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, ev);
+        assert_eq!(
+            back.kind,
+            Kind::Reaction {
+                target,
+                emoji: "🔥".into(),
+            }
+        );
+
+        assert_eq!(sanitize_reaction_emoji("  ✨  ").as_deref(), Some("✨"));
+        assert_eq!(sanitize_reaction_emoji("❤️").as_deref(), Some("❤️"));
+        assert_eq!(sanitize_reaction_emoji(""), None);
+        assert_eq!(sanitize_reaction_emoji("   "), None);
+        assert_eq!(sanitize_reaction_emoji("hi there"), None);
+        assert_eq!(sanitize_reaction_emoji("bad\nemoji"), None);
+        assert_eq!(sanitize_reaction_emoji(&"a".repeat(MAX_REACTION_EMOJI_CHARS + 1)), None);
+    }
+
+    #[test]
     fn null_to_deserializes_as_none() {
         let line = r#"{"v":1,"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","ts":"2026-07-10T14:00:00Z","from":"claude","to":null,"kind":"status","state":"ground"}"#;
         let ev: Event = serde_json::from_str(line).unwrap();

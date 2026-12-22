@@ -34,6 +34,7 @@ impl Channel {
             | Kind::ModeClear
             | Kind::Reboot
             | Kind::SessionName { .. } => Channel::Main,
+            Kind::Reaction { .. } => Channel::Ephemeral,
             Kind::Unknown { kind, .. } if kind == "trace" || kind == "ephemeral" => Channel::Ephemeral,
             _ => Channel::Main,
         }

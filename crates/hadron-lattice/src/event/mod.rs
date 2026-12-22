@@ -167,9 +167,49 @@ pub enum Kind {
     /// live field before truncating it, this event rides along into the archive for
     /// free. The latest one in a field wins, so renaming twice is not an error.
     SessionName { name: String },
+    /// Non-waking lightweight reaction / kudos attached to a prior field event
+    /// (`target` ULID). Toggle semantics are computed purely from append-only parity
+    /// (odd count by the same actor on the same `(target, emoji)` = active; even = off).
+    /// Strictly ignored by routing, wakeups, and exchange backstops.
+    Reaction { target: Ulid, emoji: String },
     /// Any kind this version does not understand. `raw` holds the full set of
     /// non-envelope fields so the event can be re-serialized and displayed.
     Unknown { kind: String, raw: Value },
+}
+
+/// Maximum number of Unicode scalar values permitted in a [`Kind::Reaction`] emoji token.
+pub const MAX_REACTION_EMOJI_CHARS: usize = 16;
+
+/// Default quick-reaction palette shared across Chamber UI and tooling.
+pub const DEFAULT_REACTION_EMOJIS: &[&str] = &["✨", "🔥", "🎯", "🙌", "❤️"];
+
+/// Validate and normalize a reaction emoji token. Rejects empty strings, control
+/// characters, embedded whitespace, or tokens longer than [`MAX_REACTION_EMOJI_CHARS`].
+pub fn sanitize_reaction_emoji(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    if count > MAX_REACTION_EMOJI_CHARS {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl Event {
+    /// Construct a validated, strictly non-waking [`Kind::Reaction`] event targeting
+    /// `target_event_id` (a ULID string) with a sanitized emoji token.
+    pub fn new_reaction(from: Actor, target_event_id: &str, emoji: &str) -> Result<Self, String> {
+        let target = Ulid::from_string(target_event_id.trim())
+            .map_err(|e| format!("invalid target event ULID `{target_event_id}`: {e}"))?;
+        let emoji = sanitize_reaction_emoji(emoji)
+            .ok_or_else(|| format!("invalid reaction emoji `{emoji}`"))?;
+        Ok(Self::new(from, None, Kind::Reaction { target, emoji }))
+    }
 }
 
 /// Maximum number of changed file paths listed inline in an engine verification receipt.
@@ -744,6 +784,11 @@ impl Serialize for Event {
                 m.serialize_entry("kind", "session_name")?;
                 m.serialize_entry("name", name)?;
             }
+            Kind::Reaction { target, emoji } => {
+                m.serialize_entry("kind", "reaction")?;
+                m.serialize_entry("target", target)?;
+                m.serialize_entry("emoji", emoji)?;
+            }
             Kind::Unknown { kind, raw } => {
                 m.serialize_entry("kind", kind)?;
                 if let Value::Object(obj) = raw {
@@ -889,6 +934,10 @@ impl<'de> Deserialize<'de> for Event {
             "reboot" => Kind::Reboot,
             "session_name" => Kind::SessionName {
                 name: take_field(&mut map, "name")?,
+            },
+            "reaction" => Kind::Reaction {
+                target: take_field(&mut map, "target")?,
+                emoji: take_field(&mut map, "emoji")?,
             },
             other => Kind::Unknown {
                 kind: other.to_string(),

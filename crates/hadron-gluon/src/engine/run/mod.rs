@@ -2049,7 +2049,7 @@ impl super::Engine {
     /// before rotating a quark's session at the 70% / 150k context threshold, so its next
     /// fresh session wakes warm with its active branch, modified files, task excerpt, and
     /// any recent gate failure.
-    async fn persist_rotation_handoff(
+    pub(super) async fn persist_rotation_handoff(
         &self,
         target: &QuarkId,
         tree: Option<&TurnTree>,
@@ -2081,6 +2081,20 @@ impl super::Engine {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let scratchpad = hadron_lattice::quark_state::load_quark_notebook(&hadron_dir, target.as_str())
+            .ok()
+            .flatten()
+            .and_then(|nb| {
+                let mut parts = Vec::new();
+                if let Some(mood) = nb.mood.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    parts.push(format!("[mood: {mood}]"));
+                }
+                let note = nb.note.trim();
+                if !note.is_empty() {
+                    parts.push(note.to_string());
+                }
+                (!parts.is_empty()).then(|| parts.join(" "))
+            });
         let handoff = hadron_lattice::quark_state::RotationHandoff {
             schema_version: hadron_lattice::quark_state::QUARK_STATE_SCHEMA_VERSION,
             quark: target.as_str().to_string(),
@@ -2088,7 +2102,7 @@ impl super::Engine {
             modified_files,
             last_task_excerpt,
             last_error_or_gate,
-            scratchpad: None,
+            scratchpad,
             created_at_epoch_secs: now_secs,
         };
         if let Err(e) = hadron_lattice::quark_state::save_rotation_handoff(&hadron_dir, &handoff) {

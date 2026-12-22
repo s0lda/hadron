@@ -8714,6 +8714,144 @@ async fn auto_session_name_does_not_wake_any_quark() {
     );
 }
 
+#[tokio::test]
+async fn reaction_events_are_strictly_non_waking_and_notebook_populates_prompt_and_handoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NotebookCapturingOrch {
+        id: QuarkId,
+        excites: Arc<AtomicUsize>,
+        seen_notebooks: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for NotebookCapturingOrch {
+        fn id(&self) -> QuarkId {
+            self.id.clone()
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Orchestrator
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+            self.excites.fetch_add(1, Ordering::SeqCst);
+            self.seen_notebooks.lock().unwrap().push(turn.quark_notebook);
+            Ok(TurnOutcome {
+                message: Some("All clear.".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hadron_dir = dir.path().join(".hadron");
+    std::fs::create_dir_all(&hadron_dir).unwrap();
+    let field = hadron_dir.join("field.jsonl");
+
+    let orch = QuarkId::new("orch");
+    let worker = QuarkId::new("worker");
+
+    let human_msg = Event::new(
+        Actor::Human,
+        Some(orch.clone()),
+        Kind::Message { body: "check status".into() },
+    );
+    let target_id = human_msg.id;
+    append_event(&field, &human_msg).unwrap();
+
+    // Save a personal notebook for orch before its turn.
+    hadron_lattice::quark_state::save_quark_notebook(
+        &hadron_dir,
+        &hadron_lattice::quark_state::QuarkNotebook {
+            schema_version: hadron_lattice::quark_state::QUARK_STATE_SCHEMA_VERSION,
+            quark: "orch".into(),
+            note: "Track cache warmups across rotations".into(),
+            mood: Some("focused ✨".into()),
+            updated_at_epoch_secs: 100,
+        },
+    )
+    .unwrap();
+
+    let seen_notebooks = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let excites = Arc::new(AtomicUsize::new(0));
+
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![
+            Box::new(NotebookCapturingOrch {
+                id: orch.clone(),
+                excites: Arc::clone(&excites),
+                seen_notebooks: Arc::clone(&seen_notebooks),
+            }),
+            Box::new(MockQuark::repeating(worker.clone(), Flavor::Worker, "unused")),
+        ],
+        5,
+    );
+
+    engine.run_until_quiesce().await.unwrap();
+    assert_eq!(excites.load(Ordering::SeqCst), 1);
+    let captured = seen_notebooks.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    let nb_section = captured[0].as_deref().expect("notebook injected into projection");
+    assert!(nb_section.contains("# Note to Self"));
+    assert!(nb_section.contains("focused ✨"));
+    assert!(nb_section.contains("Track cache warmups across rotations"));
+
+    // Append Kind::Reaction events (from human and quark) and verify zero wakeups.
+    append_event(
+        &field,
+        &Event::new(
+            Actor::Human,
+            None,
+            Kind::Reaction { target: target_id, emoji: "🔥".into() },
+        ),
+    )
+    .unwrap();
+    append_event(
+        &field,
+        &Event::new(
+            Actor::Quark(worker.clone()),
+            Some(orch.clone()),
+            Kind::Reaction { target: target_id, emoji: "✨".into() },
+        ),
+    )
+    .unwrap();
+    let events = read_events(&field).unwrap();
+    assert!(crate::router::next_pending(&events).is_none());
+    assert!(engine.pending_targets(&events).is_empty());
+    assert!(engine
+        .driver_for(
+            &[Event::new(
+                Actor::Human,
+                Some(orch.clone()),
+                Kind::Reaction { target: target_id, emoji: "🔥".into() },
+            )],
+            &orch,
+            None,
+        )
+        .is_none());
+
+    engine.run_until_quiesce().await.unwrap();
+    assert_eq!(
+        excites.load(Ordering::SeqCst),
+        1,
+        "Kind::Reaction must never re-excite any quark"
+    );
+
+    // Rotation handoff must carry the quark's notebook in scratchpad.
+    engine
+        .persist_rotation_handoff(&orch, None, Some(target_id), None)
+        .await;
+    let handoff = hadron_lattice::quark_state::take_rotation_handoff(&hadron_dir, "orch")
+        .unwrap()
+        .expect("rotation handoff written");
+    let scratch = handoff.scratchpad.as_deref().expect("scratchpad populated from notebook");
+    assert!(scratch.contains("[mood: focused ✨]"));
+    assert!(scratch.contains("Track cache warmups across rotations"));
+}
+
 
 
 

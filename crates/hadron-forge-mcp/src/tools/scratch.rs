@@ -28,6 +28,34 @@ pub struct ScratchReadArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScratchListArgs {}
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotebookWriteArgs {
+    /// Quark identifier (`[A-Za-z0-9_-]+`, e.g. "cli-agy" or "acp-agy")
+    pub quark_id: String,
+    /// Personal working note text (pass empty string with no mood to clear the notebook)
+    #[serde(default)]
+    pub note: String,
+    /// Optional short mood / vibe tag shown in Chamber Roster & Quark Home (<= 64 chars)
+    #[serde(default)]
+    pub mood: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotebookReadArgs {
+    /// Quark identifier (`[A-Za-z0-9_-]+`)
+    pub quark_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReactArgs {
+    /// Quark identifier sending the reaction (`[A-Za-z0-9_-]+`)
+    pub quark_id: String,
+    /// ULID of the target field event to react to
+    pub target_event_id: String,
+    /// Short emoji token (e.g. "✨", "🔥", "🎯", "🙌", "❤️")
+    pub emoji: String,
+}
+
 /// Hard cap on a single shared scratch entry read into memory (`16 MiB`).
 const MAX_SCRATCH_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -188,6 +216,112 @@ impl ForgeMcpServer {
             Err(e) => Json(ToolResponse::error(format!("Scratch list task failed: {e}"))),
         }
     }
+
+    #[tool(
+        name = "hadron_forge_notebook_write",
+        description = "Write or clear a quark's persistent personal working notebook and optional mood/vibe (.hadron/notebooks/<quark>.json), automatically carried across turns and context rotations"
+    )]
+    pub async fn notebook_write(
+        &self,
+        Parameters(args): Parameters<NotebookWriteArgs>,
+    ) -> Json<ToolResponse> {
+        let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
+        let quark_id = args.quark_id;
+        let note = args.note;
+        let mood = args.mood;
+
+        let res = tokio::task::spawn_blocking(move || {
+            let safe_id = hadron_lattice::quark_state::sanitize_state_key(quark_id.trim())?.to_string();
+            let clean_note = hadron_lattice::quark_state::sanitize_notebook_note(&note);
+            let clean_mood = hadron_lattice::quark_state::sanitize_notebook_mood(mood.as_deref());
+            if clean_note.is_empty() && clean_mood.is_none() {
+                hadron_lattice::quark_state::clear_quark_notebook(&hadron_dir, &safe_id)?;
+                return Ok::<String, String>(format!("Cleared personal notebook for `{safe_id}`"));
+            }
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let nb = hadron_lattice::quark_state::QuarkNotebook {
+                schema_version: hadron_lattice::quark_state::QUARK_STATE_SCHEMA_VERSION,
+                quark: safe_id.clone(),
+                note: clean_note,
+                mood: clean_mood,
+                updated_at_epoch_secs: now_secs,
+            };
+            hadron_lattice::quark_state::save_quark_notebook(&hadron_dir, &nb)?;
+            Ok(format!("Saved personal notebook for `{safe_id}`"))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(msg)) => Json(ToolResponse::success(Some(msg))),
+            Ok(Err(e)) => Json(ToolResponse::error(format!("Failed to write notebook: {e}"))),
+            Err(e) => Json(ToolResponse::error(format!("Notebook write task failed: {e}"))),
+        }
+    }
+
+    #[tool(
+        name = "hadron_forge_notebook_read",
+        description = "Read a quark's persistent personal working notebook and mood (.hadron/notebooks/<quark>.json)"
+    )]
+    pub async fn notebook_read(
+        &self,
+        Parameters(args): Parameters<NotebookReadArgs>,
+    ) -> Json<ToolResponse> {
+        let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
+        let quark_id = args.quark_id;
+
+        let res = tokio::task::spawn_blocking(move || {
+            let safe_id = hadron_lattice::quark_state::sanitize_state_key(quark_id.trim())?;
+            hadron_lattice::quark_state::load_quark_notebook(&hadron_dir, safe_id)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(Some(nb))) => {
+                let json = serde_json::to_string_pretty(&nb).unwrap_or_else(|_| "{}".to_string());
+                Json(ToolResponse::success(Some(json)))
+            }
+            Ok(Ok(None)) => Json(ToolResponse::success(Some("{}".to_string()))),
+            Ok(Err(e)) => Json(ToolResponse::error(format!("Failed to read notebook: {e}"))),
+            Err(e) => Json(ToolResponse::error(format!("Notebook read task failed: {e}"))),
+        }
+    }
+
+    #[tool(
+        name = "hadron_forge_react",
+        description = "Append a strictly non-waking emoji reaction/kudos event to .hadron/field.jsonl targeting a prior field event ULID"
+    )]
+    pub async fn react(&self, Parameters(args): Parameters<ReactArgs>) -> Json<ToolResponse> {
+        let hadron_dir = hadron_forge::nucleus::derive_shared_hadron_dir(self.root.path());
+        let quark_id = args.quark_id;
+        let target_event_id = args.target_event_id;
+        let emoji = args.emoji;
+
+        let res = tokio::task::spawn_blocking(move || {
+            let safe_id = hadron_lattice::quark_state::sanitize_state_key(quark_id.trim())?;
+            let ev = hadron_lattice::Event::new_reaction(
+                hadron_lattice::Actor::Quark(hadron_lattice::QuarkId::new(safe_id)),
+                &target_event_id,
+                &emoji,
+            )?;
+            let field_path = hadron_dir.join("field.jsonl");
+            hadron_lattice::io::append_event(&field_path, &ev)
+                .map_err(|e| format!("append_event failed: {e}"))?;
+            Ok::<String, String>(format!(
+                "Reacted with {emoji} on {} as `{safe_id}`",
+                target_event_id.trim()
+            ))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(msg)) => Json(ToolResponse::success(Some(msg))),
+            Ok(Err(e)) => Json(ToolResponse::error(format!("Failed to react: {e}"))),
+            Err(e) => Json(ToolResponse::error(format!("React task failed: {e}"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,5 +426,103 @@ mod tests {
         assert_eq!(read_scratch_bounded(&dir.path().join("missing.md"), 10).unwrap(), None);
         let err = read_scratch_bounded(&file, 9).unwrap_err();
         assert!(err.contains("exceeds 9 byte limit"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn notebook_and_react_mcp_tools_round_trip_and_validate() {
+        let dir = tempdir().unwrap();
+        let server = ForgeMcpServer::new(dir.path());
+
+        // Write notebook
+        let w = server
+            .notebook_write(Parameters(NotebookWriteArgs {
+                quark_id: "cli-agy".into(),
+                note: "Remember: check WSL UNC paths".into(),
+                mood: Some("dialed in 🎯".into()),
+            }))
+            .await;
+        assert!(w.0.ok, "notebook write should succeed: {:?}", w.0);
+
+        // Read notebook
+        let r = server
+            .notebook_read(Parameters(NotebookReadArgs {
+                quark_id: "cli-agy".into(),
+            }))
+            .await;
+        assert!(r.0.ok);
+        let body = r.0.blocks.unwrap();
+        assert!(body.contains("Remember: check WSL UNC paths"));
+        assert!(body.contains("dialed in 🎯"));
+
+        // Reject traversal in quark_id
+        let bad = server
+            .notebook_write(Parameters(NotebookWriteArgs {
+                quark_id: "../escape".into(),
+                note: "nope".into(),
+                mood: None,
+            }))
+            .await;
+        assert!(!bad.0.ok);
+
+        // Clear notebook via empty note & mood
+        let c = server
+            .notebook_write(Parameters(NotebookWriteArgs {
+                quark_id: "cli-agy".into(),
+                note: "   ".into(),
+                mood: None,
+            }))
+            .await;
+        assert!(c.0.ok);
+        let r_after = server
+            .notebook_read(Parameters(NotebookReadArgs {
+                quark_id: "cli-agy".into(),
+            }))
+            .await;
+        assert_eq!(r_after.0.blocks.unwrap(), "{}");
+
+        // React appends a non-waking Kind::Reaction to .hadron/field.jsonl
+        let seed = hadron_lattice::Event::new(
+            hadron_lattice::Actor::Human,
+            None,
+            hadron_lattice::Kind::Message { body: "nice!".into() },
+        );
+        let target_str = seed.id.to_string();
+        let react_ok = server
+            .react(Parameters(ReactArgs {
+                quark_id: "cli-agy".into(),
+                target_event_id: target_str.clone(),
+                emoji: "🔥".into(),
+            }))
+            .await;
+        assert!(react_ok.0.ok, "react should succeed: {:?}", react_ok.0);
+
+        let events = hadron_lattice::io::read_events(&dir.path().join(".hadron/field.jsonl")).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            hadron_lattice::Kind::Reaction {
+                target: seed.id,
+                emoji: "🔥".into(),
+            }
+        );
+
+        // Reject invalid ULID and invalid emoji
+        let bad_ulid = server
+            .react(Parameters(ReactArgs {
+                quark_id: "cli-agy".into(),
+                target_event_id: "not-a-ulid".into(),
+                emoji: "🔥".into(),
+            }))
+            .await;
+        assert!(!bad_ulid.0.ok);
+
+        let bad_emoji = server
+            .react(Parameters(ReactArgs {
+                quark_id: "cli-agy".into(),
+                target_event_id: target_str,
+                emoji: "has spaces".into(),
+            }))
+            .await;
+        assert!(!bad_emoji.0.ok);
     }
 }

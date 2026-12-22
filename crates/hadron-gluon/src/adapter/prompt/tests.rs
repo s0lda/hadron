@@ -41,6 +41,7 @@ fn projection(task: &str) -> Projection {
         gate_baseline_summary: None,
         last_turn_outcome: None,
         rotation_handoff: None,
+        quark_notebook: None,
         peer_touched_files: vec![],
         project_gate_rules: vec![],
     }
@@ -1297,9 +1298,12 @@ fn build_dynamic_suffix_renders_baseline_outcome_handoff_and_peer_activity() {
     proj.gate_baseline_summary = Some("Gate baseline main@abcdef12: PASSED `cargo test`".into());
     proj.last_turn_outcome = Some("Last turn outcome: landed (commit abcdef12)".into());
     proj.rotation_handoff = Some("# Rotation Handoff\n- **Branch**: `quark/agy/01`".into());
+    proj.quark_notebook = Some("# Note to Self\n- **Mood / Vibe**: crisp\nRemember to check cache".into());
     proj.peer_touched_files = vec![("opus".to_string(), vec!["src/lib.rs".to_string()])];
 
     let suffix = build_dynamic_suffix(&proj, &QuarkId::new("agy"));
+    assert!(suffix.contains("# Note to Self"));
+    assert!(suffix.contains("Remember to check cache"));
     assert!(suffix.contains("# Cached Gate Baseline\nGate baseline main@abcdef12"));
     assert!(suffix.contains("# Last Turn Outcome\nLast turn outcome: landed"));
     assert!(suffix.contains("# Rotation Handoff\n- **Branch**: `quark/agy/01`"));
