@@ -27,7 +27,7 @@ pub fn read_file(
     limit: Option<usize>,
 ) -> Result<FileSlice, ForgeError> {
     let full_path = resolve_jailed_path(root, rel_path)?;
-    let content = std::fs::read_to_string(&full_path).map_err(|_| ForgeError::NotFound)?;
+    let content = crate::file::read_bounded_text(&full_path, crate::file::MAX_FORGE_FILE_BYTES)?;
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
     let start_idx = offset.unwrap_or(1).max(1) - 1;
@@ -117,8 +117,16 @@ fn grep_walk(
     Ok(())
 }
 
-fn grep_file(path: &Path, canonical_root: &Path, pattern: &str, matches: &mut Vec<GrepMatch>) {
-    let Ok(content) = std::fs::read_to_string(path) else { return };
+fn grep_file_bounded(
+    path: &Path,
+    canonical_root: &Path,
+    pattern: &str,
+    max_bytes: usize,
+    matches: &mut Vec<GrepMatch>,
+) {
+    let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) else {
+        return;
+    };
     let rel = path
         .strip_prefix(canonical_root)
         .unwrap_or(path)
@@ -133,6 +141,10 @@ fn grep_file(path: &Path, canonical_root: &Path, pattern: &str, matches: &mut Ve
             });
         }
     }
+}
+
+fn grep_file(path: &Path, canonical_root: &Path, pattern: &str, matches: &mut Vec<GrepMatch>) {
+    grep_file_bounded(path, canonical_root, pattern, crate::file::MAX_FORGE_FILE_BYTES, matches);
 }
 
 #[cfg(test)]
@@ -209,5 +221,20 @@ mod tests {
             grep(&root, "needle", Some("../")),
             Err(ForgeError::OutsideRoot)
         ));
+    }
+
+    #[test]
+    fn grep_file_bounded_skips_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("huge.txt");
+        std::fs::write(&file, "needle in a large file").unwrap();
+
+        let mut skipped = Vec::new();
+        grep_file_bounded(&file, dir.path(), "needle", 8, &mut skipped);
+        assert!(skipped.is_empty());
+
+        let mut matched = Vec::new();
+        grep_file_bounded(&file, dir.path(), "needle", 64, &mut matched);
+        assert_eq!(matched.len(), 1);
     }
 }

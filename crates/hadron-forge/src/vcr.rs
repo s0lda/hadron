@@ -183,20 +183,18 @@ fn validate_cassette_name(name: &str) -> Result<(), ForgeError> {
 const MAX_CASSETTE_BYTES: usize = 32 * 1024 * 1024;
 
 fn read_bounded_cassette_json(path: &std::path::Path, name: &str, max_bytes: usize) -> Result<String, ForgeError> {
-    use std::io::Read;
-    let file = fs::File::open(path)
-        .map_err(|e| ForgeError::Io(format!("Failed reading cassette {name}: {e}")))?;
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| ForgeError::Io(format!("Failed reading cassette {name}: {e}")))?;
-    if bytes.len() > max_bytes {
-        return Err(ForgeError::Rejected(format!(
-            "Cassette '{name}' exceeds {max_bytes} byte limit"
-        )));
-    }
-    String::from_utf8(bytes)
-        .map_err(|e| ForgeError::Rejected(format!("Cassette '{name}' is not valid UTF-8: {e}")))
+    use hadron_lattice::json_store::BoundedReadError;
+    hadron_lattice::json_store::read_bounded_utf8(path, max_bytes).map_err(|err| match err {
+        BoundedReadError::TooLarge { .. } => {
+            ForgeError::Rejected(format!("Cassette '{name}' exceeds {max_bytes} byte limit"))
+        }
+        BoundedReadError::InvalidUtf8 { source, .. } => {
+            ForgeError::Rejected(format!("Cassette '{name}' is not valid UTF-8: {source}"))
+        }
+        BoundedReadError::Io { source, .. } => {
+            ForgeError::Io(format!("Failed reading cassette {name}: {source}"))
+        }
+    })
 }
 
 fn canonical_cassette_file(

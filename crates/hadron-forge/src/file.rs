@@ -194,6 +194,18 @@ fn resolve(root: &Root, rel_path: &str, need_write: bool) -> Result<PathBuf, For
     Ok(resolved)
 }
 
+/// Maximum file size read by `hadron-forge` text inspection and edit operations.
+pub(crate) const MAX_FORGE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> Result<String, ForgeError> {
+    use hadron_lattice::json_store::BoundedReadError;
+    hadron_lattice::json_store::read_bounded_utf8(path, max_bytes).map_err(|err| match err {
+        BoundedReadError::Io { .. } if err.is_not_found() => ForgeError::NotFound,
+        BoundedReadError::Io { .. } => ForgeError::Io(err.into_io_error().to_string()),
+        other => ForgeError::Rejected(other.to_string()),
+    })
+}
+
 fn atomic_write(path: &Path, content: &str) -> Result<(), ForgeError> {
     hadron_lattice::json_store::write_text_atomic(path, content).map_err(ForgeError::Io)
 }
@@ -209,7 +221,7 @@ pub fn apply_block_edit(
     if lang == Lang::Opaque {
         return Err(ForgeError::NotHashable);
     }
-    let source = std::fs::read_to_string(&full_path).map_err(|_| ForgeError::NotFound)?;
+    let source = read_bounded_text(&full_path, MAX_FORGE_FILE_BYTES)?;
     let edit = HashedEdit {
         target_hash: target_hash.to_string(),
         new_text: new_text.to_string(),
@@ -251,7 +263,7 @@ pub fn write_file_cas(
 ) -> Result<EditReport, ForgeError> {
     let full_path = resolve_jailed_path_for_write(root, rel_path)?;
     if let Some(expected) = expected_hash {
-        let current = std::fs::read_to_string(&full_path).map_err(|_| ForgeError::NotFound)?;
+        let current = read_bounded_text(&full_path, MAX_FORGE_FILE_BYTES)?;
         if !cas_hash_matches(&current, expected) {
             let cur_hash = short_hash(&current);
             return Err(ForgeError::Rejected(format!(
@@ -279,7 +291,7 @@ pub fn delete_file_cas(
         return Err(ForgeError::NotFound);
     }
     if let Some(expected) = expected_hash {
-        let current = std::fs::read_to_string(&full_path).map_err(|e| ForgeError::Io(e.to_string()))?;
+        let current = read_bounded_text(&full_path, MAX_FORGE_FILE_BYTES)?;
         if !cas_hash_matches(&current, expected) {
             let cur_hash = short_hash(&current);
             return Err(ForgeError::Rejected(format!(
@@ -293,7 +305,7 @@ pub fn delete_file_cas(
 
 pub fn read_blocks(root: &Root, rel_path: &str) -> Result<EditReport, ForgeError> {
     let full_path = resolve_jailed_path(root, rel_path)?;
-    let current = std::fs::read_to_string(&full_path).map_err(|_| ForgeError::NotFound)?;
+    let current = read_bounded_text(&full_path, MAX_FORGE_FILE_BYTES)?;
     let lang = lang_for_path(rel_path);
     let blocks = if lang != Lang::Opaque {
         annotate_lang(&current, lang)
@@ -686,5 +698,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty(), "stray temp files left behind: {leftover_tmps:?}");
+    }
+
+    #[test]
+    fn read_bounded_text_rejects_oversized_and_preserves_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        std::fs::write(&path, "0123456789").unwrap();
+
+        assert_eq!(read_bounded_text(&path, 10).unwrap(), "0123456789");
+        assert!(matches!(
+            read_bounded_text(&path, 9),
+            Err(ForgeError::Rejected(msg)) if msg.contains("exceeds 9 byte limit")
+        ));
+        assert_eq!(
+            read_bounded_text(&dir.path().join("missing.txt"), 10).unwrap_err(),
+            ForgeError::NotFound
+        );
     }
 }

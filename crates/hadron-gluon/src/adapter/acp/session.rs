@@ -637,19 +637,6 @@ fn resolve_jailed_screenshot_in_cwd(cwd: &Path, rel: &str) -> Option<PathBuf> {
     Some(canon_file)
 }
 
-fn read_bounded_screenshot_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > max_bytes {
-        return None;
-    }
-    Some(bytes)
-}
-
 fn extract_screenshot_images_from_texts(
     cwd: &Path,
     texts: &[&str],
@@ -671,7 +658,8 @@ fn extract_screenshot_images_from_texts(
             let Some(canon_file) = resolve_jailed_screenshot_in_cwd(cwd, m.as_str()) else {
                 continue;
             };
-            let Some(bytes) = read_bounded_screenshot_bytes(&canon_file, max_bytes) else {
+            let Ok(bytes) = hadron_lattice::json_store::read_bounded_bytes(&canon_file, max_bytes)
+            else {
                 continue;
             };
             let b64 = base64_encode(&bytes);

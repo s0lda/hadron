@@ -178,6 +178,66 @@ fn language_id(rel_path: &str) -> &'static str {
     }
 }
 
+type PendingRequestMap = Arc<RwLock<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
+
+async fn fail_all_pending(pending: &PendingRequestMap, err: &str) {
+    let mut map = pending.write().await;
+    for (_, tx) in map.drain() {
+        let _ = tx.send(Err(err.to_string()));
+    }
+}
+
+async fn run_lsp_reader_loop<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    pending_requests: PendingRequestMap,
+    reply_tx: tokio::sync::mpsc::Sender<String>,
+) {
+    let mut reader = BufReader::new(reader);
+    loop {
+        let body_buf = match read_lsp_frame(&mut reader).await {
+            Ok(Some(buf)) => buf,
+            Ok(None) => {
+                fail_all_pending(
+                    &pending_requests,
+                    "LSP server closed stdout unexpectedly (EOF)",
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                fail_all_pending(&pending_requests, &err).await;
+                return;
+            }
+        };
+
+        if let Ok(val) = serde_json::from_slice::<Value>(&body_buf) {
+            // A message with a `method` is the server talking to us (a request
+            // such as `window/workDoneProgress/create`, or a notification). Its
+            // `id` lives in the server's id space, so it must never resolve one of
+            // our pending requests. Requests get a null result so the server is
+            // not left waiting.
+            if val.get("method").is_some() {
+                if let Some(id) = val.get("id") {
+                    let ack = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": null });
+                    let _ = reply_tx.send(ack.to_string()).await;
+                }
+                continue;
+            }
+            if let Some(id) = val.get("id").and_then(|i| i.as_i64()) {
+                let mut map = pending_requests.write().await;
+                if let Some(sender) = map.remove(&id) {
+                    if let Some(err) = val.get("error") {
+                        let _ = sender.send(Err(err.to_string()));
+                    } else {
+                        let result = val.get("result").cloned().unwrap_or(Value::Null);
+                        let _ = sender.send(Ok(result));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl GenericLspClient {
     /// Create a mock LSP client for fast unit tests without external binaries.
     #[cfg(test)]
@@ -248,48 +308,7 @@ impl GenericLspClient {
         // Reader task: parse Content-Length headers and dispatch responses
         let pending_clone = Arc::clone(&pending_requests);
         let reply_tx = writer_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let body_buf = match read_lsp_frame(&mut reader).await {
-                    Ok(Some(buf)) => buf,
-                    Ok(None) => return,
-                    Err(err) => {
-                        let mut map = pending_clone.write().await;
-                        for (_, tx) in map.drain() {
-                            let _ = tx.send(Err(err.clone()));
-                        }
-                        return;
-                    }
-                };
-
-                if let Ok(val) = serde_json::from_slice::<Value>(&body_buf) {
-                    // A message with a `method` is the server talking to us (a request
-                    // such as `window/workDoneProgress/create`, or a notification). Its
-                    // `id` lives in the server's id space, so it must never resolve one of
-                    // our pending requests. Requests get a null result so the server is
-                    // not left waiting.
-                    if val.get("method").is_some() {
-                        if let Some(id) = val.get("id") {
-                            let ack = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": null });
-                            let _ = reply_tx.send(ack.to_string()).await;
-                        }
-                        continue;
-                    }
-                    if let Some(id) = val.get("id").and_then(|i| i.as_i64()) {
-                        let mut map = pending_clone.write().await;
-                        if let Some(sender) = map.remove(&id) {
-                            if let Some(err) = val.get("error") {
-                                let _ = sender.send(Err(err.to_string()));
-                            } else {
-                                let result = val.get("result").cloned().unwrap_or(Value::Null);
-                                let _ = sender.send(Ok(result));
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        tokio::spawn(run_lsp_reader_loop(stdout, pending_clone, reply_tx));
 
         let client = Self {
             next_request_id: Arc::new(AtomicI64::new(1)),
@@ -873,6 +892,44 @@ mod tests {
         assert!(
             err.contains("truncated mid-headers"),
             "expected mid-header truncation error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lsp_reader_loop_drains_pending_requests_on_eof_and_error() {
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(4);
+
+        // 1. Clean EOF drains all pending requests immediately with an EOF message.
+        let pending: PendingRequestMap = Arc::new(RwLock::new(HashMap::new()));
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        {
+            let mut map = pending.write().await;
+            map.insert(1, tx1);
+            map.insert(2, tx2);
+        }
+        run_lsp_reader_loop(tokio::io::empty(), Arc::clone(&pending), reply_tx.clone()).await;
+        assert!(pending.read().await.is_empty());
+        let err1 = tokio::time::timeout(Duration::from_secs(2), rx1)
+            .await
+            .expect("EOF must resolve pending request without waiting for timeout")
+            .unwrap()
+            .unwrap_err();
+        let err2 = rx2.await.unwrap().unwrap_err();
+        assert!(err1.contains("EOF"), "expected EOF error, got: {err1}");
+        assert!(err2.contains("EOF"), "expected EOF error, got: {err2}");
+
+        // 2. Frame error drains all pending requests immediately with the frame error.
+        let pending: PendingRequestMap = Arc::new(RwLock::new(HashMap::new()));
+        let (tx3, rx3) = oneshot::channel();
+        pending.write().await.insert(3, tx3);
+        let malformed = b"Content-Length: 2\r\n";
+        run_lsp_reader_loop(malformed.as_slice(), Arc::clone(&pending), reply_tx).await;
+        assert!(pending.read().await.is_empty());
+        let err3 = rx3.await.unwrap().unwrap_err();
+        assert!(
+            err3.contains("truncated mid-headers"),
+            "expected truncation error, got: {err3}"
         );
     }
 }

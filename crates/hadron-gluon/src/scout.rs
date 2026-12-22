@@ -4,7 +4,6 @@
 //! files without allocating persistent git worktrees or durable roster seats.
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -76,18 +75,6 @@ fn should_skip_dir(name: &str, rel_prefix: &str) -> bool {
         || name == ".hadron"
 }
 
-fn read_bounded_scout_file<R: Read>(reader: R, max_bytes: u64, size_hint: u64) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(size_hint.min(max_bytes) as usize);
-    reader
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > max_bytes {
-        return None;
-    }
-    Some(buf)
-}
-
 fn scan_repo_sync(repo_root: &Path, tokens: &[String]) -> (usize, Vec<(usize, String)>) {
     let mut files_scanned = 0usize;
     let mut scored_hits: Vec<(usize, String)> = Vec::new();
@@ -137,10 +124,10 @@ fn scan_repo_sync(repo_root: &Path, tokens: &[String]) -> (usize, Vec<(usize, St
                 continue;
             }
 
-            let Ok(file) = fs::File::open(&path) else {
-                continue;
-            };
-            let Some(buf) = read_bounded_scout_file(file, MAX_SCOUT_FILE_BYTES, meta.len()) else {
+            let Ok(buf) = hadron_lattice::json_store::read_bounded_bytes(
+                &path,
+                MAX_SCOUT_FILE_BYTES as usize,
+            ) else {
                 continue;
             };
             let probe_len = buf.len().min(4096);
@@ -240,18 +227,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_bounded_scout_file_rejects_post_stat_growth_past_cap() {
-        let exact = vec![b'a'; 16];
-        assert_eq!(
-            read_bounded_scout_file(std::io::Cursor::new(&exact), 16, 4).as_deref(),
-            Some(exact.as_slice())
-        );
+    fn scan_repo_sync_skips_files_exceeding_max_scout_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.rs");
+        let big = dir.path().join("big.rs");
+        fs::write(&small, "fn needle_hit() {}\n").unwrap();
+        let mut big_content = vec![b'a'; (MAX_SCOUT_FILE_BYTES as usize) + 1];
+        big_content[..10].copy_from_slice(b"needle_hit");
+        fs::write(&big, big_content).unwrap();
 
-        // Simulates a file that grew between metadata() (`size_hint = 4`) and read_to_end().
-        let grown = vec![b'b'; 32];
-        assert_eq!(
-            read_bounded_scout_file(std::io::Cursor::new(&grown), 16, 4),
-            None
-        );
+        let (scanned, hits) = scan_repo_sync(dir.path(), &["needle_hit".to_string()]);
+        assert_eq!(scanned, 1);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.starts_with("small.rs:"));
     }
 }

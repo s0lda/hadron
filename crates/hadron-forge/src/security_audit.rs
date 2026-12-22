@@ -96,6 +96,10 @@ pub struct SecurityAuditReport {
     pub summary: String,
 }
 
+fn read_audit_file_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    hadron_lattice::json_store::read_bounded_utf8(path, max_bytes).ok()
+}
+
 /// Executes static security and secret audit across project files.
 pub fn run_security_audit(
     root: &Root,
@@ -137,9 +141,9 @@ pub fn run_security_audit(
             Err(_) => file_path.to_string_lossy().to_string(),
         };
 
-        let content = match std::fs::read_to_string(file_path) {
-            Ok(c) => c,
-            Err(_) => continue, // Skip binaries or non-UTF-8 files
+        let content = match read_audit_file_bounded(file_path, crate::file::MAX_FORGE_FILE_BYTES) {
+            Some(c) => c,
+            None => continue, // Skip binaries, non-UTF-8, or oversized files
         };
 
         scan_file_content(&rel_file, &content, config, &mut findings);
@@ -436,5 +440,16 @@ fn get_user(id: u64) {
         let sanitized = sanitize_snippet(&input);
         assert!(sanitized.ends_with("...[REDACTED]"));
         assert!(sanitized.starts_with(&format!("{}🚀", "a".repeat(29))));
+    }
+
+    #[test]
+    fn read_audit_file_bounded_skips_oversized_file() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("big.txt");
+        let content = "secret-line-content";
+        std::fs::write(&file, content).unwrap();
+
+        assert_eq!(read_audit_file_bounded(&file, content.len()).as_deref(), Some(content));
+        assert_eq!(read_audit_file_bounded(&file, content.len() - 1), None);
     }
 }

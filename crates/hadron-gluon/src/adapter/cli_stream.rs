@@ -420,6 +420,22 @@ pub fn read_agy_transcript_latest_error_message(conversation_id: &str) -> Option
     read_agy_transcript_latest_error_message_in(conversation_id, None)
 }
 
+const MAX_AGY_TRANSCRIPT_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_agy_transcript_file(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    match hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.is_too_large() => {
+            eprintln!(
+                "[hadron-gluon] skipping oversized agy transcript {} (>{max_bytes} bytes)",
+                path.display()
+            );
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn read_agy_transcript_latest_error_message_in(
     conversation_id: &str,
     work_dir: Option<&std::path::Path>,
@@ -438,7 +454,7 @@ pub fn read_agy_transcript_latest_error_message_in(
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if let Ok(contents) = std::fs::read_to_string(&path) {
+            if let Some(contents) = read_agy_transcript_file(&path, MAX_AGY_TRANSCRIPT_BYTES) {
                 if let Some(err_msg) = parse_transcript_latest_error_message(&contents) {
                     return Some(err_msg);
                 }
@@ -466,7 +482,7 @@ fn read_agy_transcript_context_used_in(
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if let Ok(contents) = std::fs::read_to_string(&path) {
+            if let Some(contents) = read_agy_transcript_file(&path, MAX_AGY_TRANSCRIPT_BYTES) {
                 if let Some(used) = parse_transcript_context_used(&contents) {
                     return Some(used);
                 }
@@ -842,6 +858,23 @@ mod tests {
                 .iter()
                 .any(|p| p == std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake")),
             "WSL UNC work_dir must resolve the WSL user home for transcript lookup, got: {homes:?}"
+        );
+    }
+
+    #[test]
+    fn read_agy_transcript_file_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let line = r#"{"step_index":0,"type":"ERROR","message":"boom"}"#;
+        std::fs::write(&path, line).unwrap();
+
+        assert_eq!(read_agy_transcript_file(&path, line.len()).as_deref(), Some(line));
+        assert_eq!(read_agy_transcript_file(&path, line.len() - 1), None);
+        assert_eq!(
+            parse_transcript_latest_error_message(
+                &read_agy_transcript_file(&path, MAX_AGY_TRANSCRIPT_BYTES).unwrap()
+            ),
+            Some("boom".to_string())
         );
     }
 }

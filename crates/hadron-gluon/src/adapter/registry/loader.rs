@@ -391,13 +391,32 @@ fn trigger_background_registry_refresh_if_stale() {
         });
 }
 
-fn read_registry_file(
+const MAX_REGISTRY_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_registry_file_bounded(
     path: &std::path::Path,
+    max_bytes: usize,
 ) -> Option<(AcpRegistryData, Option<std::time::SystemTime>)> {
-    let contents = fs::read_to_string(path).ok()?;
+    let contents = match hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) {
+        Ok(contents) => contents,
+        Err(err) if err.is_too_large() => {
+            eprintln!(
+                "[hadron-gluon] skipping oversized ACP registry {} (>{max_bytes} bytes)",
+                path.display()
+            );
+            return None;
+        }
+        Err(_) => return None,
+    };
     let data = parse_registry_json(&contents).ok()?;
     let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
     Some((data, mtime))
+}
+
+fn read_registry_file(
+    path: &std::path::Path,
+) -> Option<(AcpRegistryData, Option<std::time::SystemTime>)> {
+    read_registry_file_bounded(path, MAX_REGISTRY_FILE_BYTES)
 }
 
 /// Read cached registry data from disk (`~/.hadron/acp_registry.json`, Zed fallback,
@@ -595,5 +614,16 @@ mod tests {
         assert_eq!(fallback_path_for(None, None, "linux"), None);
         assert_eq!(fallback_path_for(None, None, "macos"), None);
         assert_eq!(fallback_path_for(None, None, "windows"), None);
+    }
+
+    #[test]
+    fn read_registry_file_bounded_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.json");
+        let payload = r#"{"version":"1.0","agents":[]}"#;
+        fs::write(&path, payload).unwrap();
+
+        assert!(read_registry_file_bounded(&path, payload.len()).is_some());
+        assert!(read_registry_file_bounded(&path, payload.len() - 1).is_none());
     }
 }
