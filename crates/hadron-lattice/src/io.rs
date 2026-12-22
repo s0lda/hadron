@@ -14,6 +14,11 @@ use crate::Event;
 /// or unterminated first line in `field.jsonl` cannot trigger unbounded allocation.
 const MAX_FIRST_LINE_FINGERPRINT_BYTES: usize = 64 * 1024;
 
+/// Maximum byte length of a single `field.jsonl` line (including trailing `\n`)
+/// accepted by [`read_new`]. Protects streaming ledger reads from OOM on corrupt
+/// or unterminated multi-megabyte lines.
+pub const MAX_FIELD_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 struct CachedField {
     offset: u64,
@@ -194,6 +199,15 @@ pub fn read_new(path: &Path, offset: u64) -> std::io::Result<(Vec<Event>, u64)> 
 fn read_new_with_warning_sink(
     path: &Path,
     offset: u64,
+    on_warn: impl FnMut(&str),
+) -> std::io::Result<(Vec<Event>, u64)> {
+    read_new_bounded_with_warning_sink(path, offset, MAX_FIELD_LINE_BYTES, on_warn)
+}
+
+fn read_new_bounded_with_warning_sink(
+    path: &Path,
+    offset: u64,
+    max_line_bytes: usize,
     mut on_warn: impl FnMut(&str),
 ) -> std::io::Result<(Vec<Event>, u64)> {
     let mut file = match File::open(path) {
@@ -202,24 +216,38 @@ fn read_new_with_warning_sink(
         Err(e) => return Err(e),
     };
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-
-    // Consume only up to and including the last newline; anything after it is a
-    // torn final line we must not parse yet.
-    let last_nl = match buf.iter().rposition(|&b| b == b'\n') {
-        Some(i) => i,
-        None => return Ok((Vec::new(), offset)), // no complete line yet
-    };
-    let complete = &buf[..=last_nl];
-    let consumed = complete.len() as u64;
-
+    let mut reader = BufReader::new(file);
     let mut out = Vec::new();
-    let mut line_offset = offset;
-    for line in complete.split(|&b| b == b'\n') {
-        let this_offset = line_offset;
-        line_offset = line_offset.saturating_add(line.len() as u64 + 1);
-        let text = match std::str::from_utf8(line) {
+    let mut line_buf = Vec::new();
+    let mut next_offset = offset;
+    let line_limit = (max_line_bytes as u64).saturating_add(1);
+
+    loop {
+        line_buf.clear();
+        let n = (&mut reader).take(line_limit).read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let has_newline = line_buf.last() == Some(&b'\n');
+        if line_buf.len() > max_line_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "ledger line in {} at byte {next_offset} exceeds {max_line_bytes} byte limit",
+                    path.display()
+                ),
+            ));
+        }
+        if !has_newline {
+            // Torn final line (EOF before '\n'): leave unread so the next call
+            // picks it up once the writer finishes flushing the newline.
+            break;
+        }
+        let this_offset = next_offset;
+        next_offset = next_offset.saturating_add(n as u64);
+
+        let raw_line = &line_buf[..line_buf.len() - 1];
+        let text = match std::str::from_utf8(raw_line) {
             Ok(t) => t.trim(),
             Err(err) => {
                 on_warn(&format!(
@@ -249,7 +277,7 @@ fn read_new_with_warning_sink(
             }
         }
     }
-    Ok((out, offset + consumed))
+    Ok((out, next_offset))
 }
 
 #[cfg(test)]
@@ -579,5 +607,42 @@ mod tests {
         // Second call hits the cache cleanly with matching bounded byte fingerprint.
         let cached = read_events(&path).unwrap();
         assert_eq!(cached, vec![valid]);
+    }
+
+    #[test]
+    fn read_new_streaming_handles_torn_lines_crlf_exact_cap_and_oversized_rejection() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("stream.jsonl");
+        let e1 = Event::new(Actor::Human, None, Kind::Message { body: "one".into() });
+        let e2 = Event::new(Actor::Human, None, Kind::Message { body: "two".into() });
+        let line1 = format!("{}\r\n", serde_json::to_string(&e1).unwrap());
+        let line2 = format!("{}\n", serde_json::to_string(&e2).unwrap());
+
+        // Write line1 + partial torn prefix of line2.
+        let split_at = line2.len() / 2;
+        std::fs::write(&path, format!("{line1}{}", &line2[..split_at])).unwrap();
+
+        // Exact line cap accepts line1 and stops before the torn tail without advancing past line1.
+        let exact_cap = line1.len().max(line2.len());
+        let (evs1, off1) =
+            read_new_bounded_with_warning_sink(&path, 0, exact_cap, |_| {}).unwrap();
+        assert_eq!(evs1, vec![e1]);
+        assert_eq!(off1, line1.len() as u64);
+
+        // Complete the torn line2 and resume from off1.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(line2[split_at..].as_bytes()).unwrap();
+        let (evs2, off2) =
+            read_new_bounded_with_warning_sink(&path, off1, exact_cap, |_| {}).unwrap();
+        assert_eq!(evs2, vec![e2]);
+        assert_eq!(off2, (line1.len() + line2.len()) as u64);
+
+        // A single line exceeding max_line_bytes returns InvalidData instead of unbounded allocation.
+        let oversize_path = dir.path().join("oversize.jsonl");
+        std::fs::write(&oversize_path, format!("{}\n", "x".repeat(200))).unwrap();
+        let err = read_new_bounded_with_warning_sink(&oversize_path, 0, 128, |_| {})
+            .expect_err("oversized ledger line must return InvalidData");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds 128 byte limit"));
     }
 }
