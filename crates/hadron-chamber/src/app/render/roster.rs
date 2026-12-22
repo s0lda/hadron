@@ -34,11 +34,20 @@ impl super::Chamber {
                 .then_with(|| a.1.id.to_lowercase().cmp(&b.1.id.to_lowercase()))
         });
 
+        let green_streaks = self.view.green_streaks_by_quark();
         let mut rows = v_flex().w_full().min_w_0().gap_2();
         for (orig_ix, r, _) in &sorted_quarks {
             let is_selected = self.selected_quark_ix == Some(*orig_ix);
             let activity = self.last_live_activities.get(&r.id).and_then(|a| a.clone());
-            rows = rows.child(self.render_quark_card(r, *orig_ix, is_selected, activity, cx));
+            let green_streak = green_streaks.get(r.id.as_str()).copied().unwrap_or(0);
+            rows = rows.child(self.render_quark_card(
+                r,
+                *orig_ix,
+                is_selected,
+                activity,
+                green_streak,
+                cx,
+            ));
         }
 
         if sorted_quarks.is_empty() {
@@ -183,6 +192,7 @@ impl super::Chamber {
         ix: usize,
         is_selected: bool,
         activity: Option<hadron_lattice::live::Activity>,
+        green_streak: u64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let identity = self.resolve_identity(&r.id);
@@ -290,8 +300,15 @@ impl super::Chamber {
 
         let model_label = r.model_label();
         let branch_badge = RosterBranchBadge::resolve(is_gating, has_unmerged_branch);
+        let is_active_card = r.adopted && r.enabled;
+        let streak_badge = is_active_card
+            .then(|| green_streak_badge_label(green_streak))
+            .flatten();
+        let mood_badge = is_active_card
+            .then(|| roster_mood_badge_copy(self.quark_notebooks.get(&r.id)))
+            .flatten();
 
-        // Row 2 (Metadata & Status): Transport + Model + Benched + Gating/+Branch, wrapping cleanly.
+        // Row 2 (Metadata & Status): Transport + Model + Streak + Mood + Benched + Gating/+Branch, wrapping cleanly.
         let badges_row = h_flex()
             .w_full()
             .min_w_0()
@@ -323,6 +340,35 @@ impl super::Chamber {
                         .text_color(theme::text_secondary())
                         .truncate()
                         .child(model_label),
+                )
+            })
+            .when_some(streak_badge, |this, streak_label| {
+                let tip = format!("{green_streak} consecutive passed merge gates");
+                this.child(
+                    roster_status_pill(streak_label, theme::success().into(), 0.4)
+                        .id(SharedString::from(format!("streak-badge-{}", r.id)))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                )
+            })
+            .when_some(mood_badge, |this, (mood_label, mood_tip)| {
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("mood-badge-{}", r.id)))
+                        .min_w_0()
+                        .max_w(px(MOOD_BADGE_MAX_W))
+                        .text_xs()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(mood_label)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(mood_tip.clone()).build(window, cx)
+                        }),
                 )
             })
             .when_some(active_cooldown, |this, cooldown| {
@@ -759,6 +805,30 @@ impl super::Chamber {
 }
 
 const MODEL_BADGE_MAX_W: f32 = 160.0;
+const MOOD_BADGE_MAX_W: f32 = 120.0;
+const MOOD_BADGE_MAX_CHARS: usize = 20;
+
+fn green_streak_badge_label(green_streak: u64) -> Option<String> {
+    (green_streak >= 2).then(|| format!("🔥 {green_streak}"))
+}
+
+fn roster_mood_badge_copy(
+    notebook: Option<&hadron_lattice::quark_state::QuarkNotebook>,
+) -> Option<(String, String)> {
+    let nb = notebook?;
+    let mood = hadron_lattice::quark_state::sanitize_notebook_mood(nb.mood.as_deref())?;
+    let label = match mood.char_indices().nth(MOOD_BADGE_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &mood[..cut]),
+        None => mood.clone(),
+    };
+    let note = hadron_lattice::quark_state::sanitize_notebook_note(&nb.note);
+    let tooltip = if note.is_empty() {
+        format!("Mood: {mood}")
+    } else {
+        format!("Mood: {mood}\nNote: {note}")
+    };
+    Some((label, tooltip))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RosterBranchBadge {
@@ -1143,6 +1213,38 @@ mod tests {
             nucleus_over_budget_tooltip(0),
             ".hadron/nucleus/index.md exceeds 1 KiB and is truncated in prompts"
         );
+    }
+
+    #[test]
+    fn streak_and_mood_badge_helpers_gate_and_truncate_safely() {
+        assert_eq!(green_streak_badge_label(0), None);
+        assert_eq!(green_streak_badge_label(1), None);
+        assert_eq!(green_streak_badge_label(2).as_deref(), Some("🔥 2"));
+        assert_eq!(green_streak_badge_label(7).as_deref(), Some("🔥 7"));
+
+        assert_eq!(roster_mood_badge_copy(None), None);
+        let empty = hadron_lattice::quark_state::QuarkNotebook {
+            schema_version: 1,
+            quark: "agy".into(),
+            note: "note only".into(),
+            mood: Some("   ".into()),
+            updated_at_epoch_secs: 0,
+        };
+        assert_eq!(roster_mood_badge_copy(Some(&empty)), None);
+
+        let long_mood = "🔥".repeat(25);
+        let nb = hadron_lattice::quark_state::QuarkNotebook {
+            schema_version: 1,
+            quark: "agy".into(),
+            note: "Keeping diffs crisp".into(),
+            mood: Some(long_mood.clone()),
+            updated_at_epoch_secs: 1,
+        };
+        let (label, tip) = roster_mood_badge_copy(Some(&nb)).unwrap();
+        assert_eq!(label.chars().count(), MOOD_BADGE_MAX_CHARS + 1);
+        assert!(label.ends_with('…'));
+        assert!(tip.contains(&format!("Mood: {long_mood}")));
+        assert!(tip.contains("Note: Keeping diffs crisp"));
     }
 }
 

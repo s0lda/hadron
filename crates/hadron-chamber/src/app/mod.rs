@@ -1057,6 +1057,8 @@ struct Chamber {
         Option<(String, hadron_lattice::prompt_cost::PromptBreakdown)>,
     pub(super) active_cooldowns:
         std::collections::BTreeMap<String, hadron_lattice::quota::CooldownEntry>,
+    pub(super) quark_notebooks:
+        std::collections::HashMap<String, hadron_lattice::quark_state::QuarkNotebook>,
     /// Last wall-clock second for which a live turn timer repaint was emitted while at
     /// least one quark/task/gate was active (`None` when the swarm is idle).
     pub(super) last_live_timer_sec: Option<i64>,
@@ -2414,6 +2416,7 @@ impl Chamber {
         let rpc_endpoint = None;
         let last_prompt_cost = None;
         let active_cooldowns = std::collections::BTreeMap::new();
+        let quark_notebooks = std::collections::HashMap::new();
         let schedule_snapshot = reload::ScheduleSnapshot::default();
         let overdue_schedule_jobs = schedule_snapshot.overdue_jobs;
         let cached_schedule_registry = schedule_snapshot.registry;
@@ -2830,6 +2833,7 @@ impl Chamber {
             last_gate_activities: Vec::new(),
             last_prompt_cost,
             active_cooldowns,
+            quark_notebooks,
             last_live_timer_sec: None,
             last_gluon_running: initial_readiness.gluon_running,
             last_gluon_pid: None,

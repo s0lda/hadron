@@ -343,12 +343,14 @@ impl super::Chamber {
                 .child(perm_chip),
         );
 
-        // --- Home section (Identity + Personal Telemetry) ---
-        let home_snap = crate::app::render::quark_home::QuarkTelemetrySnapshot::from_stats_and_messages(
-            &qid,
-            &q_stats,
-            &self.view.messages,
-        );
+        // --- Home section (Identity + Personal Telemetry + Notebook/Mood) ---
+        let home_snap =
+            crate::app::render::quark_home::QuarkTelemetrySnapshot::from_stats_messages_and_notebook(
+                &qid,
+                &q_stats,
+                &self.view.messages,
+                self.quark_notebooks.get(&qid),
+            );
         let mut home_section = v_flex()
             .gap_1p5()
             .child(panel_eyebrow("IDENTITY"))
@@ -361,10 +363,27 @@ impl super::Chamber {
                 "Adoption",
                 if roster_row.adopted { "adopted in this repo" } else { "available (catalogue)" },
             ))
+            .when_some(home_snap.mood.clone(), |this, mood| {
+                this.child(kv_row("Mood", mood))
+            })
             // Restart lives here on Home alongside Identity status; ACP-only, else None.
             .children(restart_action)
             .child(div().mt_2().child(panel_eyebrow("PERSONAL TELEMETRY & PERFORMANCE")))
             .child(kv_row("Total turns", home_snap.total_turns.to_string()))
+            .child(kv_row("Landed commits", home_snap.landed_commits.to_string()))
+            .child(kv_row(
+                "Gate pass rate",
+                format_quark_gate_pass_rate(
+                    home_snap.gate_pass_rate_pct,
+                    home_snap.gate_passes,
+                    home_snap.gate_attempts,
+                ),
+            ))
+            .child(kv_row(
+                "Green streak",
+                format_quark_green_streak(home_snap.green_streak),
+            ))
+            .child(kv_row("Best streak", home_snap.best_green_streak.to_string()))
             .child(kv_row("Fresh spent", format!("{} tokens", format_num(q_stats.fresh))))
             .child(kv_row(
                 "Cache efficiency",
@@ -381,17 +400,43 @@ impl super::Chamber {
             home_section = home_section.child(kv_row("Active tools", tools_str));
         }
 
+        if let Some(note) = home_snap.note.clone() {
+            home_section = home_section
+                .child(div().mt_1().child(panel_eyebrow("NOTE TO SELF")))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(note),
+                );
+        }
+
         if !home_snap.completed_milestones.is_empty() {
             home_section = home_section
                 .child(div().mt_1().child(panel_eyebrow("RECENT MILESTONES")))
                 .children(home_snap.completed_milestones.iter().map(|m| {
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
-                        .items_center()
+                        .items_start()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child(Icon::new(IconName::Check).xsmall().text_color(theme::accent()))
-                        .child(m.clone())
+                        .child(
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(theme::accent()),
+                        )
+                        .child(div().flex_1().min_w_0().child(m.clone()))
                 }));
         }
 
@@ -956,15 +1001,25 @@ impl super::Chamber {
         });
 
         for (q, s, q_color, resolved, latest_ctx, quota, quota_shared) in active_quarks {
+            let streak_pill = (s.green_streak >= 2).then(|| format!("🔥 {}", s.green_streak));
+            let mood_badge = self.quark_notebooks.get(q).and_then(|nb| {
+                hadron_lattice::quark_state::sanitize_notebook_mood(nb.mood.as_deref())
+            });
+            let pass_rate = s.gate_pass_rate_pct();
             let mut block = session_card().child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .gap_1p5()
-                            .items_baseline()
+                            .items_center()
                             .child(
                                 div()
                                     .text_sm()
@@ -977,10 +1032,44 @@ impl super::Chamber {
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(format!("({q})")),
-                            ),
+                            )
+                            .when_some(streak_pill, |this, lbl| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::success().opacity(0.15))
+                                        .border_1()
+                                        .border_color(theme::success().opacity(0.4))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::success())
+                                        .child(lbl),
+                                )
+                            })
+                            .when_some(mood_badge, |this, mood| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(140.0))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::hairline_border())
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .truncate()
+                                        .child(mood),
+                                )
+                            }),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child(format!("{} turns", s.turns)),
@@ -988,14 +1077,22 @@ impl super::Chamber {
             );
             block = block.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_xs()
                     .text_color(theme::text_secondary())
                     .child(format!(
-                        "{} fresh · {} cached{}",
+                        "{} fresh · {} cached{}{}",
                         format_num(s.fresh),
                         format_num(s.cached),
                         s.cost_usd
                             .map(|c| format!(" · ${:.2}", c))
+                            .unwrap_or_default(),
+                        pass_rate
+                            .map(|r| format!(
+                                " · {} landed · {:.0}% pass",
+                                s.landed_commits, r
+                            ))
                             .unwrap_or_default(),
                     )),
             );
@@ -1283,6 +1380,21 @@ pub(super) fn budget_meter_view(status: hadron_lattice::SessionCostBudgetStatus)
     }
 }
 
+fn format_quark_gate_pass_rate(rate_pct: Option<f64>, passes: u64, attempts: u64) -> String {
+    match rate_pct {
+        Some(pct) => format!("{pct:.0}% ({passes}/{attempts})"),
+        None => "n/a (0/0)".to_string(),
+    }
+}
+
+fn format_quark_green_streak(streak: u64) -> String {
+    if streak >= 2 {
+        format!("🔥 {streak}")
+    } else {
+        streak.to_string()
+    }
+}
+
 fn is_stats_quark_active(
     stats: &crate::model::QuarkStats,
     has_live_context: bool,
@@ -1291,6 +1403,8 @@ fn is_stats_quark_active(
     stats.turns > 0
         || stats.fresh > 0
         || stats.cached > 0
+        || stats.gate_attempts > 0
+        || stats.landed_commits > 0
         || has_live_context
         || has_live_quota
 }

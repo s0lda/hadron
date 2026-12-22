@@ -551,6 +551,8 @@ pub(super) struct FieldPoll {
         Option<(String, hadron_lattice::prompt_cost::PromptBreakdown)>,
     pub(super) active_cooldowns:
         std::collections::BTreeMap<String, hadron_lattice::quota::CooldownEntry>,
+    pub(super) quark_notebooks:
+        std::collections::HashMap<String, hadron_lattice::quark_state::QuarkNotebook>,
     pub(super) gluon_now_running: bool,
     pub(super) gluon_pid: Option<u32>,
     pub(super) hadron_processes: Option<Vec<hadron_lattice::sys::inspect::ProcessInfo>>,
@@ -739,6 +741,9 @@ impl FieldPoll {
             hadron_lattice::prompt_cost::load_latest(&prompt_cost_dir, roster_ids);
         let quota_dir = hadron_lattice::quota::quota_dir(path);
         let active_cooldowns = hadron_lattice::quota::active_cooldowns_map(&quota_dir, now);
+        let quark_notebooks = hadron_lattice::quark_state::load_all_quark_notebooks(
+            &hadron_lattice::hadron_dir_of(path),
+        );
         let gluon_pid = crate::sys::probe_gluon_pid(path);
         let gluon_now_running = gluon_pid.is_some() || probe_gluon_running(path);
         let hadron_processes = if scan_processes {
@@ -774,6 +779,7 @@ impl FieldPoll {
             gate_activities,
             latest_prompt_cost,
             active_cooldowns,
+            quark_notebooks,
             gluon_now_running,
             gluon_pid,
             hadron_processes,
@@ -1454,6 +1460,10 @@ impl super::Chamber {
             }
             if poll.active_cooldowns != self.active_cooldowns {
                 self.active_cooldowns = poll.active_cooldowns;
+                changed = true;
+            }
+            if poll.quark_notebooks != self.quark_notebooks {
+                self.quark_notebooks = poll.quark_notebooks;
                 changed = true;
             }
 

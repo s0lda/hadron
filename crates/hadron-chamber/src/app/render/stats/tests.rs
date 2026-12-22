@@ -2090,3 +2090,31 @@ fn session_cost_budget_meter_view_covers_all_states_and_theme_polarity() {
     assert_ne!(budget_meter_tone_color(BudgetMeterTone::Warning), dark_warn);
     assert_ne!(budget_meter_tone_color(BudgetMeterTone::Exceeded), dark_err);
 }
+
+#[test]
+fn quark_pride_helpers_format_pass_rate_streak_and_receipt_activity() {
+    use super::{format_quark_gate_pass_rate, format_quark_green_streak, is_stats_quark_active};
+    use crate::model::QuarkStats;
+
+    assert_eq!(format_quark_gate_pass_rate(None, 0, 0), "n/a (0/0)");
+    assert_eq!(format_quark_gate_pass_rate(Some(75.0), 3, 4), "75% (3/4)");
+    assert_eq!(format_quark_green_streak(0), "0");
+    assert_eq!(format_quark_green_streak(1), "1");
+    assert_eq!(format_quark_green_streak(2), "🔥 2");
+    assert_eq!(format_quark_green_streak(9), "🔥 9");
+
+    let empty = QuarkStats::default();
+    assert!(!is_stats_quark_active(&empty, false, false));
+
+    let receipt_only = QuarkStats {
+        gate_attempts: 1,
+        ..Default::default()
+    };
+    assert!(is_stats_quark_active(&receipt_only, false, false));
+
+    let landed_only = QuarkStats {
+        landed_commits: 1,
+        ..Default::default()
+    };
+    assert!(is_stats_quark_active(&landed_only, false, false));
+}
