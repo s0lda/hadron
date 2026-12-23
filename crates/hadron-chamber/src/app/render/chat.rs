@@ -1,6 +1,121 @@
 use super::*;
 use gpui_component::ActiveTheme;
 
+/// Pure lexical check for raster image file extensions accepted by chat paste/drop/Markdown.
+pub(super) fn is_supported_chat_image_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+        })
+}
+
+/// Pure lexical validator/resolver for inline chat Markdown image URIs.
+///
+/// Zero synchronous filesystem calls (strictly compliant with `UI Render-Thread I/O Guard`).
+/// Accepts only relative `.hadron/screenshots/<file>` or `screenshots/<file>` raster image
+/// paths (`png`, `jpg`, `jpeg`, `webp`, `gif`), rejecting absolute paths, `..` traversal,
+/// backslashes, percent-encoded separators/dots, URL schemes (`http://`, `file://`, `data:`),
+/// and SVG/non-raster files.
+pub(super) fn resolve_jailed_chat_image_uri(
+    repo_root: &std::path::Path,
+    raw_uri: &str,
+) -> Option<std::path::PathBuf> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("file:")
+        || lower.starts_with("javascript:")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return None;
+    }
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let prefix = if rel.starts_with(".hadron/screenshots/") {
+        ".hadron/screenshots/"
+    } else if rel.starts_with("screenshots/") {
+        "screenshots/"
+    } else {
+        return None;
+    };
+    let rest = rel.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let is_safe_raster = rel_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        });
+    if !is_safe_raster {
+        return None;
+    }
+    Some(repo_root.join(rel_path))
+}
+
+fn blocked_image_source() -> gpui::ImageSource {
+    gpui::ImageSource::Custom(std::sync::Arc::new(|_, _| {
+        Some(Err(gpui::ImageCacheError::Other(std::sync::Arc::new(
+            anyhow::anyhow!("blocked unjailed image URI"),
+        ))))
+    }))
+}
+
+/// Format the optional language badge and line-count badge shown beside Copy in code blocks.
+///
+/// Uses `code_block.lang` directly (normalized upstream in `syntax.rs`) and omits the line
+/// count for single-line blocks to keep inline snippets uncluttered.
+pub(super) fn format_code_block_badge(
+    lang: Option<&str>,
+    code: &str,
+) -> (Option<String>, Option<String>) {
+    let lang_badge = lang
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string);
+    let line_count = code.lines().count();
+    let line_badge = (line_count > 1).then(|| format!("{line_count} lines"));
+    (lang_badge, line_badge)
+}
+
+/// Format metadata subline for a staged composer image chip, reusing `mermaid::plugin::format_bytes`.
+pub(super) fn format_staged_image_meta(img: &crate::workspace_io::StagedChatImage) -> String {
+    let size = crate::mermaid::plugin::format_bytes(img.byte_len);
+    match img.dimensions {
+        Some((w, h)) if w > 0 && h > 0 => format!("{} · {w}x{h} · {size}", img.format_label),
+        _ => format!("{} · {size}", img.format_label),
+    }
+}
+
 ///Maximum viewport height (in px, ~10 lines of rendered Markdown) for the live
 /// `#composer-preview-content` pane stacked above the active composer input.
 /// Keeps long drafts scrollable without starving the chat history viewport or
@@ -1145,11 +1260,49 @@ impl super::Chamber {
                                     )
                                 }
                             })
-                            .child(
+                            .when(!self.staged_images.is_empty(), |el| {
+                                el.child(self.staged_image_chips_row(cx))
+                            })
+                            .child({
+                                let paste_entity = cx.entity();
                                 Textarea::new(&self.input)
                                     .appearance(false)
-                                    .bordered(false),
-                            )
+                                    .bordered(false)
+                                    .on_paste(move |clipboard, window, cx| {
+                                        let mut raw_images = Vec::new();
+                                        let mut image_paths = Vec::new();
+                                        for entry in clipboard.entries() {
+                                            match entry {
+                                                gpui::ClipboardEntry::Image(img) => {
+                                                    raw_images.push((
+                                                        Some(img.format.extension().to_string()),
+                                                        img.bytes.clone(),
+                                                    ));
+                                                }
+                                                gpui::ClipboardEntry::ExternalPaths(ext) => {
+                                                    for p in ext.paths() {
+                                                        if is_supported_chat_image_extension(p) {
+                                                            image_paths.push(p.clone());
+                                                        }
+                                                    }
+                                                }
+                                                gpui::ClipboardEntry::String(_) => {}
+                                            }
+                                        }
+                                        if raw_images.is_empty() && image_paths.is_empty() {
+                                            return false;
+                                        }
+                                        paste_entity.update(cx, |this, cx| {
+                                            this.stage_pasted_clipboard_media(
+                                                raw_images,
+                                                image_paths,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        true
+                                    })
+                            })
                             .when_some(
                                 self.ghost_completion
                                     .clone()
@@ -1336,6 +1489,38 @@ impl super::Chamber {
                                             )
                                             .child(
                                                 h_flex()
+                                                    .id("composer-attach-image")
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(gpui::transparent_black())
+                                                    .border_1()
+                                                    .border_color(gpui::transparent_black())
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .hover(|s| {
+                                                        s.text_color(theme::text())
+                                                            .bg(theme::surface_hover())
+                                                            .border_color(theme::hairline_border())
+                                                    })
+                                                    .cursor_pointer()
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Attach image (PNG, JPEG, WebP, GIF, BMP)",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(Icon::new(IconName::Plus).xsmall())
+                                                    .child("Attach")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.pick_chat_images(window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                h_flex()
                                                     .id("composer-preview-toggle")
                                                     .flex_shrink_0()
                                                     .items_center()
@@ -1403,6 +1588,7 @@ impl super::Chamber {
         // The floating chat card: darker + rounded, inset from the lighter
         // unified space that shows around it.
         let card = v_flex()
+            .id("chat-pane-drop-zone")
             .flex_1()
             .min_h_0()
             .rounded(INNER_RADIUS)
@@ -1411,7 +1597,17 @@ impl super::Chamber {
             // layer reads as a lit panel rather than a flat black rectangle.
             .bg(theme::glass_surface())
             .border_1()
-            .border_color(theme::glass_highlight())
+            .border_color(if self.chat_drag_active {
+                theme::border_focus()
+            } else {
+                theme::glass_highlight()
+            })
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                style.border_2().border_color(theme::border_focus())
+            })
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.handle_dropped_chat_paths(paths.paths().to_vec(), window, cx);
+            }))
             .child(header)
             .children(self.gluon_stopped_toast(cx))
             .children(self.permission_toast(cx))
@@ -1427,6 +1623,84 @@ impl super::Chamber {
             // single pane of glass floating on it. A second fill would stack with the
             // card's translucent glass and hide the field; the p_2 gutter shows it.
             .child(card)
+    }
+
+    /// Render removable staged screenshot chips above the composer textarea.
+    fn staged_image_chips_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("composer-staged-images")
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .pb_2()
+            .mb_2()
+            .border_b_1()
+            .border_color(theme::hairline_border())
+            .children(self.staged_images.iter().enumerate().map(|(ix, img)| {
+                let filename = std::path::Path::new(&img.rel_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| img.rel_path.clone());
+                let meta = format_staged_image_meta(img);
+                h_flex()
+                    .id(SharedString::from(format!("staged-img-chip-{ix}")))
+                    .items_center()
+                    .gap_2()
+                    .p_1p5()
+                    .rounded_lg()
+                    .bg(theme::glass_card())
+                    .border_1()
+                    .border_color(theme::glass_highlight())
+                    .max_w(px(260.0))
+                    .child(
+                        gpui::img(img.abs_path.clone())
+                            .size(px(36.0))
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .truncate()
+                                    .child(filename),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(meta),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("staged-img-remove-{ix}")))
+                            .flex_shrink_0()
+                            .p_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(theme::text_muted())
+                            .hover(|s| {
+                                s.text_color(theme::text())
+                                    .bg(theme::surface_hover())
+                            })
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Remove image").build(window, cx)
+                            })
+                            .child(Icon::new(IconName::Close).xsmall())
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.remove_staged_image(ix, cx);
+                            })),
+                    )
+            }))
     }
 
     /// Renders actionable banner pills for overdue scheduled tasks requiring confirmation (`MissedPolicy::Ask`).
@@ -2621,6 +2895,7 @@ impl super::Chamber {
         });
 
         let ui_size = self.prefs.ui_font_size.unwrap_or(14.0);
+        let image_repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
         div()
             .id(SharedString::from(format!("md-body-{view}-{ix}")))
             .w_full()
@@ -2632,15 +2907,49 @@ impl super::Chamber {
                     .selectable(true)
                     .style(markdown_style(self.prefs.ui_font_size, self.prefs.code_block_word_wrap))
                     .markdown_extensions(crate::mermaid::plugin::chamber_markdown_extensions())
+                    .image_source(move |uri| {
+                        if let Some(abs) =
+                            resolve_jailed_chat_image_uri(&image_repo_root, uri.as_ref())
+                        {
+                            gpui::ImageSource::from(abs)
+                        } else {
+                            blocked_image_source()
+                        }
+                    })
                     .on_link_click(crate::app::handle_chat_link_click)
                     .code_block_actions(|code_block, _window, _cx| {
                         let code = code_block.code();
-                        gpui_component::clipboard::Clipboard::new("code-copy")
-                            .value(code)
-                            .tooltip("Copy")
-                            .on_copied(|val, _window, _cx| {
-                                crate::sys::copy_to_system_clipboard(&val);
+                        let lang = code_block.lang();
+                        let (lang_badge, line_badge) =
+                            format_code_block_badge(lang.as_deref(), code.as_ref());
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_1()
+                            .when_some(lang_badge, |el, label| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(label),
+                                )
                             })
+                            .when_some(line_badge, |el, label| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted().opacity(0.75))
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                gpui_component::clipboard::Clipboard::new("code-copy")
+                                    .value(code)
+                                    .tooltip("Copy")
+                                    .on_copied(|val, _window, _cx| {
+                                        crate::sys::copy_to_system_clipboard(&val);
+                                    }),
+                            )
                     }),
             )
     }
@@ -2862,12 +3171,15 @@ impl super::Chamber {
         });
 
         let msg_text = m.body.clone();
+        let quote_author = id.name.trim_start_matches('@').to_string();
         let entity = chamber_entity.clone();
         let (row_gap, row_pad_y, avatar_size, bubble_pad) = match self.prefs.chat_density {
             crate::config::ChatDensity::Comfortable => (px(10.0), px(4.0), 28.0, px(12.0)),
             crate::config::ChatDensity::Compact => (px(5.0), px(1.0), 20.0, px(6.0)),
         };
         let row_group = chat_message_row_group_name(ix);
+        let row_group_hover = row_group.clone();
+        let hover_quote_author = quote_author.clone();
         h_flex()
             .group(row_group.clone())
             .id(row_group)
@@ -2877,6 +3189,7 @@ impl super::Chamber {
             .py(row_pad_y)
             .context_menu(move |mut menu, window, cx| {
                 let text = msg_text.clone();
+                let author = quote_author.clone();
                 let ent = entity.clone();
                 let sel = gpui_base::TextSelection::selected_text(window, cx);
                 if !sel.trim().is_empty() {
@@ -2914,6 +3227,17 @@ impl super::Chamber {
                             );
                         });
                         window.refresh();
+                    },
+                ));
+                let ent_q = ent.clone();
+                let quote_body = text.clone();
+                menu = menu.item(PopupMenuItem::new("Quote / Reply").on_click(
+                    move |_, window, cx| {
+                        let body_c = quote_body.clone();
+                        let author_c = author.clone();
+                        ent_q.update(cx, |this, cx| {
+                            this.quote_message_into_composer(&author_c, &body_c, window, cx);
+                        });
                     },
                 ));
                 menu.item(PopupMenuItem::new("Promote to Nucleus Lesson").on_click(
@@ -3027,12 +3351,50 @@ impl super::Chamber {
                             )
                             .child({
                                 let copy_body = m.body.clone();
+                                let quote_body = m.body.clone();
                                 let ent_btn = chamber_entity.clone();
-                                div()
+                                let ent_quote = chamber_entity.clone();
+                                let q_author = hover_quote_author.clone();
+                                let grp = row_group_hover.clone();
+                                h_flex()
                                     .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
+                                    .child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("quote-msg-btn-{ix}")))
+                                            .invisible()
+                                            .group_hover(grp, |s| s.visible())
+                                            .items_center()
+                                            .gap_1()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .hover(|s| {
+                                                s.text_color(theme::text())
+                                                    .bg(theme::surface_hover())
+                                            })
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Quote / Reply").build(window, cx)
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let body_c = quote_body.clone();
+                                                let author_c = q_author.clone();
+                                                ent_quote.update(cx, |this, cx| {
+                                                    this.quote_message_into_composer(
+                                                        &author_c, &body_c, window, cx,
+                                                    );
+                                                });
+                                            })
+                                            .child("↩")
+                                            .child("Quote"),
+                                    )
                                     .child(
                                         gpui_component::clipboard::Clipboard::new(
                                             SharedString::from(format!("copy-msg-btn-{ix}")),
@@ -4205,6 +4567,84 @@ pub(super) fn extract_turn_artifacts(body: &str) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod milestone_3_tests {
     use crate::app::tabs::ChatTab;
+
+    #[test]
+    fn resolve_jailed_chat_image_uri_accepts_only_jailed_raster_paths() {
+        let root = std::path::Path::new("/repo");
+        assert_eq!(
+            super::resolve_jailed_chat_image_uri(root, ".hadron/screenshots/paste-01.png"),
+            Some(std::path::PathBuf::from("/repo/.hadron/screenshots/paste-01.png"))
+        );
+        assert_eq!(
+            super::resolve_jailed_chat_image_uri(root, "./screenshots/snap.WEBP"),
+            Some(std::path::PathBuf::from("/repo/screenshots/snap.WEBP"))
+        );
+        assert_eq!(
+            super::resolve_jailed_chat_image_uri(root, ".hadron/screenshots/a.jpg"),
+            Some(std::path::PathBuf::from("/repo/.hadron/screenshots/a.jpg"))
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "https://example.com/x.png",
+            "http://127.0.0.1/x.png",
+            "file:///etc/passwd.png",
+            "data:image/png;base64,AAAA",
+            "blob:https://example.com/id",
+            "/etc/secret.png",
+            "C:\\Windows\\shot.png",
+            ".hadron/screenshots/../../escape.png",
+            "screenshots/../escape.png",
+            ".hadron/screenshots/%2e%2e/escape.png",
+            ".hadron/screenshots/bad%2fdir.png",
+            ".hadron/screenshots/vec.svg",
+            ".hadron/screenshots/",
+            "src/logo.png",
+            ".hadron/screenshots/a\\b.png",
+        ] {
+            assert_eq!(
+                super::resolve_jailed_chat_image_uri(root, bad),
+                None,
+                "must reject unjailed/unsafe URI: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_code_block_badge_formats_lang_and_multiline_counts() {
+        assert_eq!(
+            super::format_code_block_badge(Some("rust"), "let x = 1;"),
+            (Some("rust".to_string()), None)
+        );
+        assert_eq!(
+            super::format_code_block_badge(Some("  ts  "), "a\nb\nc\n"),
+            (Some("ts".to_string()), Some("3 lines".to_string()))
+        );
+        assert_eq!(
+            super::format_code_block_badge(None, "line1\nline2"),
+            (None, Some("2 lines".to_string()))
+        );
+        assert_eq!(super::format_code_block_badge(Some(""), ""), (None, None));
+    }
+
+    #[test]
+    fn format_staged_image_meta_includes_format_dims_and_size() {
+        let with_dims = crate::workspace_io::StagedChatImage {
+            rel_path: ".hadron/screenshots/paste-01.png".to_string(),
+            abs_path: std::path::PathBuf::from("/repo/.hadron/screenshots/paste-01.png"),
+            format_label: "PNG",
+            byte_len: 2048,
+            dimensions: Some((1280, 720)),
+        };
+        assert_eq!(super::format_staged_image_meta(&with_dims), "PNG · 1280x720 · 2 KB");
+
+        let no_dims = crate::workspace_io::StagedChatImage {
+            dimensions: None,
+            ..with_dims
+        };
+        assert_eq!(super::format_staged_image_meta(&no_dims), "PNG · 2 KB");
+    }
 
     #[test]
     fn test_chat_tab_navigation() {

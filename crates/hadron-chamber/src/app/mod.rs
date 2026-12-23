@@ -445,6 +445,10 @@ struct Chamber {
     pub(super) composer_preview_mode: bool,
     /// Scroll handle for the live Markdown composer preview pane (`#composer-preview-content`).
     pub(super) composer_preview_scroll: ScrollHandle,
+    /// Validated raster images staged above the composer for the next submission.
+    pub(super) staged_images: Vec<crate::workspace_io::StagedChatImage>,
+    /// Whether external files are currently hovered over the chat drop zone.
+    pub(super) chat_drag_active: bool,
     /// Root focus target, so Ctrl+Shift+P dispatches regardless of what's focused.
     focus_handle: FocusHandle,
     /// Which view the chat column's segmented tabs are showing.
@@ -2452,6 +2456,8 @@ impl Chamber {
             ghost_completion: None,
             composer_preview_mode: false,
             composer_preview_scroll: ScrollHandle::new(),
+            staged_images: Vec::new(),
+            chat_drag_active: false,
             focus_handle,
             chat_tab: ChatTab::Chat,
             info_tab: InfoTab::Home,

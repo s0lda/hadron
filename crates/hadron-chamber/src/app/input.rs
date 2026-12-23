@@ -1,6 +1,316 @@
 use super::*;
 
+/// Maximum number of lines included when quoting a message into the composer.
+const QUOTE_MAX_LINES: usize = 4;
+/// Maximum Unicode scalar characters kept in a quoted message excerpt.
+const QUOTE_MAX_CHARS: usize = 280;
+
+/// Assemble a submitted chat message body with any staged screenshot links.
+///
+/// Leaves `text` untouched when `staged` is empty. When `text` is blank, emits
+/// only the `![screenshot](<rel_path>)` Markdown image links separated by `\n`.
+pub(super) fn assemble_message_with_staged_images(
+    text: &str,
+    staged: &[crate::workspace_io::StagedChatImage],
+) -> String {
+    if staged.is_empty() {
+        return text.to_string();
+    }
+    let links: Vec<String> = staged
+        .iter()
+        .map(|img| format!("![screenshot]({})", img.rel_path))
+        .collect();
+    let trimmed = text.trim_end();
+    if trimmed.trim().is_empty() {
+        links.join("\n")
+    } else {
+        format!("{trimmed}\n\n{}", links.join("\n"))
+    }
+}
+
+/// Format a chat message as a compact Markdown blockquote reply (`> **@Author**: <excerpt>`).
+///
+/// Char-boundary safe across multi-byte UTF-8 and caps output to [`QUOTE_MAX_LINES`]
+/// lines and [`QUOTE_MAX_CHARS`] characters so long messages stay concise in the composer.
+pub(super) fn format_quote_reply(author: &str, body: &str) -> String {
+    let clean_author = author.trim().trim_start_matches('@');
+    let author_label = if clean_author.is_empty() {
+        "unknown"
+    } else {
+        clean_author
+    };
+
+    let mut remaining_chars = QUOTE_MAX_CHARS;
+    let mut quoted_lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    for raw_line in body.trim().lines() {
+        if quoted_lines.len() >= QUOTE_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let line = raw_line.trim_end();
+        let line_chars = line.chars().count();
+        if line_chars <= remaining_chars {
+            quoted_lines.push(line.to_string());
+            remaining_chars = remaining_chars.saturating_sub(line_chars);
+        } else {
+            let cut: String = line.chars().take(remaining_chars).collect();
+            quoted_lines.push(format!("{cut}…"));
+            truncated = true;
+            break;
+        }
+    }
+
+    if truncated && !quoted_lines.last().is_some_and(|l| l.ends_with('…')) {
+        if let Some(last) = quoted_lines.last_mut() {
+            last.push('…');
+        }
+    }
+
+    if quoted_lines.is_empty() {
+        return format!("> **@{author_label}**: \n\n");
+    }
+    let mut out = format!("> **@{author_label}**: {}", quoted_lines[0]);
+    for line in &quoted_lines[1..] {
+        out.push('\n');
+        if line.is_empty() {
+            out.push('>');
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+        }
+    }
+    out.push_str("\n\n");
+    out
+}
+
+/// Format a concise toast summary for rejected dropped/picked/pasted media items.
+fn summarize_media_rejections(reasons: &[String]) -> String {
+    match reasons {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
+    }
+}
+
 impl super::Chamber {
+    /// Remove a staged composer image chip by index without touching disk on the UI thread.
+    pub(super) fn remove_staged_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.staged_images.len() {
+            self.staged_images.remove(index);
+            cx.notify();
+        }
+    }
+
+    /// Insert a Markdown quote/reply for `(author, body)` into the composer and focus it.
+    pub(super) fn quote_message_into_composer(
+        &mut self,
+        author: &str,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let quote = format_quote_reply(author, body);
+        let existing = self.input.read(cx).value().to_string();
+        let next = if existing.trim().is_empty() {
+            quote
+        } else if existing.ends_with('\n') {
+            format!("{existing}\n{quote}")
+        } else {
+            format!("{existing}\n\n{quote}")
+        };
+        let end = next.len();
+        self.input.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+        window.focus(&self.input.focus_handle(cx), cx);
+        self.recompute_completion(cx);
+        cx.notify();
+    }
+
+    /// Insert workspace `@relative/path` mentions into the composer with clean spacing.
+    pub(super) fn insert_file_mentions_into_composer(
+        &mut self,
+        mentions: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mentions.is_empty() {
+            return;
+        }
+        let joined = mentions.join(" ");
+        let existing = self.input.read(cx).value().to_string();
+        let next = if existing.trim().is_empty() {
+            format!("{joined} ")
+        } else if existing.ends_with(char::is_whitespace) {
+            format!("{existing}{joined} ")
+        } else {
+            format!("{existing} {joined} ")
+        };
+        let end = next.len();
+        self.input.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+        window.focus(&self.input.focus_handle(cx), cx);
+        self.recompute_completion(cx);
+        cx.notify();
+    }
+
+    /// Stage clipboard-pasted raster images and/or image file paths off the UI thread.
+    pub(super) fn stage_pasted_clipboard_media(
+        &mut self,
+        raw_images: Vec<(Option<String>, Vec<u8>)>,
+        image_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let expected_path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = crate::workspace_io::DroppedChatOutcome::default();
+                    for (hint, bytes) in raw_images {
+                        match crate::workspace_io::stage_clipboard_image_bytes(
+                            &repo_root,
+                            hint.as_deref(),
+                            &bytes,
+                        ) {
+                            Ok(img) => out.staged_images.push(img),
+                            Err(err) => out.rejected_reasons.push(err),
+                        }
+                    }
+                    if !image_paths.is_empty() {
+                        let from_paths =
+                            crate::workspace_io::classify_and_stage_dropped_paths(
+                                &repo_root,
+                                &image_paths,
+                            );
+                        out.staged_images.extend(from_paths.staged_images);
+                        out.file_mentions.extend(from_paths.file_mentions);
+                        out.rejected_reasons.extend(from_paths.rejected_reasons);
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update_in(cx, |chamber, window, cx| {
+                if chamber.path != expected_path {
+                    return;
+                }
+                chamber.apply_dropped_chat_outcome(outcome, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Classify and stage dragged-and-dropped paths onto the chat area off the UI thread.
+    pub(super) fn handle_dropped_chat_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_drag_active = false;
+        if paths.is_empty() {
+            cx.notify();
+            return;
+        }
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let expected_path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::workspace_io::classify_and_stage_dropped_paths(&repo_root, &paths)
+                })
+                .await;
+            let _ = this.update_in(cx, |chamber, window, cx| {
+                if chamber.path != expected_path {
+                    return;
+                }
+                chamber.apply_dropped_chat_outcome(outcome, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Open a native multi-file image picker (falling back to `fallback_pick_image` when no
+    /// portal answers, e.g. under WSL) and stage chosen images off the UI thread.
+    pub(super) fn pick_chat_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach images".into()),
+        });
+        let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
+        let expected_path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked: Vec<PathBuf> = match rx.await.ok().and_then(|r| r.ok()) {
+                Some(Some(paths)) if !paths.is_empty() => paths,
+                Some(Some(_)) | Some(None) => return,
+                None => match cx
+                    .background_executor()
+                    .spawn(async { fallback_pick_image() })
+                    .await
+                {
+                    Some(p) => vec![PathBuf::from(p)],
+                    None => {
+                        let _ = this.update_in(cx, |chamber, _window, cx| {
+                            chamber.show_toast(
+                                ToastKind::Warning,
+                                "Could not open file picker — paste or drag-and-drop an image instead.",
+                                Some(5),
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                },
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::workspace_io::stage_picked_image_paths(&repo_root, &picked)
+                })
+                .await;
+            let _ = this.update_in(cx, |chamber, window, cx| {
+                if chamber.path != expected_path {
+                    return;
+                }
+                chamber.apply_dropped_chat_outcome(outcome, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_dropped_chat_outcome(
+        &mut self,
+        outcome: crate::workspace_io::DroppedChatOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !outcome.staged_images.is_empty() {
+            self.staged_images.extend(outcome.staged_images);
+        }
+        if !outcome.file_mentions.is_empty() {
+            self.insert_file_mentions_into_composer(&outcome.file_mentions, window, cx);
+        }
+        if !outcome.rejected_reasons.is_empty() {
+            self.show_toast(
+                ToastKind::Warning,
+                summarize_media_rejections(&outcome.rejected_reasons),
+                Some(5),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     /// Put `text` in the chat box, park the cursor at its end and focus it.
     ///
     /// The titlebar's "Rename" uses this: `/rename` takes a name, and rather than grow
@@ -75,47 +385,59 @@ impl super::Chamber {
             return;
         }
         let full = input.read(cx).value().trim().to_string();
-        if full.is_empty() {
+        if full.is_empty() && self.staged_images.is_empty() {
             return;
         }
 
-        if self.prompt_history.last().map(|s| s.as_str()) != Some(&full) {
+        if !full.is_empty() && self.prompt_history.last().map(|s| s.as_str()) != Some(&full) {
             self.prompt_history.push(full.clone());
         }
         self.history_index = None;
         self.history_draft.clear();
         self.composer_preview_mode = false;
 
-        // A line may begin with chained UI commands, then a normal message, e.g.
-        // "/toggle-roster /clear ping the team". `split_leading_commands_in` peels the
-        // leading `/command` tokens; the returned body is the untouched remainder, so a
-        // multi-line message (Shift+Enter, a markdown list) keeps its newlines.
-        let (mut cmds, mut body) =
-            split_leading_commands_with_skills(&full, &self.cached_skill_ids);
-        fold_preamble_into_prompt_commands_with_skills(&mut cmds, &mut body, &self.cached_skill_ids);
-        for (cmd, args) in &cmds {
-            // `/find` is a view filter, not a field event: keep it out of `field.jsonl`.
-            if !matches!(cmd.as_str(), "clear" | "resume" | "find" | "search") {
-                let cmd_ev = slash_command_event(cmd, args);
-                self.append_and_reload(cmd_ev, cx);
-            }
-            match cmd.as_str() {
-                "audit-diff" => self.handle_audit_diff_command(args, cx),
-                "hook" => self.handle_hook_command(args, cx),
-                _ => {
-                    self.handle_chat_command(cmd, args, window, cx);
+        let body = if full.is_empty() {
+            Some(String::new())
+        } else {
+            // A line may begin with chained UI commands, then a normal message, e.g.
+            // "/toggle-roster /clear ping the team". `split_leading_commands_in` peels the
+            // leading `/command` tokens; the returned body is the untouched remainder, so a
+            // multi-line message (Shift+Enter, a markdown list) keeps its newlines.
+            let (mut cmds, mut body) =
+                split_leading_commands_with_skills(&full, &self.cached_skill_ids);
+            fold_preamble_into_prompt_commands_with_skills(
+                &mut cmds,
+                &mut body,
+                &self.cached_skill_ids,
+            );
+            for (cmd, args) in &cmds {
+                // `/find` is a view filter, not a field event: keep it out of `field.jsonl`.
+                if !matches!(cmd.as_str(), "clear" | "resume" | "find" | "search") {
+                    let cmd_ev = slash_command_event(cmd, args);
+                    self.append_and_reload(cmd_ev, cx);
+                }
+                match cmd.as_str() {
+                    "audit-diff" => self.handle_audit_diff_command(args, cx),
+                    "hook" => self.handle_hook_command(args, cx),
+                    _ => {
+                        self.handle_chat_command(cmd, args, window, cx);
+                    }
                 }
             }
-        }
-        let text = match body {
+            body
+        };
+        let raw_text = match body {
             Some(body) => body,
             None => {
                 // Only recognised commands were present (`body` is `None` only when at
                 // least one command ran): clear the box and stop before posting nothing.
+                // Keep any staged image chips intact so a `/find` doesn't discard them.
                 input.update(cx, |state, cx| state.set_value("", window, cx));
                 return;
             }
         };
+        let staged = std::mem::take(&mut self.staged_images);
+        let text = assemble_message_with_staged_images(&raw_text, &staged);
 
         // Write the raw text with `to: None`, leaving any `@mentions` in the body.
         // The daemon resolves addressees from the body, so ONE message can address
@@ -1668,6 +1990,67 @@ mod tests {
             vec![("template".to_string(), "use sec-audit branch=main".to_string())]
         );
         assert_eq!(body3, None);
+    }
+
+    #[test]
+    fn assemble_message_with_staged_images_handles_text_only_image_only_and_combined() {
+        let img1 = crate::workspace_io::StagedChatImage {
+            rel_path: ".hadron/screenshots/paste-01.png".to_string(),
+            abs_path: PathBuf::from("/repo/.hadron/screenshots/paste-01.png"),
+            format_label: "PNG",
+            byte_len: 1024,
+            dimensions: Some((800, 600)),
+        };
+        let img2 = crate::workspace_io::StagedChatImage {
+            rel_path: ".hadron/screenshots/drop-02.jpg".to_string(),
+            abs_path: PathBuf::from("/repo/.hadron/screenshots/drop-02.jpg"),
+            format_label: "JPEG",
+            byte_len: 2048,
+            dimensions: None,
+        };
+
+        assert_eq!(assemble_message_with_staged_images("hello", &[]), "hello");
+        assert_eq!(
+            assemble_message_with_staged_images("", std::slice::from_ref(&img1)),
+            "![screenshot](.hadron/screenshots/paste-01.png)"
+        );
+        assert_eq!(
+            assemble_message_with_staged_images("   ", &[img1.clone(), img2.clone()]),
+            "![screenshot](.hadron/screenshots/paste-01.png)\n![screenshot](.hadron/screenshots/drop-02.jpg)"
+        );
+        assert_eq!(
+            assemble_message_with_staged_images("@opus check this  ", &[img1, img2]),
+            "@opus check this\n\n![screenshot](.hadron/screenshots/paste-01.png)\n![screenshot](.hadron/screenshots/drop-02.jpg)"
+        );
+    }
+
+    #[test]
+    fn format_quote_reply_is_multiline_and_utf8_safe() {
+        assert_eq!(
+            format_quote_reply("@Antigravity", "Line one\nLine two"),
+            "> **@Antigravity**: Line one\n> Line two\n\n"
+        );
+        assert_eq!(
+            format_quote_reply("", "hello"),
+            "> **@unknown**: hello\n\n"
+        );
+
+        let long_lines = "a\nb\nc\nd\ne\nf";
+        let q = format_quote_reply("opus", long_lines);
+        assert_eq!(q, "> **@opus**: a\n> b\n> c\n> d…\n\n");
+
+        let emoji_heavy = "🚀".repeat(QUOTE_MAX_CHARS + 20);
+        let q_utf8 = format_quote_reply("agy", &emoji_heavy);
+        assert!(q_utf8.starts_with("> **@agy**: "));
+        assert!(q_utf8.ends_with("…\n\n"));
+        assert_eq!(
+            q_utf8
+                .trim_start_matches("> **@agy**: ")
+                .trim_end_matches("…\n\n")
+                .chars()
+                .count(),
+            QUOTE_MAX_CHARS
+        );
     }
 }
 
