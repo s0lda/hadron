@@ -166,6 +166,15 @@ Skill commands post a message carrying canonical triggers so the Gluon engine au
 
 ---
 
+## 🖼️ Chat Media, Code Highlighting & Callout Cards
+
+- **Images & Files**: Paste screenshots directly into the composer (`Ctrl+V` / `Cmd+V`, including Windows Snipping Tool `CF_DIB` BMP→PNG transcoding), drag-and-drop images or workspace files onto chat, or click **Attach** beside the composer toolbar. Images are jailed into `.hadron/screenshots/` (max `8 MiB`, `.png`/`.jpg`/`.webp`/`.gif`) and attached to ACP turns automatically; dropped workspace files and **Mention in Chat** actions (File Tree, File Preview, Workspace Search) insert `@relative/path`.
+- **Quote / Reply**: Use **Quote** in a chat message's hover action bar or right-click context menu to insert a Markdown blockquote (`> **@Author**: <excerpt>`) into the composer.
+- **Universal Code Highlighting**: Fenced code blocks normalize 100+ language aliases/case variants onto built-in tree-sitter grammars and fall back to themed lexical highlighting for 20+ additional languages (`dockerfile`, `powershell`, `hcl`/`terraform`, `nix`, `ini`/`env`, `dart`, `haskell`, `solidity`, `nginx`, etc.) with a language + line-count badge and Copy button.
+- **Callout Cards & GFM Alerts**: Wrap highlighted blocks in semantic fences (```` ```note ````, ```` ```info ````, ```` ```tip ````, ```` ```warning Optional Title ````, ```` ```danger ````, ```` ```success ````, ```` ```important ````), prefixed `callout-*` / `style-*` fences (`style-warning`, `style-red`, `style-amber`, `style-green`, `style-blue`, `style-purple`, `style-cyan`, `style-pink`, `style-gray`, `style-accent`), or GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`).
+
+---
+
 ## 📋 Event Log Observability & Context Menu
 
 The Chamber Event Log (`ChatTab::Log`) provides dense, console-like audit records:
