@@ -2098,6 +2098,607 @@ pub fn extract_line_context(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Chat media staging & drag-and-drop classification (off-thread only)
+// ---------------------------------------------------------------------------
+
+/// Maximum byte size accepted for clipboard/dropped/picked chat raster images (`8 MiB`),
+/// matching `hadron-gluon`'s ACP screenshot extractor limit.
+pub const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+const MAX_BMP_DIMENSION: u32 = 16_384;
+const MAX_BMP_PIXELS: u64 = 64_000_000;
+
+/// A validated raster image staged atomically under `<repo_root>/.hadron/screenshots/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedChatImage {
+    pub rel_path: String,
+    pub abs_path: std::path::PathBuf,
+    pub format_label: &'static str,
+    pub byte_len: u64,
+    pub dimensions: Option<(u32, u32)>,
+}
+
+/// Result of classifying and staging dragged-and-dropped or picked paths off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DroppedChatOutcome {
+    pub staged_images: Vec<StagedChatImage>,
+    pub file_mentions: Vec<String>,
+    pub rejected_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedRasterFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Bmp,
+}
+
+impl DetectedRasterFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
+            Self::Bmp => "BMP",
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Gif => "gif",
+            Self::Bmp => "bmp",
+        }
+    }
+}
+
+fn detect_supported_raster_magic(bytes: &[u8]) -> Option<DetectedRasterFormat> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(DetectedRasterFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(DetectedRasterFormat::Jpeg);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(DetectedRasterFormat::Webp);
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some(DetectedRasterFormat::Gif);
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some(DetectedRasterFormat::Bmp);
+    }
+    None
+}
+
+fn is_supported_image_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+        })
+}
+
+/// Probes raster image dimensions from header bytes (works identically in headless and GUI builds).
+fn probe_raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() >= 24 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if data.len() >= 10 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes(data[6..8].try_into().ok()?) as u32;
+        let h = u16::from_le_bytes(data[8..10].try_into().ok()?) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut i = 2;
+        while i + 9 <= data.len() {
+            if data[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = data[i + 1];
+            if (0xC0..=0xC3).contains(&marker)
+                || (0xC5..=0xCB).contains(&marker)
+                || (0xCD..=0xCF).contains(&marker)
+            {
+                let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 3 < data.len() {
+                let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+                i += if len >= 2 { 2 + len } else { 2 };
+            } else {
+                break;
+            }
+        }
+    }
+    if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        if &data[12..16] == b"VP8 " {
+            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        } else if &data[12..16] == b"VP8L" && data.len() >= 25 {
+            let b0 = data[21] as u32;
+            let b1 = data[22] as u32;
+            let b2 = data[23] as u32;
+            let b3 = data[24] as u32;
+            let w = 1 + (((b1 & 0x3F) << 8) | b0);
+            let h = 1 + (((b3 & 0xF) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6));
+            return Some((w, h));
+        } else if &data[12..16] == b"VP8X" {
+            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
+            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + b as u32) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn encode_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let val = (pixel & mask) >> shift;
+    if max_val == 255 {
+        val as u8
+    } else {
+        ((val as u64 * 255 + max_val as u64 / 2) / max_val as u64) as u8
+    }
+}
+
+/// Pure-Rust converter from 24-bit or 32-bit uncompressed BMP (`BI_RGB` or `BI_BITFIELDS`,
+/// bottom-up or top-down) into a valid PNG byte stream with zero external dependencies.
+fn encode_bmp_to_png(bmp: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
+        return Err("Invalid BMP header".to_string());
+    }
+    let pixel_offset = u32::from_le_bytes(bmp[10..14].try_into().map_err(|_| "Truncated BMP header")?) as usize;
+    let dib_size = u32::from_le_bytes(bmp[14..18].try_into().map_err(|_| "Truncated DIB header")?) as usize;
+    if dib_size < 40 || 14 + dib_size > bmp.len() {
+        return Err(format!("Unsupported BMP DIB header size: {dib_size}"));
+    }
+    let width_i32 = i32::from_le_bytes(bmp[18..22].try_into().map_err(|_| "Truncated BMP width")?);
+    let height_i32 = i32::from_le_bytes(bmp[22..26].try_into().map_err(|_| "Truncated BMP height")?);
+    if width_i32 <= 0 || height_i32 == 0 || height_i32 == i32::MIN {
+        return Err("Invalid BMP dimensions".to_string());
+    }
+    let width = width_i32 as u32;
+    let top_down = height_i32 < 0;
+    let height = height_i32.unsigned_abs();
+    if width > MAX_BMP_DIMENSION || height > MAX_BMP_DIMENSION || (width as u64) * (height as u64) > MAX_BMP_PIXELS {
+        return Err(format!("BMP dimensions too large: {width}x{height}"));
+    }
+    let planes = u16::from_le_bytes(bmp[26..28].try_into().map_err(|_| "Truncated BMP planes")?);
+    let bpp = u16::from_le_bytes(bmp[28..30].try_into().map_err(|_| "Truncated BMP bpp")?);
+    let compression = u32::from_le_bytes(bmp[30..34].try_into().map_err(|_| "Truncated BMP compression")?);
+    if planes != 1 {
+        return Err(format!("Unsupported BMP color planes: {planes}"));
+    }
+    if bpp != 24 && bpp != 32 {
+        return Err(format!("Unsupported BMP bit depth: {bpp}-bit (expected 24 or 32)"));
+    }
+    if compression != 0 && !(compression == 3 && bpp == 32) {
+        return Err(format!("Unsupported BMP compression mode: {compression}"));
+    }
+
+    let (r_mask, g_mask, b_mask, a_mask) = if compression == 3 {
+        let mask_start = if dib_size >= 56 { 14 + 40 } else { 14 + dib_size };
+        if mask_start + 12 > bmp.len() {
+            return Err("Truncated BMP bitfields masks".to_string());
+        }
+        let r = u32::from_le_bytes(bmp[mask_start..mask_start + 4].try_into().map_err(|_| "Truncated BMP R mask")?);
+        let g = u32::from_le_bytes(bmp[mask_start + 4..mask_start + 8].try_into().map_err(|_| "Truncated BMP G mask")?);
+        let b = u32::from_le_bytes(bmp[mask_start + 8..mask_start + 12].try_into().map_err(|_| "Truncated BMP B mask")?);
+        let a = if mask_start + 16 <= bmp.len() && (dib_size >= 56 || pixel_offset >= mask_start + 16) {
+            u32::from_le_bytes(bmp[mask_start + 12..mask_start + 16].try_into().map_err(|_| "Truncated BMP A mask")?)
+        } else {
+            0
+        };
+        (r, g, b, a)
+    } else {
+        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, if bpp == 32 { 0xFF00_0000 } else { 0 })
+    };
+
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let row_stride = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .and_then(|n| n.checked_add(3))
+        .map(|n| n & !3)
+        .ok_or_else(|| "BMP row stride overflow".to_string())?;
+    let required_len = row_stride
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_add(pixel_offset))
+        .ok_or_else(|| "BMP pixel buffer overflow".to_string())?;
+    if bmp.len() < required_len {
+        return Err("Truncated BMP pixel data".to_string());
+    }
+
+    // First pass for 32-bit BMPs: treat all-zero or all-255 alpha as opaque RGB to keep PNGs smaller
+    // (critical for 1080p screenshots staying under the 8 MiB ACP cap without DEFLATE compression).
+    let use_alpha = if bpp == 32 && a_mask != 0 {
+        let mut saw_partial = false;
+        let mut saw_zero = false;
+        let mut saw_opaque = false;
+        for y in 0..height as usize {
+            let src_y = if top_down { y } else { height as usize - 1 - y };
+            let row = &bmp[pixel_offset + src_y * row_stride..pixel_offset + src_y * row_stride + width as usize * 4];
+            for px in row.chunks_exact(4) {
+                let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                let a = encode_channel(word, a_mask);
+                if a == 0 {
+                    saw_zero = true;
+                } else if a == 255 {
+                    saw_opaque = true;
+                } else {
+                    saw_partial = true;
+                    break;
+                }
+            }
+            if saw_partial {
+                break;
+            }
+        }
+        saw_partial || (saw_zero && saw_opaque)
+    } else {
+        false
+    };
+
+    let color_type: u8 = if use_alpha { 6 } else { 2 };
+    let out_bpp: usize = if use_alpha { 4 } else { 3 };
+    let scanline_len = 1 + width as usize * out_bpp;
+    let raw_len = scanline_len
+        .checked_mul(height as usize)
+        .ok_or_else(|| "PNG scanline buffer overflow".to_string())?;
+    let mut raw = Vec::with_capacity(raw_len);
+
+    for y in 0..height as usize {
+        raw.push(0); // PNG filter type 0 (None)
+        let src_y = if top_down { y } else { height as usize - 1 - y };
+        let row_start = pixel_offset + src_y * row_stride;
+        let row_end = row_start + width as usize * bytes_per_pixel;
+        let row = &bmp[row_start..row_end];
+        if bpp == 24 {
+            for px in row.chunks_exact(3) {
+                raw.push(px[2]); // R
+                raw.push(px[1]); // G
+                raw.push(px[0]); // B
+            }
+        } else {
+            for px in row.chunks_exact(4) {
+                let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                raw.push(encode_channel(word, r_mask));
+                raw.push(encode_channel(word, g_mask));
+                raw.push(encode_channel(word, b_mask));
+                if use_alpha {
+                    raw.push(encode_channel(word, a_mask));
+                }
+            }
+        }
+    }
+
+    // Wrap raw scanlines in an RFC 1950 zlib stream using uncompressed RFC 1951 stored blocks.
+    let block_count = raw.len().div_ceil(65_535).max(1);
+    let mut zlib = Vec::with_capacity(2 + raw.len() + block_count * 5 + 4);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() || raw.is_empty() {
+        let remaining = raw.len() - offset;
+        let chunk_len = remaining.min(65_535);
+        let is_final = offset + chunk_len >= raw.len();
+        zlib.push(if is_final { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+        if is_final {
+            break;
+        }
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = color_type;
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+
+    if png.len() > MAX_CHAT_IMAGE_BYTES {
+        return Err(format!(
+            "Converted PNG exceeds {} MiB limit ({} bytes)",
+            MAX_CHAT_IMAGE_BYTES / (1024 * 1024),
+            png.len()
+        ));
+    }
+
+    Ok((png, width, height))
+}
+
+fn stage_image_bytes_with_prefix(
+    repo_root: &std::path::Path,
+    prefix: &str,
+    _format_hint: Option<&str>,
+    bytes: &[u8],
+) -> Result<StagedChatImage, String> {
+    if bytes.is_empty() {
+        return Err("Image data is empty".to_string());
+    }
+    if bytes.len() > MAX_CHAT_IMAGE_BYTES {
+        return Err(format!(
+            "Image exceeds {} MiB limit ({} bytes)",
+            MAX_CHAT_IMAGE_BYTES / (1024 * 1024),
+            bytes.len()
+        ));
+    }
+    let detected = detect_supported_raster_magic(bytes)
+        .ok_or_else(|| "Unsupported or invalid image data (allowed: PNG, JPEG, WebP, GIF, BMP)".to_string())?;
+
+    let (final_bytes, format_label, ext, dimensions): (Vec<u8>, &'static str, &'static str, Option<(u32, u32)>) =
+        match detected {
+            DetectedRasterFormat::Bmp => {
+                let (png, w, h) = encode_bmp_to_png(bytes)?;
+                (png, "PNG", "png", Some((w, h)))
+            }
+            other => {
+                let dims = probe_raster_dimensions(bytes);
+                (bytes.to_vec(), other.label(), other.ext(), dims)
+            }
+        };
+
+    let filename = format!(
+        "{prefix}-{}.{}",
+        hadron_lattice::Ulid::new().to_string().to_ascii_lowercase(),
+        ext
+    );
+    let rel_path = format!(".hadron/screenshots/{filename}");
+    let target = repo_root.join(".hadron").join("screenshots").join(&filename);
+    if !hadron_forge::browser_bridge::is_jailed_screenshot_path(repo_root, &target) {
+        return Err("Refused to stage image outside jailed .hadron/screenshots/".to_string());
+    }
+    hadron_lattice::json_store::write_bytes_atomic(&target, &final_bytes)?;
+    if !hadron_forge::browser_bridge::is_jailed_screenshot_path(repo_root, &target) {
+        let _ = std::fs::remove_file(&target);
+        return Err("Staged image escaped jailed .hadron/screenshots/".to_string());
+    }
+
+    Ok(StagedChatImage {
+        rel_path,
+        abs_path: target,
+        format_label,
+        byte_len: final_bytes.len() as u64,
+        dimensions,
+    })
+}
+
+/// Validate and atomically stage raw clipboard image bytes into `<repo_root>/.hadron/screenshots/paste-<ulid>.<ext>`.
+///
+/// Validates magic bytes (`PNG`/`JPEG`/`WebP`/`GIF`/`BMP`), enforces `<= 8 MiB`, transcodes
+/// 24/32-bit BMP (e.g. Windows Snipping Tool `CF_DIB`) to PNG in pure Rust, and verifies
+/// canonical jail containment via `hadron_forge::browser_bridge::is_jailed_screenshot_path`.
+pub fn stage_clipboard_image_bytes(
+    repo_root: &std::path::Path,
+    format_hint: Option<&str>,
+    bytes: &[u8],
+) -> Result<StagedChatImage, String> {
+    stage_image_bytes_with_prefix(repo_root, "paste", format_hint, bytes)
+}
+
+fn read_image_file_bounded_for_staging(
+    path: &std::path::Path,
+    repo_root: &std::path::Path,
+) -> Result<StagedChatImage, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let sym_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect '{name}': {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!("Rejected symlink image: {name}"));
+    }
+    if sym_meta.is_dir() {
+        return Err(format!("Ignored directory: {name}"));
+    }
+    if !is_supported_image_extension(path) {
+        return Err(format!(
+            "Unsupported image format: {name} (allowed: png, jpg, jpeg, webp, gif, bmp)"
+        ));
+    }
+    let bytes = hadron_lattice::json_store::read_bounded_bytes(path, MAX_CHAT_IMAGE_BYTES)
+        .map_err(|err| {
+            if err.is_too_large() {
+                format!(
+                    "Image '{name}' exceeds {} MiB limit",
+                    MAX_CHAT_IMAGE_BYTES / (1024 * 1024)
+                )
+            } else {
+                format!("Failed to read image '{name}': {err}")
+            }
+        })?;
+    let hint = path.extension().and_then(|e| e.to_str());
+    stage_image_bytes_with_prefix(repo_root, "drop", hint, &bytes)
+}
+
+/// Classify and stage dragged-and-dropped file paths off the UI thread.
+///
+/// - Supported raster images (inside or outside the workspace) are validated and staged
+///   atomically into `<repo_root>/.hadron/screenshots/drop-<ulid>.<ext>`.
+/// - Non-image regular files strictly inside canonical `repo_root` emit `@relative/path` mentions.
+/// - Directories, symlink escapes, oversized files, invalid images, and external non-image files
+///   are reported in `rejected_reasons`.
+pub fn classify_and_stage_dropped_paths(
+    repo_root: &std::path::Path,
+    paths: &[std::path::PathBuf],
+) -> DroppedChatOutcome {
+    let mut outcome = DroppedChatOutcome::default();
+    let canon_root = hadron_lattice::sys::paths::canonicalize(repo_root).ok();
+
+    for path in paths {
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        let sym_meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                outcome
+                    .rejected_reasons
+                    .push(format!("Cannot access '{display_name}': {e}"));
+                continue;
+            }
+        };
+
+        if sym_meta.file_type().is_symlink() {
+            let escapes = match (&canon_root, hadron_lattice::sys::paths::canonicalize(path)) {
+                (Some(root), Ok(target)) => !target.starts_with(root),
+                _ => true,
+            };
+            if escapes {
+                outcome
+                    .rejected_reasons
+                    .push(format!("Rejected symlink escaping workspace: {display_name}"));
+                continue;
+            }
+            // Symlink pointing inside repo_root: only allow non-image workspace mention if target is a file.
+            let Ok(target) = hadron_lattice::sys::paths::canonicalize(path) else {
+                outcome
+                    .rejected_reasons
+                    .push(format!("Rejected unreadable symlink: {display_name}"));
+                continue;
+            };
+            if target.is_dir() {
+                outcome
+                    .rejected_reasons
+                    .push(format!("Ignored directory: {display_name}"));
+                continue;
+            }
+            if is_supported_image_extension(&target) {
+                outcome
+                    .rejected_reasons
+                    .push(format!("Rejected symlink image: {display_name}"));
+                continue;
+            }
+            if let Some(root) = &canon_root {
+                if let Ok(rel) = target.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    outcome.file_mentions.push(format!("@{rel_str}"));
+                    continue;
+                }
+            }
+            outcome
+                .rejected_reasons
+                .push(format!("Rejected symlink escaping workspace: {display_name}"));
+            continue;
+        }
+
+        if sym_meta.is_dir() {
+            outcome
+                .rejected_reasons
+                .push(format!("Ignored directory: {display_name}"));
+            continue;
+        }
+
+        if is_supported_image_extension(path) {
+            match read_image_file_bounded_for_staging(path, repo_root) {
+                Ok(staged) => outcome.staged_images.push(staged),
+                Err(reason) => outcome.rejected_reasons.push(reason),
+            }
+            continue;
+        }
+
+        if let Some(root) = &canon_root {
+            if let Ok(canon_path) = hadron_lattice::sys::paths::canonicalize(path) {
+                if let Ok(rel) = canon_path.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    outcome.file_mentions.push(format!("@{rel_str}"));
+                    continue;
+                }
+            }
+        }
+
+        outcome.rejected_reasons.push(format!(
+            "Skipped external non-image file: {display_name} (drop workspace files or images)"
+        ));
+    }
+
+    outcome
+}
+
+/// Validate and stage image paths selected via the composer Attach Image file picker.
+pub fn stage_picked_image_paths(
+    repo_root: &std::path::Path,
+    paths: &[std::path::PathBuf],
+) -> DroppedChatOutcome {
+    let mut outcome = DroppedChatOutcome::default();
+    for path in paths {
+        match read_image_file_bounded_for_staging(path, repo_root) {
+            Ok(staged) => outcome.staged_images.push(staged),
+            Err(reason) => outcome.rejected_reasons.push(reason),
+        }
+    }
+    outcome
+}
+
 /// Search workspace text files strictly inside `repo_root` (no symlinks, skipping
 /// `.git`/`.hadron`/`target`/`node_modules`, binaries, and files > 1 MiB) using
 /// either literal substring matching or bounded regex (`1 MiB` size/DFA cap).
@@ -2988,5 +3589,185 @@ mod tests {
             oversized.len(),
             "existing oversized index.md must remain intact on disk"
         );
+    }
+
+    fn make_test_bmp(width: u32, height: i32, bpp: u16, compression: u32) -> Vec<u8> {
+        let abs_h = height.unsigned_abs();
+        let bytes_per_px = (bpp / 8) as usize;
+        let stride = (width as usize * bytes_per_px + 3) & !3;
+        let mask_len = if compression == 3 { 16 } else { 0 };
+        let header_size = 40usize + mask_len;
+        let pixel_offset = 14 + header_size;
+        let total_size = pixel_offset + stride * abs_h as usize;
+        let mut buf = vec![0u8; total_size];
+        buf[0..2].copy_from_slice(b"BM");
+        buf[2..6].copy_from_slice(&(total_size as u32).to_le_bytes());
+        buf[10..14].copy_from_slice(&(pixel_offset as u32).to_le_bytes());
+        buf[14..18].copy_from_slice(&(header_size as u32).to_le_bytes());
+        buf[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        buf[22..26].copy_from_slice(&height.to_le_bytes());
+        buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        buf[28..30].copy_from_slice(&bpp.to_le_bytes());
+        buf[30..34].copy_from_slice(&compression.to_le_bytes());
+        if compression == 3 {
+            // Standard BGRA bitfields
+            buf[54..58].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+            buf[58..62].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+            buf[62..66].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+            buf[66..70].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        }
+        // Fill first row with bright red (BGR = 0, 0, 255)
+        for x in 0..width as usize {
+            let p = pixel_offset + x * bytes_per_px;
+            buf[p] = 0;
+            buf[p + 1] = 0;
+            buf[p + 2] = 255;
+            if bpp == 32 {
+                buf[p + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    fn minimal_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn stage_clipboard_image_bytes_validates_magic_size_and_transcodes_bmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Valid PNG stages under .hadron/screenshots/paste-*.png with probed dims.
+        let png = minimal_png_bytes(12, 34);
+        let staged_png = stage_clipboard_image_bytes(root, Some("png"), &png).expect("stage png");
+        assert!(staged_png.rel_path.starts_with(".hadron/screenshots/paste-"));
+        assert!(staged_png.rel_path.ends_with(".png"));
+        assert_eq!(staged_png.format_label, "PNG");
+        assert_eq!(staged_png.dimensions, Some((12, 34)));
+        assert!(hadron_forge::browser_bridge::is_jailed_screenshot_path(
+            root,
+            &staged_png.abs_path
+        ));
+        assert_eq!(std::fs::read(&staged_png.abs_path).unwrap(), png);
+
+        // 24-bit bottom-up BMP and 32-bit top-down BI_BITFIELDS BMP transcode to valid PNG.
+        for bmp in [
+            make_test_bmp(3, 2, 24, 0),
+            make_test_bmp(4, -3, 32, 3),
+        ] {
+            let expected_w = u32::from_le_bytes(bmp[18..22].try_into().unwrap());
+            let expected_h = i32::from_le_bytes(bmp[22..26].try_into().unwrap()).unsigned_abs();
+            let staged_bmp = stage_clipboard_image_bytes(root, Some("bmp"), &bmp).expect("stage bmp");
+            assert_eq!(staged_bmp.format_label, "PNG");
+            assert!(staged_bmp.rel_path.ends_with(".png"));
+            assert_eq!(staged_bmp.dimensions, Some((expected_w, expected_h)));
+            let written = std::fs::read(&staged_bmp.abs_path).unwrap();
+            assert_eq!(&written[0..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(&written[12..16], b"IHDR");
+            assert_eq!(probe_raster_dimensions(&written), Some((expected_w, expected_h)));
+        }
+
+        // Reject invalid magic (e.g. HTML/SVG spoofed with .png hint).
+        let err_magic = stage_clipboard_image_bytes(root, Some("png"), b"<svg xmlns='x'/>")
+            .expect_err("must reject invalid magic");
+        assert!(err_magic.contains("Unsupported"));
+
+        // Reject empty and oversized payloads.
+        assert!(stage_clipboard_image_bytes(root, None, b"").is_err());
+        let mut huge = minimal_png_bytes(1, 1);
+        huge.resize(MAX_CHAT_IMAGE_BYTES + 1, 0);
+        let err_size = stage_clipboard_image_bytes(root, Some("png"), &huge)
+            .expect_err("must reject oversized image");
+        assert!(err_size.contains("limit"));
+    }
+
+    #[test]
+    fn classify_and_stage_dropped_paths_handles_images_workspace_files_and_rejections() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = repo.path();
+
+        let ws_doc = root.join("src").join("lib.rs");
+        std::fs::create_dir_all(ws_doc.parent().unwrap()).unwrap();
+        std::fs::write(&ws_doc, "pub fn ok() {}\n").unwrap();
+
+        let ws_dir = root.join("docs");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let ext_img = outside.path().join("shot.png");
+        std::fs::write(&ext_img, minimal_png_bytes(8, 6)).unwrap();
+
+        let ext_txt = outside.path().join("notes.txt");
+        std::fs::write(&ext_txt, "external").unwrap();
+
+        let bad_img = outside.path().join("fake.png");
+        std::fs::write(&bad_img, b"not a real png").unwrap();
+
+        let big_img = outside.path().join("big.png");
+        let mut big = minimal_png_bytes(1, 1);
+        big.resize(MAX_CHAT_IMAGE_BYTES + 1, 0);
+        std::fs::write(&big_img, big).unwrap();
+
+        #[allow(unused_mut)]
+        let mut paths = vec![ws_doc, ws_dir, ext_img.clone(), ext_txt, bad_img, big_img];
+        #[cfg(unix)]
+        {
+            let link_escape = root.join("escape.rs");
+            std::os::unix::fs::symlink(outside.path().join("notes.txt"), &link_escape).unwrap();
+            let link_img = outside.path().join("link.png");
+            std::os::unix::fs::symlink(&ext_img, &link_img).unwrap();
+            let in_repo_img = root.join("in_repo.png");
+            std::fs::write(&in_repo_img, minimal_png_bytes(2, 2)).unwrap();
+            let in_repo_link_img = root.join("in_repo_link.png");
+            std::os::unix::fs::symlink(&in_repo_img, &in_repo_link_img).unwrap();
+            paths.push(link_escape);
+            paths.push(link_img);
+            paths.push(in_repo_link_img);
+        }
+
+        let outcome = classify_and_stage_dropped_paths(root, &paths);
+        assert_eq!(outcome.staged_images.len(), 1);
+        assert!(outcome.staged_images[0].rel_path.starts_with(".hadron/screenshots/drop-"));
+        assert_eq!(outcome.staged_images[0].dimensions, Some((8, 6)));
+        assert_eq!(outcome.file_mentions, vec!["@src/lib.rs".to_string()]);
+        assert!(outcome.rejected_reasons.iter().any(|r| r.contains("directory")));
+        assert!(outcome.rejected_reasons.iter().any(|r| r.contains("external non-image")));
+        assert!(outcome.rejected_reasons.iter().any(|r| r.contains("Unsupported")));
+        assert!(outcome.rejected_reasons.iter().any(|r| r.contains("limit")));
+        #[cfg(unix)]
+        {
+            assert!(outcome.rejected_reasons.iter().any(|r| r.contains("symlink escaping")));
+            assert!(outcome.rejected_reasons.iter().any(|r| r.contains("symlink image")));
+        }
+
+        // stage_picked_image_paths accepts valid raster images and rejects non-images.
+        let picked = stage_picked_image_paths(root, &[ext_img, outside.path().join("notes.txt")]);
+        assert_eq!(picked.staged_images.len(), 1);
+        assert_eq!(picked.rejected_reasons.len(), 1);
+        assert!(picked.rejected_reasons[0].contains("Unsupported image format"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_clipboard_image_bytes_rejects_symlinked_screenshots_dir() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".hadron")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".hadron/screenshots"))
+            .unwrap();
+
+        let err = stage_clipboard_image_bytes(repo.path(), Some("png"), &minimal_png_bytes(4, 4))
+            .expect_err("must reject symlinked .hadron/screenshots/");
+        assert!(err.contains("jailed"));
     }
 }

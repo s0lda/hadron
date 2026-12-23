@@ -603,7 +603,62 @@ fn base64_encode(data: &[u8]) -> String {
 const MAX_SCREENSHOT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCREENSHOT_IMAGES: usize = 8;
 
-fn resolve_jailed_screenshot_in_cwd(cwd: &Path, rel: &str) -> Option<PathBuf> {
+/// An extracted, base64-encoded screenshot attachment ready for ACP `ContentBlock::Image`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExtractedImage {
+    pub(super) base64: String,
+    pub(super) mime_type: &'static str,
+}
+
+fn screenshot_mime_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// Derive the shared repository root for an isolated worktree quark so screenshots
+/// staged under `<repo_root>/.hadron/screenshots/` remain visible even when `turn.cwd`
+/// points to `<repo_root>/.hadron/trees/<id>`.
+fn derive_repo_root_from_projection(turn: &Projection) -> Option<PathBuf> {
+    let p = &turn.nucleus_index_path;
+    if p.file_name().is_some_and(|n| n == "index.md") {
+        if let Some(hadron_dir) = p
+            .parent()
+            .filter(|d| d.file_name().is_some_and(|n| n == "nucleus"))
+            .and_then(|d| d.parent())
+            .filter(|d| d.file_name().is_some_and(|n| n == ".hadron"))
+        {
+            if let Some(root) = hadron_dir.parent().filter(|r| !r.as_os_str().is_empty()) {
+                return Some(root.to_path_buf());
+            }
+        }
+    }
+    if turn.isolated {
+        if let Some(hadron_dir) = turn
+            .cwd
+            .parent()
+            .filter(|d| d.file_name().is_some_and(|n| n == "trees"))
+            .and_then(|d| d.parent())
+            .filter(|d| d.file_name().is_some_and(|n| n == ".hadron"))
+        {
+            if let Some(root) = hadron_dir.parent().filter(|r| !r.as_os_str().is_empty()) {
+                return Some(root.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_jailed_screenshot_in_root(root: &Path, rel: &str) -> Option<(PathBuf, &'static str)> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel_path
@@ -612,66 +667,69 @@ fn resolve_jailed_screenshot_in_cwd(cwd: &Path, rel: &str) -> Option<PathBuf> {
     {
         return None;
     }
+    let candidate = root.join(rel_path);
     let allowed_dir = if rel.starts_with(".hadron/screenshots/") {
-        cwd.join(".hadron").join("screenshots")
+        if !hadron_forge::browser_bridge::is_jailed_screenshot_path(root, &candidate) {
+            return None;
+        }
+        root.join(".hadron").join("screenshots")
     } else if rel.starts_with("screenshots/") {
-        cwd.join("screenshots")
+        root.join("screenshots")
     } else {
         return None;
     };
-    let canon_cwd = hadron_lattice::sys::paths::canonicalize(cwd).ok()?;
+    let canon_root = hadron_lattice::sys::paths::canonicalize(root).ok()?;
     let canon_allowed = hadron_lattice::sys::paths::canonicalize(&allowed_dir).ok()?;
-    if !canon_allowed.starts_with(&canon_cwd) {
+    if !canon_allowed.starts_with(&canon_root) {
         return None;
     }
-    let canon_file = hadron_lattice::sys::paths::canonicalize(&cwd.join(rel_path)).ok()?;
+    let canon_file = hadron_lattice::sys::paths::canonicalize(&candidate).ok()?;
     if !canon_file.starts_with(&canon_allowed) || !canon_file.is_file() {
         return None;
     }
-    if !canon_file
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    {
-        return None;
-    }
-    Some(canon_file)
+    let mime_type = screenshot_mime_type(&canon_file)?;
+    Some((canon_file, mime_type))
 }
 
 fn extract_screenshot_images_from_texts(
-    cwd: &Path,
+    roots: &[&Path],
     texts: &[&str],
     max_bytes: usize,
     max_images: usize,
-) -> Vec<String> {
+) -> Vec<ExtractedImage> {
     static SCREENSHOT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = SCREENSHOT_RE.get_or_init(|| {
         regex::Regex::new(r#"(\.hadron/screenshots/[^\s\)\]'"\`]+|screenshots/[^\s\)\]'"\`]+)"#)
             .expect("static screenshot path regex")
     });
-    let mut images = Vec::new();
+    let mut images: Vec<ExtractedImage> = Vec::new();
     for text in texts {
         for cap in re.captures_iter(text) {
             if images.len() >= max_images {
                 return images;
             }
             let Some(m) = cap.get(1) else { continue };
-            let Some(canon_file) = resolve_jailed_screenshot_in_cwd(cwd, m.as_str()) else {
+            let rel = m.as_str();
+            let Some((canon_file, mime_type)) = roots
+                .iter()
+                .find_map(|root| resolve_jailed_screenshot_in_root(root, rel))
+            else {
                 continue;
             };
             let Ok(bytes) = hadron_lattice::json_store::read_bounded_bytes(&canon_file, max_bytes)
             else {
                 continue;
             };
-            let b64 = base64_encode(&bytes);
-            if !images.contains(&b64) {
-                images.push(b64);
+            let base64 = base64_encode(&bytes);
+            if !images.iter().any(|img| img.base64 == base64) {
+                images.push(ExtractedImage { base64, mime_type });
             }
         }
     }
     images
 }
 
-pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<String> {
+pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<ExtractedImage> {
     let mut texts: Vec<&str> = Vec::with_capacity(6);
     texts.push(&turn.task);
     for ev in turn.field_window.iter().rev().take(5) {
@@ -679,8 +737,16 @@ pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<String> {
             texts.push(body);
         }
     }
+    let repo_root = derive_repo_root_from_projection(turn);
+    let mut roots: Vec<&Path> = Vec::with_capacity(2);
+    roots.push(&turn.cwd);
+    if let Some(ref root) = repo_root {
+        if root.as_path() != turn.cwd.as_path() {
+            roots.push(root.as_path());
+        }
+    }
     extract_screenshot_images_from_texts(
-        &turn.cwd,
+        &roots,
         &texts,
         MAX_SCREENSHOT_IMAGE_BYTES,
         MAX_SCREENSHOT_IMAGES,
@@ -690,7 +756,7 @@ pub(super) fn extract_screenshot_images(turn: &Projection) -> Vec<String> {
 /// One turn, handed to the resident pump.
 pub(super) struct TurnRequest {
     prompt: String,
-    images: Vec<String>,
+    images: Vec<ExtractedImage>,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<TurnReply>>,
 }
 
@@ -1493,8 +1559,11 @@ impl super::AcpQuark {
                                 pump_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
 
                                 let mut blocks = vec![ContentBlock::Text(TextContent::new(turn.prompt))];
-                                for img_b64 in turn.images {
-                                    blocks.push(ContentBlock::Image(ImageContent::new(img_b64, "image/png")));
+                                for img in turn.images {
+                                    blocks.push(ContentBlock::Image(ImageContent::new(
+                                        img.base64,
+                                        img.mime_type,
+                                    )));
                                 }
                                 let prompt_fut = cx
                                     .send_request(PromptRequest::new(
@@ -2009,8 +2078,11 @@ mod tests {
 
         std::fs::write(hadron_shots.join("ok1.png"), b"img-1").unwrap();
         std::fs::write(local_shots.join("ok2.png"), b"img-2").unwrap();
+        std::fs::write(hadron_shots.join("ok3.jpg"), b"img-3").unwrap();
+        std::fs::write(hadron_shots.join("ok4.webp"), b"img-4").unwrap();
+        std::fs::write(hadron_shots.join("ok5.gif"), b"img-5").unwrap();
         std::fs::write(hadron_shots.join("too_big.png"), vec![b'x'; 32]).unwrap();
-        std::fs::write(hadron_shots.join("not_png.jpg"), b"jpg").unwrap();
+        std::fs::write(hadron_shots.join("bad.svg"), b"<svg/>").unwrap();
 
         #[cfg(unix)]
         {
@@ -2018,18 +2090,25 @@ mod tests {
         }
 
         let prompt = concat!(
-            "Valid: .hadron/screenshots/ok1.png and screenshots/ok2.png ",
+            "Valid: .hadron/screenshots/ok1.png screenshots/ok2.png ",
+            ".hadron/screenshots/ok3.jpg .hadron/screenshots/ok4.webp .hadron/screenshots/ok5.gif ",
             "Traversal: .hadron/screenshots/../../escape.png ",
             "Nested traversal: screenshots/../escape.png ",
             "Oversized: .hadron/screenshots/too_big.png ",
-            "Non-png: .hadron/screenshots/not_png.jpg ",
+            "Unsupported: .hadron/screenshots/bad.svg ",
             "Symlink: .hadron/screenshots/link.png"
         );
-        let imgs = extract_screenshot_images_from_texts(cwd, &[prompt], 16, 8);
+        let imgs = extract_screenshot_images_from_texts(&[cwd], &[prompt], 16, 8);
         assert_eq!(
             imgs,
-            vec![base64_encode(b"img-1"), base64_encode(b"img-2")],
-            "only valid in-jail PNGs within size limit may attach"
+            vec![
+                ExtractedImage { base64: base64_encode(b"img-1"), mime_type: "image/png" },
+                ExtractedImage { base64: base64_encode(b"img-2"), mime_type: "image/png" },
+                ExtractedImage { base64: base64_encode(b"img-3"), mime_type: "image/jpeg" },
+                ExtractedImage { base64: base64_encode(b"img-4"), mime_type: "image/webp" },
+                ExtractedImage { base64: base64_encode(b"img-5"), mime_type: "image/gif" },
+            ],
+            "only valid in-jail raster images within size limit may attach with matching MIME"
         );
 
         // Verify per-turn image cap.
@@ -2037,8 +2116,71 @@ mod tests {
             std::fs::write(hadron_shots.join(format!("cap_{i}.png")), format!("p{i}")).unwrap();
         }
         let many = ".hadron/screenshots/cap_0.png .hadron/screenshots/cap_1.png .hadron/screenshots/cap_2.png .hadron/screenshots/cap_3.png .hadron/screenshots/cap_4.png";
-        let capped = extract_screenshot_images_from_texts(cwd, &[many], 64, 3);
+        let capped = extract_screenshot_images_from_texts(&[cwd], &[many], 64, 3);
         assert_eq!(capped.len(), 3, "must cap attached screenshots per turn");
+    }
+
+    #[test]
+    fn extract_screenshot_images_resolves_shared_repo_root_for_isolated_worktree() {
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        let repo_shots = repo.path().join(".hadron").join("screenshots");
+        let worktree = repo.path().join(".hadron").join("trees").join("worker-a");
+        std::fs::create_dir_all(&repo_shots).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(repo_shots.join("paste.png"), b"shared-shot").unwrap();
+        std::fs::write(repo_shots.join("photo.JPEG"), b"shared-jpeg").unwrap();
+
+        let mut turn = Projection {
+            task: "Review ![shot](.hadron/screenshots/paste.png) and .hadron/screenshots/photo.JPEG".to_string(),
+            invariants: String::new(),
+            available_invariants: vec![],
+            nucleus_digest: String::new(),
+            nucleus_index: String::new(),
+            nucleus_index_truncated: false,
+            nucleus_index_budget_bytes: hadron_lattice::DEFAULT_NUCLEUS_INDEX_BUDGET_BYTES,
+            nucleus_index_path: repo.path().join(".hadron/nucleus/index.md"),
+            nucleus_notes_dir: PathBuf::new(),
+            roster: vec![],
+            live_activities: vec![],
+            field_window: vec![],
+            field_truncated: false,
+            git_diff: String::new(),
+            cwd: worktree.clone(),
+            isolated: true,
+            mode: Mode::Ask,
+            active_skill: None,
+            named_specifically: true,
+            from_human_directly: false,
+            has_forge_tools: true,
+            gate_baseline_summary: None,
+            last_turn_outcome: None,
+            rotation_handoff: None,
+            quark_notebook: None,
+            quark_pride: None,
+            peer_touched_files: vec![],
+            project_gate_rules: vec![],
+        };
+
+        let imgs = extract_screenshot_images(&turn);
+        assert_eq!(
+            imgs,
+            vec![
+                ExtractedImage {
+                    base64: base64_encode(b"shared-shot"),
+                    mime_type: "image/png",
+                },
+                ExtractedImage {
+                    base64: base64_encode(b"shared-jpeg"),
+                    mime_type: "image/jpeg",
+                },
+            ],
+            "isolated worktree worker must resolve shared repo_root/.hadron/screenshots/"
+        );
+
+        // Fallback derivation when nucleus_index_path is unset.
+        turn.nucleus_index_path = PathBuf::new();
+        let imgs_fallback = extract_screenshot_images(&turn);
+        assert_eq!(imgs_fallback.len(), 2);
     }
 
     #[cfg(unix)]
@@ -2050,7 +2192,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), repo.path().join("screenshots")).unwrap();
 
         let imgs = extract_screenshot_images_from_texts(
-            repo.path(),
+            &[repo.path()],
             &["Check screenshots/secret.png"],
             1024,
             8,
@@ -2058,6 +2200,21 @@ mod tests {
         assert!(
             imgs.is_empty(),
             "symlinked screenshots/ dir pointing outside cwd must be rejected"
+        );
+
+        // Also reject symlinked `.hadron/screenshots` escaping repo_root.
+        std::fs::create_dir_all(repo.path().join(".hadron")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".hadron/screenshots"))
+            .unwrap();
+        let imgs_hadron = extract_screenshot_images_from_texts(
+            &[repo.path()],
+            &["Check .hadron/screenshots/secret.png"],
+            1024,
+            8,
+        );
+        assert!(
+            imgs_hadron.is_empty(),
+            "symlinked .hadron/screenshots/ dir pointing outside repo_root must be rejected"
         );
     }
 }
