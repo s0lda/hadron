@@ -2516,8 +2516,12 @@ fn stage_image_bytes_with_prefix(
     }
     hadron_lattice::json_store::write_bytes_atomic(&target, &final_bytes)?;
     if !hadron_forge::browser_bridge::is_jailed_screenshot_path(repo_root, &target) {
-        let _ = std::fs::remove_file(&target);
-        return Err("Staged image escaped jailed .hadron/screenshots/".to_string());
+        return match std::fs::remove_file(&target) {
+            Ok(()) => Err("Staged image escaped jailed .hadron/screenshots/".to_string()),
+            Err(cleanup_err) => Err(format!(
+                "Staged image escaped jailed .hadron/screenshots/ (cleanup failed: {cleanup_err})"
+            )),
+        };
     }
 
     Ok(StagedChatImage {
