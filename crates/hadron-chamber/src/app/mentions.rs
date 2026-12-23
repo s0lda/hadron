@@ -467,6 +467,45 @@ pub(super) fn resolve_mention_names_with_human(
     resolve_mention_names_with_files(body, roster, repo_root, human_name, &[])
 }
 
+/// Returns `true` if `rest` contains a matching closing backtick run of exact length `count`
+/// before the next blank line (`\n\n`), line-start code/callout fence, or end of input,
+/// per CommonMark inline code-span rules.
+fn has_matching_closing_backticks(rest: &str, count: usize) -> bool {
+    let mut chars = rest.chars().peekable();
+    let mut prev_newline = false;
+    let mut at_line_start = false;
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            if prev_newline {
+                return false;
+            }
+            prev_newline = true;
+            at_line_start = true;
+            continue;
+        }
+        prev_newline = false;
+        if c == '`' {
+            let mut run = 1;
+            while chars.peek() == Some(&'`') {
+                chars.next();
+                run += 1;
+            }
+            if at_line_start && run >= 3 {
+                return false;
+            }
+            if run == count {
+                return true;
+            }
+            at_line_start = false;
+            continue;
+        }
+        if at_line_start && !c.is_whitespace() && c != '>' {
+            at_line_start = false;
+        }
+    }
+    false
+}
+
 pub(super) fn resolve_mention_names_with_files(
     body: &str,
     roster: &[crate::model::RosterRow],
@@ -482,9 +521,10 @@ pub(super) fn resolve_mention_names_with_files(
     let mut chars = body.char_indices().peekable();
     // `in_code_fence`: inside a normal code block (mentions/commands suppressed).
     // `in_callout_fence`: inside a callout block (opening info line kept verbatim, inner body resolves mentions/commands/files).
+    // `in_inline_code`: exact backtick-run length of an active CommonMark inline code span.
     let mut in_code_fence: Option<usize> = None;
     let mut in_callout_fence: Option<usize> = None;
-    let mut in_inline_code = false;
+    let mut in_inline_code: Option<usize> = None;
     let mut at_line_start = true;
     let mut prev_char: Option<char> = None;
 
@@ -505,7 +545,7 @@ pub(super) fn resolve_mention_names_with_files(
             for _ in 0..backtick_count {
                 out.push('`');
             }
-            if backtick_count >= 3 && at_line_start {
+            if backtick_count >= 3 && at_line_start && in_inline_code.is_none() {
                 let after_ticks_idx = idx + backtick_count;
                 let rest_of_line = body[after_ticks_idx..]
                     .split('\n')
@@ -547,27 +587,28 @@ pub(super) fn resolve_mention_names_with_files(
                         in_code_fence = Some(backtick_count);
                     }
                 }
-            } else if backtick_count >= 3 && in_callout_fence.is_none() {
-                if in_code_fence.is_some() {
-                    in_code_fence = None;
-                } else {
-                    in_code_fence = Some(backtick_count);
-                }
             } else if in_code_fence.is_none() {
-                in_inline_code = !in_inline_code;
+                if in_inline_code == Some(backtick_count) {
+                    in_inline_code = None;
+                } else if in_inline_code.is_none()
+                    && has_matching_closing_backticks(&body[idx + backtick_count..], backtick_count)
+                {
+                    in_inline_code = Some(backtick_count);
+                }
             }
             at_line_start = false;
             prev_char = Some('`');
             continue;
         }
 
-        if at_line_start && !c.is_whitespace() {
+        if at_line_start && !c.is_whitespace() && c != '>' {
             at_line_start = false;
         }
 
         let in_code_block = in_code_fence.is_some();
+        let in_inline = in_inline_code.is_some();
 
-        if c == '[' && !in_code_block && !in_inline_code {
+        if c == '[' && !in_code_block && !in_inline {
             let rest = &body[idx..];
             if let Some(bracket_paren_idx) = rest.find("](") {
                 let label = &rest[1..bracket_paren_idx];
@@ -594,7 +635,7 @@ pub(super) fn resolve_mention_names_with_files(
 
         let is_command_start = c == '/'
             && !in_code_block
-            && !in_inline_code
+            && !in_inline
             && prev_char.map_or(true, |ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\''));
         if let Some(len) = is_command_start.then(|| command_token_len(&body[idx + 1..])).flatten() {
             let cmd = &body[idx + 1..idx + 1 + len];
@@ -616,7 +657,7 @@ pub(super) fn resolve_mention_names_with_files(
 
         let is_mention_start = c == '@'
             && !in_code_block
-            && !in_inline_code
+            && !in_inline
             && !prev_char.is_some_and(|ch| ch.is_alphanumeric());
 
         if is_mention_start {
@@ -1574,6 +1615,73 @@ Notify @acp-claude-2 to run /plan on @src/main.rs and keep `@acp-claude-2` liter
         // GFM alert marker is preserved verbatim for StyleBlockPlugin instead of being rewritten to `**Warning:**`.
         assert!(resolved.contains("> [!WARNING] Heads up"));
         assert!(resolved.contains(&format!("> Ask {} about {}", mention("Sonnet"), cmd("release"))));
+    }
+
+    #[test]
+    fn callout_and_code_fences_handle_non_line_start_and_blockquoted_backticks() {
+        let roster = vec![RosterRow {
+            id: "acp-claude-2".to_string(),
+            display_name: Some("Sonnet".to_string()),
+            ..opus_roster().pop().unwrap()
+        }];
+
+        // 1. Unmatched non-line-start triple backticks inside a callout must not poison subsequent mentions.
+        let unmatched_in_callout = "\
+```note
+Use ``` for fences.
+Ping @acp-claude-2 here.
+```";
+        let resolved1 = resolve_mention_names(unmatched_in_callout, &roster, None);
+        assert!(
+            resolved1.contains(&format!("Ping {} here.", mention("Sonnet"))),
+            "unmatched mid-line ``` inside callout must not swallow mentions: {resolved1}"
+        );
+
+        // 2. Matched inline triple-backtick code span inside a callout suppresses only its interior.
+        let inline_span_in_callout = "\
+```note
+Literal ```@acp-claude-2``` then real @acp-claude-2.
+```";
+        let resolved2 = resolve_mention_names(inline_span_in_callout, &roster, None);
+        assert!(
+            resolved2.contains("Literal ```@acp-claude-2``` then real ")
+                && resolved2.contains(&mention("Sonnet")),
+            "inline ``` span inside callout must suppress only its interior: {resolved2}"
+        );
+
+        // 3. Blockquoted code fence inside a callout/GFM alert suppresses mentions inside and resumes after.
+        let blockquoted_fence = "\
+> [!NOTE]
+> ```rust
+> // @acp-claude-2 inside quoted code fence
+> ```
+> Ping @acp-claude-2 after.";
+        let resolved3 = resolve_mention_names(blockquoted_fence, &roster, None);
+        assert!(
+            resolved3.contains("// @acp-claude-2 inside quoted code fence"),
+            "quoted code fence inside alert must remain literal: {resolved3}"
+        );
+        assert!(
+            resolved3.contains(&format!("> Ping {} after.", mention("Sonnet"))),
+            "mentions after quoted code fence must resolve: {resolved3}"
+        );
+
+        // 4. Non-line-start triple backticks inside a normal code fence must not prematurely close it.
+        let mid_line_in_code = "\
+```rust
+let s = \"```\";
+// @acp-claude-2 still inside code fence
+```
+After @acp-claude-2.";
+        let resolved4 = resolve_mention_names(mid_line_in_code, &roster, None);
+        assert!(
+            resolved4.contains("// @acp-claude-2 still inside code fence"),
+            "mid-line ``` must not close normal code fence: {resolved4}"
+        );
+        assert!(
+            resolved4.contains(&format!("After {}.", mention("Sonnet"))),
+            "mentions after closing fence must resolve: {resolved4}"
+        );
     }
 }
 

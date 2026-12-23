@@ -16,38 +16,14 @@ pub(super) fn is_supported_chat_image_extension(path: &std::path::Path) -> bool 
 /// Pure lexical validator/resolver for inline chat Markdown image URIs.
 ///
 /// Zero synchronous filesystem calls (strictly compliant with `UI Render-Thread I/O Guard`).
-/// Accepts only relative `.hadron/screenshots/<file>` or `screenshots/<file>` raster image
-/// paths (`png`, `jpg`, `jpeg`, `webp`, `gif`), rejecting absolute paths, `..` traversal,
-/// backslashes, percent-encoded separators/dots, URL schemes (`http://`, `file://`, `data:`),
-/// and SVG/non-raster files.
-pub(super) fn resolve_jailed_chat_image_uri(
+/// Delegates lexical validation to SSOT [`crate::mermaid::plugin::parse_jailed_relative_raster_path`]
+/// and additionally restricts inline URIs to `.hadron/screenshots/<file>` or `screenshots/<file>`.
+pub(crate) fn resolve_jailed_chat_image_uri(
     repo_root: &std::path::Path,
     raw_uri: &str,
 ) -> Option<std::path::PathBuf> {
-    let trimmed = raw_uri.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("://")
-        || lower.starts_with("data:")
-        || lower.starts_with("blob:")
-        || lower.starts_with("file:")
-        || lower.starts_with("javascript:")
-        || lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-    {
-        return None;
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return None;
-    }
-    if trimmed.starts_with('/') {
-        return None;
-    }
-    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let rel_path = crate::mermaid::plugin::parse_jailed_relative_raster_path(raw_uri)?;
+    let rel = rel_path.to_str()?;
     let prefix = if rel.starts_with(".hadron/screenshots/") {
         ".hadron/screenshots/"
     } else if rel.starts_with("screenshots/") {
@@ -59,26 +35,6 @@ pub(super) fn resolve_jailed_chat_image_uri(
     if rest.is_empty() {
         return None;
     }
-    let rel_path = std::path::Path::new(rel);
-    if rel_path.is_absolute()
-        || !rel_path
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-    {
-        return None;
-    }
-    let is_safe_raster = rel_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif"
-            )
-        });
-    if !is_safe_raster {
-        return None;
-    }
     Some(repo_root.join(rel_path))
 }
 
@@ -88,6 +44,61 @@ fn blocked_image_source() -> gpui::ImageSource {
             anyhow::anyhow!("blocked unjailed image URI"),
         ))))
     }))
+}
+
+/// Shared jailed `.image_source(...)` resolver closure for all `TextView::markdown` instances
+/// (main chat messages, composer preview, and inner `StyleBlockPlugin` callout cards).
+pub(crate) fn jailed_markdown_image_source(
+    repo_root: Option<std::path::PathBuf>,
+) -> impl Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync + 'static {
+    move |uri: &gpui::SharedUri| {
+        if let Some(abs) = repo_root
+            .as_deref()
+            .and_then(|root| resolve_jailed_chat_image_uri(root, uri.as_ref()))
+        {
+            gpui::ImageSource::from(abs)
+        } else {
+            blocked_image_source()
+        }
+    }
+}
+
+/// Shared code-block header action bar (normalized language badge + multi-line count + Copy button)
+/// used by both `Chamber::markdown_body` and `StyleBlockPlugin`'s inner `TextView::markdown`.
+pub(crate) fn render_code_block_actions(
+    code: SharedString,
+    lang: Option<SharedString>,
+    copy_id: &'static str,
+) -> impl IntoElement {
+    let (lang_badge, line_badge) = format_code_block_badge(lang.as_deref(), code.as_ref());
+    h_flex()
+        .items_center()
+        .gap_1p5()
+        .px_1()
+        .when_some(lang_badge, |el, label| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(label),
+            )
+        })
+        .when_some(line_badge, |el, label| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted().opacity(0.75))
+                    .child(label),
+            )
+        })
+        .child(
+            gpui_component::clipboard::Clipboard::new(copy_id)
+                .value(code)
+                .tooltip("Copy")
+                .on_copied(|val, _window, _cx| {
+                    crate::sys::copy_to_system_clipboard(&val);
+                }),
+        )
 }
 
 /// Format the optional language badge and line-count badge shown beside Copy in code blocks.
@@ -2907,49 +2918,10 @@ impl super::Chamber {
                     .selectable(true)
                     .style(markdown_style(self.prefs.ui_font_size, self.prefs.code_block_word_wrap))
                     .markdown_extensions(crate::mermaid::plugin::chamber_markdown_extensions())
-                    .image_source(move |uri| {
-                        if let Some(abs) =
-                            resolve_jailed_chat_image_uri(&image_repo_root, uri.as_ref())
-                        {
-                            gpui::ImageSource::from(abs)
-                        } else {
-                            blocked_image_source()
-                        }
-                    })
+                    .image_source(jailed_markdown_image_source(Some(image_repo_root)))
                     .on_link_click(crate::app::handle_chat_link_click)
                     .code_block_actions(|code_block, _window, _cx| {
-                        let code = code_block.code();
-                        let lang = code_block.lang();
-                        let (lang_badge, line_badge) =
-                            format_code_block_badge(lang.as_deref(), code.as_ref());
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_1()
-                            .when_some(lang_badge, |el, label| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(label),
-                                )
-                            })
-                            .when_some(line_badge, |el, label| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted().opacity(0.75))
-                                        .child(label),
-                                )
-                            })
-                            .child(
-                                gpui_component::clipboard::Clipboard::new("code-copy")
-                                    .value(code)
-                                    .tooltip("Copy")
-                                    .on_copied(|val, _window, _cx| {
-                                        crate::sys::copy_to_system_clipboard(&val);
-                                    }),
-                            )
+                        render_code_block_actions(code_block.code(), code_block.lang(), "code-copy")
                     }),
             )
     }

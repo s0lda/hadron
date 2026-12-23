@@ -266,15 +266,18 @@ impl MarkdownPlugin for StyleBlockPlugin {
                             .markdown_extensions(
                                 crate::mermaid::plugin::chamber_markdown_extensions_inner(),
                             )
+                            .image_source(
+                                crate::app::render::chat::jailed_markdown_image_source(
+                                    crate::app::active_workspace_repo_root(),
+                                ),
+                            )
                             .on_link_click(crate::app::handle_chat_link_click)
                             .code_block_actions(|code_block, _window, _cx| {
-                                let code = code_block.code();
-                                gpui_component::clipboard::Clipboard::new("style-code-copy")
-                                    .value(code)
-                                    .tooltip("Copy")
-                                    .on_copied(|val, _window, _cx| {
-                                        crate::sys::copy_to_system_clipboard(&val);
-                                    })
+                                crate::app::render::chat::render_code_block_actions(
+                                    code_block.code(),
+                                    code_block.lang(),
+                                    "style-code-copy",
+                                )
                             }),
                     ),
             );
@@ -397,11 +400,16 @@ Inner note stays non-recursive
 ```
 
 ```style-red
-Critical alert body
+Critical alert body with inline blocked ![svg](data:image/svg+xml,<svg/>) and ![remote](https://example.com/x.png)
 ```
 
 > [!TIP] Quick Tip
 > Use `Ctrl+V` to paste screenshots.
+> ```rust
+> fn demo() {
+>     let x = 1;
+> }
+> ```
 
 ```dockerfile
 FROM rust:1.85-alpine AS builder

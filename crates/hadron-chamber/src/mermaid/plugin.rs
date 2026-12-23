@@ -354,16 +354,15 @@ impl MarkdownPlugin for BadgePlugin {
                     this.on_click(move |_, window, cx| {
                         gpui_base::TextSelection::end(window, cx);
                         cx.stop_propagation();
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            crate::sys::open_path_or_url(&url);
-                        } else if let Some(repo_root) = crate::app::active_workspace_repo_root() {
-                            if let Some(candidate) = resolve_jailed_workspace_image_path(&url, &repo_root) {
-                                crate::sys::open_path_or_url(&candidate.display().to_string());
-                            } else {
-                                crate::sys::open_path_or_url(&url);
-                            }
-                        } else {
-                            crate::sys::open_path_or_url(&url);
+                        if let Some(target) = resolve_safe_badge_link_target(
+                            &url,
+                            crate::app::active_workspace_repo_root().as_deref(),
+                        ) {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    crate::sys::open_path_or_url(&target);
+                                })
+                                .detach();
                         }
                     })
                 })
@@ -538,58 +537,99 @@ pub fn probe_image_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Pure lexical validator for a workspace-relative path (zero filesystem I/O — safe on GPUI render thread).
+///
+/// Rejects empty strings, NUL bytes, backslashes, URL schemes (`http://`, `file:`, `data:`,
+/// `blob:`, `javascript:`), percent-encoded dots/slashes (`%2e`, `%2f`, `%5c`), Windows drive
+/// prefixes (`C:...`), leading `/`, and any non-`Component::Normal` path segments (`..`, root).
+pub(crate) fn parse_jailed_relative_workspace_path(raw_uri: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("file:")
+        || lower.starts_with("javascript:")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return None;
+    }
+
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(rel_path.to_path_buf())
+}
+
+/// Pure lexical validator for a workspace-relative safe raster image path (`png`, `jpg`, `jpeg`, `webp`, `gif`).
+///
+/// Single source of truth shared by both standalone `ImagePlugin` workspace paths and inline
+/// `TextView::markdown` screenshot-jailed `.image_source(...)` URIs.
+pub(crate) fn parse_jailed_relative_raster_path(raw_uri: &str) -> Option<std::path::PathBuf> {
+    let rel_path = parse_jailed_relative_workspace_path(raw_uri)?;
+    let ext = rel_path
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return None;
+    }
+    Some(rel_path)
+}
+
 /// Pure lexical workspace image jail (zero filesystem I/O — safe on GPUI render thread).
 ///
-/// Accepts ONLY relative paths inside `repo_root` with a recognized raster image extension
-/// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.ico`), rejecting remote URLs,
-/// `file://`/`data:` URIs, absolute/rooted paths, and `..` parent traversal segments.
+/// Accepts ONLY relative paths inside `repo_root` with a recognized safe raster image extension
+/// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`), rejecting remote URLs, `file:`/`data:`/`blob:` URIs,
+/// percent-encoded traversal, backslashes, drive letters, absolute paths, and `..` segments.
 pub fn resolve_jailed_workspace_image_path(
     url_str: &str,
     repo_root: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    let trimmed = url_str.trim();
-    if trimmed.is_empty() {
+    let rel = parse_jailed_relative_raster_path(url_str)?;
+    Some(repo_root.join(rel))
+}
+
+/// Validates a clickable badge link URL: permits `http://` / `https://` web URLs (without
+/// control characters) or strictly jailed relative workspace paths under `repo_root`.
+/// Rejects `file:`, `javascript:`, `data:`, absolute paths, `..` traversal, and any
+/// non-`http(s)` target when no `repo_root` is active.
+pub fn resolve_safe_badge_link_target(
+    url: &str,
+    repo_root: Option<&std::path::Path>,
+) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:")
-        || lower.starts_with("file://")
-        || lower.starts_with("javascript:")
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-    {
-        return None;
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
     }
-
-    let normalized = trimmed.replace('\\', "/");
-    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
-    let rel_path = std::path::Path::new(stripped);
-
-    let mut clean_rel = std::path::PathBuf::new();
-    for comp in rel_path.components() {
-        match comp {
-            std::path::Component::Normal(part) => clean_rel.push(part),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => return None,
-        }
-    }
-    if clean_rel.as_os_str().is_empty() {
-        return None;
-    }
-
-    let ext = clean_rel
-        .extension()
-        .and_then(|e| e.to_str())?
-        .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico") {
-        return None;
-    }
-
-    Some(repo_root.join(clean_rel))
+    let root = repo_root?;
+    let rel = parse_jailed_relative_workspace_path(trimmed)?;
+    Some(root.join(rel).display().to_string())
 }
 
 /// Resolves a workspace-relative raster image path under `repo_root` without falling back
@@ -773,10 +813,20 @@ mod jail_tests {
             "assets/../../etc/passwd.png",
             "/etc/passwd.png",
             "file:///workspace/assets/demo_3.png",
+            "file:assets/demo_3.png",
+            "blob:https://example.com/id",
             "https://evil.example/tracker.png",
             "http://127.0.0.1:8080/x.png",
             "data:image/png;base64,AAAA",
+            "assets/%2e%2e/escape.png",
+            "assets/a%2fb.png",
+            "assets/a%5cb.png",
+            "assets/a\\b.png",
+            "assets/a\0.png",
+            "C:/Windows/shot.png",
             "assets/diagram.svg",
+            "assets/icon.ico",
+            "assets/raw.bmp",
             "Cargo.toml",
         ] {
             assert_eq!(
@@ -785,6 +835,51 @@ mod jail_tests {
                 "expected {rejected:?} to be rejected by workspace image jail"
             );
         }
+    }
+
+    #[test]
+    fn resolve_safe_badge_link_target_jails_non_http_links() {
+        let root = std::path::Path::new("/workspace");
+
+        assert_eq!(
+            resolve_safe_badge_link_target("https://github.com/org/repo", Some(root)),
+            Some("https://github.com/org/repo".to_string())
+        );
+        assert_eq!(
+            resolve_safe_badge_link_target("http://example.com/status", None),
+            Some("http://example.com/status".to_string())
+        );
+        assert_eq!(
+            resolve_safe_badge_link_target("LICENSE", Some(root)),
+            Some(root.join("LICENSE").display().to_string())
+        );
+        assert_eq!(
+            resolve_safe_badge_link_target("./docs/architecture.md", Some(root)),
+            Some(root.join("docs/architecture.md").display().to_string())
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "file:LICENSE",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "../outside.txt",
+            "/etc/passwd",
+            "C:\\Windows\\System32\\cmd.exe",
+            "docs/%2e%2e/secret.txt",
+            "https://example.com/\nfoo",
+        ] {
+            assert_eq!(
+                resolve_safe_badge_link_target(rejected, Some(root)),
+                None,
+                "expected badge link {rejected:?} to be rejected"
+            );
+        }
+
+        // Relative links must be rejected when no workspace root is active.
+        assert_eq!(resolve_safe_badge_link_target("LICENSE", None), None);
     }
 }
 
