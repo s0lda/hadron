@@ -356,14 +356,14 @@ impl MarkdownPlugin for BadgePlugin {
                         cx.stop_propagation();
                         if url.starts_with("http://") || url.starts_with("https://") {
                             crate::sys::open_path_or_url(&url);
-                        } else {
-                            let repo_root = std::env::current_dir().unwrap_or_default();
-                            let candidate = repo_root.join(url.trim_start_matches("./"));
-                            if candidate.exists() {
+                        } else if let Some(repo_root) = crate::app::active_workspace_repo_root() {
+                            if let Some(candidate) = resolve_jailed_workspace_image_path(&url, &repo_root) {
                                 crate::sys::open_path_or_url(&candidate.display().to_string());
                             } else {
                                 crate::sys::open_path_or_url(&url);
                             }
+                        } else {
+                            crate::sys::open_path_or_url(&url);
                         }
                     })
                 })
@@ -538,38 +538,64 @@ pub fn probe_image_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Resolves an image path to an absolute path on disk if it exists.
+/// Pure lexical workspace image jail (zero filesystem I/O — safe on GPUI render thread).
+///
+/// Accepts ONLY relative paths inside `repo_root` with a recognized raster image extension
+/// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.ico`), rejecting remote URLs,
+/// `file://`/`data:` URIs, absolute/rooted paths, and `..` parent traversal segments.
+pub fn resolve_jailed_workspace_image_path(
+    url_str: &str,
+    repo_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let trimmed = url_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("file://")
+        || lower.starts_with("javascript:")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return None;
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let rel_path = std::path::Path::new(stripped);
+
+    let mut clean_rel = std::path::PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(part) => clean_rel.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return None;
+    }
+
+    let ext = clean_rel
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico") {
+        return None;
+    }
+
+    Some(repo_root.join(clean_rel))
+}
+
+/// Resolves a workspace-relative raster image path under `repo_root` without falling back
+/// to `std::env::current_dir()` or allowing unjailed absolute/traversal paths.
 pub fn resolve_image_path(url_str: &str, repo_root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let cleaned = if let Some(stripped) = url_str.strip_prefix("file://") {
-        stripped
-    } else {
-        url_str
-    };
-
-    let path = std::path::Path::new(cleaned);
-    if path.is_absolute() && path.is_file() {
-        return Some(path.to_path_buf());
-    }
-
-    let candidate = repo_root.join(cleaned.trim_start_matches("./"));
-    if candidate.is_file() {
-        return Some(candidate);
-    }
-
-    if let Ok(canon) = candidate.canonicalize() {
-        if canon.is_file() {
-            return Some(canon);
-        }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd_candidate = cwd.join(cleaned.trim_start_matches("./"));
-        if cwd_candidate.is_file() {
-            return Some(cwd_candidate);
-        }
-    }
-
-    None
+    resolve_jailed_workspace_image_path(url_str, repo_root)
 }
 
 /// A MarkdownPlugin that renders image blocks and HTML `<img>` elements with native GPUI image rasterization.
@@ -641,8 +667,8 @@ impl MarkdownPlugin for ImagePlugin {
             return div().into_any_element();
         };
 
-        let repo_root = std::env::current_dir().unwrap_or_default();
-        let resolved = resolve_image_path(&data.url, &repo_root);
+        let resolved = crate::app::active_workspace_repo_root()
+            .and_then(|repo_root| resolve_jailed_workspace_image_path(&data.url, &repo_root));
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         data.url.hash(&mut hasher);
@@ -686,7 +712,8 @@ impl MarkdownPlugin for ImagePlugin {
 }
 
 /// Returns the standard MarkdownExtensions registry configured with inline chat token colors,
-/// Mermaid diagrams, Badge pills, and Image rendering.
+/// elevated callout cards (`StyleBlockPlugin`), Mermaid diagrams, lexical fallback highlighting
+/// (`LexicalCodeBlockPlugin`), Badge pills, and jailed Image rendering.
 ///
 /// Cached in a `OnceLock` so callers keep the same internal `revision()` across frames,
 /// allowing `gpui_base::TextViewState::set_markdown_extensions` to short-circuit cleanly.
@@ -697,10 +724,67 @@ pub fn chamber_markdown_extensions() -> MarkdownExtensions {
         .get_or_init(|| {
             MarkdownExtensions::default()
                 .plugin(crate::app::chat_tokens::ChatTokenPlugin::default())
+                .plugin(crate::app::style_blocks::StyleBlockPlugin)
                 .plugin(MermaidPlugin)
+                .plugin(crate::syntax::LexicalCodeBlockPlugin)
                 .plugin(BadgePlugin)
                 .plugin(ImagePlugin)
         })
         .clone()
+}
+
+/// Non-recursive MarkdownExtensions registry used inside [`crate::app::style_blocks::StyleBlockPlugin`]
+/// bodies (identical to [`chamber_markdown_extensions`] minus `StyleBlockPlugin`).
+#[cfg(feature = "gui")]
+pub fn chamber_markdown_extensions_inner() -> MarkdownExtensions {
+    static INNER_EXTENSIONS: std::sync::OnceLock<MarkdownExtensions> = std::sync::OnceLock::new();
+    INNER_EXTENSIONS
+        .get_or_init(|| {
+            MarkdownExtensions::default()
+                .plugin(crate::app::chat_tokens::ChatTokenPlugin::default())
+                .plugin(MermaidPlugin)
+                .plugin(crate::syntax::LexicalCodeBlockPlugin)
+                .plugin(BadgePlugin)
+                .plugin(ImagePlugin)
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod jail_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_jailed_workspace_image_path_enforces_workspace_and_raster_jail() {
+        let root = std::path::Path::new("/workspace");
+
+        assert_eq!(
+            resolve_jailed_workspace_image_path(".hadron/screenshots/paste-01.png", root),
+            Some(root.join(".hadron/screenshots/paste-01.png"))
+        );
+        assert_eq!(
+            resolve_jailed_workspace_image_path("./assets/demo_3.png", root),
+            Some(root.join("assets/demo_3.png"))
+        );
+
+        for rejected in [
+            "",
+            "../outside.png",
+            "assets/../../etc/passwd.png",
+            "/etc/passwd.png",
+            "file:///workspace/assets/demo_3.png",
+            "https://evil.example/tracker.png",
+            "http://127.0.0.1:8080/x.png",
+            "data:image/png;base64,AAAA",
+            "assets/diagram.svg",
+            "Cargo.toml",
+        ] {
+            assert_eq!(
+                resolve_jailed_workspace_image_path(rejected, root),
+                None,
+                "expected {rejected:?} to be rejected by workspace image jail"
+            );
+        }
+    }
 }
 

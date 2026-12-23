@@ -190,6 +190,7 @@ pub(crate) mod toasts;
 use toasts::{ToastKind, ToastManager};
 
 pub(crate) mod chat_tokens;
+pub(crate) mod style_blocks;
 mod mentions;
 pub(crate) use mentions::StepStatus;
 use mentions::{parse_plan_overview, parse_plan_tasks, resolve_mention_names_with_files};
@@ -3629,6 +3630,16 @@ fn link_editor_choice() -> crate::sys::EditorChoice {
         .unwrap_or_default()
 }
 
+pub(crate) fn active_workspace_repo_root() -> Option<PathBuf> {
+    let field_path = crate::theme::active_workspace().or_else(|| {
+        LINK_WORKSPACE_PATH
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.clone())
+    })?;
+    Some(crate::vcs::repo_root_of(&field_path).to_path_buf())
+}
+
 pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, Option<u32>)> {
     let workspace = LINK_WORKSPACE_PATH
         .get()
@@ -3726,6 +3737,7 @@ pub fn run(field_path: Option<String>, chamber_lock_file: Option<std::fs::File>)
     let app = gpui_platform::application().with_assets(crate::symbols::ChamberAssets);
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        crate::syntax::register_language_aliases();
         crate::sys::init_windows_app_icon();
         crate::sys::set_windows_console_visible(prefs.show_console_window);
         set_link_workspace_path(field_path.clone());

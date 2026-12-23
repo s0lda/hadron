@@ -378,6 +378,7 @@ pub(super) fn parse_plan_overview(content: &str) -> Option<String> {
 /// into clean, readable styled headers (`> **Note:**`, `> **Important:**`, etc.).
 ///
 /// Fenced code blocks are preserved unmodified.
+#[cfg(test)]
 pub(super) fn format_markdown_callouts(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 32);
     let mut in_code_block = false;
@@ -473,33 +474,98 @@ pub(super) fn resolve_mention_names_with_files(
     human_name: Option<&str>,
     file_tree_paths: &[(String, bool)],
 ) -> String {
-    let preprocessed_callouts = format_markdown_callouts(body);
-    let preprocessed = crate::mermaid::plugin::format_html_wrappers(&preprocessed_callouts);
+    // Preserve GFM `[!NOTE]` / `[!WARNING]` / etc. alert blockquotes verbatim so
+    // `StyleBlockPlugin` intercepts and renders them as elevated colored cards natively.
+    let preprocessed = crate::mermaid::plugin::format_html_wrappers(body);
     let body = preprocessed.as_str();
     let mut out = String::with_capacity(body.len() + 64);
     let mut chars = body.char_indices().peekable();
-    let mut in_code_block = false;
+    // `in_code_fence`: inside a normal code block (mentions/commands suppressed).
+    // `in_callout_fence`: inside a callout block (opening info line kept verbatim, inner body resolves mentions/commands/files).
+    let mut in_code_fence: Option<usize> = None;
+    let mut in_callout_fence: Option<usize> = None;
     let mut in_inline_code = false;
+    let mut at_line_start = true;
     let mut prev_char: Option<char> = None;
 
     while let Some((idx, c)) = chars.next() {
+        if c == '\n' {
+            out.push('\n');
+            at_line_start = true;
+            prev_char = Some('\n');
+            continue;
+        }
+
         if c == '`' {
             let mut backtick_count = 1;
             while let Some(&(_, '`')) = chars.peek() {
                 chars.next();
                 backtick_count += 1;
             }
-            if backtick_count >= 3 {
-                in_code_block = !in_code_block;
-            } else if !in_code_block {
-                in_inline_code = !in_inline_code;
-            }
             for _ in 0..backtick_count {
                 out.push('`');
             }
+            if backtick_count >= 3 && at_line_start {
+                let after_ticks_idx = idx + backtick_count;
+                let rest_of_line = body[after_ticks_idx..]
+                    .split('\n')
+                    .next()
+                    .unwrap_or("");
+                let rest_trimmed = rest_of_line.trim();
+                if let Some(open_len) = in_code_fence {
+                    if backtick_count >= open_len && rest_trimmed.is_empty() {
+                        in_code_fence = None;
+                    }
+                } else if let Some(open_len) = in_callout_fence {
+                    if backtick_count >= open_len && rest_trimmed.is_empty() {
+                        in_callout_fence = None;
+                    } else {
+                        // Nested code fence inside a callout fence (e.g. ```rust inside ````warning).
+                        in_code_fence = Some(backtick_count);
+                    }
+                } else {
+                    let first_tok = rest_trimmed
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if crate::syntax::parse_callout_fence_lang(first_tok).is_some() {
+                        in_callout_fence = Some(backtick_count);
+                        // Copy the opening callout fence info line verbatim (preserves custom title).
+                        out.push_str(rest_of_line);
+                        let line_end_idx = after_ticks_idx + rest_of_line.len();
+                        while let Some(&(curr_idx, _)) = chars.peek() {
+                            if curr_idx < line_end_idx {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        at_line_start = false;
+                        prev_char = rest_of_line.chars().next_back().or(Some('`'));
+                        continue;
+                    } else {
+                        in_code_fence = Some(backtick_count);
+                    }
+                }
+            } else if backtick_count >= 3 && in_callout_fence.is_none() {
+                if in_code_fence.is_some() {
+                    in_code_fence = None;
+                } else {
+                    in_code_fence = Some(backtick_count);
+                }
+            } else if in_code_fence.is_none() {
+                in_inline_code = !in_inline_code;
+            }
+            at_line_start = false;
             prev_char = Some('`');
             continue;
         }
+
+        if at_line_start && !c.is_whitespace() {
+            at_line_start = false;
+        }
+
+        let in_code_block = in_code_fence.is_some();
 
         if c == '[' && !in_code_block && !in_inline_code {
             let rest = &body[idx..];
@@ -1475,6 +1541,39 @@ Some table notes.
             resolve_mention_names_with_files("Read @docs/My Notes please", &[], Some(root), None, &tree),
             "Read [My Notes](file:///nonexistent-workspace-for-test/docs/My%20Notes \"docs/My Notes\") please"
         );
+    }
+
+    #[test]
+    fn callout_fences_resolve_inner_mentions_commands_and_files_while_keeping_code_fences_literal() {
+        let root = std::path::Path::new("/workspace");
+        let roster = vec![RosterRow {
+            id: "acp-claude-2".to_string(),
+            display_name: Some("Sonnet".to_string()),
+            ..opus_roster().pop().unwrap()
+        }];
+
+        let input = "\
+```warning Breaking Change
+Notify @acp-claude-2 to run /plan on @src/main.rs and keep `@acp-claude-2` literal.
+```
+
+```rust
+// @acp-claude-2 /plan @src/main.rs must stay untouched inside code fences
+```
+
+> [!WARNING] Heads up
+> Ask @acp-claude-2 about /release";
+
+        let resolved = resolve_mention_names(input, &roster, Some(root));
+        assert!(resolved.starts_with("```warning Breaking Change\n"));
+        assert!(resolved.contains(&format!("Notify {}", mention("Sonnet"))));
+        assert!(resolved.contains(&format!("run {}", cmd("plan"))));
+        assert!(resolved.contains("[main.rs](file:///workspace/src/main.rs \"src/main.rs\")"));
+        assert!(resolved.contains("keep `@acp-claude-2` literal."));
+        assert!(resolved.contains("// @acp-claude-2 /plan @src/main.rs must stay untouched"));
+        // GFM alert marker is preserved verbatim for StyleBlockPlugin instead of being rewritten to `**Warning:**`.
+        assert!(resolved.contains("> [!WARNING] Heads up"));
+        assert!(resolved.contains(&format!("> Ask {} about {}", mention("Sonnet"), cmd("release"))));
     }
 }
 
