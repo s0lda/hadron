@@ -557,6 +557,7 @@ impl super::Chamber {
 
                     let rel_for_editor = rel_path.clone();
                     let abs_for_external = abs_path_str.clone();
+                    let rel_for_mention = rel_path.clone();
                     let rel_for_copy = rel_path.clone();
 
                     let preview_header = v_flex()
@@ -669,6 +670,24 @@ impl super::Chamber {
                                                             crate::sys::open_path_or_url(&target);
                                                         })
                                                         .detach();
+                                                })),
+                                        )
+                                        .child(
+                                            widgets::chip_button("file-preview-mention-chat")
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Mention @path in Chat")
+                                                        .build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::Bot).xsmall())
+                                                .child("Mention")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.handle_file_tree_context_action(
+                                                        ContextMenuAction::InsertFileMention(
+                                                            rel_for_mention.clone(),
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                         .child(
@@ -2926,6 +2945,8 @@ impl super::Chamber {
                     let (dir_prefix, file_name) = split_search_rel_path(&group.rel_path);
                     let rel_for_toggle = group.rel_path.clone();
                     let rel_for_header_open = group.rel_path.clone();
+                    let rel_for_search_mention = group.rel_path.clone();
+                    let view_for_search_menu = cx.entity().clone();
                     let first_match_line = group.matches.first().map(|m| m.line);
 
                     let mut group_card = v_flex()
@@ -3040,7 +3061,27 @@ impl super::Chamber {
                                                 false,
                                                 cx,
                                             );
-                                        })),
+                                        }))
+                                        .context_menu(move |menu, _, _| {
+                                            let v = view_for_search_menu.clone();
+                                            let path_for_mention = rel_for_search_mention.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("Mention @path in Chat")
+                                                    .on_click(move |_, window, cx| {
+                                                        let path = path_for_mention.clone();
+                                                        v.update(cx, |this, cx| {
+                                                            this.handle_file_tree_context_action(
+                                                                ContextMenuAction::InsertFileMention(
+                                                                    path,
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        window.refresh();
+                                                    }),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()

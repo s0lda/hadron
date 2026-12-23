@@ -451,90 +451,104 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Probes image format dimensions and byte size.
-pub fn probe_image_meta(path: &std::path::Path) -> (Option<(u32, u32)>, Option<u64>) {
-    let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
-    let Ok(data) = std::fs::read(path) else {
-        return (None, file_size);
-    };
+/// Maximum prefix bytes read from disk when probing raster image headers (`PNG`/`GIF`/`WebP`/`JPEG`).
+const MAX_IMAGE_HEADER_PROBE_BYTES: usize = 64 * 1024;
+/// Upper bound on cached off-thread `ImageCard` metadata entries to bound process memory.
+const MAX_IMAGE_META_CACHE_ENTRIES: usize = 512;
 
-    let dims = probe_image_dimensions_from_bytes(&data);
+/// Cached raster image metadata probed strictly off the GPUI render thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageMeta {
+    pub dimensions: Option<(u32, u32)>,
+    pub byte_len: Option<u64>,
+}
+
+/// Non-blocking cache lookup state for `ImageCard::render`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMetaLookup {
+    /// Metadata is already cached in memory.
+    Ready(ImageMeta),
+    /// A background probe is already in flight for this path.
+    Loading,
+    /// Cache miss — caller should spawn a single off-thread probe and call [`store_image_meta`].
+    NeedProbe,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ImageMetaCacheEntry {
+    Loading,
+    Ready(ImageMeta),
+}
+
+fn image_meta_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ImageMetaCacheEntry>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ImageMetaCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Non-blocking O(1) lookup for `ImageCard::render` (zero filesystem I/O).
+///
+/// On first miss, marks `path` as `Loading` and returns [`ImageMetaLookup::NeedProbe`] so only
+/// a single background task probes each image path.
+pub fn lookup_or_mark_image_meta_loading(path: &std::path::Path) -> ImageMetaLookup {
+    let mut guard = image_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.get(path) {
+        Some(ImageMetaCacheEntry::Ready(meta)) => ImageMetaLookup::Ready(*meta),
+        Some(ImageMetaCacheEntry::Loading) => ImageMetaLookup::Loading,
+        None => {
+            if guard.len() >= MAX_IMAGE_META_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), ImageMetaCacheEntry::Loading);
+            ImageMetaLookup::NeedProbe
+        }
+    }
+}
+
+/// Store the completed off-thread image metadata probe result into the in-memory cache.
+pub fn store_image_meta(path: std::path::PathBuf, meta: ImageMeta) {
+    let mut guard = image_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_IMAGE_META_CACHE_ENTRIES && !guard.contains_key(&path) {
+        guard.clear();
+    }
+    guard.insert(path, ImageMetaCacheEntry::Ready(meta));
+}
+
+/// Probes image format dimensions and byte size using a bounded 64 KiB header read (never
+/// loading full multi-megabyte files into memory). Intended strictly for off-thread callers.
+pub fn probe_image_meta(path: &std::path::Path) -> (Option<(u32, u32)>, Option<u64>) {
+    use std::io::Read as _;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let file_size = file.metadata().map(|m| m.len()).ok();
+    let mut buf = vec![0u8; MAX_IMAGE_HEADER_PROBE_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let dims = probe_image_dimensions_from_bytes(&buf[..filled]);
     (dims, file_size)
 }
 
 /// Probes image dimensions from raw file bytes for PNG, JPEG, GIF, and WebP formats.
+///
+/// Delegates to SSOT [`crate::workspace_io::probe_raster_dimensions`].
 pub fn probe_image_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
-    // 1. PNG: \x89PNG\r\n\x1a\n
-    if data.len() >= 24 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
-        let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
-        return Some((w, h));
-    }
-
-    // 2. GIF: GIF87a or GIF89a
-    if data.len() >= 10 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
-        let w = u16::from_le_bytes(data[6..8].try_into().ok()?) as u32;
-        let h = u16::from_le_bytes(data[8..10].try_into().ok()?) as u32;
-        return Some((w, h));
-    }
-
-    // 3. JPEG: 0xFF, 0xD8
-    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
-        let mut i = 2;
-        while i + 9 <= data.len() {
-            if data[i] != 0xFF {
-                i += 1;
-                continue;
-            }
-            let marker = data[i + 1];
-            if (0xC0..=0xC3).contains(&marker)
-                || (0xC5..=0xCB).contains(&marker)
-                || (0xCD..=0xCF).contains(&marker)
-            {
-                let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
-                let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-                if w > 0 && h > 0 {
-                    return Some((w, h));
-                }
-            }
-            if marker == 0xD9 || marker == 0xDA {
-                break;
-            }
-            if i + 3 < data.len() {
-                let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-                if len >= 2 {
-                    i += 2 + len;
-                } else {
-                    i += 2;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    // 4. WebP: RIFF .... WEBP
-    if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        if &data[12..16] == b"VP8 " && data.len() >= 30 {
-            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
-            return Some((w, h));
-        } else if &data[12..16] == b"VP8L" && data.len() >= 25 {
-            let b0 = data[21] as u32;
-            let b1 = data[22] as u32;
-            let b2 = data[23] as u32;
-            let b3 = data[24] as u32;
-            let w = 1 + (((b1 & 0x3F) << 8) | b0);
-            let h = 1 + (((b3 & 0xF) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6));
-            return Some((w, h));
-        } else if &data[12..16] == b"VP8X" && data.len() >= 30 {
-            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
-            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
-            return Some((w, h));
-        }
-    }
-
-    None
+    crate::workspace_io::probe_raster_dimensions(data)
 }
 
 /// Pure lexical validator for a workspace-relative path (zero filesystem I/O — safe on GPUI render thread).
@@ -880,6 +894,32 @@ mod jail_tests {
 
         // Relative links must be rejected when no workspace root is active.
         assert_eq!(resolve_safe_badge_link_target("LICENSE", None), None);
+    }
+
+    #[test]
+    fn image_meta_cache_transitions_without_render_thread_disk_io() {
+        let unique = std::path::PathBuf::from(format!(
+            "/nonexistent-cache-test-{}.png",
+            hadron_lattice::Ulid::new()
+        ));
+        assert_eq!(
+            lookup_or_mark_image_meta_loading(&unique),
+            ImageMetaLookup::NeedProbe
+        );
+        // Second call while in flight must deduplicate rather than re-spawning probes.
+        assert_eq!(
+            lookup_or_mark_image_meta_loading(&unique),
+            ImageMetaLookup::Loading
+        );
+        let expected = ImageMeta {
+            dimensions: Some((1280, 720)),
+            byte_len: Some(4096),
+        };
+        store_image_meta(unique.clone(), expected);
+        assert_eq!(
+            lookup_or_mark_image_meta_loading(&unique),
+            ImageMetaLookup::Ready(expected)
+        );
     }
 }
 

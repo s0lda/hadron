@@ -2395,21 +2395,16 @@ impl Chamber {
             }
             ContextMenuAction::InsertFileMention(path) => {
                 let clean = path.trim_matches('/');
-                let cur = self.input.read(cx).value().to_string();
-                let sep = if cur.is_empty() || cur.ends_with(char::is_whitespace) {
-                    ""
-                } else {
-                    " "
-                };
-                let next = format!("{cur}{sep}@{clean} ");
-                if self.chat_tab != ChatTab::Chat {
-                    self.chat_tab = ChatTab::Chat;
+                if !clean.is_empty() {
+                    if self.chat_tab != ChatTab::Chat {
+                        self.chat_tab = ChatTab::Chat;
+                    }
+                    self.insert_file_mentions_into_composer(
+                        &[format!("@{clean}")],
+                        window,
+                        cx,
+                    );
                 }
-                self.input.update(cx, |s, cx| {
-                    s.set_value(next, window, cx);
-                    s.focus(window, cx);
-                });
-                cx.notify();
             }
             other => self.handle_context_menu_action(other, cx),
         }

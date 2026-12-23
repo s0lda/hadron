@@ -611,7 +611,7 @@ impl ImageCard {
 
 #[cfg(feature = "gui")]
 impl RenderOnce for ImageCard {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let abs_path = self.abs_path.clone();
         let file_name = abs_path
             .file_name()
@@ -619,19 +619,49 @@ impl RenderOnce for ImageCard {
             .unwrap_or("image")
             .to_string();
 
-        let (dims, size) = super::plugin::probe_image_meta(&abs_path);
+        // Strictly display-only on the GPUI render thread: O(1) in-memory cache lookup,
+        // spawning at most one off-thread bounded header probe per image path on cache miss.
+        let cached_meta = match super::plugin::lookup_or_mark_image_meta_loading(&abs_path) {
+            super::plugin::ImageMetaLookup::Ready(meta) => Some(meta),
+            super::plugin::ImageMetaLookup::Loading => None,
+            super::plugin::ImageMetaLookup::NeedProbe => {
+                let probe_path = abs_path.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let probe_for_bg = probe_path.clone();
+                        let (dimensions, byte_len) = cx
+                            .background_executor()
+                            .spawn(async move { super::plugin::probe_image_meta(&probe_for_bg) })
+                            .await;
+                        super::plugin::store_image_meta(
+                            probe_path,
+                            super::plugin::ImageMeta {
+                                dimensions,
+                                byte_len,
+                            },
+                        );
+                        let _ = cx.update(|window, _| {
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+                None
+            }
+        };
+
+        let dims = cached_meta.and_then(|m| m.dimensions);
+        let size = cached_meta.and_then(|m| m.byte_len);
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.data.url.hash(&mut hasher);
         abs_path.hash(&mut hasher);
         let hash = hasher.finish();
 
-        let (orig_w, orig_h) = dims.unwrap_or_else(|| {
-            (
-                self.data.width.unwrap_or(900.0) as u32,
-                self.data.height.unwrap_or(600.0) as u32,
-            )
-        });
+        let explicit_dims = match (self.data.width, self.data.height) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some((w as u32, h as u32)),
+            _ => None,
+        };
+        let display_dims = dims.or(explicit_dims);
 
         let mut card = v_flex()
             .w_full()
@@ -646,11 +676,45 @@ impl RenderOnce for ImageCard {
 
         // 1. Header Toolbar
         let copy_path = abs_path.display().to_string();
-        let open_path = abs_path.clone();
+        let open_path_btn = abs_path.display().to_string();
+        let open_path_body = open_path_btn.clone();
 
-        let mut dim_text = format!("{orig_w} × {orig_h} px");
-        if let Some(bytes) = size {
-            dim_text.push_str(&format!(" · {}", super::plugin::format_bytes(bytes)));
+        let dim_text = match (display_dims, size) {
+            (Some((w, h)), Some(bytes)) => {
+                Some(format!("{w} × {h} px · {}", super::plugin::format_bytes(bytes)))
+            }
+            (Some((w, h)), None) => Some(format!("{w} × {h} px")),
+            (None, Some(bytes)) => Some(super::plugin::format_bytes(bytes)),
+            (None, None) => None,
+        };
+
+        let mut left_meta = h_flex()
+            .min_w_0()
+            .gap_2()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(crate::theme::info().opacity(0.14))
+                    .text_color(crate::theme::info())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(format!("🖼️ {}", file_name)),
+            );
+        if let Some(dim_label) = dim_text {
+            left_meta = left_meta.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(crate::theme::text_muted())
+                    .font_family(crate::fonts::MONO_FAMILY)
+                    .child(dim_label),
+            );
         }
 
         let header = h_flex()
@@ -664,34 +728,7 @@ impl RenderOnce for ImageCard {
             .border_b_1()
             .border_color(crate::theme::border())
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(crate::theme::info().opacity(0.14))
-                            .text_color(crate::theme::info())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(format!("🖼️ {}", file_name)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(crate::theme::text_muted())
-                            .font_family(crate::fonts::MONO_FAMILY)
-                            .child(dim_text),
-                    ),
-            )
+            .child(left_meta)
             .child(
                 h_flex()
                     .flex_none()
@@ -711,8 +748,13 @@ impl RenderOnce for ImageCard {
                             })
                             .hover(|s| s.bg(crate::theme::bg_surface_raised()).text_color(crate::theme::text()))
                             .child("Open")
-                            .on_click(move |_, _window, _cx| {
-                                crate::sys::open_path_or_url(&open_path.display().to_string());
+                            .on_click(move |_, _window, cx| {
+                                let target = open_path_btn.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        crate::sys::open_path_or_url(&target);
+                                    })
+                                    .detach();
                             }),
                     )
                     .child(
@@ -738,17 +780,18 @@ impl RenderOnce for ImageCard {
 
         card = card.child(header);
 
-        // 2. Image Viewport Body (Clean Fit)
+        // 2. Image Viewport Body (Clean Responsive Fit + Click-to-Open)
         let max_height = if let Some(h) = self.data.height {
-            h as f32
+            h.min(520.0)
+        } else if let Some((_, h)) = dims {
+            (h as f32).min(520.0)
         } else {
-            (orig_h as f32).min(520.0)
+            520.0
         };
 
         let mut img_elem = gpui::img(abs_path)
             .id("img-asset")
             .w_full()
-            .max_w(px(orig_w as f32))
             .max_w_full()
             .min_w_0()
             .max_h(px(max_height))
@@ -756,6 +799,8 @@ impl RenderOnce for ImageCard {
             .object_fit(gpui::ObjectFit::Contain);
 
         if let Some(w) = self.data.width {
+            img_elem = img_elem.max_w(px(w));
+        } else if let Some((w, _)) = dims {
             img_elem = img_elem.max_w(px(w as f32));
         }
 
@@ -769,6 +814,19 @@ impl RenderOnce for ImageCard {
             .justify_center()
             .bg(crate::theme::field_base())
             .overflow_hidden()
+            .cursor_pointer()
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new("Click to open in default image viewer")
+                    .build(window, cx)
+            })
+            .on_click(move |_, _window, cx| {
+                let target = open_path_body.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::sys::open_path_or_url(&target);
+                    })
+                    .detach();
+            })
             .child(img_elem);
 
         card = card.child(body);

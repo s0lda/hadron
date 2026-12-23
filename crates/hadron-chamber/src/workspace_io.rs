@@ -2189,7 +2189,7 @@ fn is_supported_image_extension(path: &std::path::Path) -> bool {
 }
 
 /// Probes raster image dimensions from header bytes (works identically in headless and GUI builds).
-fn probe_raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn probe_raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() >= 24 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
         let h = u32::from_be_bytes(data[20..24].try_into().ok()?);

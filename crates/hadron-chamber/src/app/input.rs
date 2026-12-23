@@ -94,6 +94,25 @@ fn summarize_media_rejections(reasons: &[String]) -> String {
     }
 }
 
+/// Pure helper formatting workspace `@relative/path` mentions into an existing composer draft.
+pub(super) fn format_composer_with_file_mentions(
+    existing: &str,
+    mentions: &[String],
+) -> Option<String> {
+    if mentions.is_empty() {
+        return None;
+    }
+    let joined = mentions.join(" ");
+    let next = if existing.trim().is_empty() {
+        format!("{joined} ")
+    } else if existing.ends_with(char::is_whitespace) {
+        format!("{existing}{joined} ")
+    } else {
+        format!("{existing} {joined} ")
+    };
+    Some(next)
+}
+
 impl super::Chamber {
     /// Remove a staged composer image chip by index without touching disk on the UI thread.
     pub(super) fn remove_staged_image(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -137,17 +156,9 @@ impl super::Chamber {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if mentions.is_empty() {
-            return;
-        }
-        let joined = mentions.join(" ");
         let existing = self.input.read(cx).value().to_string();
-        let next = if existing.trim().is_empty() {
-            format!("{joined} ")
-        } else if existing.ends_with(char::is_whitespace) {
-            format!("{existing}{joined} ")
-        } else {
-            format!("{existing} {joined} ")
+        let Some(next) = format_composer_with_file_mentions(&existing, mentions) else {
+            return;
         };
         let end = next.len();
         self.input.update(cx, |state, cx| {
@@ -2050,6 +2061,26 @@ mod tests {
                 .chars()
                 .count(),
             QUOTE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn format_composer_with_file_mentions_handles_empty_trailing_space_and_multiple() {
+        assert_eq!(format_composer_with_file_mentions("hi", &[]), None);
+        assert_eq!(
+            format_composer_with_file_mentions("", &["@src/main.rs".to_string()]),
+            Some("@src/main.rs ".to_string())
+        );
+        assert_eq!(
+            format_composer_with_file_mentions("Check", &["@src/lib.rs".to_string()]),
+            Some("Check @src/lib.rs ".to_string())
+        );
+        assert_eq!(
+            format_composer_with_file_mentions(
+                "Compare ",
+                &["@src/a.rs".to_string(), "@src/b.rs".to_string()]
+            ),
+            Some("Compare @src/a.rs @src/b.rs ".to_string())
         );
     }
 }

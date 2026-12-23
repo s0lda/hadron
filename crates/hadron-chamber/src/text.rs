@@ -605,7 +605,11 @@ pub fn help_body_with_skill_ids(custom_skills: &[String]) -> String {
         }
     }
     out.push_str(
-        "\nA command may start any line, not just the first — so you can write a \
+        "\n**Markdown, Callouts & Media**\n\n\
+         - Callout cards: fenced `note`, `info`, `tip`, `warning`, `danger`, `success`, `important`, or `style-<color> [Title]` blocks, plus GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`).\n\
+         - Images & files: paste screenshots (`Ctrl+V` / `Cmd+V`), drag-and-drop images or workspace files into chat, use the `Attach` button, or right-click files in the File Tree (`Mention @path in Chat`).\n\
+         - Code blocks: 36+ tree-sitter languages, 100+ aliases, and lexical fallback highlighting with language + line-count badges.\n\
+         \nA command may start any line, not just the first — so you can write a \
          paragraph and put the command underneath it. Inside a ``` fence it stays \
          plain text.\n",
     );
@@ -3436,6 +3440,11 @@ mod tests {
             !body.contains("`/quit"),
             "unlisted aliases stay out of the help text"
         );
+        // Document callout blocks and media paste/drop/mention shortcuts cleanly.
+        assert!(body.contains("style-<color>"));
+        assert!(body.contains("[!NOTE]"));
+        assert!(body.contains("Ctrl+V"));
+        assert!(body.contains("Mention @path in Chat"));
     }
 
     #[test]
