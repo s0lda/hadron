@@ -50,6 +50,20 @@ pub struct ScreenshotResult {
     pub base64_png: Option<String>,
 }
 
+/// Maximum screenshot bytes read before base64 encoding (`8 MiB`, matching the `<= 8 MiB`/image invariant).
+const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+fn encode_screenshot_base64_bounded(
+    root: &hadron_forge::file::Root,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let jailed = resolve_jailed_path(root, rel_path).ok()?;
+    let bytes = hadron_lattice::json_store::read_bounded_bytes(&jailed, max_bytes).ok()?;
+    use base64::Engine;
+    Some(base64::prelude::BASE64_STANDARD.encode(&bytes))
+}
+
 #[tool_router(router = screenshot_router, vis = "pub(super)")]
 impl ForgeMcpServer {
     /// Capture a desktop, window, or region screenshot saved into `.hadron/screenshots/`.
@@ -82,13 +96,8 @@ impl ForgeMcpServer {
 
         match manager.capture(args.filename.as_deref(), target) {
             Ok(meta) => {
-                let base64_png = resolve_jailed_path(&self.root, &meta.path)
-                    .ok()
-                    .and_then(|jailed| std::fs::read(&jailed).ok())
-                    .map(|bytes| {
-                        use base64::Engine;
-                        base64::prelude::BASE64_STANDARD.encode(&bytes)
-                    });
+                let base64_png =
+                    encode_screenshot_base64_bounded(&self.root, &meta.path, MAX_SCREENSHOT_BYTES);
 
                 let res = ScreenshotResult {
                     path: meta.path,
@@ -205,5 +214,29 @@ pub mod tests {
             base64_png: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==".to_string()),
         };
         assert!(res.base64_png.is_some());
+    }
+
+    #[test]
+    fn encode_screenshot_base64_bounded_enforces_size_cap_and_jail() {
+        let temp = tempdir().unwrap();
+        let shots_dir = temp.path().join(".hadron").join("screenshots");
+        std::fs::create_dir_all(&shots_dir).unwrap();
+        std::fs::write(shots_dir.join("small.png"), b"pngdata").unwrap();
+        std::fs::write(shots_dir.join("huge.png"), vec![0u8; 64]).unwrap();
+        std::fs::write(temp.path().join("outside.png"), b"secret").unwrap();
+
+        let server = ForgeMcpServer::new(temp.path().to_path_buf());
+        let encoded =
+            encode_screenshot_base64_bounded(&server.root, ".hadron/screenshots/small.png", 32);
+        assert_eq!(encoded.as_deref(), Some("cG5nZGF0YQ=="));
+
+        assert_eq!(
+            encode_screenshot_base64_bounded(&server.root, ".hadron/screenshots/huge.png", 32),
+            None
+        );
+        assert_eq!(
+            encode_screenshot_base64_bounded(&server.root, "../outside.png", 32),
+            None
+        );
     }
 }

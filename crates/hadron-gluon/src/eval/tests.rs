@@ -2188,6 +2188,22 @@ version = "1.2.3"
 }
 
 #[test]
+fn read_workspace_version_bounded_rejects_oversized_cargo_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo_toml = dir.path().join("Cargo.toml");
+    std::fs::write(&cargo_toml, "[workspace.package]\nversion = \"1.2.3\"\n").unwrap();
+    assert_eq!(read_workspace_version_bounded(dir.path()).as_deref(), Some("1.2.3"));
+
+    let padding = "#".repeat(MAX_WORKSPACE_CARGO_TOML_BYTES + 16);
+    std::fs::write(
+        &cargo_toml,
+        format!("[workspace.package]\nversion = \"1.2.3\"\n{padding}\n"),
+    )
+    .unwrap();
+    assert_eq!(read_workspace_version_bounded(dir.path()), None);
+}
+
+#[test]
 fn detect_binary_drift_is_graceful_outside_git_repo() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(detect_binary_drift(dir.path()), None);

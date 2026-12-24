@@ -146,6 +146,20 @@ pub(crate) fn parse_workspace_version(cargo_toml: &str) -> Option<String> {
     None
 }
 
+/// Hard cap (`64 KiB`) when probing `<repo>/Cargo.toml` for binary version drift.
+pub(crate) const MAX_WORKSPACE_CARGO_TOML_BYTES: usize = 64 * 1024;
+
+/// Read `[workspace.package] version` from `<repo>/Cargo.toml` using SSOT
+/// [`hadron_lattice::json_store::read_bounded_utf8`] (`64 KiB` cap).
+pub(crate) fn read_workspace_version_bounded(repo: &Path) -> Option<String> {
+    let cargo_toml = hadron_lattice::json_store::read_bounded_utf8(
+        &repo.join("Cargo.toml"),
+        MAX_WORKSPACE_CARGO_TOML_BYTES,
+    )
+    .ok()?;
+    parse_workspace_version(&cargo_toml)
+}
+
 /// Inspect `repo_dir` via bounded `git rev-parse --short=8 HEAD` (WSL-aware) and
 /// the workspace `Cargo.toml` version to detect whether the running `hadron-gluon`
 /// binary is stale. Returns `None` on any error or outside a Hadron workspace.
@@ -177,9 +191,7 @@ pub fn detect_binary_drift(repo_dir: &Path) -> Option<BinaryDrift> {
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty());
 
-    let workspace_version = std::fs::read_to_string(hadron_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|toml| parse_workspace_version(&toml));
+    let workspace_version = read_workspace_version_bounded(&hadron_root);
 
     check_binary_drift(
         compiled_sha,

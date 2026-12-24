@@ -264,9 +264,15 @@ fn repo_dir_for_field_path(field_path: &Path) -> &Path {
 }
 
 fn workspace_root_for_version_check(repo_dir: &Path) -> &Path {
-    if repo_dir.file_name().is_some_and(|n| n == ".hadron") {
-        if let Some(parent) = repo_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            return parent;
+    for ancestor in repo_dir.ancestors() {
+        if ancestor.file_name().is_some_and(|n| n == ".hadron") {
+            if let Some(parent) = ancestor.parent() {
+                return if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
         }
     }
     repo_dir
@@ -601,6 +607,30 @@ mod tests {
         assert_eq!(
             crate::eval::detect_binary_drift(repo_dir_for_field_path(&other_field)),
             None
+        );
+    }
+
+    #[test]
+    fn workspace_root_for_version_check_walks_ancestors_for_archived_fields() {
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/repo/.hadron")),
+            Path::new("/repo")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/repo/.hadron/sessions/20261224_100000")),
+            Path::new("/repo")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new(".hadron/sessions/20261224_100000")),
+            Path::new(".")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/repo/.hadron/trees/wt/.hadron")),
+            Path::new("/repo/.hadron/trees/wt")
+        );
+        assert_eq!(
+            workspace_root_for_version_check(Path::new("/unrelated/repo")),
+            Path::new("/unrelated/repo")
         );
     }
 

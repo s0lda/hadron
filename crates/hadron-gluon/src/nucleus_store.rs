@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::fs;
 use tokio::sync::RwLock;
 
 const MAX_INDEX_HOOK_CHARS: usize = 95;
@@ -45,12 +44,15 @@ impl NucleusStore {
 
             // Update index.md atomically with pointer-only routing line (Rule 9).
             let index_path = root_dir.join("index.md");
-            let mut index = match std::fs::read_to_string(&index_path) {
+            let mut index = match hadron_lattice::json_store::read_bounded_utf8(
+                &index_path,
+                hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+            ) {
                 Ok(existing) => existing,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.is_not_found() => {
                     "# Memory index\n\n## Project Lessons\n\n".to_string()
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(anyhow::anyhow!("failed reading nucleus index.md: {e}")),
             };
 
             let marker = format!("[{slug}]");
@@ -72,9 +74,18 @@ impl NucleusStore {
 
     pub async fn read_note(&self, slug: &str) -> anyhow::Result<String> {
         let slug = hadron_lattice::promoter::validate_nucleus_slug(slug)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .to_string();
         let note_path = self.root_dir.join("notes").join(format!("{slug}.md"));
-        let content = fs::read_to_string(note_path).await?;
+        let content = tokio::task::spawn_blocking(move || {
+            hadron_lattice::json_store::read_bounded_utf8(
+                &note_path,
+                hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+            )
+            .map_err(|e| anyhow::anyhow!("failed reading nucleus note `{slug}`: {e}"))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("nucleus_store read task failed: {e}"))??;
         Ok(content)
     }
 }
@@ -151,5 +162,44 @@ mod tests {
                 assert!(!name.ends_with(".tmp"), "stray temp file found: {name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn write_and_read_note_reject_oversized_nucleus_docs_without_overwriting_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join(".hadron/nucleus");
+        let notes = root.join("notes");
+        std::fs::create_dir_all(&notes).expect("create notes dir");
+
+        let max_bytes = hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES;
+        let index_path = root.join("index.md");
+        let oversize_index = "a".repeat(max_bytes + 1);
+        std::fs::write(&index_path, &oversize_index).expect("write oversized index");
+
+        let store = NucleusStore::new(&root);
+        let err = store
+            .write_note("valid-slug", "fact", "why", "apply")
+            .await
+            .expect_err("write_note must reject oversized index.md");
+        assert!(
+            err.to_string().contains("index.md"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::metadata(&index_path).unwrap().len(),
+            (max_bytes + 1) as u64,
+            "oversized index.md must not be overwritten"
+        );
+
+        let huge_note_path = notes.join("huge-note.md");
+        std::fs::write(&huge_note_path, vec![b'x'; max_bytes + 1]).expect("write oversized note");
+        let err = store
+            .read_note("huge-note")
+            .await
+            .expect_err("read_note must reject oversized note");
+        assert!(
+            err.to_string().contains("huge-note"),
+            "unexpected error: {err}"
+        );
     }
 }

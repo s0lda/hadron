@@ -20,21 +20,27 @@ pub const DEFAULT_COLD_NOTE_DAYS: u64 = 30;
 /// Minimum interval (in seconds) between automatic idle `DreamDaemon` safe-point cycles.
 pub const DREAM_IDLE_INTERVAL_SECS: u64 = 3600;
 
-fn oversized_feature_rows_from_path(features_path: &Path, max_bytes: usize) -> Vec<String> {
-    match hadron_lattice::json_store::read_bounded_utf8(features_path, max_bytes) {
-        Ok(md) => hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows(&md),
-        Err(e) if e.is_not_found() => Vec::new(),
+fn read_nucleus_markdown_for_dream(path: &Path, label: &str, max_bytes: usize) -> Option<String> {
+    match hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) {
+        Ok(md) => Some(md),
+        Err(e) if e.is_not_found() => None,
         Err(e) => {
             hadron_lattice::term::warn(
                 hadron_lattice::term::Source::Gluon,
                 &format!(
-                    "dream_daemon: skipping oversized/unreadable features.md at {}: {e}",
-                    features_path.display()
+                    "dream_daemon: skipping oversized/unreadable {label} at {}: {e}",
+                    path.display()
                 ),
             );
-            Vec::new()
+            None
         }
     }
+}
+
+fn oversized_feature_rows_from_path(features_path: &Path, max_bytes: usize) -> Vec<String> {
+    read_nucleus_markdown_for_dream(features_path, "features.md", max_bytes)
+        .map(|md| hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows(&md))
+        .unwrap_or_default()
 }
 
 /// Minimum cooldown (in seconds) before re-emitting an identical `DreamDaemon` field advisory.
@@ -212,8 +218,10 @@ impl DreamDaemon {
         }
 
         // 2. Parse `.hadron/nucleus/index.md` for `notes/<slug>.md` links
+        let max_doc_bytes = hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES;
         let mut index_slug_counts: BTreeMap<String, usize> = BTreeMap::new();
-        if let Ok(index_md) = fs::read_to_string(&index_path) {
+        if let Some(index_md) = read_nucleus_markdown_for_dream(&index_path, "index.md", max_doc_bytes)
+        {
             for slug in parse_index_note_slugs(&index_md) {
                 *index_slug_counts.entry(slug).or_insert(0) += 1;
             }
@@ -229,7 +237,9 @@ impl DreamDaemon {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
-                    if let Ok(inv_md) = fs::read_to_string(&path) {
+                    if let Some(inv_md) =
+                        read_nucleus_markdown_for_dream(&path, "invariant doc", max_doc_bytes)
+                    {
                         for slug in parse_index_note_slugs(&inv_md) {
                             referenced_slugs.insert(slug);
                         }
@@ -736,5 +746,39 @@ mod tests {
 
         // Over cap -> bounded reader rejects without panicking or loading unbounded bytes.
         assert!(oversized_feature_rows_from_path(&features, 64).is_empty());
+    }
+
+    #[test]
+    fn test_run_cycle_skips_oversized_index_and_invariant_docs() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nucleus = root.join(".hadron/nucleus");
+        let notes = nucleus.join("notes");
+        let invariants = nucleus.join("invariants");
+        fs::create_dir_all(&notes).unwrap();
+        fs::create_dir_all(&invariants).unwrap();
+
+        let max_bytes = hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES;
+        fs::write(notes.join("indexed-in-huge.md"), b"note body").unwrap();
+        fs::write(notes.join("inv-small-ref.md"), b"referenced by small inv").unwrap();
+        fs::write(notes.join("inv-huge-ref.md"), b"only in oversized inv").unwrap();
+
+        let mut huge_index =
+            "- [indexed-in-huge](notes/indexed-in-huge.md) — hook\n".to_string();
+        huge_index.push_str(&" ".repeat(max_bytes + 1));
+        fs::write(nucleus.join("index.md"), huge_index).unwrap();
+
+        let mut huge_inv = "See notes/inv-huge-ref.md\n".to_string();
+        huge_inv.push_str(&" ".repeat(max_bytes + 1));
+        fs::write(invariants.join("huge.md"), huge_inv).unwrap();
+        fs::write(invariants.join("small.md"), "See notes/inv-small-ref.md\n").unwrap();
+
+        let summary = DreamDaemon::run_cycle(root);
+        assert_eq!(summary.notes_scanned, 3);
+        assert_eq!(
+            summary.orphan_notes,
+            vec!["indexed-in-huge".to_string(), "inv-huge-ref".to_string()],
+            "oversized index.md and huge.md must be skipped while small.md is still read"
+        );
     }
 }
