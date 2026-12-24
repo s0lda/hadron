@@ -261,14 +261,18 @@ pub fn query_nucleus(
     }
 
     let mut matches = Vec::new();
+    let mut skipped_oversized: usize = 0;
 
     // 1. Search index.md
     if let Ok(index_path) = resolve_jailed_path(nucleus_root, "index.md") {
         if index_path.exists() {
-            if let Ok(res) = search_single_file(nucleus_root, &index_path, query) {
-                if !res.is_empty() {
-                    matches.push(res);
+            match search_single_file(nucleus_root, &index_path, query) {
+                Ok(res) if !res.is_empty() => matches.push(res),
+                Err(ForgeError::Io(msg)) if msg.contains("exceeds") => {
+                    eprintln!("hadron-forge: query_nucleus skipped oversized file: {msg}");
+                    skipped_oversized += 1;
                 }
+                _ => {}
             }
         }
     }
@@ -291,15 +295,26 @@ pub fn query_nucleus(
                         .to_string_lossy();
                     let rel_str = format!("notes/{rel_name}");
                     if let Ok(jailed_path) = resolve_jailed_path(nucleus_root, &rel_str) {
-                        if let Ok(res) = search_single_file(nucleus_root, &jailed_path, query) {
-                            if !res.is_empty() {
-                                matches.push(res);
+                        match search_single_file(nucleus_root, &jailed_path, query) {
+                            Ok(res) if !res.is_empty() => matches.push(res),
+                            Err(ForgeError::Io(msg)) if msg.contains("exceeds") => {
+                                eprintln!(
+                                    "hadron-forge: query_nucleus skipped oversized file: {msg}"
+                                );
+                                skipped_oversized += 1;
                             }
+                            _ => {}
                         }
                     }
                 }
             }
         }
+    }
+
+    if skipped_oversized > 0 {
+        matches.push(format!(
+            "[warning] skipped {skipped_oversized} oversized nucleus file(s) exceeding {MAX_NUCLEUS_DOC_BYTES}-byte search limit"
+        ));
     }
 
     Ok(matches.join("\n"))
@@ -310,15 +325,6 @@ fn search_single_file(
     file_path: &Path,
     query: &str,
 ) -> Result<String, ForgeError> {
-    let content = match hadron_lattice::json_store::read_bounded_utf8(
-        file_path,
-        MAX_NUCLEUS_DOC_BYTES,
-    ) {
-        Ok(c) => c,
-        Err(e) if e.is_too_large() => return Ok(String::new()),
-        Err(e) => return Err(ForgeError::Io(e.into_io_error().to_string())),
-    };
-    let query_lower = query.to_lowercase();
     let canonical_root = hadron_lattice::sys::paths::canonicalize(nucleus_root.path())
         .unwrap_or_else(|_| nucleus_root.path().to_path_buf());
     let rel_display = file_path
@@ -327,6 +333,20 @@ fn search_single_file(
         .unwrap_or(file_path)
         .to_string_lossy()
         .replace('\\', "/");
+
+    let content = match hadron_lattice::json_store::read_bounded_utf8(
+        file_path,
+        MAX_NUCLEUS_DOC_BYTES,
+    ) {
+        Ok(c) => c,
+        Err(e) if e.is_too_large() => {
+            return Err(ForgeError::Io(format!(
+                "{rel_display}: file exceeds {MAX_NUCLEUS_DOC_BYTES}-byte search limit ({e})"
+            )));
+        }
+        Err(e) => return Err(ForgeError::Io(e.into_io_error().to_string())),
+    };
+    let query_lower = query.to_lowercase();
 
     let mut line_matches = Vec::new();
     for (idx, line) in content.lines().enumerate() {
@@ -567,6 +587,16 @@ mod tests {
         let res = query_nucleus(&root, "needle-hit", None).unwrap();
         assert!(res.contains("notes/small.md:1: needle-hit"), "got: {res}");
         assert!(!res.contains("notes/huge.md"), "oversized note must be skipped");
+        assert!(
+            res.contains("skipped 2 oversized nucleus file(s)"),
+            "directory sweep must emit oversize warning instead of silently omitting: {res}"
+        );
+
+        let single_err = query_nucleus(&root, "needle-hit", Some("notes/huge.md")).unwrap_err();
+        assert!(
+            matches!(single_err, ForgeError::Io(ref msg) if msg.contains("notes/huge.md") && msg.contains("exceeds")),
+            "explicit oversized subpath must return diagnostic error, got: {single_err:?}"
+        );
     }
 }
 

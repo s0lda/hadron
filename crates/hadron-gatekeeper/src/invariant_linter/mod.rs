@@ -16,21 +16,23 @@ use serde::{Deserialize, Serialize};
 
 use guards::{
     has_adhoc_tmp_marker, has_available_parallelism, has_backend_unbounded_subprocess_call,
-    has_fs_rename, has_fs_write, has_prod_danger_token_call, has_prod_lock_unwrap_or_expect,
-    has_raw_git_or_gh_command, has_raw_powershell_command, has_render_global_atomic_bool,
-    has_sh_pipe_into_grep_quiet, has_silent_persistence_error_drop, has_sync_fs_io,
-    has_sync_path_stat, has_sync_registry_io, has_ui_subprocess_call, has_unguarded_git_diff,
-    has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join, has_window_zoom_window_call,
-    line_enables_sh_pipefail, load_repo_sh_has_pipefail, update_absolute_chain_on_line,
-    update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
-    CommandsDocsParityTracker, TestFlockTracker, UnboundedStreamReadTracker,
-    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
+    has_fs_rename, has_fs_write, has_notify_waiters_call, has_prod_danger_token_call,
+    has_prod_lock_unwrap_or_expect, has_raw_git_or_gh_command, has_raw_powershell_command,
+    has_render_global_atomic_bool, has_sh_pipe_into_grep_quiet, has_silent_persistence_error_drop,
+    has_sync_fs_io, has_sync_path_stat, has_sync_registry_io, has_ui_subprocess_call,
+    has_unguarded_git_diff, has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join,
+    has_window_zoom_window_call, line_enables_sh_pipefail, load_repo_sh_has_pipefail,
+    update_absolute_chain_on_line, update_resizable_panel_chain_on_line,
+    CanvasMouseUpDeselectTracker, CanvasSizingTracker, CommandsDocsParityTracker,
+    LockfileCreateNewTracker, TestFlockTracker, UnboundedStreamReadTracker,
+    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, TOKIO_NOTIFY_WAITERS_RULE,
 };
 use paths::{
     is_atomic_write_ssot_path, is_backend_subprocess_guarded_path, is_chamber_render_path,
     is_chamber_source_path, is_chamber_strict_ui_path, is_chamber_sys_path, is_chamber_ui_method_path,
     is_chamber_ui_path, is_chamber_widgets_path, is_common_test_path, is_danger_token_exempt_path,
-    is_hadron_workspace_path, is_mcp_tools_path, is_test_or_build_path, is_wsl_command_exempt_path,
+    is_hadron_workspace_path, is_locks_ssot_path, is_mcp_tools_path, is_test_or_build_path,
+    is_wsl_command_exempt_path,
 };
 use scanners::{
     has_event_handler_opener, has_window_state_hook, is_background_offload_marker,
@@ -227,6 +229,7 @@ impl InvariantLinter {
         let mut test_flock = TestFlockTracker::default();
         let mut commands_docs_parity = CommandsDocsParityTracker::default();
         let mut unbounded_stream_read = UnboundedStreamReadTracker::default();
+        let mut lockfile_create_new = LockfileCreateNewTracker::default();
         let mut last_in_cfg_test = false;
 
         for line in diff.lines() {
@@ -235,6 +238,7 @@ impl InvariantLinter {
                 canvas_mouseup.reset();
                 test_flock.flush_and_reset(&mut violations);
                 unbounded_stream_read.reset();
+                lockfile_create_new.reset();
                 current_file = raw_path.trim().to_string();
                 commands_docs_parity.mark_file(&current_file);
                 current_line = 0;
@@ -265,6 +269,7 @@ impl InvariantLinter {
                 test_flock.flush_and_reset(&mut violations);
                 commands_docs_parity.reset_literal_state();
                 unbounded_stream_read.reset();
+                lockfile_create_new.reset();
                 last_in_cfg_test = false;
                 if let Some(plus_idx) = line.find('+') {
                     let num_part = &line[plus_idx + 1..];
@@ -310,6 +315,7 @@ impl InvariantLinter {
                 canvas_sizing.flush_closed(&current_file, &mut violations);
                 canvas_mouseup.reset();
                 unbounded_stream_read.reset();
+                lockfile_create_new.reset();
                 continue;
             }
 
@@ -322,6 +328,7 @@ impl InvariantLinter {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
                     canvas_mouseup.reset();
                     unbounded_stream_read.reset();
+                    lockfile_create_new.reset();
                     in_ui_render_fn = true;
                     bg_exec.reset();
                     event_handler.reset();
@@ -332,6 +339,7 @@ impl InvariantLinter {
                     canvas_sizing.flush_closed(&current_file, &mut violations);
                     test_flock.flush_and_reset(&mut violations);
                     unbounded_stream_read.reset();
+                    lockfile_create_new.reset();
                     in_ui_render_fn = false;
                     bg_exec.reset();
                     event_handler.reset();
@@ -417,6 +425,15 @@ impl InvariantLinter {
                     trimmed,
                     &mut violations,
                 );
+                if !is_locks_ssot_path(&current_file) {
+                    lockfile_create_new.process_line(
+                        &current_file,
+                        current_line,
+                        is_added,
+                        trimmed,
+                        &mut violations,
+                    );
+                }
             }
 
             if is_added {
@@ -830,6 +847,28 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: format!(
                                 "{trimmed} // store drag/UI flags per-instance on Chamber, not in a process-global static AtomicBool"
+                            ),
+                        },
+                    );
+                }
+
+                // 19b. Tokio Notify::notify_waiters Guard: `notify_waiters()` drops wakeups
+                // fired before `.notified().await` registers. Use `notify_one()` or a
+                // `tokio::sync::watch::channel` instead.
+                if is_prod_rs
+                    && !is_comment_or_string_line(trimmed)
+                    && has_notify_waiters_call(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: TOKIO_NOTIFY_WAITERS_RULE.to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // use notify_one() or tokio::sync::watch::channel instead of notify_waiters()"
                             ),
                         },
                     );

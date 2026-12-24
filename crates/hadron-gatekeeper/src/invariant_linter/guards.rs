@@ -17,6 +17,17 @@ pub(super) const SHELL_PIPEFAIL_GREP_Q_RULE: &str = "Shell Pipefail Grep-Q SIGPI
 pub(super) const TEST_FLOCK_UNLOCK_RULE: &str = "Test Flock Unlock Guard";
 pub(super) const COMMANDS_DOCS_PARITY_RULE: &str = "CommandsDocsParityGuard";
 pub(super) const UNBOUNDED_STREAM_READ_RULE: &str = "Unbounded Stream Read Guard";
+pub(super) const TOKIO_NOTIFY_WAITERS_RULE: &str = "Tokio Notify::notify_waiters Guard";
+pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
+
+/// Blocks `.notify_waiters()` in production Rust code because it drops wakeups
+/// when fired before `.notified().await` is registered; use `notify_one()` or
+/// `tokio::sync::watch::channel` instead.
+pub(super) fn has_notify_waiters_call(trimmed: &str) -> bool {
+    const CALL: &str = concat!(".notify_", "waiters(");
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(CALL)
+}
 
 pub(super) fn has_window_zoom_window_call(trimmed: &str) -> bool {
     let code = strip_line_comments_and_strings(trimmed);
@@ -1582,6 +1593,147 @@ impl UnboundedStreamReadTracker {
                     line_number,
                     snippet: format!(
                         "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string/read_line"
+                    ),
+                },
+            );
+        }
+    }
+}
+
+fn has_create_new_true_call(code: &str) -> bool {
+    const CALL: &str = concat!(".create_", "new(");
+    let mut rest = code;
+    while let Some(idx) = rest.find(CALL) {
+        let after = &rest[idx + CALL.len()..];
+        if let Some(close) = after.find(')') {
+            if after[..close].trim() == "true" {
+                return true;
+            }
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn text_has_lockfile_marker(raw: &str, lock_vars: &std::collections::BTreeSet<String>) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains(".lock\"")
+        || lower.contains(".lock'")
+        || lower.contains(".lock.")
+        || lower.contains(".lockfile")
+        || lower.contains("lock_path")
+        || lower.contains("lockfile")
+        || lower.contains("lock_file")
+        || lower.contains("sidecar_lock")
+    {
+        return true;
+    }
+    raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| !tok.is_empty() && lock_vars.contains(tok))
+}
+
+fn extract_open_call_arg(code: &str) -> Option<&str> {
+    let idx = code.find(".open(")?;
+    let open_idx = idx + ".open".len();
+    let after = &code[open_idx + 1..];
+    if let Some(close_idx) = find_matching_delim(code, open_idx, b'(', b')') {
+        Some(&code[open_idx + 1..close_idx])
+    } else if let Some(close) = after.find(')') {
+        Some(&after[..close])
+    } else {
+        Some(after)
+    }
+}
+
+/// Tracks lockfile-named bindings and multi-line `OpenOptions::create_new(true)` chains
+/// so raw lockfile creation outside `crates/hadron-lattice/src/locks.rs` is blocked
+/// without false-positiving non-lockfile creation (e.g. `create_workspace_file` in `sys.rs`).
+#[derive(Default)]
+pub(super) struct LockfileCreateNewTracker {
+    in_create_new_chain: bool,
+    chain_added: bool,
+    pending_let_var: Option<String>,
+    lock_vars: std::collections::BTreeSet<String>,
+}
+
+impl LockfileCreateNewTracker {
+    pub(super) fn reset(&mut self) {
+        self.in_create_new_chain = false;
+        self.chain_added = false;
+        self.pending_let_var = None;
+        self.lock_vars.clear();
+    }
+
+    pub(super) fn process_line(
+        &mut self,
+        file_path: &str,
+        line_number: usize,
+        is_added: bool,
+        trimmed: &str,
+        violations: &mut Vec<InvariantViolation>,
+    ) {
+        let code_no_strings = strip_line_comments_and_strings(trimmed);
+        let code_no_comments = strip_line_comments_only(trimmed);
+        let parts_no_strings: Vec<&str> = code_no_strings.split(';').collect();
+        let parts_no_comments: Vec<&str> = code_no_comments.split(';').collect();
+        let last_idx = parts_no_strings.len().saturating_sub(1);
+        let mut violated = false;
+
+        for (idx, seg_code) in parts_no_strings.iter().enumerate() {
+            let seg_raw = parts_no_comments.get(idx).copied().unwrap_or(seg_code);
+            let ends_stmt = idx < last_idx;
+            let seg_let_ident = extract_let_binding_ident(seg_code);
+            let active_let = seg_let_ident
+                .clone()
+                .or_else(|| self.pending_let_var.clone());
+
+            let has_create_new = has_create_new_true_call(seg_code);
+            if has_create_new {
+                self.in_create_new_chain = true;
+                self.chain_added |= is_added;
+            }
+
+            if let Some(open_arg) = extract_open_call_arg(seg_raw) {
+                if self.in_create_new_chain
+                    && (is_added || self.chain_added)
+                    && text_has_lockfile_marker(open_arg, &self.lock_vars)
+                {
+                    violated = true;
+                }
+                self.in_create_new_chain = false;
+                self.chain_added = false;
+            }
+
+            if let Some(ref var) = active_let {
+                if text_has_lockfile_marker(seg_raw, &self.lock_vars) {
+                    self.lock_vars.insert(var.clone());
+                } else if seg_let_ident.is_some() {
+                    self.lock_vars.remove(var);
+                }
+            }
+
+            if ends_stmt {
+                self.in_create_new_chain = false;
+                self.chain_added = false;
+                self.pending_let_var = None;
+            } else if active_let.is_some() {
+                self.pending_let_var = active_let;
+            }
+        }
+
+        if violated {
+            push_unless_waived(
+                violations,
+                trimmed,
+                None,
+                InvariantViolation {
+                    rule_name: RAW_LOCKFILE_CREATE_NEW_RULE.to_string(),
+                    file_path: file_path.to_string(),
+                    line_number,
+                    snippet: format!(
+                        "{trimmed} // route lockfiles through hadron_lattice::locks::FileLockGuard::acquire (Windows NTFS PermissionDenied retry)"
                     ),
                 },
             );

@@ -32,6 +32,10 @@ pub(super) fn is_atomic_write_ssot_path(path: &str) -> bool {
     path.ends_with("crates/hadron-lattice/src/json_store.rs") || path == "json_store.rs"
 }
 
+pub(super) fn is_locks_ssot_path(path: &str) -> bool {
+    path.ends_with("crates/hadron-lattice/src/locks.rs") || path == "locks.rs"
+}
+
 pub(super) fn is_hadron_workspace_path(path: &str) -> bool {
     path == ".hadron"
         || path.starts_with(".hadron/")

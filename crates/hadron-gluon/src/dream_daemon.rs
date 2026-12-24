@@ -20,6 +20,23 @@ pub const DEFAULT_COLD_NOTE_DAYS: u64 = 30;
 /// Minimum interval (in seconds) between automatic idle `DreamDaemon` safe-point cycles.
 pub const DREAM_IDLE_INTERVAL_SECS: u64 = 3600;
 
+fn oversized_feature_rows_from_path(features_path: &Path, max_bytes: usize) -> Vec<String> {
+    match hadron_lattice::json_store::read_bounded_utf8(features_path, max_bytes) {
+        Ok(md) => hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows(&md),
+        Err(e) if e.is_not_found() => Vec::new(),
+        Err(e) => {
+            hadron_lattice::term::warn(
+                hadron_lattice::term::Source::Gluon,
+                &format!(
+                    "dream_daemon: skipping oversized/unreadable features.md at {}: {e}",
+                    features_path.display()
+                ),
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Minimum cooldown (in seconds) before re-emitting an identical `DreamDaemon` field advisory.
 pub const DREAM_ADVISORY_MIN_INTERVAL_SECS: u64 = 6 * 3600;
 
@@ -277,9 +294,10 @@ impl DreamDaemon {
             }
         };
 
-        let oversized_feature_rows = std::fs::read_to_string(nucleus_root.join("features.md"))
-            .map(|md| hadron_gatekeeper::nucleus_linter::find_oversized_feature_rows(&md))
-            .unwrap_or_default();
+        let oversized_feature_rows = oversized_feature_rows_from_path(
+            &nucleus_root.join("features.md"),
+            hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+        );
 
         // 4. Inspect worktrees directory
         let trees_dir = repo_root.join(".hadron/trees");
@@ -696,5 +714,27 @@ mod tests {
             "repeated links across invariants/index must not enter duplicate_index_slugs: {:?}",
             summary.duplicate_index_slugs
         );
+    }
+
+    #[test]
+    fn test_oversized_feature_rows_from_path_enforces_bounded_read() {
+        let tmp = tempdir().unwrap();
+        let missing = tmp.path().join("missing.md");
+        assert!(oversized_feature_rows_from_path(&missing, 1024).is_empty());
+
+        let features = tmp.path().join("features.md");
+        let bloated = format!(
+            "| **Huge** | {} | `a.rs` |\n",
+            "x".repeat(hadron_gatekeeper::nucleus_linter::FEATURE_ROW_MAX_CHARS + 10)
+        );
+        fs::write(&features, &bloated).unwrap();
+
+        // Within cap -> detects oversized feature row normally.
+        let rows = oversized_feature_rows_from_path(&features, bloated.len() + 64);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].starts_with("Huge ("), "{rows:?}");
+
+        // Over cap -> bounded reader rejects without panicking or loading unbounded bytes.
+        assert!(oversized_feature_rows_from_path(&features, 64).is_empty());
     }
 }

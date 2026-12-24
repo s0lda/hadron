@@ -2065,6 +2065,27 @@ fn collect_code_files(dir: &std::path::Path, rel: &std::path::Path, acc: &mut Ve
     }
 }
 
+const MAX_BLOCK_CONFLICT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_block_conflict_source(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    match hadron_lattice::json_store::read_bounded_utf8(path, max_bytes) {
+        Ok(src) => Some(src),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => {
+            if e.is_too_large() {
+                term::warn(
+                    Source::Gluon,
+                    &format!(
+                        "forge_block_conflicts: skipping oversized file {} ({e})",
+                        path.display()
+                    ),
+                );
+            }
+            None
+        }
+    }
+}
+
 pub fn forge_block_conflicts(
     base_wt: &std::path::Path,
     branch_wt: &std::path::Path,
@@ -2086,9 +2107,9 @@ pub fn forge_block_conflicts(
         let rel_str = rel.to_str().unwrap_or("");
         let lang = hadron_forge::lang::lang_for_path(rel_str);
 
-        let Ok(base_src) = std::fs::read_to_string(&base_p) else { continue; };
-        let Ok(branch_src) = std::fs::read_to_string(&branch_p) else { continue; };
-        let Ok(target_src) = std::fs::read_to_string(&target_p) else { continue; };
+        let Some(base_src) = read_bounded_block_conflict_source(&base_p, MAX_BLOCK_CONFLICT_FILE_BYTES) else { continue; };
+        let Some(branch_src) = read_bounded_block_conflict_source(&branch_p, MAX_BLOCK_CONFLICT_FILE_BYTES) else { continue; };
+        let Some(target_src) = read_bounded_block_conflict_source(&target_p, MAX_BLOCK_CONFLICT_FILE_BYTES) else { continue; };
 
         let base_blocks = hadron_forge::block::parse_blocks_lang(&base_src, lang);
         let branch_blocks = hadron_forge::block::parse_blocks_lang(&branch_src, lang);
@@ -3160,6 +3181,23 @@ error: doctest failed, to rerun pass `-p hadron-gluon --doc`
             !diag.items.iter().any(|it| it.kind == DiagnosticErrorKind::TestFailure),
             "compiler error must not be duplicated as TestFailure: {:?}",
             diag.items
+        );
+    }
+
+    #[test]
+    fn read_bounded_block_conflict_source_enforces_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        std::fs::write(&file, "fn ok() {}\n").unwrap();
+
+        assert_eq!(
+            read_bounded_block_conflict_source(&file, 64).as_deref(),
+            Some("fn ok() {}\n")
+        );
+        assert_eq!(read_bounded_block_conflict_source(&file, 4), None);
+        assert_eq!(
+            read_bounded_block_conflict_source(&dir.path().join("missing.rs"), 64),
+            None
         );
     }
 }

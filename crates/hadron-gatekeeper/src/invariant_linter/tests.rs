@@ -2566,3 +2566,89 @@ diff --git a/crates/hadron-forge/src/lsp_example.rs b/crates/hadron-forge/src/ls
     assert!(violations[3].snippet.contains("opt_take_var"));
     assert!(violations[4].snippet.contains("second_stmt_line"));
 }
+
+#[test]
+fn test_notify_waiters_guard_blocks_prod_and_allows_comments_strings_tests() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/example.rs b/crates/hadron-gluon/src/adapter/example.rs
++++ b/crates/hadron-gluon/src/adapter/example.rs
+@@ -1,1 +1,14 @@ fn cancel_example()
++    cancel.notify_waiters();
++    // cancel.notify_waiters() in comment is allowed
++    let _doc = \"cancel.notify_waiters()\";
++    cancel.notify_one();
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        cancel.notify_waiters();
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Tokio Notify::notify_waiters Guard")
+        .collect();
+    assert_eq!(violations.len(), 1, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("cancel.notify_waiters()"));
+}
+
+#[test]
+fn test_raw_lockfile_create_new_guard_blocks_locks_outside_ssot_and_allows_workspace_files() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/example.rs
++++ b/crates/hadron-gluon/src/example.rs
+@@ -1,1 +1,22 @@ fn lock_examples()
++    let _ = OpenOptions::new().write(true).create_new(true).open(&lock_path)?;
++    let _ = OpenOptions::new().write(true).create_new(true).open(dir.join(\"app.lock\"))?;
++    let p = dir.join(\"sidecar.lock\");
++    let _ = OpenOptions::new().write(true).create_new(true).open(&p)?;
++    let _ = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&lock_file)?;
++    // Non-lockfile creation must pass:
++    let _ = OpenOptions::new().write(true).create_new(true).open(&target)?;
++    let _ = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&dest_path)?;
++    let _ = OpenOptions::new().write(true).create_new(false).open(&lock_path)?;
++    // Comment and string must pass:
++    // OpenOptions::new().create_new(true).open(&lock_path)
++    let _doc = \"OpenOptions::new().create_new(true).open(&lock_path)\";
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _ = OpenOptions::new().write(true).create_new(true).open(&lock_path);
++    }
++}
+diff --git a/crates/hadron-lattice/src/locks.rs b/crates/hadron-lattice/src/locks.rs
++++ b/crates/hadron-lattice/src/locks.rs
+@@ -50,1 +50,4 @@ fn acquire()
++    let _ = OpenOptions::new().write(true).create_new(true).open(&lock_path)?;
+diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
++++ b/crates/hadron-chamber/src/sys.rs
+@@ -605,1 +605,8 @@ fn create_workspace_file()
++    std::fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&target)?;
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Raw Lockfile create_new Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        4,
+        "expected exactly 4 lockfile create_new violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("&lock_path"));
+    assert!(violations[1].snippet.contains("app.lock"));
+    assert!(violations[2].snippet.contains("&p"));
+    assert!(violations[3].snippet.contains("&lock_file"));
+}
