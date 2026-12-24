@@ -241,6 +241,14 @@ pub struct BadgeRowData {
     pub badges: Vec<BadgeItem>,
 }
 
+#[cfg(feature = "gui")]
+fn badge_pill_element_hash(source_range: Option<&std::ops::Range<usize>>, idx: usize) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_range.hash(&mut hasher);
+    idx.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A MarkdownPlugin that intercepts rows of badges/shields and renders them as native styled GPUI pills.
 #[cfg(feature = "gui")]
 #[derive(Clone, Default)]
@@ -328,15 +336,18 @@ impl MarkdownPlugin for BadgePlugin {
             .my_2()
             .items_center();
 
+        let source_range = node.source_range();
         for (idx, badge) in data.badges.iter().enumerate() {
             let (bg_color, text_color) = badge_color(&badge.color_name);
             let link_url = badge.link_url.clone();
             let tooltip_text = link_url
                 .clone()
                 .unwrap_or_else(|| format!("{}: {}", badge.label, badge.status));
+            let pill_hash = badge_pill_element_hash(source_range.as_ref(), idx);
 
             let pill = div()
-                .id(ElementId::NamedInteger("badge-pill".into(), idx as u64))
+                .id(ElementId::NamedInteger("badge-pill".into(), pill_hash))
+                .debug_selector(move || format!("badge-pill-{pill_hash}"))
                 .flex()
                 .items_center()
                 .rounded(px(4.0))
@@ -964,6 +975,66 @@ mod jail_tests {
         assert_eq!(
             lookup_or_mark_image_meta_loading(&unique),
             ImageMetaLookup::Ready(expected)
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[gpui::test]
+    fn duplicate_badge_rows_in_one_message_receive_distinct_element_ids(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{div, px, AppContext as _, IntoElement, Render, Styled as _, Window};
+        use gpui_component::Root;
+
+        struct BadgeTestView {
+            state: gpui::Entity<gpui_component::text::TextViewState>,
+        }
+
+        impl Render for BadgeTestView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(720.0))
+                    .h(px(640.0))
+                    .p(px(16.0))
+                    .child(
+                        gpui_component::text::TextView::new(&self.state)
+                            .selectable(true)
+                            .markdown_extensions(crate::mermaid::plugin::chamber_markdown_extensions()),
+                    )
+            }
+        }
+
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let badge = "![build](https://img.shields.io/static/v1?label=build&message=pass&color=green)";
+        let markdown = format!("{badge}\n\n{badge}");
+        let range1 = 0..badge.len();
+        let range2 = (badge.len() + 2)..markdown.len();
+        let hash1 = super::badge_pill_element_hash(Some(&range1), 0);
+        let hash2 = super::badge_pill_element_hash(Some(&range2), 0);
+        assert_ne!(hash1, hash2, "separate badge rows must produce distinct pill IDs");
+
+        let (_root, vcx) = cx.add_window_view(|window, app| {
+            let state = app.new(|cx| {
+                gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
+            });
+            let view = app.new(|_| BadgeTestView { state });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        let sel1: &'static str = Box::leak(format!("badge-pill-{hash1}").into_boxed_str());
+        let sel2: &'static str = Box::leak(format!("badge-pill-{hash2}").into_boxed_str());
+        let b1 = vcx.debug_bounds(sel1).expect("first badge pill bounds");
+        let b2 = vcx.debug_bounds(sel2).expect("second badge pill bounds");
+        assert_ne!(
+            b1.origin, b2.origin,
+            "separate badge rows must render at distinct positions"
         );
     }
 }
