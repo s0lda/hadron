@@ -1802,16 +1802,7 @@ impl Chamber {
             ContextMenuAction::OpenInFolder(path) => {
                 let repo_root = crate::vcs::repo_root_of(&self.path).to_path_buf();
                 let full_path = resolve_open_in_folder_target(&repo_root, &path);
-                cx.background_executor()
-                    .spawn(async move {
-                        let target = if full_path.is_file() {
-                            full_path.parent().unwrap_or(&full_path).to_path_buf()
-                        } else {
-                            full_path
-                        };
-                        crate::sys::open_path_or_url(&target.display().to_string());
-                    })
-                    .detach();
+                crate::sys::reveal_in_file_manager(&full_path);
             }
             ContextMenuAction::CopyRelativePath(path) => {
                 let rel = path.trim_matches('/').to_string();
@@ -2425,7 +2416,7 @@ impl Chamber {
         cx: &mut Context<Self>,
     ) {
         let resolved = crate::sys::resolve_file_url_for_workspace(
-            &format!("file://{}", path.display()),
+            &crate::sys::path_to_file_url(path),
             Some(&self.path),
         )
         .map(|(p, _)| p)

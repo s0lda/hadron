@@ -878,9 +878,10 @@ pub(super) fn resolve_mention_names_with_files(
                 let (path_str, line_frag, line_display) = parse_line_fragment(token);
                 let is_dir = path_str.ends_with('/') || path_str.ends_with('\\');
                 let bare_path = path_str.trim_end_matches(['/', '\\']);
-                let file_name = std::path::Path::new(bare_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
+                let file_name = bare_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(bare_path);
                 let display_name = if is_dir {
                     format!("{file_name}/{line_display}")
@@ -888,7 +889,12 @@ pub(super) fn resolve_mention_names_with_files(
                     format!("{file_name}{line_display}")
                 };
 
-                let abs_path = if path_str.starts_with('/') {
+                let is_abs = path_str.starts_with('/')
+                    || path_str.starts_with(r"\\")
+                    || (path_str.len() >= 2
+                        && path_str.as_bytes()[0].is_ascii_alphabetic()
+                        && path_str.as_bytes()[1] == b':');
+                let abs_path = if is_abs {
                     std::path::PathBuf::from(path_str)
                 } else if let Some(root) = repo_root {
                     root.join(path_str)
@@ -896,8 +902,8 @@ pub(super) fn resolve_mention_names_with_files(
                     std::path::Path::new("/").join(path_str)
                 };
 
-                let encoded_path = encode_file_url_path(&abs_path.display().to_string());
-                let url = format!("file://{encoded_path}{line_frag}");
+                let base_url = crate::sys::path_to_file_url(&abs_path);
+                let url = format!("{base_url}{line_frag}");
                 let title = token.replace('"', "&quot;");
                 out.push_str(&format!("[{display_name}]({url} \"{title}\")"));
                 out.push_str(&trailing);
@@ -951,16 +957,7 @@ fn command_token_len(rest: &str) -> Option<usize> {
 }
 
 fn encode_file_url_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 16);
-    for c in path.chars() {
-        match c {
-            ' ' => out.push_str("%20"),
-            '(' => out.push_str("%28"),
-            ')' => out.push_str("%29"),
-            _ => out.push(c),
-        }
-    }
-    out
+    crate::sys::encode_file_url_path(path)
 }
 
 fn parse_line_fragment(token: &str) -> (&str, String, String) {
@@ -1097,6 +1094,71 @@ mod tests {
         // Test click target decoding via sys::file_url_target
         let (target_path, line) = crate::sys::file_url_target("file:///workspace/assets/screenshots/Screenshot%202026-11-04%20203117.png").unwrap();
         assert_eq!(target_path, std::path::PathBuf::from("/workspace/assets/screenshots/Screenshot 2026-11-04 203117.png"));
+        assert_eq!(line, None);
+    }
+
+    #[test]
+    fn wsl_unc_and_windows_roots_emit_zero_backslash_rfc8089_links_that_survive_commonmark() {
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        let resolved_dir = resolve_mention_names("Open @assets/ please", &[], Some(wsl_root));
+        assert_eq!(
+            resolved_dir,
+            "Open [assets/](file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/ \"assets/\") please"
+        );
+        assert!(
+            !resolved_dir.contains('\\'),
+            "WSL UNC markdown link must contain zero backslashes so CommonMark cannot eat them: {resolved_dir}"
+        );
+
+        let resolved_file = resolve_mention_names(
+            "See @assets/Screenshot (1) 2026.png:15",
+            &[],
+            Some(wsl_root),
+        );
+        assert_eq!(
+            resolved_file,
+            "See [Screenshot (1) 2026.png:15](file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/Screenshot%20%281%29%202026.png#L15 \"assets/Screenshot (1) 2026.png:15\")"
+        );
+
+        let resolved_quoted = resolve_mention_names(
+            "See @\"assets/Screenshot (1) [final] 100%?.png:15\"",
+            &[],
+            Some(wsl_root),
+        );
+        assert_eq!(
+            resolved_quoted,
+            "See [Screenshot (1) [final] 100%?.png:15](file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/Screenshot%20%281%29%20%5Bfinal%5D%20100%25%3F.png#L15 \"assets/Screenshot (1) [final] 100%?.png:15\")"
+        );
+
+        let win_root = std::path::Path::new(r"C:\Users\Jake\dev\hadron");
+        let resolved_win = resolve_mention_names("Check @assets/demo.png", &[], Some(win_root));
+        assert_eq!(
+            resolved_win,
+            "Check [demo.png](file:///C:/Users/Jake/dev/hadron/assets/demo.png \"assets/demo.png\")"
+        );
+
+        // Verify CommonMark AST round-trip via `markdown-rs` produces a URL that `file_url_target` decodes intact.
+        let ast = markdown::to_mdast(&resolved_dir, &markdown::ParseOptions::gfm())
+            .expect("valid markdown");
+        let mut found_url = None;
+        if let markdown::mdast::Node::Root(r) = ast {
+            for child in r.children {
+                if let markdown::mdast::Node::Paragraph(p) = child {
+                    for inline in p.children {
+                        if let markdown::mdast::Node::Link(l) = inline {
+                            found_url = Some(l.url);
+                        }
+                    }
+                }
+            }
+        }
+        let parsed_url = found_url.expect("CommonMark must parse @assets/ link");
+        let (decoded, line) = crate::sys::file_url_target(&parsed_url)
+            .expect("parsed CommonMark URL must decode via file_url_target");
+        assert_eq!(
+            decoded,
+            std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets\")
+        );
         assert_eq!(line, None);
     }
 

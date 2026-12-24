@@ -612,6 +612,34 @@ pub(crate) fn parse_jailed_relative_raster_path(raw_uri: &str) -> Option<std::pa
     Some(rel_path)
 }
 
+/// Join a jailed relative workspace path onto `repo_root` with consistent platform separators
+/// (avoiding mixed `\` and `/` segments on Windows / WSL UNC roots).
+fn join_normalized_workspace_path(
+    repo_root: &std::path::Path,
+    rel: &std::path::Path,
+) -> std::path::PathBuf {
+    let root_str = repo_root.to_string_lossy();
+    let is_windows_style = cfg!(windows)
+        || root_str.starts_with(r"\\")
+        || (root_str.len() >= 2
+            && root_str.as_bytes()[0].is_ascii_alphabetic()
+            && root_str.as_bytes()[1] == b':');
+    if is_windows_style {
+        let mut combined = crate::sys::normalize_windows_open_target(&root_str);
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                if !combined.ends_with('\\') {
+                    combined.push('\\');
+                }
+                combined.push_str(&seg.to_string_lossy());
+            }
+        }
+        std::path::PathBuf::from(combined)
+    } else {
+        repo_root.join(rel)
+    }
+}
+
 /// Pure lexical workspace image jail (zero filesystem I/O — safe on GPUI render thread).
 ///
 /// Accepts ONLY relative paths inside `repo_root` with a recognized safe raster image extension
@@ -622,7 +650,7 @@ pub fn resolve_jailed_workspace_image_path(
     repo_root: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
     let rel = parse_jailed_relative_raster_path(url_str)?;
-    Some(repo_root.join(rel))
+    Some(join_normalized_workspace_path(repo_root, &rel))
 }
 
 /// Validates a clickable badge link URL: permits `http://` / `https://` web URLs (without
@@ -819,6 +847,14 @@ mod jail_tests {
         assert_eq!(
             resolve_jailed_workspace_image_path("./assets/demo_3.png", root),
             Some(root.join("assets/demo_3.png"))
+        );
+
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        assert_eq!(
+            resolve_jailed_workspace_image_path(".hadron/screenshots/paste-01.png", wsl_root),
+            Some(std::path::PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\paste-01.png"
+            ))
         );
 
         for rejected in [

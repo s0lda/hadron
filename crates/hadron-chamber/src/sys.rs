@@ -909,16 +909,77 @@ pub const EDITOR_LADDER: [EditorChoice; 5] = [
     EditorChoice::Sublime,
 ];
 
+/// Percent-encode characters that break CommonMark link destinations or RFC 8089 `file://` URLs.
+///
+/// Always encodes `%` first so literal `%` characters in filenames round-trip cleanly through
+/// `percent_decode`, along with whitespace, parentheses, fragments/queries, and brackets.
+pub fn encode_file_url_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 16);
+    for c in path.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build an RFC 8089 zero-backslash `file://` URL from a local or UNC filesystem path.
+///
+/// Emits:
+/// - `file:////wsl.localhost/Ubuntu/home/...` for Windows UNC paths (`\\wsl.localhost\...` or `\\?\UNC\...`)
+/// - `file:///C:/Users/...` for Windows drive-letter paths (`C:\...` or `\\?\C:\...`)
+/// - `file:///home/...` for POSIX absolute paths
+///
+/// Converting every `\` to `/` guarantees CommonMark (`markdown-rs`) never consumes backslash
+/// escapes like `\\` or `\.` inside `[label](file://...)` link destinations.
+pub fn path_to_file_url(path: &Path) -> String {
+    let clean = hadron_lattice::sys::paths::strip_unc_prefix(&path.to_string_lossy());
+    let slashes = clean.replace('\\', "/");
+    let encoded = encode_file_url_path(&slashes);
+    if encoded.starts_with("//") || encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_wsl_unc_prefix_case_insensitive(s: &str) -> Option<&str> {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("wsl.localhost/") || lower.starts_with("wsl$/") {
+        Some(s)
+    } else {
+        None
+    }
+}
+
 /// Split a `file://` URL into the path it names and the line it points at.
 ///
 /// `None` for **any other scheme** — that is the whole point: an `https://` link in a
 /// chat message must keep going to the browser, so the caller falls back to the
 /// platform opener rather than handing a URL to a code editor.
 ///
-/// Understands the two fragment spellings a human writes by hand (`#L332`, `#332`)
-/// and percent-decodes the path, because a URL is where `%20` comes from.
+/// Understands the two fragment spellings a human writes by hand (`#L332`, `#332`),
+/// percent-decodes the path, normalizes platform separators (Windows `\` for UNC and drive
+/// paths, `/` for POSIX paths), and recovers legacy single-backslash `\wsl.localhost\` URLs
+/// corrupted by CommonMark unescaping.
 pub fn file_url_target(url: &str) -> Option<(std::path::PathBuf, Option<u32>)> {
-    let rest = url.strip_prefix("file://")?;
+    let rest = url
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])?;
     let (path_raw, fragment) = match rest.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (rest, None),
@@ -929,29 +990,35 @@ pub fn file_url_target(url: &str) -> Option<(std::path::PathBuf, Option<u32>)> {
         .filter(|n| *n > 0);
 
     let decoded = hadron_lattice::sys::paths::strip_unc_prefix(&percent_decode(path_raw));
-    let normalized = if decoded.starts_with(r"\\wsl.localhost\")
-        || decoded.starts_with(r"\\wsl$\")
-        || decoded.starts_with("//wsl.localhost/")
-        || decoded.starts_with("//wsl$/")
+    let slash_norm = decoded.replace('\\', "/");
+
+    let normalized = if let Some(after_double) = slash_norm
+        .strip_prefix("//")
+        .and_then(strip_wsl_unc_prefix_case_insensitive)
     {
-        decoded.replace('/', "\\")
-    } else if decoded.starts_with("wsl.localhost/") || decoded.starts_with("wsl$/") {
-        format!(r"\\{}", decoded.replace('/', "\\"))
+        // RFC 8089 `file:////wsl.localhost/...`, `file://\\wsl.localhost\...`, or `file://\\?\UNC\...`
+        format!(r"\\{}", after_double.replace('/', "\\"))
+    } else if slash_norm.starts_with("//") {
+        // Non-WSL UNC host (`file:////other-host/share` or `file://\\other-host\share`):
+        // reject so untrusted markdown links cannot open remote SMB shares.
+        return None;
+    } else if decoded.starts_with('\\')
+        && strip_wsl_unc_prefix_case_insensitive(&slash_norm[1..]).is_some()
+    {
+        // Legacy recovery: CommonMark unescaped `\\wsl.localhost\` -> `\wsl.localhost\` in older messages.
+        format!(r"\\{}", slash_norm[1..].replace('/', "\\"))
+    } else if let Some(wsl_body) = strip_wsl_unc_prefix_case_insensitive(&slash_norm) {
+        // Authority form `file://wsl.localhost/...` or `file://wsl$/...`
+        format!(r"\\{}", wsl_body.replace('/', "\\"))
     } else if let Some(after_slash) = decoded.strip_prefix('/') {
         // Handle `file:///C:/path` on Windows vs `file:///linux/path`
-        if after_slash.len() >= 2
-            && after_slash.as_bytes()[0].is_ascii_alphabetic()
-            && after_slash.as_bytes()[1] == b':'
-        {
-            after_slash.to_string()
+        if is_windows_drive_path(after_slash) {
+            after_slash.replace('/', "\\")
         } else {
             decoded
         }
-    } else if decoded.len() >= 2
-        && decoded.as_bytes()[0].is_ascii_alphabetic()
-        && decoded.as_bytes()[1] == b':'
-    {
-        decoded
+    } else if is_windows_drive_path(&decoded) {
+        decoded.replace('/', "\\")
     } else {
         // A non-WSL host authority names another machine; reject it.
         return None;
@@ -1246,22 +1313,210 @@ pub fn copy_to_system_clipboard(text: &str) {
     });
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecordedHostAction {
+    Open(String),
+    Reveal(std::path::PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_ACTIONS: std::cell::RefCell<Option<Vec<RecordedHostAction>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII capture guard for unit/GPUI tests verifying `open_path_or_url` and `reveal_in_file_manager`
+/// invocations without ever spawning host OS processes.
+#[cfg(test)]
+pub(crate) struct TestHostActionCapture;
+
+#[cfg(test)]
+impl TestHostActionCapture {
+    pub(crate) fn start() -> Self {
+        TEST_HOST_ACTIONS.with(|slot| {
+            *slot.borrow_mut() = Some(Vec::new());
+        });
+        Self
+    }
+
+    pub(crate) fn take(&self) -> Vec<RecordedHostAction> {
+        TEST_HOST_ACTIONS.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHostActionCapture {
+    fn drop(&mut self) {
+        TEST_HOST_ACTIONS.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn record_test_host_action(action: RecordedHostAction) {
+    TEST_HOST_ACTIONS.with(|slot| {
+        if let Some(log) = slot.borrow_mut().as_mut() {
+            log.push(action);
+        }
+    });
+}
+
+fn is_web_or_mailto_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Trim redundant trailing backslashes from a normalized Windows path while preserving
+/// drive roots (`C:\`) and UNC share roots (`\\server\share\`).
+fn trim_non_root_trailing_backslashes(path: &str) -> String {
+    if !path.ends_with('\\') {
+        return path.to_string();
+    }
+    if path.len() == 3 && is_windows_drive_path(path) {
+        return path.to_string();
+    }
+    if let Some(after_unc) = path.strip_prefix(r"\\") {
+        let non_empty_segments = after_unc.split('\\').filter(|seg| !seg.is_empty()).count();
+        if non_empty_segments <= 2 {
+            // Preserve `\\wsl.localhost\Ubuntu\` root share
+            return format!(r"\\{}\", after_unc.trim_end_matches('\\'));
+        }
+    }
+    let trimmed = path.trim_end_matches('\\');
+    if trimmed.len() == 2 && is_windows_drive_path(trimmed) {
+        format!(r"{trimmed}\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalize a path or URL for Windows shell APIs (`ShellExecuteW`, `explorer.exe`).
+///
+/// Web/mailto URLs pass through verbatim. Local paths and `file://` URLs are decoded,
+/// stripped of `\\?\` / `\\?\UNC\` extended-length prefixes, converted to `\` separators,
+/// and trimmed of redundant trailing backslashes so `explorer.exe` never misparses `/`
+/// segments as command-line switches.
+pub(crate) fn normalize_windows_open_target(target: &str) -> String {
+    let trimmed = target.trim();
+    if is_web_or_mailto_url(trimmed) {
+        return trimmed.to_string();
+    }
+    let raw = if trimmed.to_ascii_lowercase().starts_with("file://") {
+        file_url_target(trimmed)
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    let stripped = hadron_lattice::sys::paths::strip_unc_prefix(&raw);
+    let backslashed = stripped.replace('/', "\\");
+    trim_non_root_trailing_backslashes(&backslashed)
+}
+
+/// Build the raw Windows `explorer.exe` argument string `/select,"<path>"` with any stray
+/// double-quotes stripped so spaces and commas in paths are selected cleanly.
+#[cfg(any(target_os = "windows", test))]
+fn windows_explorer_select_raw_arg(win_path: &str) -> String {
+    let safe = win_path.replace('"', "");
+    format!("/select,\"{safe}\"")
+}
+
+/// Decode a `file://` URL or WSL UNC path to a Linux path suitable for `wslpath -w` / `wslview`.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_wsl_open_file_target(trimmed: &str) -> String {
+    if let Some((path, _)) = file_url_target(trimmed) {
+        if let Some((_, linux_path)) = hadron_lattice::wsl::parse_wsl_unc_path(&path) {
+            return linux_path.to_string_lossy().into_owned();
+        }
+        return path.to_string_lossy().into_owned();
+    }
+    if let Some((_, linux_path)) = hadron_lattice::wsl::parse_wsl_unc_path(Path::new(trimmed)) {
+        return linux_path.to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+/// Decode a `file://` URL to a local filesystem path for native POSIX openers (`xdg-open`, `open`),
+/// leaving web URLs and plain paths intact.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn resolve_local_open_target(trimmed: &str) -> String {
+    if trimmed.to_ascii_lowercase().starts_with("file://") {
+        if let Some((path, _)) = file_url_target(trimmed) {
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn shell_execute_open(target: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `op` and `file` are valid NUL-terminated UTF-16 buffers; null pointers are
+    // permitted by `ShellExecuteW` for hwnd, parameters, and working directory.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as isize) > 32
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_explorer(normalized_path: &str, select_file: bool) {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = Command::new("explorer.exe");
+    if select_file {
+        cmd.raw_arg(windows_explorer_select_raw_arg(normalized_path));
+    } else {
+        cmd.arg(normalized_path);
+    }
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Opens a file path or URL using the platform's default viewer or browser.
 ///
-/// Under WSL:
-/// - Translates Linux file paths to Windows UNC paths via `wslpath -w` and dispatches
-///   cleanly to `powershell.exe -NoProfile -Command "Start-Process '<winpath>'"` with null
-///   standard I/O to avoid missing WSLENV environment errors or snapd stderr pollution.
-/// - Web URLs (`http://`, `https://`) are dispatched to Windows PowerShell or `wslview`.
-///
-/// Under Native Linux:
-/// - Spawns `xdg-open` with null standard I/O.
-///
-/// Under macOS:
-/// - Spawns `open` with null standard I/O.
-///
 /// Under Windows:
-/// - Spawns `explorer` or `powershell.exe Start-Process`.
+/// - Normalizes separators (`\`) and strips `\\?\` verbatim prefixes before invoking Win32
+///   `ShellExecuteW("open")`, falling back to `explorer.exe /select,"<path>"` (files) or
+///   `explorer.exe "<path>"` (directories/URLs) when `ShellExecuteW` returns `<= 32`.
+///
+/// Under WSL:
+/// - Decodes `file://` URLs via [`file_url_target`], translates Linux paths via `wslpath -w`,
+///   invokes `powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath '...'"`,
+///   checks exit status, and falls back to `explorer.exe /select,<wp>` (files) / `explorer.exe <wp>`
+///   (dirs), `wslview`, and `xdg-open`.
+///
+/// Under Native Linux / macOS:
+/// - Decodes `file://` URLs to local paths and spawns `xdg-open` / `open` with null standard I/O.
 pub fn open_path_or_url(target: &str) {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -1269,6 +1524,8 @@ pub fn open_path_or_url(target: &str) {
     }
     // Structural guard: unit tests must never launch a host browser or file explorer via WSL interop.
     if cfg!(test) {
+        #[cfg(test)]
+        record_test_host_action(RecordedHostAction::Open(trimmed.to_string()));
         return;
     }
     let target = trimmed.to_string();
@@ -1285,53 +1542,92 @@ fn open_path_or_url_blocking(trimmed: &str) {
         const OPEN_PATH_SUBPROCESS_DEADLINE: std::time::Duration =
             std::time::Duration::from_secs(10);
 
+        let is_web = is_web_or_mailto_url(trimmed);
         if is_wsl() {
-            let file_target = if let Some(stripped) = trimmed.strip_prefix("file://") {
-                stripped
-            } else {
-                trimmed
-            };
-
-            // If it's a web URL (http:// or https://), launch via Windows PowerShell or wslview
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            if is_web {
                 let script = powershell_start_process_script(trimmed);
                 if let Ok(mut child) = hidden_powershell_command(&script)
                     .stdin(std::process::Stdio::null())
                     .spawn()
                 {
-                    let _ = wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE);
-                    return;
+                    if wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE) {
+                        return;
+                    }
                 }
             } else {
-                // For local files or folders, translate Linux path to Windows UNC path
-                if let Some(wp) = run_wslpath("-w", file_target) {
+                let file_target = resolve_wsl_open_file_target(trimmed);
+                if let Some(wp_raw) = run_wslpath("-w", &file_target) {
+                    let wp = normalize_windows_open_target(&wp_raw);
                     let script = powershell_start_process_script(&wp);
                     if let Ok(mut child) = hidden_powershell_command(&script)
                         .stdin(std::process::Stdio::null())
                         .spawn()
                     {
-                        let _ = wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE);
+                        if wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE) {
+                            return;
+                        }
+                    }
+                    // Start-Process failed (e.g. unassociated extension): reveal or open in Explorer.
+                    let mut explorer = Command::new("explorer.exe");
+                    if Path::new(&file_target).is_dir() {
+                        explorer.arg(&wp);
+                    } else {
+                        explorer.arg(format!("/select,{wp}"));
+                    }
+                    if explorer
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok()
+                    {
                         return;
                     }
                 }
+
+                // Fallback to wslview with decoded file target.
+                if let Ok(mut child) = Command::new("wslview")
+                    .arg(&file_target)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE) {
+                        return;
+                    }
+                }
+                let _ = Command::new("xdg-open")
+                    .arg(&file_target)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                return;
             }
 
-            // Fallback to wslview if available
+            // Web URL fallback via wslview if PowerShell Start-Process failed.
             if let Ok(mut child) = Command::new("wslview")
-                .arg(file_target)
+                .arg(trimmed)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
-                let _ = wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE);
-                return;
+                if wait_child_bounded(&mut child, OPEN_PATH_SUBPROCESS_DEADLINE) {
+                    return;
+                }
             }
         }
 
-        // Native Linux fallback (or when WSL PowerShell is unavailable)
+        // Native Linux fallback (or when WSL PowerShell & wslview are unavailable).
+        let local_target = if is_web {
+            trimmed.to_string()
+        } else {
+            resolve_local_open_target(trimmed)
+        };
         let _ = Command::new("xdg-open")
-            .arg(trimmed)
+            .arg(&local_target)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1341,8 +1637,13 @@ fn open_path_or_url_blocking(trimmed: &str) {
 
     #[cfg(target_os = "macos")]
     {
+        let target = if is_web_or_mailto_url(trimmed) {
+            trimmed.to_string()
+        } else {
+            resolve_local_open_target(trimmed)
+        };
         let _ = Command::new("open")
-            .arg(trimmed)
+            .arg(&target)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1351,8 +1652,105 @@ fn open_path_or_url_blocking(trimmed: &str) {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer")
-            .arg(trimmed)
+        let normalized = normalize_windows_open_target(trimmed);
+        if shell_execute_open(&normalized) {
+            return;
+        }
+        let select_file = !is_web_or_mailto_url(&normalized) && Path::new(&normalized).is_file();
+        spawn_windows_explorer(&normalized, select_file);
+    }
+}
+
+/// Reveal `path` in the OS file manager (selecting the file when supported).
+///
+/// - Windows: `explorer.exe /select,"<path>"` for files, `explorer.exe "<path>"` for directories.
+/// - WSL: translates via `wslpath -w` and invokes `explorer.exe /select,<wp>` (files) or
+///   `explorer.exe <wp>` (dirs), falling back to opening the parent directory via `wslview`/`xdg-open`.
+/// - macOS: `open -R <path>` (files) or `open <path>` (directories).
+/// - Native Linux: `xdg-open <dir>` (parent directory for files, directory itself for folders).
+pub fn reveal_in_file_manager(path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    // Structural guard: unit tests must never launch a host file explorer.
+    if cfg!(test) {
+        #[cfg(test)]
+        record_test_host_action(RecordedHostAction::Reveal(path.to_path_buf()));
+        return;
+    }
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        reveal_in_file_manager_blocking(&path);
+    });
+}
+
+fn reveal_in_file_manager_blocking(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let normalized = normalize_windows_open_target(&path.to_string_lossy());
+        let is_dir = Path::new(&normalized).is_dir();
+        spawn_windows_explorer(&normalized, !is_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if !path.is_dir() {
+            cmd.arg("-R");
+        }
+        let _ = cmd
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let resolved_str = resolve_wsl_open_file_target(&path.to_string_lossy());
+        let resolved = Path::new(&resolved_str);
+        if is_wsl() {
+            if let Some(wp_raw) = run_wslpath("-w", &resolved_str) {
+                let wp = normalize_windows_open_target(&wp_raw);
+                let mut cmd = Command::new("explorer.exe");
+                if resolved.is_dir() {
+                    cmd.arg(&wp);
+                } else {
+                    cmd.arg(format!("/select,{wp}"));
+                }
+                if cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+
+        let dir_target = if resolved.is_file() {
+            resolved.parent().unwrap_or(resolved)
+        } else {
+            resolved
+        };
+        if is_wsl() {
+            if let Ok(mut child) = Command::new("wslview")
+                .arg(dir_target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if wait_child_bounded(&mut child, std::time::Duration::from_secs(10)) {
+                    return;
+                }
+            }
+        }
+        let _ = Command::new("xdg-open")
+            .arg(dir_target)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1896,10 +2294,13 @@ fn escape_powershell_single_quoted(value: &str) -> String {
     value.replace(['\r', '\n'], "").replace('\'', "''")
 }
 
-/// Build the PowerShell `Start-Process` script with single-quote- and CR/LF-escaped target.
+/// Build the PowerShell `Start-Process -FilePath` script with single-quote- and CR/LF-escaped target.
 #[cfg(any(target_os = "linux", test))]
 fn powershell_start_process_script(target: &str) -> String {
-    format!("Start-Process '{}'", escape_powershell_single_quoted(target))
+    format!(
+        "Start-Process -FilePath '{}'",
+        escape_powershell_single_quoted(target)
+    )
 }
 
 /// Build the PowerShell `OpenFileDialog` script with single-quote-escaped `InitialDirectory`.
@@ -2206,6 +2607,127 @@ mod tests {
             Path::new(
                 r"\\wsl.localhost\Ubuntu\home\user\project\assets\screenshots\Screenshot 2026-11-04 203117.png"
             )
+        );
+    }
+
+    #[test]
+    fn path_to_file_url_and_file_url_target_round_trip_rfc8089_across_platforms() {
+        // WSL UNC path -> zero-backslash RFC 8089 `file:////wsl.localhost/...`
+        let wsl_url = path_to_file_url(Path::new(
+            r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets/Screenshot (1) #2 [a] 100%?.png",
+        ));
+        assert_eq!(
+            wsl_url,
+            "file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/Screenshot%20%281%29%20%232%20%5Ba%5D%20100%25%3F.png"
+        );
+        assert!(!wsl_url.contains('\\'), "RFC 8089 file URL must contain zero backslashes");
+        let (decoded_wsl, line) = file_url_target(&wsl_url).expect("RFC 8089 WSL URL decodes");
+        assert_eq!(
+            decoded_wsl,
+            Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets\Screenshot (1) #2 [a] 100%?.png")
+        );
+        assert_eq!(line, None);
+
+        // Windows drive path -> `file:///C:/...` -> normalized `C:\...`
+        let win_url = path_to_file_url(Path::new(r"\\?\C:\Users\Jake\My Docs\shot (1).png"));
+        assert_eq!(win_url, "file:///C:/Users/Jake/My%20Docs/shot%20%281%29.png");
+        let (decoded_win, _) = file_url_target(&win_url).expect("Windows drive URL decodes");
+        assert_eq!(decoded_win, Path::new(r"C:\Users\Jake\My Docs\shot (1).png"));
+
+        // POSIX path -> `file:///home/...`
+        let posix_url = path_to_file_url(Path::new("/home/jake/my file #1.rs"));
+        assert_eq!(posix_url, "file:///home/jake/my%20file%20%231.rs");
+        let (decoded_posix, _) = file_url_target(&posix_url).expect("POSIX URL decodes");
+        assert_eq!(decoded_posix, Path::new("/home/jake/my file #1.rs"));
+
+        // Legacy CommonMark-mangled single-backslash `\wsl.localhost\` and `\wsl$\` recovery
+        let (legacy_wsl, legacy_line) =
+            file_url_target(r"file://\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets/#L12")
+                .expect("legacy single-backslash WSL URL recovers");
+        assert_eq!(
+            legacy_wsl,
+            Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets\")
+        );
+        assert_eq!(legacy_line, Some(12));
+
+        let (legacy_wsl_dollar, _) =
+            file_url_target(r"file://\wsl$\Ubuntu\home\Jake\assets/demo.png")
+                .expect("legacy single-backslash wsl$ URL recovers");
+        assert_eq!(
+            legacy_wsl_dollar,
+            Path::new(r"\\wsl$\Ubuntu\home\Jake\assets\demo.png")
+        );
+
+        // Uppercase scheme support + non-WSL UNC remote host rejection (prevents SMB leaks)
+        assert_eq!(
+            file_url_target("FILE:///C:/Users/Jake/demo.png"),
+            Some((Path::new(r"C:\Users\Jake\demo.png").to_path_buf(), None))
+        );
+        assert_eq!(
+            file_url_target("file:////evil.example/share/secret.png"),
+            None
+        );
+        assert_eq!(
+            file_url_target(r"file://\\evil.example\share\secret.png"),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_and_wsl_open_target_normalizers_clean_separators_and_decode_file_urls() {
+        // Mixed slashes & verbatim prefixes on Windows/WSL UNC paths
+        assert_eq!(
+            normalize_windows_open_target(
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron/screenshots/paste-01.png"
+            ),
+            r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\paste-01.png"
+        );
+        assert_eq!(
+            normalize_windows_open_target(r"\\wsl.localhost\Ubuntu\home\Jake\assets/"),
+            r"\\wsl.localhost\Ubuntu\home\Jake\assets"
+        );
+        assert_eq!(
+            normalize_windows_open_target(r"\\wsl.localhost\Ubuntu\"),
+            r"\\wsl.localhost\Ubuntu\"
+        );
+        assert_eq!(normalize_windows_open_target(r"C:\"), r"C:\");
+        assert_eq!(
+            normalize_windows_open_target("file:////wsl.localhost/Ubuntu/home/Jake/assets/a%20b.png#L5"),
+            r"\\wsl.localhost\Ubuntu\home\Jake\assets\a b.png"
+        );
+        assert_eq!(
+            normalize_windows_open_target("https://example.com/a/b"),
+            "https://example.com/a/b"
+        );
+        assert_eq!(
+            windows_explorer_select_raw_arg(r"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png"),
+            r#"/select,"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png""#
+        );
+
+        // WSL file:// decoding + fragment stripping + UNC-to-Linux translation
+        assert_eq!(
+            resolve_wsl_open_file_target("file:///home/jake/Screenshot%20%281%29.png#L10"),
+            "/home/jake/Screenshot (1).png"
+        );
+        assert_eq!(
+            resolve_wsl_open_file_target("file:////wsl.localhost/Ubuntu/home/jake/assets/a%20b.png"),
+            "/home/jake/assets/a b.png"
+        );
+        assert_eq!(
+            resolve_local_open_target("file:///home/jake/my%20doc.md#L42"),
+            "/home/jake/my doc.md"
+        );
+
+        // Reveal in file manager is test-isolated (records without spawning host processes)
+        let capture = TestHostActionCapture::start();
+        reveal_in_file_manager(Path::new("/tmp/sample.png"));
+        open_path_or_url("/tmp/sample.png");
+        assert_eq!(
+            capture.take(),
+            vec![
+                RecordedHostAction::Reveal(std::path::PathBuf::from("/tmp/sample.png")),
+                RecordedHostAction::Open("/tmp/sample.png".to_string()),
+            ]
         );
     }
 
@@ -2812,7 +3334,7 @@ mod tests {
         let start_script = powershell_start_process_script(hostile);
         assert_eq!(
             start_script,
-            "Start-Process 'C:\\Users\\O''Brien\\''; Start-Process calc; $(whoami)`id`'"
+            "Start-Process -FilePath 'C:\\Users\\O''Brien\\''; Start-Process calc; $(whoami)`id`'"
         );
         assert!(!start_script.contains('\n') && !start_script.contains('\r'));
     }

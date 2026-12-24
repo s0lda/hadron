@@ -1287,6 +1287,8 @@ impl Chamber {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::theme::set_active_workspace(Some(path.clone()));
+        set_link_workspace_path(path.clone());
+        set_link_editor_choice(prefs.editor.clone());
         let files = Vec::new();
         // `@`-mention autocomplete offers gitignored entries too (`d4679265`): a
         // wholly-ignored directory reaches us collapsed to one row (`target/`,
@@ -3644,7 +3646,8 @@ pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, O
     let workspace = LINK_WORKSPACE_PATH
         .get()
         .and_then(|m| m.lock().ok())
-        .and_then(|g| g.clone());
+        .and_then(|g| g.clone())
+        .or_else(crate::theme::active_workspace);
     crate::sys::resolve_file_url_for_workspace(url, workspace.as_deref())
 }
 
@@ -3652,13 +3655,13 @@ pub(crate) fn resolve_link_for_active_workspace(url: &str) -> Option<(PathBuf, O
 ///
 /// Routes `file://` URLs through [`crate::sys::resolve_file_url_for_workspace`] and opens
 /// them in the cached configured editor (synced from `Chamber::prefs.editor`, avoiding
-/// UI-thread `config::load()`), falling back to `open_path_or_url` for web links or if
-/// editor launch fails.
+/// UI-thread `config::load()`), falling back to `open_path_or_url` with the resolved path
+/// (or raw URL for web links) if editor launch fails.
 pub(crate) fn handle_chat_link_click(
     url: &gpui::SharedString,
     event: &gpui::ClickEvent,
     _window: &mut gpui::Window,
-    cx: &mut gpui::App,
+    _cx: &mut gpui::App,
 ) {
     // `hadron://` / `hadron-mention:` / `hadron-cmd:` links are synthetic token markers; never open them.
     if event.is_right_click()
@@ -3671,7 +3674,7 @@ pub(crate) fn handle_chat_link_click(
     if let Some((path, line)) = resolve_link_for_active_workspace(url.as_ref()) {
         let editor = link_editor_choice();
         if crate::sys::spawn_editor(&editor, &path, line).is_err() {
-            cx.open_url(url.as_ref());
+            crate::sys::open_path_or_url(&path.display().to_string());
         }
     } else {
         crate::sys::open_path_or_url(url.as_ref());

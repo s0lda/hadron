@@ -10,13 +10,14 @@
 //! 5. `` `inline code` `` -> unhandled here so `TextView` renders `style.inline_code` (`theme::accent()` on `theme::bg_elevated()`)
 
 use gpui::{
-    div, App, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
+    div, App, ElementId, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::text::{
     markdown_ast, InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext,
     MarkdownPlugin,
 };
+use std::hash::{Hash as _, Hasher as _};
 
 const CHAT_TOKEN_NODE_NAME: &str = "chat-token";
 pub(crate) const MENTION_SCHEME: &str = "hadron-mention:";
@@ -97,10 +98,15 @@ impl MarkdownPlugin for ChatTokenPlugin {
                     .cloned()
                     .unwrap_or_else(|| format_file_tooltip(url.as_ref()));
                 let click_url = url.clone();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                url.as_ref().hash(&mut hasher);
+                title.as_deref().hash(&mut hasher);
+                node.source_range().hash(&mut hasher);
+                let link_id = ElementId::NamedInteger("chat-file-link".into(), hasher.finish());
                 #[cfg(test)]
                 let test_handler = self.test_click_handler.clone();
                 let el = div()
-                    .id("chat-file-link")
+                    .id(link_id)
                     .cursor_pointer()
                     .text_color(fg)
                     .hover(|s| s.underline())
@@ -112,6 +118,8 @@ impl MarkdownPlugin for ChatTokenPlugin {
                         if !gpui_base::TextSelection::selected_text(window, cx).is_empty() {
                             return;
                         }
+                        gpui_base::TextSelection::end(window, cx);
+                        cx.stop_propagation();
                         #[cfg(test)]
                         if let Some(handler) = &test_handler {
                             handler(&click_url, event, window, cx);
@@ -575,6 +583,93 @@ mod tests {
         assert_eq!(
             clicked_urls.lock().unwrap().as_slice(),
             &["file:///workspace/src/main.rs#L12".to_string()]
+        );
+    }
+
+    #[gpui::test]
+    fn multiple_wsl_unc_file_links_in_one_message_click_independently_through_real_handler(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        crate::app::set_link_workspace_path(wsl_root.join(r".hadron\field.jsonl"));
+        crate::app::set_link_editor_choice(crate::sys::EditorChoice::System);
+
+        let markdown = crate::app::mentions::resolve_mention_names_with_files(
+            "@assets/\n\n@assets/demo.png",
+            &[],
+            Some(wsl_root),
+            None,
+            &[],
+        );
+        assert!(
+            markdown.contains("file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/"),
+            "expected zero-backslash RFC 8089 link for @assets/: {markdown}"
+        );
+        assert!(
+            markdown.contains("file:////wsl.localhost/Ubuntu/home/Jake/dev/hadron/assets/demo.png"),
+            "expected zero-backslash RFC 8089 link for @assets/demo.png: {markdown}"
+        );
+
+        let extensions =
+            gpui_component::text::MarkdownExtensions::default().plugin(ChatTokenPlugin::default());
+
+        let (root_view, vcx) = cx.add_window_view(|window, app| {
+            let state = app.new(|cx| {
+                gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
+            });
+            let view = app.new(|_| ChatTokenTestView {
+                state,
+                extensions: extensions.clone(),
+            });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        let (first_pos, second_pos) = root_view.read_with(vcx, |root, app| {
+            let view = root.view().clone().downcast::<ChatTokenTestView>().unwrap();
+            let tv = view.read(app).state.read(app);
+            let first_off = markdown.find("[assets/]").expect("first link offset");
+            let second_off = markdown.find("[demo.png]").expect("second link offset");
+            let first = tv
+                .bounds_for_source_offset(first_off, gpui_component::text::CaretAffinity::Downstream)
+                .expect("first link bounds");
+            let second = tv
+                .bounds_for_source_offset(
+                    second_off,
+                    gpui_component::text::CaretAffinity::Downstream,
+                )
+                .expect("second link bounds");
+            (
+                first.origin + gpui::point(px(6.0), first.size.height / 2.0),
+                second.origin + gpui::point(px(6.0), second.size.height / 2.0),
+            )
+        });
+
+        let capture = crate::sys::TestHostActionCapture::start();
+        vcx.simulate_mouse_down(first_pos, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(first_pos, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_mouse_down(second_pos, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(second_pos, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            capture.take(),
+            vec![
+                crate::sys::RecordedHostAction::Open(
+                    r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets\".to_string()
+                ),
+                crate::sys::RecordedHostAction::Open(
+                    r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\assets\demo.png".to_string()
+                ),
+            ]
         );
     }
 }

@@ -7,8 +7,9 @@ const QUOTE_MAX_CHARS: usize = 280;
 
 /// Assemble a submitted chat message body with any staged screenshot links.
 ///
-/// Leaves `text` untouched when `staged` is empty. When `text` is blank, emits
-/// only the `![screenshot](<rel_path>)` Markdown image links separated by `\n`.
+/// Leaves `text` untouched when `staged` is empty. Separates each `![screenshot](<rel_path>)`
+/// with a blank line (`\n\n`) so CommonMark emits a standalone single-image paragraph per
+/// attachment and `ImagePlugin` renders every screenshot as an interactive `ImageCard`.
 pub(super) fn assemble_message_with_staged_images(
     text: &str,
     staged: &[crate::workspace_io::StagedChatImage],
@@ -22,9 +23,9 @@ pub(super) fn assemble_message_with_staged_images(
         .collect();
     let trimmed = text.trim_end();
     if trimmed.trim().is_empty() {
-        links.join("\n")
+        links.join("\n\n")
     } else {
-        format!("{trimmed}\n\n{}", links.join("\n"))
+        format!("{trimmed}\n\n{}", links.join("\n\n"))
     }
 }
 
@@ -2027,11 +2028,11 @@ mod tests {
         );
         assert_eq!(
             assemble_message_with_staged_images("   ", &[img1.clone(), img2.clone()]),
-            "![screenshot](.hadron/screenshots/paste-01.png)\n![screenshot](.hadron/screenshots/drop-02.jpg)"
+            "![screenshot](.hadron/screenshots/paste-01.png)\n\n![screenshot](.hadron/screenshots/drop-02.jpg)"
         );
         assert_eq!(
             assemble_message_with_staged_images("@opus check this  ", &[img1, img2]),
-            "@opus check this\n\n![screenshot](.hadron/screenshots/paste-01.png)\n![screenshot](.hadron/screenshots/drop-02.jpg)"
+            "@opus check this\n\n![screenshot](.hadron/screenshots/paste-01.png)\n\n![screenshot](.hadron/screenshots/drop-02.jpg)"
         );
     }
 
