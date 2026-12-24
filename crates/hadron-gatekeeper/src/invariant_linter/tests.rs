@@ -2652,3 +2652,29 @@ diff --git a/crates/hadron-chamber/src/sys.rs b/crates/hadron-chamber/src/sys.rs
     assert!(violations[2].snippet.contains("&p"));
     assert!(violations[3].snippet.contains("&lock_file"));
 }
+
+#[test]
+fn test_raw_lockfile_create_new_guard_handles_semicolon_inside_string_and_char_literals() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/example.rs
++++ b/crates/hadron-gluon/src/example.rs
+@@ -1,1 +1,6 @@ fn lock_with_semicolon_literal()
++    let msg = \"a;b\"; let _ = OpenOptions::new().create_new(true).open(dir.join(\"x.lock\"))?;
++    let sep = ';'; let _ = OpenOptions::new().create_new(true).open(dir.join(\"y.lock\"))?;
++    let raw = r#\"c;d\"#; let _ = OpenOptions::new().create_new(true).open(&target)?;
++    let _fake = \"a;b;OpenOptions::new().create_new(true).open(\\\"z.lock\\\")\";
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Raw Lockfile create_new Guard")
+        .collect();
+    assert_eq!(
+        violations.len(),
+        2,
+        "semicolons inside string/char literals must not misalign lockfile checks, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("x.lock"));
+    assert!(violations[1].snippet.contains("y.lock"));
+}

@@ -1315,3 +1315,77 @@ fn rules_test_parses_evaluates_line_and_file_and_enforces_guards() {
         assert!(link_out.contains("symlink"), "{link_out}");
     }
 }
+
+#[test]
+fn hadron_version_mismatch_warning_covers_match_mismatch_non_hadron_and_missing_cargo_toml() {
+    let compiled = env!("CARGO_PKG_VERSION");
+
+    // 1. Matching Hadron workspace -> None.
+    let matching = tempdir().unwrap();
+    std::fs::create_dir_all(matching.path().join("crates/hadron-gluon")).unwrap();
+    std::fs::write(
+        matching.path().join("crates/hadron-gluon/Cargo.toml"),
+        "[package]\nname = \"hadron-gluon\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        matching.path().join("Cargo.toml"),
+        format!("[workspace.package]\nversion = \"{compiled}\"\n"),
+    )
+    .unwrap();
+    assert_eq!(hadron_version_mismatch_warning(matching.path()), None);
+
+    // 2. Mismatched Hadron workspace -> warning naming both versions.
+    let mismatched = tempdir().unwrap();
+    std::fs::create_dir_all(mismatched.path().join("crates/hadron-gluon")).unwrap();
+    std::fs::write(
+        mismatched.path().join("crates/hadron-gluon/Cargo.toml"),
+        "[package]\nname = \"hadron-gluon\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mismatched.path().join("Cargo.toml"),
+        "[workspace.package]\nversion = \"99.99.99\"\n",
+    )
+    .unwrap();
+    let msg = hadron_version_mismatch_warning(mismatched.path())
+        .expect("mismatched Hadron workspace should emit warning");
+    assert!(msg.contains("[warning]"), "got: {msg}");
+    assert!(msg.contains(&format!("v{compiled}")), "got: {msg}");
+    assert!(msg.contains("v99.99.99"), "got: {msg}");
+
+    // 3. Oversized Cargo.toml -> gracefully returns None.
+    let oversized = tempdir().unwrap();
+    std::fs::create_dir_all(oversized.path().join("crates/hadron-gluon")).unwrap();
+    std::fs::write(
+        oversized.path().join("crates/hadron-gluon/Cargo.toml"),
+        "[package]\nname = \"hadron-gluon\"\n",
+    )
+    .unwrap();
+    let padding = "#".repeat(MAX_WORKSPACE_CARGO_TOML_BYTES + 16);
+    std::fs::write(
+        oversized.path().join("Cargo.toml"),
+        format!("[workspace.package]\nversion = \"99.99.99\"\n{padding}\n"),
+    )
+    .unwrap();
+    assert_eq!(hadron_version_mismatch_warning(oversized.path()), None);
+
+    // 4. Non-Hadron repo with mismatched version -> None.
+    let non_hadron = tempdir().unwrap();
+    std::fs::write(
+        non_hadron.path().join("Cargo.toml"),
+        "[workspace.package]\nversion = \"99.99.99\"\n",
+    )
+    .unwrap();
+    assert_eq!(hadron_version_mismatch_warning(non_hadron.path()), None);
+
+    // 5. Missing Cargo.toml (even with crates/hadron-gluon marker) -> None.
+    let missing = tempdir().unwrap();
+    std::fs::create_dir_all(missing.path().join("crates/hadron-gluon")).unwrap();
+    std::fs::write(
+        missing.path().join("crates/hadron-gluon/Cargo.toml"),
+        "[package]\nname = \"hadron-gluon\"\n",
+    )
+    .unwrap();
+    assert_eq!(hadron_version_mismatch_warning(missing.path()), None);
+}

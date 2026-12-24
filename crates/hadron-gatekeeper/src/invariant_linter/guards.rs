@@ -4,9 +4,9 @@ use super::paths::{is_backend_wait_exempt_path, is_safe_relative_sh_path};
 use super::scanners::{
     contains_exact_ident, contains_ident_token, extract_quoted_string_literal,
     find_matching_delim, has_static_item_keyword, is_exact_string_literal, is_static_string_expr,
-    replace_ident_boundary_token, scan_rust_literal_end, split_top_level_comma_items,
-    strip_line_comments_and_strings, strip_line_comments_only, strip_rust_visibility_prefix,
-    strip_shell_comment, strip_string_expr_wrappers,
+    mask_line_comments_and_strings, replace_ident_boundary_token, scan_rust_literal_end,
+    split_top_level_comma_items, strip_line_comments_and_strings, strip_line_comments_only,
+    strip_rust_visibility_prefix, strip_shell_comment, strip_string_expr_wrappers,
 };
 use super::{push_unless_waived, InvariantViolation};
 
@@ -1674,15 +1674,24 @@ impl LockfileCreateNewTracker {
         trimmed: &str,
         violations: &mut Vec<InvariantViolation>,
     ) {
-        let code_no_strings = strip_line_comments_and_strings(trimmed);
+        let code_masked = mask_line_comments_and_strings(trimmed);
         let code_no_comments = strip_line_comments_only(trimmed);
-        let parts_no_strings: Vec<&str> = code_no_strings.split(';').collect();
-        let parts_no_comments: Vec<&str> = code_no_comments.split(';').collect();
-        let last_idx = parts_no_strings.len().saturating_sub(1);
+        debug_assert_eq!(code_masked.len(), code_no_comments.len());
+        // Split strictly on non-string `;` byte positions so semicolons inside string/char
+        // literals never misalign `seg_code` and `seg_raw`.
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        for (byte_idx, _) in code_masked.match_indices(';') {
+            ranges.push((start, byte_idx));
+            start = byte_idx + 1;
+        }
+        ranges.push((start, code_masked.len()));
+        let last_idx = ranges.len().saturating_sub(1);
         let mut violated = false;
 
-        for (idx, seg_code) in parts_no_strings.iter().enumerate() {
-            let seg_raw = parts_no_comments.get(idx).copied().unwrap_or(seg_code);
+        for (idx, (seg_start, seg_end)) in ranges.into_iter().enumerate() {
+            let seg_code = &code_masked[seg_start..seg_end];
+            let seg_raw = &code_no_comments[seg_start..seg_end];
             let ends_stmt = idx < last_idx;
             let seg_let_ident = extract_let_binding_ident(seg_code);
             let active_let = seg_let_ident

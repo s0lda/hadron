@@ -123,33 +123,54 @@ pub(super) fn has_static_item_keyword(code: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringMode {
+    Keep,
+    Drop,
+    MaskWithSpaces,
+}
+
+fn push_string_char(out: &mut String, ch: char, mode: StringMode) {
+    match mode {
+        StringMode::Keep => out.push(ch),
+        StringMode::Drop => {}
+        StringMode::MaskWithSpaces => {
+            for _ in 0..ch.len_utf8() {
+                out.push(' ');
+            }
+        }
+    }
+}
+
 /// Strip comments (`//`, inline `/* ... */`) from a single source line while preserving
 /// string and char literals so allowlisted string arguments remain inspectable.
 pub(super) fn strip_line_comments_only(line: &str) -> String {
-    strip_line_impl(line, false)
+    strip_line_impl(line, StringMode::Keep)
 }
 
 /// Strip comments (`//`, inline `/* ... */`) and string literals (`"..."`, `r#"..."#`)
 /// from a single source line so prose/changelog mentions never trigger code token guards.
 pub(super) fn strip_line_comments_and_strings(line: &str) -> String {
-    strip_line_impl(line, true)
+    strip_line_impl(line, StringMode::Drop)
 }
 
-fn strip_line_impl(line: &str, strip_strings: bool) -> String {
+/// Strip comments (`//`, inline `/* ... */`) and replace string/char literal bytes with
+/// ASCII spaces so output stays byte-aligned with [`strip_line_comments_only`].
+pub(super) fn mask_line_comments_and_strings(line: &str) -> String {
+    strip_line_impl(line, StringMode::MaskWithSpaces)
+}
+
+fn strip_line_impl(line: &str, mode: StringMode) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     let mut in_string = false;
 
     while let Some(c) = chars.next() {
         if in_string {
-            if !strip_strings {
-                out.push(c);
-            }
+            push_string_char(&mut out, c, mode);
             if c == '\\' {
                 if let Some(esc) = chars.next() {
-                    if !strip_strings {
-                        out.push(esc);
-                    }
+                    push_string_char(&mut out, esc, mode);
                 }
             } else if c == '"' {
                 in_string = false;
@@ -175,20 +196,14 @@ fn strip_line_impl(line: &str, strip_strings: bool) -> String {
                     hashes += 1;
                 }
                 if lookahead.peek() == Some(&'"') {
-                    if !strip_strings {
-                        out.push(c);
-                    }
+                    push_string_char(&mut out, c, mode);
                     for _ in 0..=hashes {
                         if let Some(ch) = chars.next() {
-                            if !strip_strings {
-                                out.push(ch);
-                            }
+                            push_string_char(&mut out, ch, mode);
                         }
                     }
                     while let Some(rc) = chars.next() {
-                        if !strip_strings {
-                            out.push(rc);
-                        }
+                        push_string_char(&mut out, rc, mode);
                         if rc == '"' {
                             let mut end_lookahead = chars.clone();
                             let mut matched = 0usize;
@@ -199,9 +214,7 @@ fn strip_line_impl(line: &str, strip_strings: bool) -> String {
                             if matched == hashes {
                                 for _ in 0..hashes {
                                     if let Some(ch) = chars.next() {
-                                        if !strip_strings {
-                                            out.push(ch);
-                                        }
+                                        push_string_char(&mut out, ch, mode);
                                     }
                                 }
                                 break;
@@ -230,14 +243,10 @@ fn strip_line_impl(line: &str, strip_strings: bool) -> String {
                     _ => {}
                 }
                 if consumed > 0 {
-                    if !strip_strings {
-                        out.push(c);
-                    }
+                    push_string_char(&mut out, c, mode);
                     for _ in 0..consumed {
                         if let Some(ch) = chars.next() {
-                            if !strip_strings {
-                                out.push(ch);
-                            }
+                            push_string_char(&mut out, ch, mode);
                         }
                     }
                 } else {
@@ -246,9 +255,7 @@ fn strip_line_impl(line: &str, strip_strings: bool) -> String {
             }
             '"' => {
                 in_string = true;
-                if !strip_strings {
-                    out.push(c);
-                }
+                push_string_char(&mut out, c, mode);
             }
             _ => out.push(c),
         }

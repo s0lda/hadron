@@ -420,6 +420,7 @@ pub fn run_audit_diff_cli<I: IntoIterator<Item = String>>(args: I) -> i32 {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let repo = crate::snapshot::git_toplevel(&repo_arg).unwrap_or(repo_arg);
+    super::warn_if_hadron_binary_stale(&repo);
     let scope = resolve_audit_diff_scope(&parsed, &repo);
     let scope_label = scope_description(&scope);
     let mut audit =

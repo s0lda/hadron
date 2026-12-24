@@ -68,6 +68,47 @@ pub(crate) fn format_version_line() -> String {
     format!("hadron-gluon {}", env!("CARGO_PKG_VERSION"))
 }
 
+/// Hard cap (`64 KiB`) when probing `<repo>/Cargo.toml` for binary version drift.
+pub(super) const MAX_WORKSPACE_CARGO_TOML_BYTES: usize = 64 * 1024;
+
+/// Return a non-blocking warning when `repo` is a Hadron workspace whose
+/// `[workspace.package] version` differs from the running binary's `CARGO_PKG_VERSION`.
+///
+/// Uses SSOT [`hadron_lattice::json_store::read_bounded_utf8`] (`64 KiB` cap) and reuses
+/// [`crate::eval::parse_workspace_version`]. Returns `None` outside Hadron repos, when
+/// `Cargo.toml` is missing/unreadable/oversized, or when versions match.
+pub(super) fn hadron_version_mismatch_warning(repo: &Path) -> Option<String> {
+    if !repo
+        .join("crates")
+        .join("hadron-gluon")
+        .join("Cargo.toml")
+        .is_file()
+    {
+        return None;
+    }
+    let cargo_toml = hadron_lattice::json_store::read_bounded_utf8(
+        &repo.join("Cargo.toml"),
+        MAX_WORKSPACE_CARGO_TOML_BYTES,
+    )
+    .ok()?;
+    let workspace_version = crate::eval::parse_workspace_version(&cargo_toml)?;
+    let compiled_version = env!("CARGO_PKG_VERSION");
+    if workspace_version == compiled_version {
+        return None;
+    }
+    Some(format!(
+        "[warning] running hadron-gluon v{compiled_version}, but workspace Cargo.toml is v{workspace_version} ({}); rebuild the binary so checks match HEAD",
+        repo.display()
+    ))
+}
+
+/// Emit [`hadron_version_mismatch_warning`] to stderr without altering stdout schemas or exit codes.
+pub(super) fn warn_if_hadron_binary_stale(repo: &Path) {
+    if let Some(msg) = hadron_version_mismatch_warning(repo) {
+        term::warn(Source::Gluon, &msg);
+    }
+}
+
 pub(crate) fn format_top_level_usage() -> String {
     format!(
         "usage: hadron-gluon <field.jsonl> [--interval-ms N] [--team team.json]\n\
