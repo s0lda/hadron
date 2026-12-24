@@ -5,6 +5,27 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.24] - 2026-12-24
+
+### Added
+- **Promoted Merge-Gate Invariant Guards & Stale-Binary Version Warnings (`hadron-gatekeeper`, `hadron-gluon`)**:
+  - Promoted `Tokio Notify::notify_waiters Guard` and `Raw Lockfile create_new Guard` into `InvariantLinter` with UTF-8 byte-length-preserving `StringMode::MaskWithSpaces` so semicolons inside string, char, and raw literals align statement segments cleanly while exempting SSOT `hadron-lattice/src/locks.rs`.
+  - Added non-blocking stderr stale-binary version warnings to `hadron-gluon audit-diff` and `eval` via SSOT `eval::read_workspace_version_bounded` (`64 KiB` cap via `read_bounded_utf8`) and ancestor `.hadron` root resolution (supporting archived `.hadron/sessions/<id>/field.jsonl`) without altering stdout JSON/SARIF/markdown schemas or exit codes.
+
+### Changed
+- **Dependency Updates & Shared Element-Hash SSOT (`Cargo.lock`, `hadron-chamber`)**:
+  - Updated 11 semver-compatible dependencies (`rmcp`/`rmcp-macros 3.17.0`, `thiserror`/`thiserror-impl 2.0.24`, `uuid 1.30.0`, `zune-jpeg 0.5.19`, `zune-core 0.5.6`, `zune-inflate 0.2.56`, `pxfm 0.2.3`, `siphasher 1.0.6`) while keeping exact-pinned GPUI and tree-sitter crates unchanged.
+  - Unified `ImagePlugin::render` (`markdown-img-fallback`) onto SSOT `image_card_element_hash` alongside `ImageCard::render`.
+
+### Fixed
+- **Cross-Platform File, Screenshot & `@assets` Link Opening (`hadron-chamber`)**:
+  - Fixed chat file links, screenshot cards, and `@assets` mentions across Windows, WSL UNC (`\\wsl.localhost\...`), Linux, and macOS via RFC 8089 `path_to_file_url` formatting, Win32 `ShellExecuteW` and `explorer.exe /select,` (`wsl_explorer_args` separate argv entries so spaces never split `/select,`), workspace-relative `join_normalized_workspace_path` for `BadgePlugin` links, and test-scoped isolation for `reveal_in_file_manager`.
+  - Hardened `file://` URL handling with UTF-8-safe case-insensitive `sys::is_file_url` (aligning `FILE://` token matching in `chat_tokens.rs`), `%00` NUL-byte rejection before `ShellExecuteW`, and early return on rejected non-WSL remote UNC `file://` URLs across `handle_chat_link_click`, `open_path_or_url`, and `reveal_in_file_manager`.
+- **Duplicate Markdown Image & Badge Pill Element ID Collisions (`hadron-chamber`)**:
+  - Threaded Markdown `source_range` into `ImageCard::with_source_range`, `markdown-img-fallback`, and `BadgePlugin` (`badge_pill_element_hash`) so repeated image URLs and multiple badge rows in a single chat message always receive unique GPUI `ElementId`s.
+- **Workspace-Wide Bounded File Reads (`hadron-gluon`, `hadron-forge`, `hadron-forge-mcp`, `hadron-chamber`)**:
+  - Migrated remaining unbounded file reads onto SSOT `hadron_lattice::json_store::{read_bounded_utf8, read_bounded_bytes}`: `nucleus_store.rs` (`8 MiB`, initializing `index.md` header strictly on `NotFound`), `dream_daemon.rs` (`8 MiB` for `features.md`, `index.md`, and `invariants/*.md` with oversize warnings), `engine/merge.rs` `forge_block_conflicts` (`16 MiB`), `hadron-forge/src/nucleus.rs` (`8 MiB` oversize error + sweep warning), `hadron-forge-mcp/src/tools/screenshot.rs` (`8 MiB` cap before base64 encoding), `eval::read_workspace_version_bounded` (`64 KiB`), and Chamber `config.rs` (`8 MiB`), `headless_runner.rs` (`8 MiB`), and `vcs/github.rs` `Cargo.lock` (`16 MiB` fail-closed).
+
 ## [0.34.23] - 2026-12-23
 
 ### Added

@@ -23,6 +23,21 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.24",
+        date: Some("2026-12-24"),
+        added: &[
+            "Promoted Merge-Gate Guards & Stale-Binary Warnings (hadron-gatekeeper, hadron-gluon): Promoted Tokio Notify::notify_waiters and Raw Lockfile create_new guards into InvariantLinter with byte-aligned MaskWithSpaces segment scanning; added non-blocking stderr stale-binary version warnings to audit-diff and eval via SSOT 64 KiB bounded Cargo.toml reads and ancestor .hadron root resolution",
+        ],
+        changed: &[
+            "Semver Dependency Updates & Image Hash SSOT (Cargo.lock, hadron-chamber): Updated 11 semver-compatible dependencies (rmcp 3.17.0, thiserror 2.0.24, uuid 1.30.0, zune-jpeg 0.5.19, zune-core 0.5.6, zune-inflate 0.2.56, pxfm 0.2.3, siphasher 1.0.6) while preserving exact GPUI pins, and unified markdown-img-fallback onto SSOT image_card_element_hash",
+        ],
+        fixed: &[
+            "Cross-Platform File, Screenshot & @assets Link Opening (hadron-chamber): Fixed Windows, WSL UNC, Linux, and macOS file/screenshot/@assets opening via RFC 8089 file URLs, ShellExecuteW, separate-argv WSL explorer.exe /select, workspace-normalized badge links, case-insensitive FILE:// matching, NUL-byte rejection, and early drops on rejected remote UNC file:// URLs",
+            "Duplicate Image & Badge Pill Element IDs (hadron-chamber): Threaded Markdown source_range into ImageCard, markdown-img-fallback, and BadgePlugin pills so repeated image URLs and multiple badge rows in one message always receive distinct GPUI ElementIds",
+            "Workspace-Wide Bounded File Reads (hadron-gluon, hadron-forge, hadron-forge-mcp, hadron-chamber): Migrated nucleus_store, dream_daemon (features/index/invariants), merge forge_block_conflicts, hadron-forge nucleus search, MCP screenshot base64 encoding, Cargo.toml version checks, and Chamber config/headless/Cargo.lock reads onto SSOT read_bounded_utf8/read_bounded_bytes",
+        ],
+    },
+    Release {
         version: "0.34.23",
         date: Some("2026-12-23"),
         added: &[
