@@ -600,13 +600,36 @@ fn render_pie_canvas(layout: PieLayout) -> impl IntoElement {
 pub struct ImageCard {
     pub data: super::plugin::ImageBlockData,
     pub abs_path: std::path::PathBuf,
+    pub source_range: Option<std::ops::Range<usize>>,
 }
 
 #[cfg(feature = "gui")]
 impl ImageCard {
     pub fn new(data: super::plugin::ImageBlockData, abs_path: std::path::PathBuf) -> Self {
-        Self { data, abs_path }
+        Self {
+            data,
+            abs_path,
+            source_range: None,
+        }
     }
+
+    pub fn with_source_range(mut self, source_range: Option<std::ops::Range<usize>>) -> Self {
+        self.source_range = source_range;
+        self
+    }
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn image_card_element_hash(
+    url: &str,
+    abs_path: &std::path::Path,
+    source_range: Option<&std::ops::Range<usize>>,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    abs_path.hash(&mut hasher);
+    source_range.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(feature = "gui")]
@@ -669,10 +692,7 @@ impl RenderOnce for ImageCard {
         let dims = cached_meta.and_then(|m| m.dimensions);
         let size = cached_meta.and_then(|m| m.byte_len);
 
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.data.url.hash(&mut hasher);
-        abs_path.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = image_card_element_hash(&self.data.url, &abs_path, self.source_range.as_ref());
 
         let explicit_dims = match (self.data.width, self.data.height) {
             (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some((w as u32, h as u32)),
@@ -898,7 +918,6 @@ mod image_card_tests {
         Styled as _, TestAppContext, Window,
     };
     use gpui_component::Root;
-    use std::hash::{Hash as _, Hasher as _};
 
     struct ImageCardTestView {
         state: gpui::Entity<gpui_component::text::TextViewState>,
@@ -958,16 +977,13 @@ mod image_card_tests {
             },
         );
 
-        let hash_for = |url: &str, abs: &std::path::Path| -> u64 {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            url.hash(&mut h);
-            abs.hash(&mut h);
-            h.finish()
-        };
-        let hash1 = hash_for(url1, &expected_abs1);
-        let hash2 = hash_for(url2, &expected_abs2);
-
         let markdown = format!("![shot 1]({url1})\n\n![shot 2]({url2})");
+        let p1_len = format!("![shot 1]({url1})").len();
+        let range1 = 0..p1_len;
+        let range2 = (p1_len + 2)..markdown.len();
+        let hash1 = super::image_card_element_hash(url1, &expected_abs1, Some(&range1));
+        let hash2 = super::image_card_element_hash(url2, &expected_abs2, Some(&range2));
+
         let (_root, vcx) = cx.add_window_view(|window, app| {
             let state = app.new(|cx| {
                 gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
@@ -1008,6 +1024,76 @@ mod image_card_tests {
                 crate::sys::RecordedHostAction::Open(expected_abs1.display().to_string()),
                 crate::sys::RecordedHostAction::Reveal(expected_abs1),
                 crate::sys::RecordedHostAction::Open(expected_abs2.display().to_string()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn duplicate_image_urls_in_one_message_receive_distinct_clickable_element_ids(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::theme::lock_obsidian_theme();
+        cx.update(gpui_component::init);
+
+        let wsl_root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        crate::theme::set_active_workspace(Some(wsl_root.join(r".hadron\field.jsonl")));
+        crate::app::set_link_workspace_path(wsl_root.join(r".hadron\field.jsonl"));
+
+        let url = ".hadron/screenshots/dup-shot.png";
+        let expected_abs = std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\.hadron\screenshots\dup-shot.png",
+        );
+        crate::mermaid::plugin::store_image_meta(
+            expected_abs.clone(),
+            crate::mermaid::plugin::ImageMeta {
+                dimensions: Some((100, 60)),
+                byte_len: Some(512),
+            },
+        );
+
+        let single = format!("![dup]({url})");
+        let markdown = format!("{single}\n\n{single}");
+        let range1 = 0..single.len();
+        let range2 = (single.len() + 2)..markdown.len();
+        let hash1 = super::image_card_element_hash(url, &expected_abs, Some(&range1));
+        let hash2 = super::image_card_element_hash(url, &expected_abs, Some(&range2));
+        assert_ne!(hash1, hash2, "duplicate image blocks must have distinct hashes");
+
+        let (_root, vcx) = cx.add_window_view(|window, app| {
+            let state = app.new(|cx| {
+                gpui_component::text::TextViewState::markdown(&markdown, cx).hit_testable(true)
+            });
+            let view = app.new(|_| ImageCardTestView { state });
+            Root::new(view, window, app)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, app| {
+            let _ = window.draw(app);
+        });
+        vcx.run_until_parked();
+
+        let open1_sel: &'static str = Box::leak(format!("img-open-{hash1}").into_boxed_str());
+        let open2_sel: &'static str = Box::leak(format!("img-open-{hash2}").into_boxed_str());
+        let b1 = vcx
+            .debug_bounds(open1_sel)
+            .expect("first duplicate image Open button bounds");
+        let b2 = vcx
+            .debug_bounds(open2_sel)
+            .expect("second duplicate image Open button bounds");
+        assert_ne!(b1.origin, b2.origin, "two duplicate image cards must render at distinct positions");
+
+        let capture = crate::sys::TestHostActionCapture::start();
+        for bounds in [b1, b2] {
+            let pt = bounds.center();
+            vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::default());
+            vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            capture.take(),
+            vec![
+                crate::sys::RecordedHostAction::Open(expected_abs.display().to_string()),
+                crate::sys::RecordedHostAction::Open(expected_abs.display().to_string()),
             ]
         );
     }

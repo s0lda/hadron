@@ -1444,6 +1444,20 @@ fn windows_explorer_select_raw_arg(win_path: &str) -> String {
     format!("/select,\"{safe}\"")
 }
 
+/// Build the argv list passed to `explorer.exe` over WSL interop.
+///
+/// Passing `/select,` and the path as two separate argv entries prevents WSL interop from
+/// quoting the entire combined `"/select,C:\My Shot.png"` token (which causes `explorer.exe`
+/// to miss the `/select,` switch on paths containing spaces).
+#[cfg(any(target_os = "linux", test))]
+fn wsl_explorer_args(win_path: &str, select_file: bool) -> Vec<String> {
+    if select_file {
+        vec!["/select,".to_string(), win_path.to_string()]
+    } else {
+        vec![win_path.to_string()]
+    }
+}
+
 /// Decode a `file://` URL or WSL UNC path to a Linux path suitable for `wslpath -w` / `wslview`.
 #[cfg(any(target_os = "linux", test))]
 fn resolve_wsl_open_file_target(trimmed: &str) -> String {
@@ -1590,11 +1604,7 @@ fn open_path_or_url_blocking(trimmed: &str) {
                     }
                     // Start-Process failed (e.g. unassociated extension): reveal or open in Explorer.
                     let mut explorer = Command::new("explorer.exe");
-                    if Path::new(&file_target).is_dir() {
-                        explorer.arg(&wp);
-                    } else {
-                        explorer.arg(format!("/select,{wp}"));
-                    }
+                    explorer.args(wsl_explorer_args(&wp, !Path::new(&file_target).is_dir()));
                     if explorer
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
@@ -1739,11 +1749,7 @@ fn reveal_in_file_manager_blocking(path: &Path) {
             if let Some(wp_raw) = run_wslpath("-w", &resolved_str) {
                 let wp = normalize_windows_open_target(&wp_raw);
                 let mut cmd = Command::new("explorer.exe");
-                if resolved.is_dir() {
-                    cmd.arg(&wp);
-                } else {
-                    cmd.arg(format!("/select,{wp}"));
-                }
+                cmd.args(wsl_explorer_args(&wp, !resolved.is_dir()));
                 if cmd
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -2743,6 +2749,17 @@ mod tests {
         assert_eq!(
             windows_explorer_select_raw_arg(r"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png"),
             r#"/select,"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png""#
+        );
+        assert_eq!(
+            wsl_explorer_args(r"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png", true),
+            vec![
+                "/select,".to_string(),
+                r"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png".to_string()
+            ]
+        );
+        assert_eq!(
+            wsl_explorer_args(r"\\wsl.localhost\Ubuntu\home\Jake\assets", false),
+            vec![r"\\wsl.localhost\Ubuntu\home\Jake\assets".to_string()]
         );
 
         // WSL file:// decoding + fragment stripping + UNC-to-Linux translation

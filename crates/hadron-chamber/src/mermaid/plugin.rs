@@ -671,7 +671,7 @@ pub fn resolve_safe_badge_link_target(
     }
     let root = repo_root?;
     let rel = parse_jailed_relative_workspace_path(trimmed)?;
-    Some(root.join(rel).display().to_string())
+    Some(join_normalized_workspace_path(root, &rel).display().to_string())
 }
 
 /// Resolves a workspace-relative raster image path under `repo_root` without falling back
@@ -752,12 +752,16 @@ impl MarkdownPlugin for ImagePlugin {
         let resolved = crate::app::active_workspace_repo_root()
             .and_then(|repo_root| resolve_jailed_workspace_image_path(&data.url, &repo_root));
 
+        let source_range = node.source_range();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         data.url.hash(&mut hasher);
+        source_range.hash(&mut hasher);
         let hash = hasher.finish();
 
         if let Some(abs_path) = resolved {
-            super::render::ImageCard::new(data.clone(), abs_path).into_any_element()
+            super::render::ImageCard::new(data.clone(), abs_path)
+                .with_source_range(source_range)
+                .into_any_element()
         } else {
             gpui_component::v_flex()
                 .id(ElementId::NamedInteger("markdown-img-fallback".into(), hash))
@@ -906,6 +910,11 @@ mod jail_tests {
         assert_eq!(
             resolve_safe_badge_link_target("./docs/architecture.md", Some(root)),
             Some(root.join("docs/architecture.md").display().to_string())
+        );
+        let wsl_root = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron");
+        assert_eq!(
+            resolve_safe_badge_link_target("./docs/architecture.md", Some(wsl_root)),
+            Some(r"\\wsl.localhost\Ubuntu\home\Jake\dev\hadron\docs\architecture.md".to_string())
         );
 
         for rejected in [
