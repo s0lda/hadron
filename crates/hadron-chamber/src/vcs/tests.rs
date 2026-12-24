@@ -1673,3 +1673,32 @@ fn git_graph_scoped_walk_hides_internal_refs_until_snapshots_are_shown() {
         .expect("graph walk");
     assert!(!current.contains("before acp-test"), "{current}");
 }
+
+#[test]
+fn is_cargo_lock_alert_remediated_rejects_oversized_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal_entry = "[[package]]\nname = \"demo-pkg\"\nversion = \"1.2.0\"\n";
+    std::fs::write(dir.path().join("Cargo.lock"), normal_entry).unwrap();
+    assert!(github::is_cargo_lock_alert_remediated(
+        dir.path(),
+        "Cargo.lock",
+        "demo-pkg",
+        Some("1.1.0"),
+        Some("1.2.0"),
+    ));
+
+    let mut oversized = String::with_capacity(16 * 1024 * 1024 + 128);
+    oversized.push_str(normal_entry);
+    oversized.push_str(&"#".repeat(16 * 1024 * 1024 + 1));
+    std::fs::write(dir.path().join("Cargo.lock"), oversized).unwrap();
+    assert!(
+        !github::is_cargo_lock_alert_remediated(
+            dir.path(),
+            "Cargo.lock",
+            "demo-pkg",
+            Some("1.1.0"),
+            Some("1.2.0"),
+        ),
+        "oversized Cargo.lock must fail closed instead of allocating unbounded memory"
+    );
+}

@@ -875,6 +875,8 @@ fn parse_semver_key(v: &str) -> Option<(u64, u64, u64, bool, &str)> {
     Some((major, minor, patch, pre.is_empty(), pre))
 }
 
+const MAX_CARGO_LOCK_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) fn is_cargo_lock_alert_remediated(
     repo_root: &Path,
     manifest_path: &str,
@@ -891,7 +893,9 @@ pub(super) fn is_cargo_lock_alert_remediated(
     {
         return false;
     }
-    let Ok(lock_content) = std::fs::read_to_string(repo_root.join(rel)) else {
+    let Ok(lock_content) =
+        hadron_lattice::json_store::read_bounded_utf8(&repo_root.join(rel), MAX_CARGO_LOCK_BYTES)
+    else {
         return false;
     };
     let versions = parse_cargo_lock_versions(&lock_content, pkg_name);

@@ -227,10 +227,13 @@ pub fn merge_max_version(a: Option<&str>, b: Option<&str>) -> Option<String> {
     }
 }
 
+/// Maximum byte size accepted when peeking `chamber.json` for `last_seen_changelog_version`.
+const MAX_CHAMBER_PREFS_BYTES: usize = 8 * 1024 * 1024;
+
 /// `last_seen_changelog_version` as currently written at `path`, if any. Reads only that
 /// one key so a malformed or forward-versioned file costs nothing here.
 fn on_disk_last_seen_changelog_version(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = hadron_lattice::json_store::read_bounded_utf8(path, MAX_CHAMBER_PREFS_BYTES).ok()?;
     let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
     raw.get("last_seen_changelog_version")?
         .as_str()
@@ -2345,6 +2348,28 @@ mod tests {
         assert!(!migrated);
         assert_eq!(parsed.surfaces, SurfacePalette::default());
         assert_eq!(parsed.text, TextPalette::default());
+    }
+
+    #[test]
+    fn on_disk_last_seen_changelog_version_rejects_oversized_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("chamber.json");
+        std::fs::write(&path, r#"{"last_seen_changelog_version":"0.34.23"}"#).unwrap();
+        assert_eq!(
+            on_disk_last_seen_changelog_version(&path).as_deref(),
+            Some("0.34.23")
+        );
+
+        let mut oversized = String::with_capacity(MAX_CHAMBER_PREFS_BYTES + 64);
+        oversized.push_str(r#"{"last_seen_changelog_version":"0.34.23","pad":""#);
+        oversized.push_str(&"a".repeat(MAX_CHAMBER_PREFS_BYTES + 1));
+        oversized.push_str("\"}");
+        std::fs::write(&path, oversized).unwrap();
+        assert_eq!(
+            on_disk_last_seen_changelog_version(&path),
+            None,
+            "oversized chamber.json must be rejected by bounded read"
+        );
     }
 }
 

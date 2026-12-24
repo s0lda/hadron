@@ -764,16 +764,16 @@ impl MarkdownPlugin for ImagePlugin {
             .and_then(|repo_root| resolve_jailed_workspace_image_path(&data.url, &repo_root));
 
         let source_range = node.source_range();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        data.url.hash(&mut hasher);
-        source_range.hash(&mut hasher);
-        let hash = hasher.finish();
-
         if let Some(abs_path) = resolved {
             super::render::ImageCard::new(data.clone(), abs_path)
                 .with_source_range(source_range)
                 .into_any_element()
         } else {
+            let hash = super::render::image_card_element_hash(
+                &data.url,
+                std::path::Path::new(""),
+                source_range.as_ref(),
+            );
             gpui_component::v_flex()
                 .id(ElementId::NamedInteger("markdown-img-fallback".into(), hash))
                 .my_2()
@@ -1035,6 +1035,20 @@ mod jail_tests {
         assert_ne!(
             b1.origin, b2.origin,
             "separate badge rows must render at distinct positions"
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn image_fallback_reuses_ssot_image_card_element_hash_distinctly() {
+        let empty = std::path::Path::new("");
+        let r1 = 0..24;
+        let r2 = 26..50;
+        let h1 = crate::mermaid::render::image_card_element_hash("missing.png", empty, Some(&r1));
+        let h2 = crate::mermaid::render::image_card_element_hash("missing.png", empty, Some(&r2));
+        assert_ne!(
+            h1, h2,
+            "duplicate fallback image URLs at different source ranges must get distinct hashes"
         );
     }
 }

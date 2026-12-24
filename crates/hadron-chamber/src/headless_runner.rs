@@ -843,15 +843,20 @@ pub fn parse_cli_subcommand_args(args: &[String]) -> Result<CliSubcommandArgs, S
     })
 }
 
+const MAX_HEADLESS_TEXT_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_headless_text_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
+    hadron_lattice::json_store::read_bounded_utf8(path, max_bytes)
+        .map_err(|e| format!("Failed to read {label} {}: {e}", path.display()))
+}
+
 fn load_cli_teams(
     repo_root: &Path,
     explicit_team: Option<&Path>,
 ) -> Result<(hadron_lattice::Team, hadron_lattice::Team), String> {
     let anchor_field = repo_root.join(".hadron").join("field.jsonl");
     if let Some(team_path) = explicit_team {
-        let text = std::fs::read_to_string(team_path).map_err(|e| {
-            format!("Failed to read team file {}: {e}", team_path.display())
-        })?;
+        let text = read_headless_text_bounded(team_path, MAX_HEADLESS_TEXT_FILE_BYTES, "team file")?;
         let repo_team = hadron_lattice::parse_team(&text).map_err(|e| {
             format!("Failed to parse team file {}: {e}", team_path.display())
         })?;
@@ -1576,8 +1581,11 @@ pub fn run_headless_batch_report(
             if !resolved_plan.exists() {
                 return Err(format!("Plan file not found: {}", resolved_plan.display()));
             }
-            let content = std::fs::read_to_string(&resolved_plan)
-                .map_err(|e| format!("Failed to read plan: {e}"))?;
+            let content = read_headless_text_bounded(
+                &resolved_plan,
+                MAX_HEADLESS_TEXT_FILE_BYTES,
+                "plan",
+            )?;
             let prompt = format!(
                 "Execute CI plan: {}\n\nContent:\n{}",
                 resolved_plan.display(),
@@ -2721,6 +2729,37 @@ mod tests {
         // Invalid usage returns exit 2.
         assert_eq!(run_cli_subcommand_cli(&["update".into()], dir.path()), 2);
         assert_eq!(run_cli_subcommand_cli(&["--help".into()], dir.path()), 0);
+    }
+
+    #[test]
+    fn headless_bounded_reads_reject_oversized_team_and_plan_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized_team = dir.path().join("huge-team.json");
+        let oversized_plan = dir.path().join("huge-plan.md");
+        let payload = vec![b'x'; MAX_HEADLESS_TEXT_FILE_BYTES + 1];
+        std::fs::write(&oversized_team, &payload).unwrap();
+        std::fs::write(&oversized_plan, &payload).unwrap();
+
+        let team_err = load_cli_teams(dir.path(), Some(&oversized_team)).unwrap_err();
+        assert!(
+            team_err.contains("exceeds") && team_err.contains("byte limit"),
+            "oversized team file must fail with bounded-read error, got: {team_err}"
+        );
+
+        let ci_cmd = HeadlessCommand::Ci {
+            plan_path: oversized_plan,
+            options: HeadlessOptions {
+                wait: false,
+                timeout_secs: 5,
+                repo: Some(dir.path().to_path_buf()),
+                json: false,
+            },
+        };
+        let plan_err = run_headless_batch(ci_cmd, dir.path()).unwrap_err();
+        assert!(
+            plan_err.contains("exceeds") && plan_err.contains("byte limit"),
+            "oversized CI plan must fail with bounded-read error, got: {plan_err}"
+        );
     }
 }
 
