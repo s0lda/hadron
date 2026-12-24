@@ -3676,7 +3676,7 @@ pub(crate) fn handle_chat_link_click(
         if crate::sys::spawn_editor(&editor, &path, line).is_err() {
             crate::sys::open_path_or_url(&path.display().to_string());
         }
-    } else {
+    } else if !crate::sys::is_file_url(url.as_ref()) {
         crate::sys::open_path_or_url(url.as_ref());
     }
 }

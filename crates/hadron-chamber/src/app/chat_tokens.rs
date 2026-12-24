@@ -161,7 +161,7 @@ pub(crate) fn parse_link_node(link: &markdown_ast::Link) -> Option<MarkdownNode>
         return Some(MarkdownNode::new(CHAT_TOKEN_NODE_NAME, ChatToken::Command).text(text));
     }
 
-    if link.url.starts_with("file://") {
+    if crate::sys::is_file_url(&link.url) {
         let mut text = String::new();
         collect_mdast_plain_text(&link.children, &mut text);
         if text.is_empty() {
@@ -284,6 +284,20 @@ mod tests {
             Some(&ChatToken::FileLink {
                 url: "file:///workspace/crates/hadron-chamber/src/app/mod.rs#L50".into(),
                 title: Some("crates/hadron-chamber/src/app/mod.rs:50".into()),
+            })
+        );
+
+        let upper_file = parse_link_node(&make_link(
+            "demo.png",
+            "FILE:///C:/Users/Jake/demo.png",
+            None,
+        ))
+        .expect("uppercase FILE:// link should parse");
+        assert_eq!(
+            upper_file.data::<ChatToken>(),
+            Some(&ChatToken::FileLink {
+                url: "FILE:///C:/Users/Jake/demo.png".into(),
+                title: None,
             })
         );
 

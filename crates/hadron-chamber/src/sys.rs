@@ -975,11 +975,19 @@ fn strip_wsl_unc_prefix_case_insensitive(s: &str) -> Option<&str> {
 /// percent-decodes the path, normalizes platform separators (Windows `\` for UNC and drive
 /// paths, `/` for POSIX paths), and recovers legacy single-backslash `\wsl.localhost\` URLs
 /// corrupted by CommonMark unescaping.
+/// Return `true` when `s` starts with an ASCII case-insensitive `file://` scheme.
+///
+/// Uses UTF-8-safe `.get(..7)` slicing so short or multi-byte strings never panic.
+pub(crate) fn is_file_url(s: &str) -> bool {
+    s.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 pub fn file_url_target(url: &str) -> Option<(std::path::PathBuf, Option<u32>)> {
-    let rest = url
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
-        .map(|_| &url[7..])?;
+    if !is_file_url(url) {
+        return None;
+    }
+    let rest = &url[7..];
     let (path_raw, fragment) = match rest.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (rest, None),
@@ -990,6 +998,11 @@ pub fn file_url_target(url: &str) -> Option<(std::path::PathBuf, Option<u32>)> {
         .filter(|n| *n > 0);
 
     let decoded = hadron_lattice::sys::paths::strip_unc_prefix(&percent_decode(path_raw));
+    // Reject embedded NUL bytes (e.g. `%00`) so wide-char Win32 APIs (`ShellExecuteW`) never
+    // silently truncate a link target mid-path.
+    if decoded.contains('\0') {
+        return None;
+    }
     let slash_norm = decoded.replace('\\', "/");
 
     let normalized = if let Some(after_double) = slash_norm
@@ -1408,10 +1421,13 @@ pub(crate) fn normalize_windows_open_target(target: &str) -> String {
     if is_web_or_mailto_url(trimmed) {
         return trimmed.to_string();
     }
-    let raw = if trimmed.to_ascii_lowercase().starts_with("file://") {
-        file_url_target(trimmed)
-            .map(|(p, _)| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| trimmed.to_string())
+    let raw = if is_file_url(trimmed) {
+        match file_url_target(trimmed) {
+            Some((p, _)) => p.to_string_lossy().into_owned(),
+            // Never rewrite a rejected `file://` URL (e.g. remote UNC host or `%00`) into a
+            // backslash path that could look valid to Win32 APIs.
+            None => return trimmed.to_string(),
+        }
     } else {
         trimmed.to_string()
     };
@@ -1447,7 +1463,7 @@ fn resolve_wsl_open_file_target(trimmed: &str) -> String {
 /// leaving web URLs and plain paths intact.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn resolve_local_open_target(trimmed: &str) -> String {
-    if trimmed.to_ascii_lowercase().starts_with("file://") {
+    if is_file_url(trimmed) {
         if let Some((path, _)) = file_url_target(trimmed) {
             return path.to_string_lossy().into_owned();
         }
@@ -1520,6 +1536,11 @@ fn spawn_windows_explorer(normalized_path: &str, select_file: bool) {
 pub fn open_path_or_url(target: &str) {
     let trimmed = target.trim();
     if trimmed.is_empty() {
+        return;
+    }
+    // Never forward a rejected `file://` URL (non-WSL remote UNC host, embedded NUL, invalid
+    // authority) to `ShellExecuteW`, `explorer.exe`, `wslview`, `xdg-open`, or `open`.
+    if is_file_url(trimmed) && file_url_target(trimmed).is_none() {
         return;
     }
     // Structural guard: unit tests must never launch a host browser or file explorer via WSL interop.
@@ -1670,6 +1691,10 @@ fn open_path_or_url_blocking(trimmed: &str) {
 /// - Native Linux: `xdg-open <dir>` (parent directory for files, directory itself for folders).
 pub fn reveal_in_file_manager(path: &Path) {
     if path.as_os_str().is_empty() {
+        return;
+    }
+    let raw = path.to_string_lossy();
+    if is_file_url(&raw) && file_url_target(&raw).is_none() {
         return;
     }
     // Structural guard: unit tests must never launch a host file explorer.
@@ -2671,6 +2696,17 @@ mod tests {
             file_url_target(r"file://\\evil.example\share\secret.png"),
             None
         );
+        // Embedded NUL byte (%00) must be rejected so Win32 ShellExecuteW cannot truncate paths.
+        assert_eq!(file_url_target("file:///C:/Users/Jake/safe.txt%00.png"), None);
+        assert_eq!(
+            file_url_target("file:////wsl.localhost/Ubuntu/home/Jake/a%00b.png"),
+            None
+        );
+        // `is_file_url` handles case-insensitivity and short/multi-byte UTF-8 without panicking.
+        assert!(is_file_url("file:///tmp/a"));
+        assert!(is_file_url("FiLe:///tmp/a"));
+        assert!(!is_file_url("éééé"));
+        assert!(!is_file_url("https://example.com"));
     }
 
     #[test]
@@ -2699,6 +2735,11 @@ mod tests {
             normalize_windows_open_target("https://example.com/a/b"),
             "https://example.com/a/b"
         );
+        // Rejected remote UNC file:// URL must not be rewritten into a Win32 backslash path.
+        assert_eq!(
+            normalize_windows_open_target("file:////evil.example/share/secret.png"),
+            "file:////evil.example/share/secret.png"
+        );
         assert_eq!(
             windows_explorer_select_raw_arg(r"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png"),
             r#"/select,"\\wsl.localhost\Ubuntu\home\Jake\My Shot.png""#
@@ -2718,8 +2759,11 @@ mod tests {
             "/home/jake/my doc.md"
         );
 
-        // Reveal in file manager is test-isolated (records without spawning host processes)
+        // Reveal in file manager is test-isolated and drops rejected remote/NUL file:// URLs.
         let capture = TestHostActionCapture::start();
+        open_path_or_url("file:////evil.example/share/secret.png");
+        open_path_or_url("file:///C:/Users/Jake/safe.txt%00.png");
+        reveal_in_file_manager(Path::new("file:////evil.example/share/secret.png"));
         reveal_in_file_manager(Path::new("/tmp/sample.png"));
         open_path_or_url("/tmp/sample.png");
         assert_eq!(
