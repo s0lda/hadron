@@ -3046,6 +3046,7 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
         call_count: Arc<AtomicUsize>,
         first_turn_running: Arc<AtomicBool>,
         second_call_overlapped_first: Arc<AtomicBool>,
+        overlap_seen: Arc<tokio::sync::Notify>,
         hold: std::time::Duration,
     }
 
@@ -3058,10 +3059,11 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
             let n = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
                 self.first_turn_running.store(true, Ordering::SeqCst);
-                tokio::time::sleep(self.hold).await;
+                let _ = tokio::time::timeout(self.hold, self.overlap_seen.notified()).await;
                 self.first_turn_running.store(false, Ordering::SeqCst);
             } else if self.first_turn_running.load(Ordering::SeqCst) {
                 self.second_call_overlapped_first.store(true, Ordering::SeqCst);
+                self.overlap_seen.notify_one();
             }
             Ok(crate::adapter::runner::CliResult { stdout: "done".into(), exit: 0, usage: None })
         }
@@ -3082,11 +3084,12 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
 
     let first_turn_running = Arc::new(AtomicBool::new(false));
     let overlapped = Arc::new(AtomicBool::new(false));
+    let overlap_seen = Arc::new(tokio::sync::Notify::new());
     let mid_flight = {
         let path = path.clone();
         let running = first_turn_running.clone();
         tokio::spawn(async move {
-            for _ in 0..200 {
+            for _ in 0..1000 {
                 if running.load(Ordering::SeqCst) {
                     break;
                 }
@@ -3106,7 +3109,8 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
             call_count: call_count.clone(),
             first_turn_running: first_turn_running.clone(),
             second_call_overlapped_first: overlapped.clone(),
-            hold: std::time::Duration::from_millis(500),
+            overlap_seen: overlap_seen.clone(),
+            hold: std::time::Duration::from_millis(2500),
         },
     );
     let chat = crate::adapter::cli::CliQuark::new(
@@ -3118,7 +3122,8 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
             call_count: call_count.clone(),
             first_turn_running: first_turn_running.clone(),
             second_call_overlapped_first: overlapped.clone(),
-            hold: std::time::Duration::from_millis(500),
+            overlap_seen: overlap_seen.clone(),
+            hold: std::time::Duration::from_millis(2500),
         },
     );
 
@@ -3134,7 +3139,8 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
             call_count: call_count.clone(),
             first_turn_running: first_turn_running.clone(),
             second_call_overlapped_first: overlapped.clone(),
-            hold: std::time::Duration::from_millis(500),
+            overlap_seen: overlap_seen.clone(),
+            hold: std::time::Duration::from_millis(2500),
         },
     );
     let replacement_chat = crate::adapter::cli::CliQuark::new(
@@ -3146,7 +3152,8 @@ async fn a_reseat_retains_the_orchestrators_chat_lane() {
             call_count: call_count.clone(),
             first_turn_running: first_turn_running.clone(),
             second_call_overlapped_first: overlapped.clone(),
-            hold: std::time::Duration::from_millis(500),
+            overlap_seen: overlap_seen.clone(),
+            hold: std::time::Duration::from_millis(2500),
         },
     );
 
@@ -3994,14 +4001,19 @@ async fn a_running_gate_publishes_a_fresh_gating_activity() {
 
     let gates_dir = hadron_lattice::live::gates_dir(&field);
     let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let poller = {
         let gates_dir = gates_dir.clone();
         let seen = seen.clone();
+        let done = done.clone();
         tokio::spawn(async move {
-            for _ in 0..100 {
+            for _ in 0..3000 {
                 let fresh = hadron_lattice::live::gates(&gates_dir, chrono::Utc::now());
                 if fresh.iter().any(|a| a.doing == hadron_lattice::Doing::Gating) {
                     seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                if done.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4010,6 +4022,7 @@ async fn a_running_gate_publishes_a_fresh_gating_activity() {
     };
 
     engine.run_until_quiesce().await.unwrap();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
     poller.await.unwrap();
 
     assert!(
@@ -4046,14 +4059,19 @@ async fn a_running_gate_publishes_stage_progression() {
 
     let gates_dir = hadron_lattice::live::gates_dir(&field);
     let seen_stage = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let poller = {
         let gates_dir = gates_dir.clone();
         let seen_stage = seen_stage.clone();
+        let done = done.clone();
         tokio::spawn(async move {
-            for _ in 0..100 {
+            for _ in 0..3000 {
                 let fresh = hadron_lattice::live::gates(&gates_dir, chrono::Utc::now());
                 if fresh.iter().any(|a| a.detail.contains("running test suite") || a.detail.contains("syncing")) {
                     seen_stage.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                if done.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4062,6 +4080,7 @@ async fn a_running_gate_publishes_stage_progression() {
     };
 
     engine.run_until_quiesce().await.unwrap();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
     poller.await.unwrap();
 
     assert!(
