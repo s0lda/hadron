@@ -22,19 +22,21 @@ pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
 
 /// Blocks bare unbounded `reqwest` clients/helpers (`reqwest::Client::new()`,
-/// `reqwest::blocking::Client::new()`, `reqwest::get()`, `reqwest::blocking::get()`)
+/// `reqwest::Client::default()`, `reqwest::blocking::Client::new()`,
+/// `reqwest::blocking::Client::default()`, `reqwest::get()`, `reqwest::blocking::get()`)
 /// in production Rust code. Use `reqwest::Client::builder()` (or `blocking::Client::builder()`)
 /// with explicit `connect_timeout` / `read_timeout` / `timeout`.
 pub(super) fn has_unbounded_http_client_call(trimmed: &str) -> bool {
-    const CLIENT_NEW: &str = concat!("reqwest::Client::", "new(");
-    const BLOCKING_CLIENT_NEW: &str = concat!("reqwest::blocking::Client::", "new(");
-    const REQWEST_GET: &str = concat!("reqwest::", "get(");
-    const BLOCKING_GET: &str = concat!("reqwest::blocking::", "get(");
+    const PATTERNS: [&str; 6] = [
+        concat!("reqwest::Client::", "new("),
+        concat!("reqwest::Client::", "default("),
+        concat!("reqwest::blocking::Client::", "new("),
+        concat!("reqwest::blocking::Client::", "default("),
+        concat!("reqwest::", "get("),
+        concat!("reqwest::blocking::", "get("),
+    ];
     let code = strip_line_comments_and_strings(trimmed);
-    code.contains(CLIENT_NEW)
-        || code.contains(BLOCKING_CLIENT_NEW)
-        || code.contains(REQWEST_GET)
-        || code.contains(BLOCKING_GET)
+    PATTERNS.iter().any(|pat| contains_ident_token(&code, pat))
 }
 
 /// Blocks `.notify_waiters()` in production Rust code because it drops wakeups
@@ -235,11 +237,65 @@ fn has_sync_wait_with_output(code: &str) -> bool {
     false
 }
 
+/// Returns `true` when the `.wait()` call spanning `wait_idx..=close_paren_idx` is
+/// passed directly as the future argument of `tokio::time::timeout(..., <expr>.wait()).await`.
+/// Rejects sibling statements (`tokio::time::timeout(d, fut).await; child.wait()?;`),
+/// unawaited `async { child.wait() }` blocks, and missing `.await`.
+fn is_direct_tokio_timeout_await(code: &str, wait_idx: usize, close_paren_idx: usize) -> bool {
+    let after_wait = code[close_paren_idx + 1..].trim_start();
+    let Some(after_timeout_close) = after_wait.strip_prefix(')') else {
+        return false;
+    };
+    let is_timeout_awaited = after_timeout_close
+        .trim_start()
+        .strip_prefix(".await")
+        .is_some_and(|tail| {
+            tail.chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        });
+    if !is_timeout_awaited {
+        return false;
+    }
+    let prefix = &code[..wait_idx];
+    let bytes = prefix.as_bytes();
+    let mut paren_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 {
+                    if brace_depth != 0 {
+                        return false;
+                    }
+                    let callee = prefix[..i].trim_end();
+                    return callee.ends_with("tokio::time::timeout")
+                        && callee
+                            .strip_suffix("tokio::time::timeout")
+                            .and_then(|before| before.chars().next_back())
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                }
+                paren_depth -= 1;
+            }
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 {
+                    return false;
+                }
+                brace_depth -= 1;
+            }
+            b';' if paren_depth == 0 && brace_depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn has_sync_wait(code: &str) -> bool {
-    if code.contains("tokio::join!")
-        || code.contains("tokio::try_join!")
-        || (code.contains("tokio::time::timeout(") && code.contains(".await"))
-    {
+    if code.contains("tokio::join!") || code.contains("tokio::try_join!") {
         return false;
     }
     const ALLOWLISTED_WAIT_RECEIVERS: [&str; 3] =
@@ -249,11 +305,16 @@ fn has_sync_wait(code: &str) -> bool {
         scrubbed = replace_ident_boundary_token(&scrubbed, pat, "__NON_SUBPROCESS_WAIT__(");
     }
     const NEEDLE: &str = ".wait(";
-    let mut rest = scrubbed.as_str();
-    while let Some(idx) = rest.find(NEEDLE) {
-        let after = &rest[idx + NEEDLE.len()..];
+    let mut offset = 0usize;
+    while let Some(rel) = scrubbed[offset..].find(NEEDLE) {
+        let wait_idx = offset + rel;
+        let after_open = wait_idx + NEEDLE.len();
+        let after = &scrubbed[after_open..];
+        let trimmed_after = after.trim_start();
         // Only zero-arg `.wait()` matches `Child::wait()` (ignores `Condvar::wait(guard)`).
-        if let Some(tail) = after.trim_start().strip_prefix(')') {
+        if let Some(tail) = trimmed_after.strip_prefix(')') {
+            let ws_len = after.len() - trimmed_after.len();
+            let close_paren_idx = after_open + ws_len;
             let t = tail.trim_start();
             let is_awaited = t.strip_prefix(".await").is_some_and(|after_await| {
                 after_await
@@ -261,11 +322,11 @@ fn has_sync_wait(code: &str) -> bool {
                     .next()
                     .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
             });
-            if !is_awaited {
+            if !is_awaited && !is_direct_tokio_timeout_await(&scrubbed, wait_idx, close_paren_idx) {
                 return true;
             }
         }
-        rest = after;
+        offset = after_open;
     }
     false
 }

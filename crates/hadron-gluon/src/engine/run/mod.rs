@@ -83,13 +83,11 @@ async fn until_silent_with_error_grace(
             if activity.is_error_state() {
                 error_started.get_or_insert_with(std::time::Instant::now);
                 effective_deadline = deadline.min(error_grace);
-            } else {
+            } else if newest_seen.is_none_or(|seen| activity.at > seen) {
                 error_started = None;
                 effective_deadline = deadline;
-                if newest_seen.is_none_or(|seen| activity.at > seen) {
-                    newest_seen = Some(activity.at);
-                    last_sign = std::time::Instant::now();
-                }
+                newest_seen = Some(activity.at);
+                last_sign = std::time::Instant::now();
             }
         } else if let Some(age) = hadron_lattice::live::last_heartbeat_age(live_dir, quark) {
             if error_started.is_none() && age < last_sign.elapsed() {
@@ -559,12 +557,28 @@ impl super::Engine {
                     })
                     .collect();
 
-                for (target, fallback_task) in pending {
+                // Feed any parked superseded-branch continuations through the exact same
+                // candidate loop as normal `pending_targets` so they obey every dispatch
+                // guard (`max_concurrent_turns`, `budget_status`, `max_exchanges`/backstop,
+                // `is_enabled`, `EnergyState::Depleted`, `deny_skills`/`min_mode`,
+                // `ledger.is_depleted`, and orchestrator fan-in/broadcast deferral).
+                let mut candidate_inputs: Vec<_> = pending
+                    .into_iter()
+                    .map(|(target, fallback_task)| (target, fallback_task, None))
+                    .collect();
+                for ((target, _lane), (cont_driver, _old_assignment)) in &superseded_continuations {
+                    if !candidate_inputs.iter().any(|(t, _, _)| t == target) {
+                        candidate_inputs.push((target.clone(), None, Some(cont_driver.clone())));
+                    }
+                }
+
+                for (target, fallback_task, continuation_driver) in candidate_inputs {
                     // Resolved once, up front, so the in_flight check below and the
                     // worktree/branch logic further down (which used to call
                     // `driver_for` a second time) always agree on the same driver.
-                    let mut driver =
-                        self.driver_for(&events, &target, fallback_task.as_ref().map(|t| t.task.as_str()));
+                    let mut driver = continuation_driver.or_else(|| {
+                        self.driver_for(&events, &target, fallback_task.as_ref().map(|t| t.task.as_str()))
+                    });
                     let resuming_interrupted = interrupted_task.contains_key(&target);
                     let resuming_error_recovery = error_recovery_context.contains_key(&target);
                     // A message arrived mid-turn ADDS work, it does not replace it
@@ -778,7 +792,10 @@ impl super::Engine {
                         continue;
                     }
 
-                    if self.max_concurrent_turns.is_some_and(|cap| in_flight.len() >= cap) {
+                    if self
+                        .max_concurrent_turns
+                        .is_some_and(|cap| in_flight.len() + ready_candidates.len() >= cap)
+                    {
                         continue;
                     }
 
@@ -854,6 +871,7 @@ impl super::Engine {
                     // writes `Status{Blocked}`, so the field records the refusal and
                     // the roster shows the seat blocked rather than forever-Excited.
                     if !self.is_enabled(&target) {
+                        superseded_continuations.remove(&key);
                         if let Some(assign_id) = broadcast_assignment {
                             if skipped_broadcast_seats.insert((target.clone(), assign_id)) {
                                 term::warn(
@@ -877,6 +895,7 @@ impl super::Engine {
                     if self.roster.iter().any(|c| {
                         c.id == target && c.energy == hadron_lattice::EnergyState::Depleted
                     }) {
+                        superseded_continuations.remove(&key);
                         let reason = self
                             .depletion_reasons
                             .get(&target)
@@ -1006,6 +1025,7 @@ impl super::Engine {
                             turn_facts.posture(),
                         ) {
                             if card.deny_skills.iter().any(|d| d.eq_ignore_ascii_case(&m.id)) {
+                                superseded_continuations.remove(&key);
                                 let msg = format!(
                                     "@{} does not have skill '{}' enabled (deny_skills); skipping.",
                                     target.as_str(),
@@ -1021,6 +1041,7 @@ impl super::Engine {
                                 self.is_orchestrator(&target),
                             );
                             if turn_mode < m.min_mode {
+                                superseded_continuations.remove(&key);
                                 let msg = format!(
                                     "@{} is in {} mode and cannot run '{}' (requires {} mode); skipping.",
                                     target.as_str(),
@@ -1045,6 +1066,7 @@ impl super::Engine {
                             .or(self.default_energy_limit);
                         if let Some(limit) = limit {
                             if ledger.is_depleted(&target, limit)? {
+                                superseded_continuations.remove(&key);
                                 if let Some(assign_id) = broadcast_assignment {
                                     if skipped_broadcast_seats.insert((target.clone(), assign_id)) {
                                         term::warn(
@@ -1074,6 +1096,14 @@ impl super::Engine {
                         ));
                         break;
                     };
+
+                    // Consume any parked superseded-branch continuation now that this
+                    // candidate passed every dispatch guard. Carrying `branch_assignment`
+                    // tells `provision_one` to reuse the already-gated branch rather than
+                    // re-triggering the superseded-branch gate check below.
+                    let branch_assignment = superseded_continuations
+                        .remove(&key)
+                        .map(|(_, old_assignment)| old_assignment);
 
                     // Worktree discipline (on iff `with_git`): the quark works in its
                     // own checkout, on its own branch, and never in the human's tree.
@@ -1110,7 +1140,11 @@ impl super::Engine {
                         // `provision_one` carries the WIP branch commits forward onto the new
                         // assignment branch and gates once when the resumed work completes.
                         let wt_dir = crate::worktree::trees_dir(&root).join(target.as_str());
-                        if !resuming_interrupted && !resuming_error_recovery && wt_dir.exists() {
+                        if branch_assignment.is_none()
+                            && !resuming_interrupted
+                            && !resuming_error_recovery
+                            && wt_dir.exists()
+                        {
                             if let Some(old_branch) = crate::worktree::current_branch(&wt_dir) {
                                 let new_branch = crate::worktree::branch_name(&target, &driver.assignment.to_string());
                                 if old_branch != new_branch {
@@ -1220,31 +1254,10 @@ impl super::Engine {
                         lane,
                         quark,
                         driver,
-                        branch_assignment: None,
+                        branch_assignment,
                         resuming_interrupted,
                         resuming_error_recovery,
                     });
-                }
-
-                for ((target, lane), (driver, old_assignment)) in superseded_continuations.drain() {
-                    let key = (target.clone(), lane);
-                    if in_flight.contains(&key)
-                        || rebooted.contains(&target)
-                        || ready_candidates.iter().any(|c| c.target == target && c.lane == lane)
-                    {
-                        continue;
-                    }
-                    if let Some(quark) = self.quarks.get(&target).and_then(|l| l.get(lane)).cloned() {
-                        ready_candidates.push(ReadyCandidate {
-                            target,
-                            lane,
-                            quark,
-                            driver: Some(driver),
-                            branch_assignment: Some(old_assignment),
-                            resuming_interrupted: false,
-                            resuming_error_recovery: false,
-                        });
-                    }
                 }
 
                 // Provision worktrees for all ready candidates in the batch. When
@@ -2064,6 +2077,13 @@ impl super::Engine {
                                             )
                                             .await
                                         {
+                                            self.emit_terminal_gate_error(
+                                                &target,
+                                                assignment,
+                                                "finish turn",
+                                                &err,
+                                            )
+                                            .await;
                                             if first_err.is_none() {
                                                 first_err = Some(err);
                                             }
