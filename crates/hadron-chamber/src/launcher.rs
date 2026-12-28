@@ -720,9 +720,7 @@ fn resolve_field_path_with_home(
                     if !hadron_dir.exists() {
                         let _ = std::fs::create_dir_all(&hadron_dir);
                     }
-                    if !hadron_field.exists() {
-                        let _ = std::fs::File::create(&hadron_field);
-                    }
+                    let _ = ensure_field_file_exists(&hadron_field);
                     Some(hadron_field.to_string_lossy().to_string())
                 }
             } else {
@@ -761,9 +759,7 @@ fn resolve_field_path_with_home(
                             let _ = std::fs::create_dir_all(&hadron_dir);
                         }
                         let default_field = hadron_dir.join("field.jsonl");
-                        if !default_field.exists() {
-                            let _ = std::fs::File::create(&default_field);
-                        }
+                        let _ = ensure_field_file_exists(&default_field);
                         Some(default_field.to_string_lossy().to_string())
                     }
                     crate::config::StartupBehavior::CurrentDir
@@ -776,12 +772,24 @@ fn resolve_field_path_with_home(
                     let _ = std::fs::create_dir_all(hadron_dir);
                 }
                 let default_field = hadron_dir.join("field.jsonl");
-                if !default_field.exists() {
-                    let _ = std::fs::File::create(&default_field);
-                }
+                let _ = ensure_field_file_exists(&default_field);
                 Some(default_field.to_string_lossy().to_string())
             }
         }
+    }
+}
+
+/// Creates `path` atomically only when it does not yet exist, preventing concurrent
+/// startup races from truncating an already-populated `field.jsonl` to zero bytes.
+fn ensure_field_file_exists(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -857,6 +865,42 @@ mod tests {
             tmp.path().join(".hadron").join("field.jsonl").exists(),
             "a bare run creates the field it resolves to"
         );
+    }
+
+    #[test]
+    fn ensure_field_file_exists_creates_missing_without_truncating_existing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let field = tmp.path().join("field.jsonl");
+
+        ensure_field_file_exists(&field).unwrap();
+        assert_eq!(std::fs::metadata(&field).unwrap().len(), 0);
+
+        let sentinel = "{\"kind\":\"status\"}\n";
+        std::fs::write(&field, sentinel).unwrap();
+
+        ensure_field_file_exists(&field).unwrap();
+        assert_eq!(std::fs::read_to_string(&field).unwrap(), sentinel);
+
+        // Also confirm resolve_field_path_in preserves an existing field.jsonl for both
+        // explicit directory arguments and bare cwd resolution.
+        let repo = tmp.path().join("repo");
+        let hadron_dir = repo.join(".hadron");
+        std::fs::create_dir_all(&hadron_dir).unwrap();
+        let repo_field = hadron_dir.join("field.jsonl");
+        std::fs::write(&repo_field, sentinel).unwrap();
+
+        let repo_arg = repo.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_field_path_in(tmp.path(), &["hadron".into(), repo_arg]),
+            Some(repo_field.to_string_lossy().to_string())
+        );
+        assert_eq!(std::fs::read_to_string(&repo_field).unwrap(), sentinel);
+
+        assert_eq!(
+            resolve_field_path_in(&repo, &["hadron".into()]),
+            Some(repo_field.to_string_lossy().to_string())
+        );
+        assert_eq!(std::fs::read_to_string(&repo_field).unwrap(), sentinel);
     }
 
     /// Two different directories are two different swarms. Nothing is shared between

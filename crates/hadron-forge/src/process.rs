@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, RwLock};
 
 use crate::exec::{arg_is_jailed, kill_process_group, Program};
@@ -23,6 +23,11 @@ use crate::file::{ForgeError, Root};
 
 /// Maximum lines kept per process in the log ring-buffer.
 pub const MAX_RING_BUFFER_LINES: usize = 5_000;
+
+/// Maximum byte length retained for a single stdout/stderr log line.
+pub const MAX_LOG_LINE_BYTES: usize = 256 * 1024;
+
+const TRUNCATED_LINE_SUFFIX: &str = " [truncated]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogStream {
@@ -157,48 +162,12 @@ impl ProcessManager {
 
         // Stdout reader task
         if let Some(stdout_pipe) = stdout {
-            let logs_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout_pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let mut lg = logs_clone.write().await;
-                    if lg.len() >= MAX_RING_BUFFER_LINES {
-                        lg.pop_front();
-                    }
-                    lg.push_back(LogEntry {
-                        timestamp_ms: ts,
-                        stream: LogStream::Stdout,
-                        line,
-                    });
-                }
-            });
+            spawn_log_reader(stdout_pipe, LogStream::Stdout, Arc::clone(&logs));
         }
 
         // Stderr reader task
         if let Some(stderr_pipe) = stderr {
-            let logs_clone = Arc::clone(&logs);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr_pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let mut lg = logs_clone.write().await;
-                    if lg.len() >= MAX_RING_BUFFER_LINES {
-                        lg.pop_front();
-                    }
-                    lg.push_back(LogEntry {
-                        timestamp_ms: ts,
-                        stream: LogStream::Stderr,
-                        line,
-                    });
-                }
-            });
+            spawn_log_reader(stderr_pipe, LogStream::Stderr, Arc::clone(&logs));
         }
 
         // Child process waiter task
@@ -368,6 +337,105 @@ impl ProcessManager {
     }
 }
 
+fn spawn_log_reader<R: AsyncRead + Unpin + Send + 'static>(
+    pipe: R,
+    stream: LogStream,
+    logs: Arc<RwLock<VecDeque<LogEntry>>>,
+) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        while let Ok(Some(truncated)) =
+            read_bounded_async_line(&mut reader, MAX_LOG_LINE_BYTES, &mut buf).await
+        {
+            let line = format_log_line(&buf, truncated);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let mut lg = logs.write().await;
+            if lg.len() >= MAX_RING_BUFFER_LINES {
+                lg.pop_front();
+            }
+            lg.push_back(LogEntry {
+                timestamp_ms: ts,
+                stream,
+                line,
+            });
+        }
+    });
+}
+
+/// Reads a single `\n`-delimited line from `reader` while capping buffered bytes at
+/// `max_bytes`. Any bytes beyond `max_bytes` are drained through the next `\n` (or EOF)
+/// so newline-less bursts cannot grow memory without bound and the next call aligns cleanly.
+async fn read_bounded_async_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    // Retain one extra byte so an exact-length line ending in `\r\n` strips `\r` without truncating.
+    let cap = max_bytes.saturating_add(1);
+    let mut truncated = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !truncated {
+                return Ok(None);
+            }
+            if buf.len() > max_bytes {
+                buf.truncate(max_bytes);
+                truncated = true;
+            }
+            return Ok(Some(truncated));
+        }
+
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let piece = &chunk[..pos];
+            if !truncated {
+                let remaining = cap.saturating_sub(buf.len());
+                if piece.len() > remaining {
+                    buf.extend_from_slice(&piece[..remaining]);
+                    truncated = true;
+                } else {
+                    buf.extend_from_slice(piece);
+                }
+            }
+            reader.consume(pos + 1);
+            if !truncated && buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            if buf.len() > max_bytes {
+                buf.truncate(max_bytes);
+                truncated = true;
+            }
+            return Ok(Some(truncated));
+        }
+
+        let len = chunk.len();
+        if !truncated {
+            let remaining = cap.saturating_sub(buf.len());
+            if len > remaining {
+                buf.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn format_log_line(buf: &[u8], truncated: bool) -> String {
+    let mut line = String::from_utf8_lossy(buf).into_owned();
+    if truncated {
+        line.push_str(TRUNCATED_LINE_SUFFIX);
+    }
+    line
+}
+
 /// Build the jailed background command for `prog` in `cwd`. When `cwd` is a WSL UNC path
 /// the command runs through `wsl.exe`, which only forwards variables named in `WSLENV`,
 /// so `GIT_TERMINAL_PROMPT` and every caller-supplied variable are listed there —
@@ -458,5 +526,70 @@ mod tests {
 
         assert!(manager.get_logs(999, None, None).await.is_err());
         assert!(manager.kill(999).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_async_line_reader_truncates_and_drains_oversized_lines() {
+        let input = b"short\r\nabcdefghij\n1234\r\r\n123456\ntail";
+        let mut reader = BufReader::with_capacity(3, &input[..]);
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_async_line(&mut reader, 5, &mut buf).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(format_log_line(&buf, false), "short");
+
+        assert_eq!(
+            read_bounded_async_line(&mut reader, 5, &mut buf).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(format_log_line(&buf, true), "abcde [truncated]");
+
+        assert_eq!(
+            read_bounded_async_line(&mut reader, 5, &mut buf).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(format_log_line(&buf, false), "1234\r");
+
+        assert_eq!(
+            read_bounded_async_line(&mut reader, 5, &mut buf).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(format_log_line(&buf, true), "12345 [truncated]");
+
+        assert_eq!(
+            read_bounded_async_line(&mut reader, 5, &mut buf).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(format_log_line(&buf, false), "tail");
+
+        assert_eq!(
+            read_bounded_async_line(&mut reader, 5, &mut buf).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_log_reader_caps_newline_less_burst_and_marks_truncation() {
+        let mut data = vec![b'a'; MAX_LOG_LINE_BYTES + 1024];
+        data.extend_from_slice(b"\nnext-line\n");
+        let logs = Arc::new(RwLock::new(VecDeque::new()));
+        spawn_log_reader(std::io::Cursor::new(data), LogStream::Stdout, Arc::clone(&logs));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let len = logs.read().await.len();
+            if len == 2 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let lg = logs.read().await;
+        assert_eq!(lg.len(), 2, "expected truncated line plus following line");
+        assert_eq!(lg[0].line.len(), MAX_LOG_LINE_BYTES + TRUNCATED_LINE_SUFFIX.len());
+        assert!(lg[0].line.ends_with(TRUNCATED_LINE_SUFFIX));
+        assert_eq!(lg[1].line, "next-line");
     }
 }

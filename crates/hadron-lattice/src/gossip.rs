@@ -6,9 +6,12 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Maximum byte length accepted for a single NDJSON line in `gossip/bus.ndjson`.
+pub const MAX_GOSSIP_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -56,37 +59,45 @@ impl GossipBus {
         })
     }
 
-    /// Appends a message to the gossip log.
+    /// Appends a message to the gossip log with a single `write_all` call.
     pub fn publish(&self, msg: &GossipMessage) -> io::Result<()> {
-        let serialized = serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut line = serde_json::to_string(msg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.bus_file)?;
-        writeln!(file, "{serialized}")?;
+        file.write_all(line.as_bytes())?;
         Ok(())
     }
 
     /// Reads all gossip messages from the start or after a given line offset.
     pub fn read_messages(&self, start_offset: usize) -> io::Result<(Vec<GossipMessage>, usize)> {
-        if !self.bus_file.is_file() {
-            return Ok((Vec::new(), 0));
-        }
+        let file = match fs::File::open(&self.bus_file) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(err) => return Err(err),
+        };
 
-        let file = fs::File::open(&self.bus_file)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
+        let mut line_buf = Vec::new();
         let mut messages = Vec::new();
         let mut count = 0;
+        let mut ix = 0usize;
 
-        for (ix, line) in reader.lines().enumerate() {
+        while let Some(truncated) =
+            read_bounded_line(&mut reader, MAX_GOSSIP_LINE_BYTES, &mut line_buf)?
+        {
             count = ix + 1;
-            if ix >= start_offset {
-                if let Ok(l) = line {
-                    if let Ok(msg) = serde_json::from_str::<GossipMessage>(&l) {
+            if ix >= start_offset && !truncated {
+                if let Ok(text) = std::str::from_utf8(&line_buf) {
+                    if let Ok(msg) = serde_json::from_str::<GossipMessage>(text) {
                         messages.push(msg);
                     }
                 }
             }
+            ix += 1;
         }
 
         Ok((messages, count))
@@ -154,6 +165,60 @@ impl GossipBus {
     }
 }
 
+/// Reads a single `\n`-delimited line bounded to `max_bytes`.
+///
+/// Returns `Ok(None)` at EOF, `Ok(Some(false))` for a complete line stored in `buf`
+/// (without trailing `\r`/`\n`), and `Ok(Some(true))` when the line exceeded `max_bytes`
+/// (draining the remainder through `\n` or EOF so the next call aligns on a record boundary).
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    // Allow up to `max_bytes + 2` so an exact-length line ending in `\r\n` is accepted intact.
+    let limit = (max_bytes as u64).saturating_add(2);
+    let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+            return Ok(Some(true));
+        }
+        return Ok(Some(false));
+    }
+
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        drain_until_newline(reader)?;
+        return Ok(Some(true));
+    }
+
+    Ok(Some(false))
+}
+
+fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +253,110 @@ mod tests {
         let (msgs, count) = bus.read_messages(0).unwrap();
         assert_eq!(msgs.len(), 4); // touch-a, touch-b-read, collision-warn, touch-b-edit
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn test_gossip_bus_missing_file_returns_empty_and_dir_errors() {
+        let tmp = tempdir().unwrap();
+        let bus = GossipBus::new(tmp.path()).unwrap();
+        assert_eq!(bus.read_messages(0).unwrap(), (Vec::new(), 0));
+
+        // Replacing bus.ndjson with a directory must surface an error rather than
+        // masquerading as an empty bus via an `is_file()` pre-check.
+        fs::create_dir_all(&bus.bus_file).unwrap();
+        assert!(bus.read_messages(0).is_err());
+    }
+
+    #[test]
+    fn test_gossip_bus_publish_writes_single_newline_terminated_record() {
+        let tmp = tempdir().unwrap();
+        let bus = GossipBus::new(tmp.path()).unwrap();
+        let msg = GossipMessage {
+            quark: "alpha".to_string(),
+            timestamp: Utc::now(),
+            payload: GossipPayload::Heartbeat {
+                status: "ok".to_string(),
+            },
+        };
+        bus.publish(&msg).unwrap();
+
+        let raw = hadron_lattice_read_bus(&bus.bus_file);
+        assert!(raw.ends_with('\n'), "published line must end with newline");
+        assert_eq!(raw.lines().count(), 1);
+        let parsed: GossipMessage = serde_json::from_str(raw.trim_end()).unwrap();
+        assert_eq!(parsed, msg);
+    }
+
+    fn hadron_lattice_read_bus(path: &Path) -> String {
+        crate::json_store::read_bounded_utf8(path, 2 * MAX_GOSSIP_LINE_BYTES).unwrap()
+    }
+
+    #[test]
+    fn test_gossip_bus_skips_oversized_line_and_reads_following_record() {
+        let tmp = tempdir().unwrap();
+        let bus = GossipBus::new(tmp.path()).unwrap();
+
+        let msg1 = GossipMessage {
+            quark: "first".to_string(),
+            timestamp: Utc::now(),
+            payload: GossipPayload::Heartbeat {
+                status: "before".to_string(),
+            },
+        };
+        let msg2 = GossipMessage {
+            quark: "second".to_string(),
+            timestamp: Utc::now(),
+            payload: GossipPayload::Heartbeat {
+                status: "after".to_string(),
+            },
+        };
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&bus.bus_file)
+            .unwrap();
+        let mut line1 = serde_json::to_string(&msg1).unwrap();
+        line1.push('\n');
+        file.write_all(line1.as_bytes()).unwrap();
+        let oversized = vec![b'x'; MAX_GOSSIP_LINE_BYTES + 4096];
+        file.write_all(&oversized).unwrap();
+        file.write_all(b"\n").unwrap();
+        let mut line2 = serde_json::to_string(&msg2).unwrap();
+        line2.push('\n');
+        file.write_all(line2.as_bytes()).unwrap();
+        drop(file);
+
+        let (msgs, count) = bus.read_messages(0).unwrap();
+        assert_eq!(count, 3, "count must include the skipped oversized line");
+        assert_eq!(msgs, vec![msg1, msg2.clone()]);
+
+        let (tail, tail_count) = bus.read_messages(2).unwrap();
+        assert_eq!(tail_count, 3);
+        assert_eq!(tail, vec![msg2]);
+    }
+
+    #[test]
+    fn test_read_bounded_line_edges() {
+        let data = b"exact\r\nabcdefgh\n1234\r\r\n123456\nlast";
+        let mut reader = BufReader::with_capacity(3, &data[..]);
+        let mut buf = Vec::new();
+
+        assert_eq!(read_bounded_line(&mut reader, 5, &mut buf).unwrap(), Some(false));
+        assert_eq!(buf, b"exact");
+
+        assert_eq!(read_bounded_line(&mut reader, 5, &mut buf).unwrap(), Some(true));
+        assert_eq!(buf, b"abcde");
+
+        assert_eq!(read_bounded_line(&mut reader, 5, &mut buf).unwrap(), Some(false));
+        assert_eq!(buf, b"1234\r");
+
+        assert_eq!(read_bounded_line(&mut reader, 5, &mut buf).unwrap(), Some(true));
+        assert_eq!(buf, b"12345");
+
+        assert_eq!(read_bounded_line(&mut reader, 5, &mut buf).unwrap(), Some(false));
+        assert_eq!(buf, b"last");
+
+        assert_eq!(read_bounded_line(&mut reader, 5, &mut buf).unwrap(), None);
     }
 }
