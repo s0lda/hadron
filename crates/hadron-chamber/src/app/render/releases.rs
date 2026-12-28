@@ -23,6 +23,18 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.28",
+        date: Some("2026-12-28"),
+        added: &[
+            "Expanded Unbounded Stream Read Guard (hadron-gatekeeper): Extended UnboundedStreamReadTracker in InvariantLinter to block raw production .next_line(, BufReader::new/with_capacity .lines() chains/bindings, and async .wait_with_output().await while keeping str::lines(), .take(MAX), waivers, and #[cfg(test)] exempt, backed by a workspace-wide zero-false-positive regression test",
+        ],
+        changed: &[],
+        fixed: &[
+            "ProcessRunner Stdout/Usage Preservation & Bounded Pipe Reads (hadron-gluon): Fixed tokio::select! dropping collected stdout and token usage when a grandchild holds stdout open past child exit, and replaced all streaming next_line() loops and non-streaming wait_with_output().await with bounded readers (16 MiB/line, 32 MiB stdout, 256 KiB stderr tail) plus strip_wsl_noise on all error exits",
+            "Bounded GossipBus/Process Log Readers & Atomic field.jsonl Creation (hadron-lattice, hadron-forge, hadron-chamber): Made GossipBus::publish single-write_all line-atomic with a 1 MiB bounded line reader and NotFound-only empty handling, capped BackgroundProcessManager log lines to 256 KiB per line, and replaced launcher.rs startup File::create TOCTOU races with create_new(true) ensure_field_file_exists",
+        ],
+    },
+    Release {
         version: "0.34.27",
         date: Some("2026-12-28"),
         added: &[

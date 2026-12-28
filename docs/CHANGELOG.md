@@ -5,6 +5,21 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.28] - 2026-12-28
+
+### Added
+- **Expanded `Unbounded Stream Read Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Extended `UnboundedStreamReadTracker` to block raw production `.next_line(`, `BufReader::new`/`BufReader::with_capacity` `.lines()` (inline, multi-line chains, and tracked bindings with shadow cleanup), and async `.wait_with_output().await` (inline and multi-line with identifier-boundary `.await` checks), while keeping `str::lines()`, `.take(MAX)` bounds, sync `.wait_with_output()`, comments, strings, `hadron-allow(unbounded-stream-read-guard)` waivers, and `#[cfg(test)]` exempt, backed by unit tests and a workspace-wide zero-false-positive regression scan across all production `.rs` files in `crates/`.
+
+### Fixed
+- **Preserved `ProcessRunner` Stdout/Usage Across Child-Exit Grace & Bounded All Pipe/Output Reads (`hadron-gluon`)**:
+  - Fixed the `tokio::select!` cancellation bug in `ProcessRunner::run` and `ProcessRunner::run_streaming` where a child exiting while a grandchild held stdout open dropped already-collected stdout and token usage; accumulators (`stdout_accumulated`, `usage`, `aborted_early`, `BoundedTailBuffer`) now live outside the cancelled futures and reuse `child_exit` in `finish_child_status`.
+  - Replaced both unbounded streaming `BufReader::new(pipe).lines().next_line().await` loops and the unbounded non-streaming `child.wait_with_output().await` call with bounded readers (`MAX_SUBPROCESS_LINE_BYTES = 16 MiB` per line with `64 KiB` remainder draining, `MAX_SUBPROCESS_STDOUT_BYTES = 32 MiB` UTF-8-safe cap, `MAX_SUBPROCESS_STDERR_BYTES = 256 KiB` tail cap) plus `wait_child_bounded` and `strip_wsl_noise` on all non-zero exits.
+- **Bounded `GossipBus` / `BackgroundProcessManager` Log Readers & Atomic `field.jsonl` Creation (`hadron-lattice`, `hadron-forge`, `hadron-chamber`)**:
+  - Replaced `writeln!` in `GossipBus::publish` with a single `write_all` call including trailing `\n` (atomic line append), removed the `is_file()` TOCTOU check in `read_messages` (returning empty only on `ErrorKind::NotFound`), and replaced unbounded `BufReader::lines()` with a `1 MiB` per-line bounded reader (`MAX_GOSSIP_LINE_BYTES`) with zero-allocation remainder draining.
+  - Replaced both unbounded `BufReader::new(pipe).lines().next_line().await` loops in `BackgroundProcessManager` (`hadron-forge/src/process.rs`) with a shared `256 KiB` per-line bounded async reader (`MAX_LOG_LINE_BYTES`) so newline-less bursts cannot OOM.
+  - Replaced all 3 startup `if !field.exists() { File::create(&field) }` sites in `hadron-chamber/src/launcher.rs` with SSOT `ensure_field_file_exists` (`OpenOptions::create_new(true).write(true)`, ignoring `ErrorKind::AlreadyExists`), eliminating concurrent startup `field.jsonl` truncation races.
+
 ## [0.34.27] - 2026-12-28
 
 ### Added
