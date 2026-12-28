@@ -5,6 +5,18 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.30] - 2026-12-28
+
+### Fixed
+- **Forge Root-Jail Hardening, Symlink Containment & Template Validation (`hadron-forge`, `hadron-chamber`)**:
+  - Enforced `resolve_jailed_path` / `resolve_jailed_path_for_write` and `symlink_metadata` symlink-skipping across `research.rs` (`read_research`, `list_research`, `write_research` with slug validation), `scaffold.rs` (`detect_project_stack`, `audit_manifest_dependencies`, `add_dependencies`, `init_template_files` replacing the bypassable lexical `starts_with` check, plus `validate_project_name` and `validate_dependency_spec` against TOML/JSON/HTML/JS injection), `tree_checkpoint.rs` (`validate_checkpoint_id`, `resolve_checkpoint_dir`, `meta.id == dir_name` verification, symlink-safe `collect_files`/`restore_checkpoint`, and error-propagating `prune_checkpoints`), `security_audit.rs` (`target_paths` & recursive scan), and `gate.rs` (`verify_screenshots.check_dir`).
+  - Switched mutated/output file targets in `ast_rewrite.rs`, `flamegraph.rs`, and `profile_runner.rs` onto `resolve_jailed_path_for_write` so `ReadOnly` external roots cannot be written while preserving read-only scans and dry-runs.
+  - Replaced remaining 8-byte hash slices in `hadron-forge/src/git_bisect.rs` and `hadron-chamber/src/vcs/branches.rs` with UTF-8-safe `.chars().take(8)`.
+- **Waiver Raw-String Parsing, Linter SSOT, Bounded Subprocess Pipes & Daemon Bounds (`hadron-gatekeeper`, `hadron-lattice`, `hadron-gluon`)**:
+  - Updated `waiver.rs::extract_line_comment` to skip Rust raw string literals (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`, including unclosed multi-line openings) so `#`/`//` inside raw strings cannot spoof `hadron-allow(...)` waivers while preserving genuine trailing comments, and gated `InvariantLinter` Rule 2 (`One Font Family`) on `is_prod_rs` reusing `red_team::has_css_font_family_stack`.
+  - Hardened `hadron-lattice/src/sys/process.rs::run_bounded_inner` with a `16 MiB` per-pipe capture cap (`MAX_BOUNDED_OUTPUT_BYTES`) with remainder draining to prevent pipe deadlocks and replaced the detached `wait_with_output()` thread with `try_wait()` polling + `kill_process_group` + `reap_child_bounded`; fixed the Windows verbatim prefix typo (`r"\\?\"`) in `sys/inspect.rs`.
+  - Bounded `RpcServer` (`rpc_server/server.rs`) with `MAX_RPC_CONNECTIONS = 64`, a `60s` unsubscribed idle read timeout, and `10s` write/flush timeouts while keeping subscribed heartbeat connections alive; capped `adapter/local.rs::fetch_models` responses to `8 MiB` via `read_bounded_json`; reset `FieldWatcher` bridge `last_offset` to `0` on `field.jsonl` truncation in `daemon.rs`; and made `cli/mod.rs` `gluon.lock` PID writes single-`write_all` with a kept lock handle and Windows non-WSL-UNC `FILE_SHARE_READ` writer exclusivity.
+
 ## [0.34.29] - 2026-12-28
 
 ### Fixed

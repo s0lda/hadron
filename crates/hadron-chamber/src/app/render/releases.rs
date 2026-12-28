@@ -23,6 +23,16 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.30",
+        date: Some("2026-12-28"),
+        added: &[],
+        changed: &[],
+        fixed: &[
+            "Forge Root-Jail Hardening, Symlink Containment & Template Validation (hadron-forge, hadron-chamber): Enforced resolve_jailed_path / resolve_jailed_path_for_write and symlink_metadata skipping across research, scaffold (removing bypassable lexical starts_with and adding project/dependency injection validation), tree_checkpoint (ID validation, symlink-safe restore, error-propagating prune), security_audit, gate, ast_rewrite, flamegraph, and profile_runner, plus UTF-8-safe 8-char hash slicing in git_bisect.rs and vcs/branches.rs",
+            "Waiver Raw-String Parsing, Linter SSOT, Bounded Subprocess Pipes & Daemon Bounds (hadron-gatekeeper, hadron-lattice, hadron-gluon): Blocked raw-string hadron-allow spoofing in waiver.rs, gated InvariantLinter One Font Family on is_prod_rs via red_team::has_css_font_family_stack, capped run_bounded pipes to 16 MiB with draining and try_wait reaping, fixed inspect.rs Windows verbatim prefix typo, added RpcServer limits (64 conns, 60s idle, 10s write), capped fetch_models to 8 MiB, reset FieldWatcher offset on truncation, and hardened gluon.lock writes & Windows exclusivity",
+        ],
+    },
+    Release {
         version: "0.34.29",
         date: Some("2026-12-28"),
         added: &[],
