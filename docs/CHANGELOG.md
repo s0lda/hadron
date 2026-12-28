@@ -5,6 +5,22 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.31] - 2026-12-28
+
+### Added
+- **`Forge Root Jail Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Promoted `Forge Root Jail Guard` (`crates/hadron-gatekeeper/src/invariant_linter/{mod,guards,tests}.rs`) blocking raw `root.path().join(`, `self.root.path().join(`, and `self.root.join(` across `crates/hadron-forge/src/` outside SSOT `file.rs` and allowlisted hardcoded marker probes, backed by unit tests and a workspace-wide zero-false-positive regression scan.
+
+### Fixed
+- **Bounded Daemon Caches, Channels, ACP Streaming Dedup/Buffers & Rewrite Detection (`hadron-gluon`, `hadron-lattice`, `hadron-chamber`)**:
+  - Added SSOT `hadron_lattice::io::read_event_count` (zero-clone incremental count) and `read_first_line_fingerprint` (`64 KiB` bounded probe) with an LRU-capped `field_cache` (`16` entries); wired `daemon.rs` and `rpc_server/dispatcher.rs` count reads to it and tracked `first_line` fingerprints in `daemon.rs::poll_field_append_for_bridge` so same-or-larger `replace_events` rewrites reset `last_offset = 0`.
+  - Throttled ACP streaming draft dedup (`200ms`) outside `transcript.lock()` (skipping when `live` is `None`), capped streaming `buf` to `MAX_TRANSCRIPT_BYTES` (`16 MiB`, UTF-8-safe head+tail preserving final `@mention`/reports), capped Pass 3 lookback in `adapter/telemetry.rs::deduplicate_turn_message` to `256` lines, and replaced unbounded `turns`/`cancels` channels with bounded `channel(4)` / coalesced `channel(1)` + `try_send`.
+  - Converted `engine/nucleus.rs` `NOTE_CACHE` to `Arc<ParsedNote>` with entry/byte LRU caps (`512` entries / `32 MiB`), skipped sticky-caching empty notes on transient read errors, and eliminated double `read_and_parse_note` per non-pinned lesson in `rank_lessons`.
+  - Switched `watch.rs` to `sync_channel(1)` + `try_send(())`, capped `snapshot.rs` `main_repo_root` cache (`128` entries + missing-`.git` eviction) and `hadron-chamber/src/vcs/diff.rs` `MERGED_CACHE` (`2048` entries), and stabilized `rpc_server` `ECONNRESET` cap-test and Windows CI `engine::tests` timing flakes.
+- **Final `hadron-forge` Root-Jail Closure & Comment-Safe `RedTeamAuditor` (`hadron-forge`, `hadron-gatekeeper`)**:
+  - Enforced `resolve_jailed_path` / `resolve_jailed_path_for_write`, `Component::Prefix` rejection, strict `.hadron/screenshots` and `.hadron/docs/{specs,plans}` canonical containment, `symlink_metadata` symlink-skipping, and `fs::remove_file` error propagation across `screenshot.rs` and `spec_compiler.rs`, and removed dead unjailed `research_dir_of` from `research.rs`.
+  - Stripped `//` and inline `/* ... */` comments (preserving string literals) in `RedTeamAuditor` before Checks 2, 3, 4, 6, and 7 while keeping raw secret scanning and `hadron-allow(...)` waiver checks intact.
+
 ## [0.34.30] - 2026-12-28
 
 ### Fixed
