@@ -391,6 +391,18 @@ pub(super) fn seed_quota(dir: Option<&std::path::Path>, quark: &QuarkId) -> Vec<
     dir.map(|d| hadron_lattice::quota::load(d, quark)).unwrap_or_default()
 }
 
+/// Update the cached `(used, size)` context pair and return `true` only when
+/// the value actually changed (used to avoid refreshing liveness heartbeats on
+/// duplicate `UsageUpdate` notifications).
+fn update_context_if_changed(slot: &Mutex<Option<(u64, u64)>>, next: (u64, u64)) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == Some(next) {
+        return false;
+    }
+    *guard = Some(next);
+    true
+}
+
 /// Merge a freshly-seen bucket into the accumulator — refining an existing
 /// bucket of the same key rather than duplicating it, same rule the pump
 /// already followed — and persist the result so the *next* boot can see it.
@@ -1185,10 +1197,13 @@ impl super::AcpQuark {
                                         // Real context numbers, including the window SIZE
                                         // — which the claude CLI never reports.
                                         SessionUpdate::UsageUpdate(u) => {
-                                            *context.lock().unwrap_or_else(|e| e.into_inner()) =
-                                                Some((u.used, u.size));
-                                            if let Some(feed) = &live {
-                                                let _ = live::touch_heartbeat(&feed.dir, &feed.quark);
+                                            if update_context_if_changed(&context, (u.used, u.size)) {
+                                                if let Some(feed) = &live {
+                                                    let _ = live::touch_heartbeat(
+                                                        &feed.dir,
+                                                        &feed.quark,
+                                                    );
+                                                }
                                             }
                                             if let Some(bucket) =
                                                 u.meta.as_ref().and_then(parse_claude_rate_limit)
@@ -1292,14 +1307,10 @@ impl super::AcpQuark {
                                                 }
                                             }
                                         }
-                                        // Everything else (user echoes, tool-call updates,
-                                        // command lists, mode changes) is protocol
-                                        // bookkeeping with nothing for a human to read.
-                                        _ => {
-                                            if let Some(feed) = &live {
-                                                let _ = live::touch_heartbeat(&feed.dir, &feed.quark);
-                                            }
-                                        }
+                                        // Everything else (user echoes, command lists,
+                                        // mode changes) is protocol bookkeeping and must
+                                        // not refresh the liveness heartbeat.
+                                        _ => {}
                                     }
                                     Ok(())
                                 }
@@ -2216,6 +2227,19 @@ mod tests {
             imgs_hadron.is_empty(),
             "symlinked .hadron/screenshots/ dir pointing outside repo_root must be rejected"
         );
+    }
+
+    #[test]
+    fn update_context_if_changed_only_reports_changes() {
+        let slot = Mutex::new(None);
+        assert!(super::update_context_if_changed(&slot, (100, 1000)));
+        assert_eq!(*slot.lock().unwrap(), Some((100, 1000)));
+        // Identical usage update must not trigger a heartbeat refresh.
+        assert!(!super::update_context_if_changed(&slot, (100, 1000)));
+        // Changed used or window size must trigger a heartbeat refresh.
+        assert!(super::update_context_if_changed(&slot, (150, 1000)));
+        assert!(super::update_context_if_changed(&slot, (150, 2000)));
+        assert!(!super::update_context_if_changed(&slot, (150, 2000)));
     }
 }
 

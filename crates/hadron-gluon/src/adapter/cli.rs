@@ -15,6 +15,16 @@ use crate::adapter::runner::{reply_to_outcome, CliInvocation, CliRunner, Redacte
 use crate::quark::Quark;
 
 const MODEL_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+const CLI_SILENT_HEARTBEAT_GRACE_SECS: u64 = 180;
+const CLI_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn should_touch_cli_heartbeat(
+    in_error: bool,
+    since_last_stdout: std::time::Duration,
+    grace: std::time::Duration,
+) -> bool {
+    !in_error && since_last_stdout < grace
+}
 
 /// Probe available models from a CLI binary by executing its `model_probe` spec.
 pub fn probe_cli_models(spec: &CliSpec) -> anyhow::Result<ModelSelector> {
@@ -1176,16 +1186,28 @@ impl<R: CliRunner> CliQuark<R> {
         let mut watchdog_diag: Option<String> = None;
         let mut last_publish: Option<Instant> = None;
         let mut last_heartbeat: Option<Instant> = None;
+        let heartbeat_origin = Instant::now();
+        let last_stdout_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_stdout_for_line = std::sync::Arc::clone(&last_stdout_ms);
         let in_error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let in_error_for_line = std::sync::Arc::clone(&in_error_flag);
         let heartbeat_task = dir.as_ref().map(|d| {
             let dir_bg = d.clone();
             let qid_bg = quark_id.clone();
             let err_bg = std::sync::Arc::clone(&in_error_flag);
+            let last_stdout_bg = std::sync::Arc::clone(&last_stdout_ms);
             tokio::spawn(async move {
+                let grace = std::time::Duration::from_secs(CLI_SILENT_HEARTBEAT_GRACE_SECS);
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    if !err_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(CLI_HEARTBEAT_INTERVAL).await;
+                    let now_ms = heartbeat_origin.elapsed().as_millis() as u64;
+                    let last_ms = last_stdout_bg.load(std::sync::atomic::Ordering::Relaxed);
+                    let silence = std::time::Duration::from_millis(now_ms.saturating_sub(last_ms));
+                    if should_touch_cli_heartbeat(
+                        err_bg.load(std::sync::atomic::Ordering::Relaxed),
+                        silence,
+                        grace,
+                    ) {
                         let _ = live::touch_heartbeat(&dir_bg, &qid_bg);
                     }
                 }
@@ -1225,6 +1247,12 @@ impl<R: CliRunner> CliQuark<R> {
             }
             let is_error = acc.in_error_state();
             in_error_for_line.store(is_error, std::sync::atomic::Ordering::Relaxed);
+            if !line.trim().is_empty() && !is_error {
+                last_stdout_for_line.store(
+                    heartbeat_origin.elapsed().as_millis() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             if acc.error_step_count() >= 3 {
                 return false;
             }
@@ -3900,5 +3928,45 @@ AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.
 
         assert!(outcome.cancelled);
         assert!(outcome.message.is_none());
+    }
+
+    #[test]
+    fn cli_heartbeat_respects_error_state_and_silence_grace_with_resumption() {
+        let grace = std::time::Duration::from_secs(super::CLI_SILENT_HEARTBEAT_GRACE_SECS);
+        assert_eq!(super::CLI_SILENT_HEARTBEAT_GRACE_SECS, 180);
+        // Active output / within initial grace refreshes heartbeat.
+        assert!(super::should_touch_cli_heartbeat(
+            false,
+            std::time::Duration::from_secs(0),
+            grace
+        ));
+        assert!(super::should_touch_cli_heartbeat(
+            false,
+            std::time::Duration::from_secs(179),
+            grace
+        ));
+        // Silence reaching grace cuts off background heartbeats so stall watchdog fires.
+        assert!(!super::should_touch_cli_heartbeat(
+            false,
+            std::time::Duration::from_secs(180),
+            grace
+        ));
+        assert!(!super::should_touch_cli_heartbeat(
+            false,
+            std::time::Duration::from_secs(600),
+            grace
+        ));
+        // Error state suppresses heartbeats even with fresh stdout.
+        assert!(!super::should_touch_cli_heartbeat(
+            true,
+            std::time::Duration::from_secs(0),
+            grace
+        ));
+        // New healthy stdout resets silence to 0 and resumes heartbeats.
+        assert!(super::should_touch_cli_heartbeat(
+            false,
+            std::time::Duration::from_secs(1),
+            grace
+        ));
     }
 }

@@ -216,6 +216,27 @@ impl Drop for ChildProcessGuard {
     }
 }
 
+/// Maximum subprocess wait time after stdout/stderr completion or kill signal.
+const CHILD_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn wait_child_bounded(
+    child: &mut tokio::process::Child,
+    child_guard: &mut ChildProcessGuard,
+    program: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<std::process::ExitStatus> {
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(res) => Ok(res?),
+        Err(_) => {
+            child_guard.kill_now();
+            let _ = child.start_kill();
+            Err(anyhow::anyhow!(
+                "{program} did not exit within {timeout:?} after wait/kill; process group killed"
+            ))
+        }
+    }
+}
+
 /// Maximum subprocess stderr tail bytes retained in memory.
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 256 * 1024;
 const STDERR_TRUNCATED_PREFIX: &str = "[stderr truncated; showing tail]\n";
@@ -489,7 +510,13 @@ impl CliRunner for ProcessRunner {
                     ((String::new(), None), String::new())
                 }
             };
-            let status = child.wait().await?;
+            let status = wait_child_bounded(
+                &mut child,
+                &mut child_guard,
+                &inv.program,
+                CHILD_WAIT_TIMEOUT,
+            )
+            .await?;
             child_guard.disarm();
             if !status.success() {
                 let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
@@ -644,14 +671,20 @@ impl CliRunner for ProcessRunner {
         };
         if aborted_early {
             child_guard.kill_now();
-            let _ = child.kill().await;
+            let _ = child.start_kill();
         }
         let stderr = tokio::time::timeout(std::time::Duration::from_millis(500), stderr_handle)
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
-        let status = child.wait().await?;
+        let status = wait_child_bounded(
+            &mut child,
+            &mut child_guard,
+            &inv.program,
+            CHILD_WAIT_TIMEOUT,
+        )
+        .await?;
         child_guard.disarm();
         if !status.success() {
             let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
@@ -1357,6 +1390,38 @@ mod tests {
         assert!(over.starts_with(super::STDERR_TRUNCATED_PREFIX), "got: {over}");
         assert!(over.ends_with("TAIL-QUOTA-429"), "got: {over}");
         assert_eq!(over.len(), super::STDERR_TRUNCATED_PREFIX.len() + 64);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_child_bounded_kills_stubborn_child_and_returns_timeout_error() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 60"]);
+        cmd.kill_on_drop(true);
+        cmd.as_std_mut().set_process_group_with_priority(false);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        let mut guard = super::ChildProcessGuard::new(Some(pid), None);
+
+        let err = super::wait_child_bounded(
+            &mut child,
+            &mut guard,
+            "fake-hang",
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .expect_err("sleeping child must time out");
+        let msg = err.to_string();
+        assert!(msg.contains("fake-hang"), "unexpected error: {msg}");
+        assert!(msg.contains("did not exit within"), "unexpected error: {msg}");
+
+        // Reap the killed child so wait_child_bounded's kill is confirmed.
+        let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .expect("killed child must be reapable promptly")
+            .expect("wait on killed child");
+        assert!(!status.success(), "timed-out child must have been killed");
+        assert_eq!(super::CHILD_WAIT_TIMEOUT, std::time::Duration::from_secs(10));
     }
 }
 

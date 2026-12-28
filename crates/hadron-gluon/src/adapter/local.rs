@@ -500,6 +500,17 @@ async fn ensure_chat_ok(resp: reqwest::Response, vendor: HttpVendor) -> anyhow::
 /// does with `Doing::Thinking`, but it is not something the model said to the
 /// swarm. The one exception is a model that never leaves its reasoning channel —
 /// then the thought IS the reply, because the alternative is an empty message.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn build_streaming_http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .build()
+        .map_err(Into::into)
+}
+
 async fn stream_chat(
     target: &HttpTarget,
     model: &str,
@@ -507,7 +518,7 @@ async fn stream_chat(
     tools: Option<&Value>,
     mut on_delta: impl FnMut(Doing, &str),
 ) -> anyhow::Result<(String, Vec<ToolCall>, hadron_lattice::Usage)> {
-    let client = reqwest::Client::new();
+    let client = build_streaming_http_client()?;
     let body = ChatRequest { model, messages, stream: true, tools };
     let mut full = String::new();
     let mut thought = String::new();
@@ -1875,6 +1886,14 @@ mod tests {
         assert!(outcome.cancelled);
         assert!(outcome.message.is_none());
         drop(server);
+    }
+
+    #[test]
+    fn build_streaming_http_client_succeeds_with_bounded_timeouts() {
+        assert_eq!(super::HTTP_CONNECT_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(super::HTTP_READ_TIMEOUT, Duration::from_secs(300));
+        super::build_streaming_http_client()
+            .expect("bounded streaming HTTP client must build cleanly");
     }
 }
 
