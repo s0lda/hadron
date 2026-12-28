@@ -23,6 +23,16 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.29",
+        date: Some("2026-12-28"),
+        added: &[],
+        changed: &[],
+        fixed: &[
+            "Bounded Local HTTP Streams/Errors, Atomic Sweep Logs & Stream Guard Tightening (hadron-gluon, hadron-gatekeeper): Bounded adapter/local.rs for_each_line (16 MiB/line, 64 MiB total) and ensure_chat_ok error bodies (64 KiB chunked bytes_stream), switched worktree.rs record_artifact_sweep to single write_all, and cleared UnboundedStreamReadTracker wait_with_output chains on comma-ended .await plus bounded_var stdin read_to_string checks",
+            "UTF-8 Slice Safety, SVG XML Escaping, Git Porcelain Parsing & Mock/VCR/Lock Bounds (hadron-forge, hadron-chamber, hadron-lattice): Preserved leading porcelain status spaces and UTF-8 slicing in blast_radius.rs and vcs/mod.rs, XML-escaped and char-truncated SVG flamegraphs, added 10s read timeout & 1000-entry FIFO cap to mock.rs, bounded VCR per-read slices, switched locks.rs PID writes to single write_all, and eliminated UTF-8 slice panics in config.rs, app/input.rs, release_sync.rs, and mermaid/parser.rs",
+        ],
+    },
+    Release {
         version: "0.34.28",
         date: Some("2026-12-28"),
         added: &[
