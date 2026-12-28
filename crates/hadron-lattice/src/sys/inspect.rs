@@ -3,6 +3,12 @@ const MAX_PROC_META_BYTES: usize = 64 * 1024;
 /// Bounded ceiling for `/proc/<pid>/{cmdline,environ}` pseudo-files.
 const MAX_PROC_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\` or `//?/`).
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(path: &str) -> &str {
+    path.trim_start_matches(r"\\?\").trim_start_matches("//?/")
+}
+
 /// Check if `pid` is currently alive and matches `expected_name`.
 pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
     #[cfg(unix)]
@@ -55,7 +61,7 @@ pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
 
             if success != 0 {
                 let path_str = String::from_utf16_lossy(&buf[..size as usize]);
-                let clean_path = path_str.trim_start_matches("\\?\\").trim_start_matches("//?/");
+                let clean_path = strip_windows_verbatim_prefix(&path_str);
                 return matches_process_image_name(clean_path, expected_name);
             }
             false
@@ -556,5 +562,21 @@ mod tests {
         // Unmatched path returns unchanged
         let plain_cwd = std::path::PathBuf::from("/home/user/project");
         assert_eq!(enrich_cmdline_with_worktree_and_env("cargo test", Some(&plain_cwd), None), "cargo test");
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_removes_extended_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Program Files\hadron\hadron-gluon.exe"),
+            r"C:\Program Files\hadron\hadron-gluon.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("//?/C:/hadron/hadron-gluon.exe"),
+            "C:/hadron/hadron-gluon.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\hadron\hadron-gluon.exe"),
+            r"C:\hadron\hadron-gluon.exe"
+        );
     }
 }

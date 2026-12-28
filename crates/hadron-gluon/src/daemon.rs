@@ -32,6 +32,28 @@ impl DaemonHook for NoopDaemonHook {
     }
 }
 
+/// Advance `last_offset` after a watcher notification, resetting to `0` if
+/// `field.jsonl` shrank below `last_offset` (e.g. `/clear` or truncation) so
+/// `RpcPushEvent::FieldAppended` push notifications never stall.
+fn poll_field_append_for_bridge(
+    field_path: &std::path::Path,
+    last_offset: &mut u64,
+) -> Option<(Vec<hadron_lattice::Event>, u64)> {
+    let mut reset = false;
+    if let Ok(meta) = std::fs::metadata(field_path) {
+        if meta.len() < *last_offset {
+            *last_offset = 0;
+            reset = true;
+        }
+    }
+    let (events, next_offset) = hadron_lattice::io::read_new(field_path, *last_offset).ok()?;
+    if reset || next_offset != *last_offset || !events.is_empty() {
+        *last_offset = next_offset;
+        return Some((events, next_offset));
+    }
+    None
+}
+
 impl Engine {
     /// Run as a persistent daemon: process the field to quiescence, then sleep
     /// until the field changes (notify) or `SAFETY_POLL` elapses, then process
@@ -90,18 +112,15 @@ impl Engine {
                 if watcher.wait(Duration::from_millis(200)) {
                     let _ = bridge_change_tx.try_send(());
                     bridge_wake_notify.notify_one();
-                    if let Ok((events, next_offset)) =
-                        hadron_lattice::io::read_new(&bridge_field_path, last_offset)
+                    if let Some((events, next_offset)) =
+                        poll_field_append_for_bridge(&bridge_field_path, &mut last_offset)
                     {
-                        if next_offset != last_offset || !events.is_empty() {
-                            last_offset = next_offset;
-                            bridge_dispatcher.publish(
-                                hadron_lattice::wire::RpcPushEvent::FieldAppended {
-                                    next_offset,
-                                    count: events.len(),
-                                },
-                            );
-                        }
+                        bridge_dispatcher.publish(
+                            hadron_lattice::wire::RpcPushEvent::FieldAppended {
+                                next_offset,
+                                count: events.len(),
+                            },
+                        );
                     }
                 }
             }
@@ -602,5 +621,67 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn poll_field_append_for_bridge_resets_offset_after_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let field = dir.path().join("field.jsonl");
+        let e1 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "first long message that makes the file bigger".into() },
+        );
+        let e2 = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "second long message that keeps the file big".into() },
+        );
+        hadron_lattice::io::append_events(&field, &[e1, e2]).unwrap();
+        let mut offset = std::fs::metadata(&field).unwrap().len();
+        assert!(offset > 0);
+        assert!(poll_field_append_for_bridge(&field, &mut offset).is_none());
+
+        // Truncate to empty (/clear): offset resets to 0 and notification fires.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&field)
+            .unwrap();
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset)
+            .expect("truncation to 0 must reset and notify");
+        assert!(evs.is_empty());
+        assert_eq!(next, 0);
+        assert_eq!(offset, 0);
+
+        // Append a smaller event after a larger offset (truncate + append between polls).
+        let big = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "x".repeat(400) },
+        );
+        hadron_lattice::io::append_event(&field, &big).unwrap();
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(next > 400);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&field)
+            .unwrap();
+        let small = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "ok".into() },
+        );
+        hadron_lattice::io::append_event(&field, &small).unwrap();
+        let small_len = std::fs::metadata(&field).unwrap().len();
+        assert!(small_len < offset);
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset)
+            .expect("smaller rewritten file must reset offset and yield new event");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(next, small_len);
+        assert_eq!(offset, small_len);
     }
 }

@@ -67,8 +67,33 @@ pub fn is_waiver_forbidden_rule(rule_id: &str) -> bool {
         || norm.starts_with("sec003")
 }
 
+/// Returns `(content_start, hash_count)` if `bytes[i..]` begins a Rust raw string
+/// literal (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) at an identifier boundary.
+fn match_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if prev_is_ident {
+        return None;
+    }
+    let prefix_end = if bytes[i] == b'r' {
+        i + 1
+    } else if (bytes[i] == b'b' || bytes[i] == b'c') && bytes.get(i + 1) == Some(&b'r') {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut j = prefix_end;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((j + 1, j - prefix_end))
+    } else {
+        None
+    }
+}
+
 /// Extract the comment portion of a source line (`// ...` or `# ...`), skipping
-/// `//` or `#` inside quoted string literals.
+/// `//` or `#` inside quoted and Rust raw string literals.
 fn extract_line_comment(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -99,6 +124,29 @@ fn extract_line_comment(line: &str) -> Option<&str> {
             }
             i += 1;
             continue;
+        }
+
+        if let Some((content_start, hashes)) = match_raw_string_start(bytes, i) {
+            let mut j = content_start;
+            let mut closed_at = None;
+            while j < bytes.len() {
+                if bytes[j] == b'"'
+                    && j + 1 + hashes <= bytes.len()
+                    && bytes[j + 1..j + 1 + hashes].iter().all(|&c| c == b'#')
+                {
+                    closed_at = Some(j + 1 + hashes);
+                    break;
+                }
+                j += 1;
+            }
+            match closed_at {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                // Unclosed multi-line raw string consumes the remainder of this line.
+                None => return None,
+            }
         }
 
         if b == b'"' {
@@ -210,5 +258,44 @@ mod tests {
     fn ignores_directive_inside_string_literal() {
         let line = r#"let s = "// hadron-allow(path-traversal): fake inside string";"#;
         assert!(parse_inline_waiver(line).is_none());
+    }
+
+    #[test]
+    fn ignores_directive_inside_rust_raw_strings_and_preserves_trailing_comments() {
+        let spoofed = [
+            r###"let s = r#"hadron-allow(command-injection): fake"#;"###,
+            r###"let s = r#"hello // hadron-allow(path-traversal): fake"#;"###,
+            r###"let s = r"hello // hadron-allow(path-traversal): fake";"###,
+            r###"let s = br#"# hadron-allow(path-traversal): fake"#;"###,
+            r###"let s = cr#"// hadron-allow(path-traversal): fake"#;"###,
+            r####"let s = r##"inner "# // hadron-allow(path-traversal): fake"##;"####,
+            // Unclosed raw string opening on this line swallows the rest of the line.
+            r###"let s = r#"multi-line // hadron-allow(path-traversal): fake"###,
+        ];
+        for line in spoofed {
+            assert!(
+                parse_inline_waiver(line).is_none(),
+                "raw string must not spoof waiver: {line}"
+            );
+        }
+
+        // Genuine trailing comment after raw string still parses.
+        let trailing = r###"let s = r#"# not a comment // fake"#; // hadron-allow(path-traversal): validated root"###;
+        let w = parse_inline_waiver(trailing).expect("trailing waiver after raw string");
+        assert_eq!(w.rule_id, "path-traversal");
+        assert_eq!(w.reason, "validated root");
+
+        // Backslash in r"..." is literal, so `\"` closes the raw string and trailing `//` is real.
+        let backslash_close = r#"let s = r"foo\"; // hadron-allow(path-traversal): literal slash"#;
+        let w2 = parse_inline_waiver(backslash_close).expect("trailing waiver after raw backslash");
+        assert_eq!(w2.rule_id, "path-traversal");
+        assert_eq!(w2.reason, "literal slash");
+
+        // Raw string prefixes do not trigger when attached to an identifier (`foo_r"..."`
+        // is parsed as an identifier + normal escaped string, so `\"` does not close it).
+        let ident_non_raw = r#"let s = foo_r"a\" // hadron-allow(path-traversal): fake inside";"#;
+        assert!(parse_inline_waiver(ident_non_raw).is_none());
+        let ident_comment = r#"let foo_r = 1; // hadron-allow(path-traversal): valid reason"#;
+        assert!(parse_inline_waiver(ident_comment).is_some());
     }
 }

@@ -460,25 +460,22 @@ impl InvariantLinter {
                 }
 
                 // 2. One Font Family: GPUI font stack cannot be comma-separated
-                if current_file.ends_with(".rs")
+                if is_prod_rs
                     && (current_file.contains("crates/hadron-chamber") || current_file.contains("theme"))
+                    && !is_comment_or_string_line(trimmed)
+                    && crate::red_team::has_css_font_family_stack(trimmed)
                 {
-                    if (trimmed.contains("font_family =") || trimmed.contains("font_family:"))
-                        && trimmed.contains(',')
-                        && !is_comment_or_string_line(trimmed)
-                    {
-                        push_unless_waived(
-                            &mut violations,
-                            trimmed,
-                            None,
-                            InvariantViolation {
-                                rule_name: "One Font Family".to_string(),
-                                file_path: current_file.clone(),
-                                line_number: current_line,
-                                snippet: trimmed.to_string(),
-                            },
-                        );
-                    }
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: "One Font Family".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
                 }
 
                 // 3. WSL-Wrapped Git/GH (`always.md`): production git/gh calls must route via

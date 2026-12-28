@@ -67,10 +67,39 @@ pub fn run_bounded_with_stdin(
     run_bounded_inner(cmd, Some(stdin_bytes), deadline, label)
 }
 
+/// Maximum bytes captured per stdout/stderr pipe in [`run_bounded`] (`16 MiB`).
+/// Excess bytes are drained and discarded so children never block on full OS pipes.
+pub const MAX_BOUNDED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_pipe_capped_and_drain<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = (&mut reader).take(cap as u64).read_to_end(&mut buf);
+    // Drain excess bytes so the child never blocks on a full OS pipe.
+    let mut sink = [0u8; 8192];
+    loop {
+        match reader.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    buf
+}
+
 fn run_bounded_inner(
+    cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    deadline: Duration,
+    label: &str,
+) -> std::io::Result<BoundedOutput> {
+    run_bounded_inner_with_cap(cmd, stdin_bytes, deadline, MAX_BOUNDED_OUTPUT_BYTES, label)
+}
+
+fn run_bounded_inner_with_cap(
     mut cmd: Command,
     stdin_bytes: Option<&[u8]>,
     deadline: Duration,
+    max_output_bytes: usize,
     label: &str,
 ) -> std::io::Result<BoundedOutput> {
     let low_priority = low_priority_enabled();
@@ -100,22 +129,55 @@ fn run_bounded_inner(
         }
     }
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || read_pipe_capped_and_drain(pipe, max_output_bytes))
+    });
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || read_pipe_capped_and_drain(pipe, max_output_bytes))
     });
 
-    match rx.recv_timeout(deadline) {
-        Ok(out) => out.map(|o| BoundedOutput {
-            code: o.status.code(),
-            stdout: o.stdout,
-            stderr: o.stderr,
-            timed_out: false,
-        }),
-        Err(_) => {
+    let start = std::time::Instant::now();
+    let mut poll_sleep = Duration::from_millis(2);
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let elapsed = start.elapsed();
+                if elapsed >= deadline {
+                    break None;
+                }
+                std::thread::sleep(poll_sleep.min(deadline - elapsed));
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(20));
+            }
+            Err(e) => {
+                kill_process_group(pid);
+                let _ = reap_child_bounded(&mut child, Duration::from_secs(2), label);
+                return Err(e);
+            }
+        }
+    };
+
+    match exit_status {
+        Some(status) => {
+            let stdout = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            Ok(BoundedOutput {
+                code: status.code(),
+                stdout,
+                stderr,
+                timed_out: false,
+            })
+        }
+        None => {
             kill_process_group(pid);
+            let _ = reap_child_bounded(&mut child, Duration::from_secs(2), label);
             // A timeout is a RESULT, not an error: the caller wants to know the run
-            // was cut, not an exception to unwind through.
+            // was cut, not an exception to unwind through. Do not join reader threads
+            // here because an escaped grandchild could still hold the pipe open.
             Ok(BoundedOutput {
                 code: None,
                 stdout: Vec::new(),
@@ -495,6 +557,35 @@ mod tests {
                 slow_child.try_wait().unwrap().is_some(),
                 "reap_child_bounded must kill and reap running child"
             );
+        }
+    }
+
+    #[test]
+    fn run_bounded_inner_with_cap_limits_output_and_drains_without_deadlock() {
+        assert_eq!(MAX_BOUNDED_OUTPUT_BYTES, 16 * 1024 * 1024);
+        #[cfg(unix)]
+        {
+            // Write far more than a typical pipe buffer (256 KiB) to both stdout and stderr
+            // with a 64-byte capture cap; draining prevents pipe-fill deadlock.
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "head -c 262144 /dev/zero | tr '\\0' 'A'; head -c 262144 /dev/zero | tr '\\0' 'B' >&2",
+            ]);
+            let out = run_bounded_inner_with_cap(
+                cmd,
+                None,
+                Duration::from_secs(5),
+                64,
+                "test-pipe-cap",
+            )
+            .unwrap();
+            assert!(out.success(), "child must exit cleanly without pipe deadlock");
+            assert!(!out.timed_out);
+            assert_eq!(out.stdout.len(), 64);
+            assert_eq!(out.stderr.len(), 64);
+            assert!(out.stdout.iter().all(|&b| b == b'A'));
+            assert!(out.stderr.iter().all(|&b| b == b'B'));
         }
     }
 }

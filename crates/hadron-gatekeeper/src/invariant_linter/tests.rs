@@ -1504,6 +1504,35 @@ diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/them
 }
 
 #[test]
+fn test_one_font_family_ignores_tests_and_rust_signatures() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-chamber/src/theme.rs b/crates/hadron-chamber/src/theme.rs
++++ b/crates/hadron-chamber/src/theme.rs
+@@ -1,0 +1,6 @@
++fn apply_font(font_family: &str, size: f32) {}
++let _ = Style { font_family: theme.font_family.clone(), size: 12.0 };
++let bad = \"unused\"; let font_family = \"Inter, sans-serif\";
++#[cfg(test)]
++mod tests {
++    let font_family = \"Inter, sans-serif\";
++}
+diff --git a/crates/hadron-chamber/tests/theme_test.rs b/crates/hadron-chamber/tests/theme_test.rs
++++ b/crates/hadron-chamber/tests/theme_test.rs
+@@ -1,0 +1,1 @@
++let font_family = \"Inter, sans-serif\";
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "One Font Family")
+        .collect();
+    assert_eq!(violations.len(), 1, "expected only prod CSS stack: {violations:?}");
+    assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/theme.rs");
+    assert_eq!(violations[0].line_number, 3);
+}
+
+#[test]
 fn test_ui_render_thread_guard_blocks_list_installed_wsl_distros_outside_background_executor() {
     let linter = InvariantLinter::new();
     let diff = "\

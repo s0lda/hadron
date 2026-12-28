@@ -502,8 +502,8 @@ pub async fn run() {
     let _ = std::fs::create_dir_all(&field_dir);
     let lock_path = field_dir.join("gluon.lock");
     #[cfg(unix)]
-    {
-        let lock_file = match std::fs::OpenOptions::new()
+    let _lock_file = {
+        let mut lock_file = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -516,7 +516,6 @@ pub async fn run() {
             }
         };
 
-        use std::io::{Seek, SeekFrom, Write};
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
         let lock_res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
@@ -524,25 +523,40 @@ pub async fn run() {
             term::error(Source::Gluon, "another instance of gluon is already running.");
             std::process::exit(1);
         }
-        let mut f = &lock_file;
-        let _ = f.set_len(0);
-        let _ = f.seek(SeekFrom::Start(0));
-        let _ = writeln!(f, "{}", std::process::id());
-        let _ = f.flush();
-    }
-    #[cfg(windows)]
-    {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path)
-        {
-            let _ = writeln!(f, "{}", std::process::id());
-            let _ = f.flush();
+        if let Err(e) = write_lock_pid(&mut lock_file, std::process::id()) {
+            term::warn(Source::Gluon, &format!("failed to write gluon.lock pid: {e}"));
         }
-    }
+        lock_file
+    };
+    #[cfg(windows)]
+    let _lock_file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let is_wsl_unc = hadron_lattice::wsl::is_wsl_unc_path(&lock_path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        if !is_wsl_unc {
+            // Allow readers (`read_lock_pid`) while denying concurrent writers
+            // (ERROR_SHARING_VIOLATION / OS error 32).
+            opts.share_mode(FILE_SHARE_READ);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                if let Err(e) = write_lock_pid(&mut f, std::process::id()) {
+                    term::warn(Source::Gluon, &format!("failed to write gluon.lock pid: {e}"));
+                }
+                Some(f)
+            }
+            Err(e) if !is_wsl_unc && matches!(e.raw_os_error(), Some(32 | 33)) => {
+                term::error(Source::Gluon, "another instance of gluon is already running.");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                term::warn(Source::Gluon, &format!("failed to open lock file: {e}"));
+                None
+            }
+        }
+    };
 
     // Seat the team: explicit --team, else a sibling team.json next to the field
     // (the .hadron/ convention), else the config-dir default; refuse to start when none.
@@ -1119,6 +1133,18 @@ fn load_resolved_team(
 
 const MAX_TEAM_POLL_BYTES: usize = 8 * 1024 * 1024;
 
+/// Write `pid\n` to `gluon.lock` in a single `write_all` call, then truncate any
+/// trailing bytes from a longer previous PID so readers never observe an empty file.
+fn write_lock_pid(file: &mut std::fs::File, pid: u32) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let payload = format!("{pid}\n");
+    let bytes = payload.as_bytes();
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.flush()
+}
+
 fn poll_team_file(path: &Path, last_seen: &mut Option<String>) -> Option<String> {
     let text = hadron_lattice::json_store::read_bounded_utf8(path, MAX_TEAM_POLL_BYTES).ok()?;
     if last_seen.as_deref() == Some(text.as_str()) {
@@ -1126,4 +1152,33 @@ fn poll_team_file(path: &Path, last_seen: &mut Option<String>) -> Option<String>
     }
     *last_seen = Some(text.clone());
     Some(text)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::write_lock_pid;
+
+    #[test]
+    fn write_lock_pid_overwrites_in_one_call_and_trims_trailing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gluon.lock");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+
+        write_lock_pid(&mut f, 123_456_789).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "123456789\n");
+
+        // Shorter PID overwrites cleanly without leaving stale trailing digits.
+        write_lock_pid(&mut f, 42).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "42\n");
+
+        // Longer PID grows cleanly.
+        write_lock_pid(&mut f, 987654).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "987654\n");
+    }
 }

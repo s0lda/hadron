@@ -379,7 +379,7 @@ impl RedTeamAuditor {
 /// string literals (such as Rust argument/parameter separators like
 /// `&cx.theme().mono_font_family,` or `fn render(font_family: &str, size: f32)`)
 /// and commas inside unrelated sibling calls (e.g. `.font_family(mono).child("a, b")`).
-fn has_css_font_family_stack(trimmed: &str) -> bool {
+pub(crate) fn has_css_font_family_stack(trimmed: &str) -> bool {
     if !trimmed.contains("font_family") || trimmed.starts_with("//") {
         return false;
     }

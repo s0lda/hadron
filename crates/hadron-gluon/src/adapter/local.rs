@@ -204,6 +204,23 @@ struct OpenAiModelEntry {
     id: String,
 }
 
+const MAX_MODELS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<T> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    resp.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        anyhow::bail!("{label} response exceeded {max_bytes} byte limit");
+    }
+    serde_json::from_slice(&buf).map_err(Into::into)
+}
+
 /// List the models this server currently has available. Blocking, deliberately:
 /// mirrors `adapter::acp::probe_selectors` (also a plain blocking fn), so the
 /// chamber's Connect button can run it via `cx.background_spawn` with no tokio
@@ -214,7 +231,8 @@ pub fn fetch_models(target: &HttpTarget) -> anyhow::Result<Vec<LocalModel>> {
         HttpVendor::Ollama => {
             let resp = client.get(target.url("/api/tags")).send()?;
             anyhow::ensure!(resp.status().is_success(), "Ollama returned {}", resp.status());
-            let body: OllamaTagsResponse = resp.json()?;
+            let body: OllamaTagsResponse =
+                read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES, "Ollama /api/tags")?;
             Ok(body.models.into_iter().map(|m| LocalModel { id: m.name }).collect())
         }
         HttpVendor::LmStudio | HttpVendor::OpenAiCompatible => {
@@ -224,7 +242,9 @@ pub fn fetch_models(target: &HttpTarget) -> anyhow::Result<Vec<LocalModel>> {
             }
             let resp = req.send()?;
             anyhow::ensure!(resp.status().is_success(), "{} returned {}", target.vendor.display_name(), resp.status());
-            let body: OpenAiModelsResponse = resp.json()?;
+            let label = format!("{} /models", target.vendor.display_name());
+            let body: OpenAiModelsResponse =
+                read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES, &label)?;
             if let Some(msg) = body.error_message() {
                 anyhow::bail!("{} returned: {msg}", target.vendor.display_name());
             }
@@ -2094,6 +2114,57 @@ mod tests {
         assert!(msg.contains("502"), "missing status: {msg}");
         let detail = msg.split(" — ").nth(1).expect("expected error detail");
         assert_eq!(detail.chars().count(), 400, "detail must remain capped to 400 chars");
+    }
+
+    #[test]
+    fn read_bounded_json_and_fetch_models_cap_responses() {
+        assert_eq!(MAX_MODELS_RESPONSE_BYTES, 8 * 1024 * 1024);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let exact_json = br#"{"models":[{"name":"qwen"}]}"#;
+        let url = serve_once_chunks("200 OK", vec![exact_json.to_vec()]);
+        let resp = client.get(&url).send().unwrap();
+        let parsed: OllamaTagsResponse =
+            read_bounded_json(resp, exact_json.len(), "Ollama /api/tags").unwrap();
+        assert_eq!(parsed.models.len(), 1);
+        assert_eq!(parsed.models[0].name, "qwen");
+
+        // Cap - 1 rejects cleanly before parsing JSON.
+        let url = serve_once_chunks("200 OK", vec![exact_json.to_vec()]);
+        let resp = client.get(&url).send().unwrap();
+        let err = read_bounded_json::<OllamaTagsResponse>(
+            resp,
+            exact_json.len() - 1,
+            "Ollama /api/tags",
+        )
+        .err()
+        .expect("oversized JSON response must fail");
+        assert!(format!("{err:#}").contains("byte limit"), "unexpected error: {err:#}");
+
+        // End-to-end fetch_models works for both Ollama and OpenAI-compatible vendors.
+        let ollama_url = serve_once_chunks("200 OK", vec![exact_json.to_vec()]);
+        let models = fetch_models(&HttpTarget {
+            vendor: HttpVendor::Ollama,
+            base_url: ollama_url,
+            api_key: None,
+        })
+        .unwrap();
+        assert_eq!(models, vec![LocalModel { id: "qwen".into() }]);
+
+        let openai_url = serve_once_chunks(
+            "200 OK",
+            vec![br#"{"data":[{"id":"gpt-local"}]}"#.to_vec()],
+        );
+        let models = fetch_models(&HttpTarget {
+            vendor: HttpVendor::OpenAiCompatible,
+            base_url: openai_url,
+            api_key: Some("k".into()),
+        })
+        .unwrap();
+        assert_eq!(models, vec![LocalModel { id: "gpt-local".into() }]);
     }
 }
 
