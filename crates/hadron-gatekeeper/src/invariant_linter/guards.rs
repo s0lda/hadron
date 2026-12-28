@@ -20,6 +20,7 @@ pub(super) const UNBOUNDED_STREAM_READ_RULE: &str = "Unbounded Stream Read Guard
 pub(super) const TOKIO_NOTIFY_WAITERS_RULE: &str = "Tokio Notify::notify_waiters Guard";
 pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
 pub(super) const BOUNDED_FILE_READ_RULE: &str = "Bounded File Read Guard";
+pub(super) const SSOT_ATOMIC_WRITE_RULE: &str = "SSOT Atomic Write Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
 
 /// Blocks raw unbounded `std::fs::read_to_string(`, `fs::read_to_string(`,
@@ -892,9 +893,19 @@ pub(super) fn has_fs_rename(trimmed: &str) -> bool {
     contains_ident_token(trimmed, FS_RENAME)
 }
 
+/// Blocks raw `std::fs::write(`, `fs::write(`, and `tokio::fs::write(` calls
+/// at identifier boundaries in production Rust code outside
+/// `crates/hadron-lattice/src/json_store.rs`. Exempts comments/strings via
+/// [`mask_line_comments_and_strings`], `#[cfg(test)]`, and
+/// `hadron-allow(ssot-atomic-write-guard)`.
 pub(super) fn has_fs_write(trimmed: &str) -> bool {
-    const FS_WRITE: &str = concat!("fs::", "write(");
-    contains_ident_token(trimmed, FS_WRITE)
+    const PATTERNS: [&str; 3] = [
+        concat!("std::fs::", "write("),
+        concat!("tokio::fs::", "write("),
+        concat!("fs::", "write("),
+    ];
+    let code = mask_line_comments_and_strings(trimmed);
+    PATTERNS.iter().any(|pat| contains_ident_token(&code, pat))
 }
 
 /// Detect ad-hoc temporary-file path construction (e.g. `with_extension("md.tmp")`,

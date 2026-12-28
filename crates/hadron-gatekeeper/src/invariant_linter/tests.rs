@@ -360,8 +360,8 @@ diff --git a/crates/hadron-gluon/src/adapter/cli.rs b/crates/hadron-gluon/src/ad
 +}
 ";
     let violations = linter.lint_diff(diff);
-    assert_eq!(violations.len(), 4, "expected 4 SSOT Atomic Write Guard violations, got: {violations:?}");
-    assert!(violations.iter().all(|v| v.rule_name == "SSOT Atomic Write Guard"));
+    assert_eq!(violations.len(), 7, "expected 7 SSOT Atomic Write Guard violations, got: {violations:?}");
+    assert!(violations.iter().all(|v| v.rule_name == SSOT_ATOMIC_WRITE_RULE));
 }
 
 #[test]
@@ -404,9 +404,9 @@ diff --git a/crates/hadron-gluon/src/foo.rs b/crates/hadron-gluon/src/foo.rs
 +}
 ";
     let violations = linter.lint_diff(diff);
-    assert_eq!(violations.len(), 1, "only prod_after_cfg_test should trigger, got: {violations:?}");
-    assert_eq!(violations[0].rule_name, "SSOT Atomic Write Guard");
-    assert_eq!(violations[0].file_path, "crates/hadron-gluon/src/foo.rs");
+    assert_eq!(violations.len(), 2, "only prod_after_cfg_test write and rename should trigger, got: {violations:?}");
+    assert!(violations.iter().all(|v| v.rule_name == SSOT_ATOMIC_WRITE_RULE));
+    assert!(violations.iter().all(|v| v.file_path == "crates/hadron-gluon/src/foo.rs"));
 }
 
 #[test]
@@ -2810,8 +2810,7 @@ diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/exampl
     assert!(violations[7].snippet.contains("bad_sibling"));
 }
 
-#[test]
-fn test_bounded_file_read_guard_zero_false_positives_across_workspace() {
+fn assert_zero_rule_violations_across_workspace(rule_name: &str) {
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -2855,7 +2854,7 @@ fn test_bounded_file_read_guard_zero_false_positives_across_workspace() {
             .lint_diff_split_in_repo(&full_diff, Some(&workspace_root))
             .blocks
             .into_iter()
-            .filter(|v| v.rule_name == BOUNDED_FILE_READ_RULE)
+            .filter(|v| v.rule_name == rule_name)
             .collect();
         files_checked += 1;
         unexpected.extend(found);
@@ -2864,6 +2863,61 @@ fn test_bounded_file_read_guard_zero_false_positives_across_workspace() {
     assert!(files_checked > 50, "expected to scan workspace production .rs files, checked {files_checked}");
     assert!(
         unexpected.is_empty(),
-        "expected zero {BOUNDED_FILE_READ_RULE} violations across workspace production files, got: {unexpected:#?}"
+        "expected zero {rule_name} violations across workspace production files, got: {unexpected:#?}"
     );
+}
+
+#[test]
+fn test_bounded_file_read_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(BOUNDED_FILE_READ_RULE);
+}
+
+#[test]
+fn test_ssot_atomic_write_guard_blocks_raw_fs_writes_and_respects_exemptions() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-lattice/src/json_store.rs b/crates/hadron-lattice/src/json_store.rs
++++ b/crates/hadron-lattice/src/json_store.rs
+@@ -140,1 +140,5 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8])
++    std::fs::write(&tmp, bytes)?;
++    fs::write(&tmp, bytes)?;
++    tokio::fs::write(&tmp, bytes).await?;
+diff --git a/crates/hadron-gluon/src/write_example.rs b/crates/hadron-gluon/src/write_example.rs
++++ b/crates/hadron-gluon/src/write_example.rs
+@@ -1,1 +1,22 @@ async fn write_examples()
++    let bad_std = std::fs::write(&p, b\"x\")?;
++    let bad_fs = fs::write(&p, b\"x\")?;
++    let bad_tokio = tokio::fs::write(&p, b\"x\").await?;
++    let ok_my_fs = my_fs::write(&p, b\"x\")?;
++    let ok_vfs = vfs::write(&p, b\"x\")?;
++    let ok_inline_comment = do_work(); // std::fs::write(&p, b\"x\")
++    // fs::write(&p, b\"x\") in comment line is allowed
++    let _doc = \"std::fs::write(&p, b) and tokio::fs::write(&p, b)\";
++    let waived = std::fs::write(&p, b\"x\")?; // hadron-allow(ssot-atomic-write-guard): deliberate
++    let tmp = p.with_extension(\"md.tmp\");
++    let bad_rename = std::fs::rename(&tmp, &p)?;
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        std::fs::write(\"fixture.txt\", b\"x\").unwrap();
++        fs::write(\"fixture.bin\", b\"x\").unwrap();
++        let _ = tokio::fs::write(\"fixture.txt\", b\"x\");
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == SSOT_ATOMIC_WRITE_RULE)
+        .collect();
+    assert_eq!(violations.len(), 4, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_std"));
+    assert!(violations[1].snippet.contains("bad_fs"));
+    assert!(violations[2].snippet.contains("bad_tokio"));
+    assert!(violations[3].snippet.contains("bad_rename"));
+}
+
+#[test]
+fn test_ssot_atomic_write_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(SSOT_ATOMIC_WRITE_RULE);
 }

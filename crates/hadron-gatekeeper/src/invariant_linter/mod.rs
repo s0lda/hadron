@@ -26,7 +26,8 @@ use guards::{
     update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
     CommandsDocsParityTracker, LockfileCreateNewTracker, TestFlockTracker,
     UnboundedStreamReadTracker, BOUNDED_FILE_READ_RULE, BOUNDED_HTTP_CLIENT_RULE,
-    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, TOKIO_NOTIFY_WAITERS_RULE,
+    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, SSOT_ATOMIC_WRITE_RULE,
+    TOKIO_NOTIFY_WAITERS_RULE,
 };
 use paths::{
     is_atomic_write_ssot_path, is_backend_subprocess_guarded_path, is_chamber_render_path,
@@ -596,7 +597,8 @@ impl InvariantLinter {
                     );
                 }
 
-                // 8. SSOT Atomic Write Guard: ad-hoc `.tmp` write/rename patterns outside
+                // 8. SSOT Atomic Write Guard: raw `std::fs::write(` / `fs::write(` /
+                // `tokio::fs::write(` calls and ad-hoc `.tmp` rename patterns outside
                 // `crates/hadron-lattice/src/json_store.rs` must route through SSOT
                 // `hadron_lattice::json_store::write_{bytes,text,json}_atomic`.
                 if is_prod_rs
@@ -604,14 +606,14 @@ impl InvariantLinter {
                     && !is_comment_or_string_line(trimmed)
                     && ((has_fs_rename(trimmed)
                         && (seen_tmp_path_in_fn || has_adhoc_tmp_marker(trimmed)))
-                        || (has_fs_write(trimmed) && has_adhoc_tmp_marker(trimmed)))
+                        || has_fs_write(trimmed))
                 {
                     push_unless_waived(
                         &mut violations,
                         trimmed,
                         None,
                         InvariantViolation {
-                            rule_name: "SSOT Atomic Write Guard".to_string(),
+                            rule_name: SSOT_ATOMIC_WRITE_RULE.to_string(),
                             file_path: current_file.clone(),
                             line_number: current_line,
                             snippet: trimmed.to_string(),
