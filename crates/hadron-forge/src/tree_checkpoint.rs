@@ -335,7 +335,9 @@ pub fn prune_checkpoints(root: &Root, keep: usize) -> Result<usize, ForgeError> 
         };
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if !meta.file_type().is_symlink() && meta.is_dir() {
-                let _ = fs::remove_dir_all(&path);
+                fs::remove_dir_all(&path).map_err(|e| {
+                    ForgeError::Io(format!("Failed to prune checkpoint '{}': {e}", item.id))
+                })?;
                 pruned += 1;
             }
         }
