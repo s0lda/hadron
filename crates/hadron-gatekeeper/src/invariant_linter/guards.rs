@@ -1605,25 +1605,55 @@ fn has_bounded_take(code: &str) -> bool {
     false
 }
 
-/// Tracks `.take(...)` bounds and `stdin()` chains across single- and multi-line Rust
-/// expressions to block newly added unbounded `.read_to_end(`, `.read_line(`, or
-/// `stdin().read_to_string(` calls in production code.
+fn contains_buf_reader_ctor(code: &str) -> bool {
+    const BUF_READER_NEW: &str = concat!("Buf", "Reader::new(");
+    const BUF_READER_WITH_CAPACITY: &str = concat!("Buf", "Reader::with_capacity(");
+    contains_ident_token(code, BUF_READER_NEW)
+        || contains_ident_token(code, BUF_READER_WITH_CAPACITY)
+}
+
+fn contains_await_token(code: &str) -> bool {
+    const AWAIT_TOKEN: &str = concat!(".aw", "ait");
+    let mut rest = code;
+    while let Some(idx) = rest.find(AWAIT_TOKEN) {
+        let after = &rest[idx + AWAIT_TOKEN.len()..];
+        let boundary_ok = after
+            .bytes()
+            .next()
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+        if boundary_ok {
+            return true;
+        }
+        rest = &rest[idx + AWAIT_TOKEN.len()..];
+    }
+    false
+}
+
+/// Tracks `.take(...)` bounds, `stdin()` chains, `BufReader` bindings, and async
+/// `.wait_with_output()` chains across single- and multi-line Rust expressions to block
+/// newly added unbounded stream reads in production code.
 #[derive(Default)]
 pub(super) struct UnboundedStreamReadTracker {
     in_take_chain: bool,
     in_stdin_chain: bool,
+    in_buf_reader_chain: bool,
+    in_wait_with_output_chain: bool,
     pending_let_var: Option<String>,
     bounded_vars: std::collections::BTreeSet<String>,
     stdin_vars: std::collections::BTreeSet<String>,
+    buf_reader_vars: std::collections::BTreeSet<String>,
 }
 
 impl UnboundedStreamReadTracker {
     pub(super) fn reset(&mut self) {
         self.in_take_chain = false;
         self.in_stdin_chain = false;
+        self.in_buf_reader_chain = false;
+        self.in_wait_with_output_chain = false;
         self.pending_let_var = None;
         self.bounded_vars.clear();
         self.stdin_vars.clear();
+        self.buf_reader_vars.clear();
     }
 
     pub(super) fn process_line(
@@ -1638,6 +1668,9 @@ impl UnboundedStreamReadTracker {
         const READ_LINE_CALL: &str = concat!(".read_", "line(");
         const READ_TO_STRING_CALL: &str = concat!(".read_", "to_string(");
         const STDIN_CALL: &str = concat!("std", "in()");
+        const NEXT_LINE_CALL: &str = concat!(".next_", "line(");
+        const LINES_CALL: &str = concat!(".li", "nes(");
+        const WAIT_WITH_OUTPUT_CALL: &str = concat!(".wait_", "with_output(");
 
         let code = strip_line_comments_and_strings(trimmed);
         let parts: Vec<&str> = code.split(';').collect();
@@ -1649,7 +1682,7 @@ impl UnboundedStreamReadTracker {
             let seg_let_ident = extract_let_binding_ident(seg);
 
             if is_added && !violated {
-                for call in [READ_TO_END_CALL, READ_LINE_CALL] {
+                for call in [READ_TO_END_CALL, READ_LINE_CALL, NEXT_LINE_CALL] {
                     if let Some(pos) = seg.find(call) {
                         let before = &seg[..pos];
                         let crosses_brace = before.contains('{') || before.contains('}');
@@ -1684,6 +1717,46 @@ impl UnboundedStreamReadTracker {
                         }
                     }
                 }
+
+                if !violated {
+                    if let Some(pos) = seg.find(LINES_CALL) {
+                        let before = &seg[..pos];
+                        let crosses_brace = before.contains('{') || before.contains('}');
+                        let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
+                        let bounded_inline = has_bounded_take(expr_prefix);
+                        let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let bounded_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.bounded_vars.contains(ident));
+                        let from_buf_reader_inline = contains_buf_reader_ctor(expr_prefix);
+                        let from_buf_reader_chain = !crosses_brace && self.in_buf_reader_chain;
+                        let from_buf_reader_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.buf_reader_vars.contains(ident));
+                        if (from_buf_reader_inline
+                            || from_buf_reader_chain
+                            || from_buf_reader_var)
+                            && !bounded_inline
+                            && !bounded_chain
+                            && !bounded_var
+                        {
+                            violated = true;
+                        }
+                    }
+                }
+
+                if !violated {
+                    if let Some(pos) = seg.find(WAIT_WITH_OUTPUT_CALL) {
+                        let after = &seg[pos + WAIT_WITH_OUTPUT_CALL.len()..];
+                        if contains_await_token(after) {
+                            violated = true;
+                        }
+                    } else if self.in_wait_with_output_chain
+                        && !seg.contains('{')
+                        && !seg.contains('}')
+                        && contains_await_token(seg)
+                    {
+                        violated = true;
+                    }
+                }
             }
 
             // Update tracker state across both context and added lines.
@@ -1692,35 +1765,54 @@ impl UnboundedStreamReadTracker {
                 .or_else(|| self.pending_let_var.clone());
             let has_take = has_bounded_take(seg);
             let has_stdin = seg.contains(STDIN_CALL);
+            let has_buf_reader = contains_buf_reader_ctor(seg);
+            let has_wait_with_output = seg.contains(WAIT_WITH_OUTPUT_CALL);
 
             if let Some(ref var) = active_let {
                 if has_take || self.in_take_chain {
                     self.bounded_vars.insert(var.clone());
                     self.stdin_vars.remove(var);
+                    self.buf_reader_vars.remove(var);
                 } else if has_stdin || self.in_stdin_chain {
                     self.stdin_vars.insert(var.clone());
                     self.bounded_vars.remove(var);
+                    self.buf_reader_vars.remove(var);
+                } else if has_buf_reader || self.in_buf_reader_chain {
+                    self.buf_reader_vars.insert(var.clone());
+                    self.bounded_vars.remove(var);
+                    self.stdin_vars.remove(var);
                 } else if seg_let_ident.is_some() {
                     self.bounded_vars.remove(var);
                     self.stdin_vars.remove(var);
+                    self.buf_reader_vars.remove(var);
                 }
             }
 
             if ends_stmt {
                 self.in_take_chain = false;
                 self.in_stdin_chain = false;
+                self.in_buf_reader_chain = false;
+                self.in_wait_with_output_chain = false;
                 self.pending_let_var = None;
             } else if seg.contains('{') || seg.contains('}') {
                 let tail = seg.rsplit(['{', '}']).next().unwrap_or(seg);
                 self.in_take_chain = has_bounded_take(tail);
                 self.in_stdin_chain = tail.contains(STDIN_CALL) && !self.in_take_chain;
+                self.in_buf_reader_chain = contains_buf_reader_ctor(tail) && !self.in_take_chain;
+                self.in_wait_with_output_chain = tail.contains(WAIT_WITH_OUTPUT_CALL);
                 self.pending_let_var = extract_let_binding_ident(tail);
             } else {
                 if has_take {
                     self.in_take_chain = true;
                     self.in_stdin_chain = false;
+                    self.in_buf_reader_chain = false;
                 } else if has_stdin {
                     self.in_stdin_chain = true;
+                } else if has_buf_reader {
+                    self.in_buf_reader_chain = true;
+                }
+                if has_wait_with_output {
+                    self.in_wait_with_output_chain = true;
                 }
                 if active_let.is_some() {
                     self.pending_let_var = active_let;
@@ -1738,7 +1830,7 @@ impl UnboundedStreamReadTracker {
                     file_path: file_path.to_string(),
                     line_number,
                     snippet: format!(
-                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` before calling read_to_end/read_to_string/read_line"
+                        "{trimmed} // bound stream reads with `.take(MAX_BYTES)` or bounded line readers (no unbounded read_to_end/read_to_string/read_line/next_line/BufReader::lines/wait_with_output().await)"
                     ),
                 },
             );

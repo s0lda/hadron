@@ -1,7 +1,7 @@
 use super::guards::{
     CANVAS_SIZING_GUARD_RULE, CHAMBER_CANVAS_MOUSEUP_DESELECT_RULE,
     CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, COMMANDS_DOCS_PARITY_RULE, SHELL_PIPEFAIL_GREP_Q_RULE,
-    TEST_FLOCK_UNLOCK_RULE,
+    TEST_FLOCK_UNLOCK_RULE, UNBOUNDED_STREAM_READ_RULE,
 };
 use super::*;
 
@@ -1240,15 +1240,25 @@ diff --git a/crates/hadron-gluon/tests/smoke.rs b/crates/hadron-gluon/tests/smok
 @@ -5,1 +5,2 @@ fn smoke()
 +    let _ = Command::new(\"git\").status();
 ";
-    let violations = linter.lint_diff(diff);
+    let all_violations = linter.lint_diff(diff);
+    let violations: Vec<&InvariantViolation> = all_violations
+        .iter()
+        .filter(|v| v.rule_name == "Backend Unbounded Subprocess Guard")
+        .collect();
+    let stream_violations: Vec<&InvariantViolation> = all_violations
+        .iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert_eq!(
+        stream_violations.len(),
+        3,
+        "expected 3 Unbounded Stream Read Guard violations for .wait_with_output().await, got: {stream_violations:?}"
+    );
     assert_eq!(
         violations.len(),
         9,
-        "expected 9 Backend Unbounded Subprocess Guard violations, got: {violations:?}"
+        "expected 9 Backend Unbounded Subprocess Guard violations, got: {all_violations:?}"
     );
-    assert!(violations
-        .iter()
-        .all(|v| v.rule_name == "Backend Unbounded Subprocess Guard"));
     assert!(violations
         .iter()
         .all(|v| v.snippet.contains("run_bounded")));
@@ -2920,4 +2930,76 @@ diff --git a/crates/hadron-gluon/src/write_example.rs b/crates/hadron-gluon/src/
 #[test]
 fn test_ssot_atomic_write_guard_zero_false_positives_across_workspace() {
     assert_zero_rule_violations_across_workspace(SSOT_ATOMIC_WRITE_RULE);
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_blocks_next_line_bufreader_lines_and_async_wait_output() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/stream_example.rs b/crates/hadron-gluon/src/stream_example.rs
++++ b/crates/hadron-gluon/src/stream_example.rs
+@@ -1,1 +1,46 @@ async fn stream_examples()
++    let _ = raw_lines.next_line().await;
++    let _ = BufReader::new(pipe).lines();
++    let _ = tokio::io::BufReader::new(pipe)
++        .lines();
++    let _ = BufReader::with_capacity(4096, pipe).lines();
++    let mut br = BufReader::new(pipe);
++    let _ = br.lines();
++    let _ = child.wait_with_output().await?;
++    let _ = child
++        .wait_with_output()
++        .await;
++    // Allowed: str::lines(), bounded BufReader/take, non-BufReader ctor, comments, strings, waivers, tests
++    let s = \"a\\nb\\nc\";
++    let _ = s.lines().count();
++    let _ = MyBufReader::new(pipe).lines();
++    let _ = BufReader::new(pipe.take(MAX_BYTES)).lines();
++    let mut bounded_br = BufReader::new(pipe.take(MAX_BYTES));
++    let _ = bounded_br.lines();
++    let mut capped = BufReader::new(pipe);
++    let _ = capped.take(MAX_BYTES).lines();
++    let mut shadowed = BufReader::new(pipe);
++    let shadowed = String::from(\"x\\ny\");
++    let _ = shadowed.lines();
++    let _ = child.wait_with_output();
++    let _ = child.wait_with_output().await_other();
++    // raw_lines.next_line().await BufReader::new(pipe).lines() child.wait_with_output().await
++    let _doc = \"raw_lines.next_line().await BufReader::new(pipe).lines() child.wait_with_output().await\";
++    let _ = waived.next_line().await; // hadron-allow(unbounded-stream-read-guard): bounded upstream
++    let _ = BufReader::new(waived_pipe).lines(); // hadron-allow(unbounded-stream-read-guard): bounded upstream
++    let _ = waived_child.wait_with_output().await; // hadron-allow(unbounded-stream-read-guard): bounded upstream
++    let _ = BufReader::new(opt.take()).lines();
++#[cfg(test)]
++mod tests {
++    async fn ok_in_test() {
++        let _ = raw_lines.next_line().await;
++        let _ = BufReader::new(pipe).lines();
++        let _ = child.wait_with_output().await;
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert_eq!(
+        violations.len(),
+        8,
+        "expected 8 unbounded stream read violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("raw_lines.next_line()"));
+    assert!(violations[1].snippet.contains("BufReader::new(pipe).lines()"));
+    assert!(violations[2].snippet.contains(".lines()"));
+    assert!(violations[3].snippet.contains("BufReader::with_capacity"));
+    assert!(violations[4].snippet.contains("br.lines()"));
+    assert!(violations[5].snippet.contains("child.wait_with_output().await?"));
+    assert!(violations[6].snippet.contains(".await;"));
+    assert!(violations[7].snippet.contains("opt.take()"));
+}
+
+#[test]
+fn test_unbounded_stream_read_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(UNBOUNDED_STREAM_READ_RULE);
 }
