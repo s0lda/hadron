@@ -237,6 +237,10 @@ fn collapse_inline_repetition(line: &str) -> String {
     out_lines.join("\n")
 }
 
+/// Maximum number of lines looked back when deduplicating consecutive blocks in
+/// [`deduplicate_turn_message`], keeping worst-case runtime linear in transcript length.
+const MAX_DEDUP_BLOCK_LOOKBACK_LINES: usize = 256;
+
 /// Normalize and deduplicate a Quark's turn message across all providers (Antigravity,
 /// Claude, OpenAI/Codex, Gemini, Local HTTP) and transports (ACP, CLI, Local).
 ///
@@ -314,7 +318,8 @@ pub fn deduplicate_turn_message(raw: &str) -> String {
             let m = out.len();
             let mut truncated_to = None;
 
-            for k in (1..=m / 2).rev() {
+            let max_k = (m / 2).min(MAX_DEDUP_BLOCK_LOOKBACK_LINES);
+            for k in (1..=max_k).rev() {
                 let start1 = m - 2 * k;
                 let start2 = m - k;
                 if !fence_before[start1] && !fence_before[start2] {
@@ -502,5 +507,24 @@ mod tests {
         append_message_chunk_with_step_break(&mut transcript, "All tests ", &mut step_break);
         append_message_chunk_with_step_break(&mut transcript, "passed.", &mut step_break);
         assert_eq!(transcript, "Checking files.\nAll tests passed.");
+    }
+
+    #[test]
+    fn deduplicate_turn_message_caps_block_lookback_window() {
+        let within: String = (0..256).map(|i| format!("unique line number {i:03}\n")).collect();
+        let doubled_within = format!("{within}{within}");
+        assert_eq!(
+            deduplicate_turn_message(&doubled_within),
+            within,
+            "blocks <= MAX_DEDUP_BLOCK_LOOKBACK_LINES must deduplicate"
+        );
+
+        let over: String = (0..260).map(|i| format!("unique line number {i:03}\n")).collect();
+        let doubled_over = format!("{over}{over}");
+        assert_eq!(
+            deduplicate_turn_message(&doubled_over).lines().count(),
+            520,
+            "blocks > MAX_DEDUP_BLOCK_LOOKBACK_LINES stay bounded (no O(L^3) scan)"
+        );
     }
 }

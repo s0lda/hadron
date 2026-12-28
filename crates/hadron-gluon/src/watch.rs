@@ -5,7 +5,7 @@
 //! survives create/rename/atomic-replace.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -29,12 +29,12 @@ impl FieldWatcher {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(1);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 if ev.paths.iter().any(|p| p == &field) {
-                    // Ignore send errors: a closed receiver just means we're shutting down.
-                    let _ = tx.send(());
+                    // Coalesce bursts: full(1) means a wake signal is already pending.
+                    let _ = tx.try_send(());
                 }
             }
         })?;

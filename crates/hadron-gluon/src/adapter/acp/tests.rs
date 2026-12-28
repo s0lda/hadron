@@ -512,8 +512,10 @@ fn reset_session_drops_the_session_and_stays_rebootable() {
         AcpTarget::claude_adapter(),
     );
     // Stand in a live session (a dummy pump handle) without booting a real agent.
-    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (cancels_tx, _cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (turns_tx, _turns_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_TURNS_CHANNEL_CAPACITY);
+    let (cancels_tx, _cancels_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_CANCELS_CHANNEL_CAPACITY);
     q.session = Some(AcpSession {
         turns: turns_tx,
         mode: Arc::new(Mutex::new(Mode::Ask)),
@@ -540,8 +542,10 @@ fn reset_session_drops_the_session_and_stays_rebootable() {
 /// isn't in the middle of anything.
 #[test]
 fn a_cancel_with_no_turn_in_flight_is_a_no_op() {
-    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (cancels_tx, mut cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (turns_tx, _turns_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_TURNS_CHANNEL_CAPACITY);
+    let (cancels_tx, mut cancels_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_CANCELS_CHANNEL_CAPACITY);
     let session = AcpSession {
         turns: turns_tx,
         mode: Arc::new(Mutex::new(Mode::Ask)),
@@ -564,8 +568,10 @@ fn a_cancel_with_no_turn_in_flight_is_a_no_op() {
 /// actually receives the signal — the send half of the seam Task 4 depends on.
 #[test]
 fn a_cancel_with_a_turn_in_flight_signals_the_pump() {
-    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (cancels_tx, mut cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (turns_tx, _turns_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_TURNS_CHANNEL_CAPACITY);
+    let (cancels_tx, mut cancels_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_CANCELS_CHANNEL_CAPACITY);
     let session = AcpSession {
         turns: turns_tx,
         mode: Arc::new(Mutex::new(Mode::Ask)),
@@ -578,10 +584,47 @@ fn a_cancel_with_a_turn_in_flight_signals_the_pump() {
     };
 
     assert!(session.request_cancel(), "a turn is in flight — must report true");
+    // Second cancel while bounded(1) slot is full coalesces cleanly and returns true.
+    assert!(session.request_cancel(), "coalesced cancel must report true");
     assert!(
         cancels_rx.try_recv().is_ok(),
         "the pump must receive the cancel signal"
     );
+    assert!(
+        cancels_rx.try_recv().is_err(),
+        "bounded(1) cancel channel must coalesce duplicate signals"
+    );
+}
+
+#[test]
+fn streaming_transcript_buffer_caps_bytes_utf8_safely_and_throttles_drafts() {
+    let mut buf = String::new();
+    let mut step_break = false;
+    let head = "HEAD-éé-";
+    let mid = "m".repeat(200);
+    let tail = "-TAIL-🚀";
+    super::session::append_transcript_chunk_bounded(&mut buf, head, &mut step_break, 120);
+    super::session::append_transcript_chunk_bounded(&mut buf, &mid, &mut step_break, 120);
+    super::session::append_transcript_chunk_bounded(&mut buf, tail, &mut step_break, 120);
+    assert!(buf.len() <= 120, "bounded len {} > 120", buf.len());
+    assert!(buf.starts_with("HEAD-"), "must preserve head: {buf}");
+    assert!(buf.ends_with(tail), "must preserve tail report/@mention: {buf}");
+    assert!(buf.contains("truncated streaming transcript"), "missing marker: {buf}");
+
+    let mut last = None;
+    let t0 = std::time::Instant::now();
+    let interval = std::time::Duration::from_millis(100);
+    assert!(super::session::should_publish_draft(&mut last, t0, interval));
+    assert!(!super::session::should_publish_draft(
+        &mut last,
+        t0 + std::time::Duration::from_millis(50),
+        interval
+    ));
+    assert!(super::session::should_publish_draft(
+        &mut last,
+        t0 + std::time::Duration::from_millis(100),
+        interval
+    ));
 }
 
 fn projection() -> Projection {
@@ -1988,8 +2031,10 @@ fn acp_quark_has_forge_tools_reads_live_session_flag() {
         None,
         AcpTarget::claude_adapter(),
     );
-    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (cancels_tx, _cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (turns_tx, _turns_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_TURNS_CHANNEL_CAPACITY);
+    let (cancels_tx, _cancels_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_CANCELS_CHANNEL_CAPACITY);
     q.session = Some(AcpSession {
         turns: turns_tx.clone(),
         mode: Arc::new(Mutex::new(Mode::Ask)),
@@ -2054,8 +2099,10 @@ fn acp_quark_resolved_turn_model_prefers_running_model_and_feeds_cost_usd() {
         None,
         AcpTarget::claude_adapter(),
     );
-    let (turns_tx, _turns_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (cancels_tx, _cancels_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (turns_tx, _turns_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_TURNS_CHANNEL_CAPACITY);
+    let (cancels_tx, _cancels_rx) =
+        tokio::sync::mpsc::channel(super::session::ACP_CANCELS_CHANNEL_CAPACITY);
     q.session = Some(AcpSession {
         turns: turns_tx,
         mode: Arc::new(Mutex::new(Mode::Ask)),

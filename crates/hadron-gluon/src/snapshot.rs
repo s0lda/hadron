@@ -254,18 +254,57 @@ pub(crate) fn git_dir(path: &Path) -> anyhow::Result<std::path::PathBuf> {
 /// shares". `--git-common-dir` is `<root>/.git` from a main checkout *and* from a
 /// linked worktree, so its parent is the root in both cases. `--path-format=absolute`
 /// because git otherwise answers a *relative* path from inside a worktree.
+const MAX_MAIN_REPO_ROOT_CACHE_ENTRIES: usize = 128;
+
+#[derive(Default)]
+struct MainRepoRootCache {
+    entries: std::collections::HashMap<std::path::PathBuf, (std::path::PathBuf, u64)>,
+    tick: u64,
+}
+
+impl MainRepoRootCache {
+    fn get_if_valid(&mut self, path: &Path) -> Option<std::path::PathBuf> {
+        let cached = self.entries.get(path)?.0.clone();
+        if cached.join(".git").exists() {
+            self.tick = self.tick.wrapping_add(1);
+            if let Some(entry) = self.entries.get_mut(path) {
+                entry.1 = self.tick;
+            }
+            Some(cached)
+        } else {
+            self.entries.remove(path);
+            None
+        }
+    }
+
+    fn insert_capped(&mut self, path: std::path::PathBuf, root: std::path::PathBuf, max_entries: usize) {
+        self.entries
+            .retain(|k, (v, _)| k.join(".git").exists() && v.join(".git").exists());
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(path, (root, self.tick));
+        while self.entries.len() > max_entries {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
 pub(crate) fn main_repo_root(path: &Path) -> anyhow::Result<std::path::PathBuf> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
-    > = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<MainRepoRootCache>> =
+        std::sync::OnceLock::new();
 
     if path.join(".git").exists() {
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(cached) = guard.get(path) {
-                if cached.join(".git").exists() {
-                    return Ok(cached.clone());
-                }
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(MainRepoRootCache::default()));
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(cached) = guard.get_if_valid(path) {
+                return Ok(cached);
             }
         }
     }
@@ -281,9 +320,9 @@ pub(crate) fn main_repo_root(path: &Path) -> anyhow::Result<std::path::PathBuf> 
         .ok_or_else(|| anyhow!("git common dir has no parent: {}", common.display()))?;
 
     if path.join(".git").exists() && root.join(".git").exists() {
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(MainRepoRootCache::default()));
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(path.to_path_buf(), root.clone());
+            guard.insert_capped(path.to_path_buf(), root.clone(), MAX_MAIN_REPO_ROOT_CACHE_ENTRIES);
         }
     }
 
@@ -637,5 +676,33 @@ mod tests {
             resolve_git_output_path(base, "/tmp/hadron-test-repo/.git/hooks", base),
             std::path::PathBuf::from("/tmp/hadron-test-repo/.git/hooks")
         );
+    }
+
+    #[test]
+    fn main_repo_root_cache_evicts_missing_and_lru_entries() {
+        let base = tempfile::tempdir().unwrap();
+        let make_repo = |name: &str| {
+            let dir = base.path().join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            dir
+        };
+        let r0 = make_repo("r0");
+        let r1 = make_repo("r1");
+        let r2 = make_repo("r2");
+        let mut cache = MainRepoRootCache::default();
+        cache.insert_capped(r0.clone(), r0.clone(), 2);
+        cache.insert_capped(r1.clone(), r1.clone(), 2);
+        // Touch r0 so r1 becomes least recently used.
+        assert_eq!(cache.get_if_valid(&r0), Some(r0.clone()));
+        cache.insert_capped(r2.clone(), r2.clone(), 2);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&r0));
+        assert!(!cache.entries.contains_key(&r1));
+        assert!(cache.entries.contains_key(&r2));
+
+        // Removing .git drops the stale entry on next insert/get.
+        std::fs::remove_dir_all(r0.join(".git")).unwrap();
+        assert_eq!(cache.get_if_valid(&r0), None);
+        assert_eq!(cache.entries.len(), 1);
     }
 }

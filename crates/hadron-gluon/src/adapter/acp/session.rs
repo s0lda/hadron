@@ -798,9 +798,74 @@ pub(super) struct TurnReply {
 /// (Task 4) hand a `CancelSlot` a cheap clone to call `request_cancel` through,
 /// without going anywhere near the `Mutex<Box<dyn Quark>>` that wraps the
 /// whole `AcpQuark` for the duration of a turn.
+pub(super) const ACP_TURNS_CHANNEL_CAPACITY: usize = 4;
+pub(super) const ACP_CANCELS_CHANNEL_CAPACITY: usize = 1;
+pub(super) const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
+const DRAFT_DEDUP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+const TRANSCRIPT_TRUNCATION_MARKER: &str = "\n...[truncated streaming transcript]...\n";
+
+fn floor_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+pub(super) fn append_transcript_chunk_bounded(
+    buf: &mut String,
+    chunk: &str,
+    needs_step_break: &mut bool,
+    max_bytes: usize,
+) {
+    crate::adapter::telemetry::append_message_chunk_with_step_break(buf, chunk, needs_step_break);
+    if buf.len() <= max_bytes {
+        return;
+    }
+    if max_bytes <= TRANSCRIPT_TRUNCATION_MARKER.len() {
+        let keep_from = ceil_utf8_boundary(buf, buf.len().saturating_sub(max_bytes));
+        let tail = buf[keep_from..].to_string();
+        *buf = tail;
+        return;
+    }
+    let content_budget = max_bytes - TRANSCRIPT_TRUNCATION_MARKER.len();
+    let head_budget = content_budget / 4;
+    let tail_budget = content_budget - head_budget;
+    let head_end = floor_utf8_boundary(buf, head_budget);
+    let tail_start = ceil_utf8_boundary(buf, buf.len().saturating_sub(tail_budget));
+    let mut compacted =
+        String::with_capacity(head_end + TRANSCRIPT_TRUNCATION_MARKER.len() + (buf.len() - tail_start));
+    compacted.push_str(&buf[..head_end]);
+    compacted.push_str(TRANSCRIPT_TRUNCATION_MARKER);
+    compacted.push_str(&buf[tail_start..]);
+    *buf = compacted;
+}
+
+pub(super) fn should_publish_draft(
+    last: &mut Option<Instant>,
+    now: Instant,
+    min_interval: std::time::Duration,
+) -> bool {
+    match *last {
+        Some(prev) if now.duration_since(prev) < min_interval => false,
+        _ => {
+            *last = Some(now);
+            true
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct AcpSession {
-    pub(super) turns: tokio::sync::mpsc::UnboundedSender<TurnRequest>,
+    pub(super) turns: tokio::sync::mpsc::Sender<TurnRequest>,
     /// The permission posture the pump should apply, swapped in before each turn.
     /// Shared because ACP's `session/request_permission` arrives on the *connection*,
     /// not on the turn, so the handler needs a way to see the current turn's mode.
@@ -813,7 +878,7 @@ pub(super) struct AcpSession {
     /// `session/prompt` is currently in flight. Mirrors `turns`: a channel in,
     /// serviced from inside the pump thread — never a cloned `cx` driven from a
     /// foreign runtime (see "Why a channel and not a cloned `cx`" in the plan).
-    pub(super) cancels: tokio::sync::mpsc::UnboundedSender<()>,
+    pub(super) cancels: tokio::sync::mpsc::Sender<()>,
     /// Whether a turn is currently in flight — the same flag the notification
     /// handler already gates itself on (`in_turn` in `boot`). `request_cancel`
     /// checks this FIRST so a cancel with nothing running is reported `false`
@@ -838,13 +903,16 @@ impl AcpSession {
         if !self.in_turn.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
-        if self.cancels.send(()).is_ok() {
-            if let Some(live) = &self.live {
-                live.publish(Doing::Thinking, "interrupting…");
+        match self.cancels.try_send(()) {
+            Ok(()) => {
+                if let Some(live) = &self.live {
+                    live.publish(Doing::Thinking, "interrupting…");
+                }
+                true
             }
-            true
-        } else {
-            false
+            // A cancel signal is already pending in the bounded(1) slot (coalesced).
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => false,
         }
     }
 }
@@ -1077,8 +1145,10 @@ impl super::AcpQuark {
         sandbox: hadron_gatekeeper::SandboxMode,
         timeout: std::time::Duration,
     ) -> anyhow::Result<AcpSession> {
-        let (turns_tx, mut turns_rx) = tokio::sync::mpsc::unbounded_channel::<TurnRequest>();
-        let (cancels_tx, mut cancels_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (turns_tx, mut turns_rx) =
+            tokio::sync::mpsc::channel::<TurnRequest>(ACP_TURNS_CHANNEL_CAPACITY);
+        let (cancels_tx, mut cancels_rx) =
+            tokio::sync::mpsc::channel::<()>(ACP_CANCELS_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<anyhow::Result<(bool, bool)>>();
         let (boot_signal_tx, mut boot_signal_rx) = tokio::sync::watch::channel(BootSignal::Pending);
         let mut boot_abort_guard = BootAbortGuard::new(boot_signal_tx);
@@ -1119,9 +1189,11 @@ impl super::AcpQuark {
         // are written by the notification handler (which the SDK drives on the
         // connection) and read by the turn pump. Hence the Arcs.
         let transcript = Arc::new(Mutex::new((String::new(), false)));
+        let last_draft_dedup = Arc::new(Mutex::new(None::<Instant>));
         let context = Arc::new(Mutex::new(None::<(u64, u64)>));
         let quota = Arc::new(Mutex::new(seed_quota(quota_dir.as_deref(), &quark)));
         let pump_transcript = Arc::clone(&transcript);
+        let pump_last_draft_dedup = Arc::clone(&last_draft_dedup);
         let pump_context = Arc::clone(&context);
         let pump_quota = Arc::clone(&quota);
         // Per-turn loop watchdog: the handler observes tool-call starts and, when it
@@ -1177,19 +1249,35 @@ impl super::AcpQuark {
                                                 // the publish would deadlock nothing but
                                                 // does keep the lock over a file write,
                                                 // so the clone is taken and dropped first.
-                                                let draft = {
+                                                let raw_snapshot = {
                                                     let mut t_lock = transcript
                                                         .lock()
                                                         .unwrap_or_else(|e| e.into_inner());
                                                     let (ref mut buf, ref mut step_break) = *t_lock;
-                                                    crate::adapter::telemetry::append_message_chunk_with_step_break(
+                                                    append_transcript_chunk_bounded(
                                                         buf,
                                                         &t.text,
                                                         step_break,
+                                                        MAX_TRANSCRIPT_BYTES,
                                                     );
-                                                    crate::adapter::telemetry::deduplicate_turn_message(buf)
+                                                    if live.is_some()
+                                                        && should_publish_draft(
+                                                            &mut last_draft_dedup
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner()),
+                                                            Instant::now(),
+                                                            DRAFT_DEDUP_INTERVAL,
+                                                        )
+                                                    {
+                                                        Some(buf.clone())
+                                                    } else {
+                                                        None
+                                                    }
                                                 };
-                                                if let Some(feed) = &live {
+                                                if let (Some(feed), Some(snapshot)) =
+                                                    (&live, raw_snapshot)
+                                                {
+                                                    let draft = crate::adapter::telemetry::deduplicate_turn_message(&snapshot);
                                                     feed.publish_draft(&draft);
                                                 }
                                             }
@@ -1261,7 +1349,7 @@ impl super::AcpQuark {
                                                 if let Some(feed) = &live {
                                                     feed.publish_error(&first_line_truncated(&diag));
                                                 }
-                                                let _ = handler_cancels.send(());
+                                                let _ = handler_cancels.try_send(());
                                             }
                                         }
                                         // A tool call's own output as it runs — the tail of a
@@ -1565,6 +1653,9 @@ impl super::AcpQuark {
                                     t_lock.0.clear();
                                     t_lock.1 = false;
                                 }
+                                *pump_last_draft_dedup
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
                                 *pump_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 *pump_loop_guard.lock().unwrap_or_else(|e| e.into_inner()) = AcpLoopGuard::default();
                                 pump_in_turn.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1784,7 +1875,12 @@ impl super::AcpQuark {
         // what the one-shot CLI path gets for free by spawning per turn.
         let images = extract_screenshot_images(&turn);
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if session.turns.send(TurnRequest { prompt, images, reply: reply_tx }).is_err() {
+        if session
+            .turns
+            .send(TurnRequest { prompt, images, reply: reply_tx })
+            .await
+            .is_err()
+        {
             self.session = None;
             self.sync_cancel_slot();
             anyhow::bail!("the ACP agent's session is gone (it will re-boot on the next turn)");

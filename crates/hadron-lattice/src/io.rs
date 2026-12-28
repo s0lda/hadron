@@ -19,11 +19,49 @@ const MAX_FIRST_LINE_FINGERPRINT_BYTES: usize = 64 * 1024;
 /// or unterminated multi-megabyte lines.
 pub const MAX_FIELD_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum number of distinct `field.jsonl` paths kept in the in-process
+/// incremental reader cache.
+pub const MAX_FIELD_CACHE_ENTRIES: usize = 16;
+
 #[derive(Clone, Debug)]
 struct CachedField {
     offset: u64,
     first_line: Vec<u8>,
     events: Vec<Event>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct FieldCacheState {
+    entries: HashMap<PathBuf, CachedField>,
+    tick: u64,
+}
+
+impl FieldCacheState {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn insert_capped(&mut self, path: PathBuf, mut entry: CachedField, max_entries: usize) {
+        entry.last_used = self.next_tick();
+        self.entries.insert(path, entry);
+        while self.entries.len() > max_entries {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
 }
 
 fn read_bounded_first_line_fingerprint(file: File, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -34,9 +72,17 @@ fn read_bounded_first_line_fingerprint(file: File, max_bytes: usize) -> std::io:
     Ok(first_line)
 }
 
-fn field_cache() -> &'static Mutex<HashMap<PathBuf, CachedField>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedField>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Read the bounded leading-line fingerprint of `path` (up to `64 KiB`) so
+/// watchers and caches can detect in-place rewrites even when the new file is
+/// the same length or larger than the previous offset.
+pub fn read_first_line_fingerprint(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    read_bounded_first_line_fingerprint(file, MAX_FIRST_LINE_FINGERPRINT_BYTES)
+}
+
+fn field_cache() -> &'static Mutex<FieldCacheState> {
+    static CACHE: OnceLock<Mutex<FieldCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FieldCacheState::default()))
 }
 
 fn append_lock() -> &'static Mutex<()> {
@@ -124,7 +170,10 @@ pub fn replace_events(path: &Path, events: &[Event]) -> std::io::Result<()> {
 /// reads on an append-only `field.jsonl` parse only newly appended bytes ($O(1)$
 /// per tick). Automatically invalidates and re-reads from byte 0 if the file is
 /// truncated, deleted, or its leading line changes (e.g. `/clear` or session swap).
-pub fn read_events(path: &Path) -> std::io::Result<Vec<Event>> {
+fn read_events_cached_with<T>(
+    path: &Path,
+    project: impl Fn(&[Event]) -> T,
+) -> std::io::Result<T> {
     let _append_guard = append_lock().lock().unwrap_or_else(|e| e.into_inner());
     let file = match File::open(path) {
         Ok(f) => f,
@@ -132,53 +181,80 @@ pub fn read_events(path: &Path) -> std::io::Result<Vec<Event>> {
             if let Ok(mut guard) = field_cache().lock() {
                 guard.remove(path);
             }
-            return Ok(Vec::new());
+            return Ok(project(&[]));
         }
         Err(e) => return Err(e),
     };
     let file_len = file.metadata()?.len();
     let first_line = read_bounded_first_line_fingerprint(file, MAX_FIRST_LINE_FINGERPRINT_BYTES)?;
 
-    let cached_hit = field_cache().lock().ok().and_then(|guard| {
-        let entry = guard.get(path)?;
-        if entry.offset > 0 && entry.offset <= file_len && entry.first_line == first_line {
-            Some(entry.clone())
-        } else {
-            None
+    let cache_lookup = field_cache().lock().ok().and_then(|mut guard| {
+        let valid = guard.entries.get(path).is_some_and(|entry| {
+            entry.offset > 0 && entry.offset <= file_len && entry.first_line == first_line
+        });
+        if !valid {
+            return None;
         }
+        let next_tick = guard.next_tick();
+        let entry = guard.entries.get_mut(path)?;
+        entry.last_used = next_tick;
+        if entry.offset == file_len {
+            return Some(Ok(project(&entry.events)));
+        }
+        Some(Err(entry.offset))
     });
 
-    if let Some(mut entry) = cached_hit {
-        if entry.offset == file_len {
-            return Ok(entry.events);
-        }
-        let (more, new_off) = read_new(path, entry.offset)?;
-        if !more.is_empty() || new_off != entry.offset {
-            entry.events.extend(more);
-            entry.offset = new_off;
-            if let Ok(mut guard) = field_cache().lock() {
-                guard.insert(path.to_path_buf(), entry.clone());
+    if let Some(res) = cache_lookup {
+        match res {
+            Ok(projected) => return Ok(projected),
+            Err(prev_offset) => {
+                let (more, new_off) = read_new(path, prev_offset)?;
+                if let Ok(mut guard) = field_cache().lock() {
+                    let next_tick = guard.next_tick();
+                    if let Some(entry) = guard.entries.get_mut(path) {
+                        if entry.offset == prev_offset && entry.first_line == first_line {
+                            if !more.is_empty() || new_off != entry.offset {
+                                entry.events.extend(more);
+                                entry.offset = new_off;
+                            }
+                            entry.last_used = next_tick;
+                            return Ok(project(&entry.events));
+                        }
+                    }
+                }
             }
         }
-        return Ok(entry.events);
     }
 
     let (events, off) = read_new(path, 0)?;
+    let result = project(&events);
     if off > 0 {
         if let Ok(mut guard) = field_cache().lock() {
-            guard.insert(
+            guard.insert_capped(
                 path.to_path_buf(),
                 CachedField {
                     offset: off,
                     first_line,
-                    events: events.clone(),
+                    events,
+                    last_used: 0,
                 },
+                MAX_FIELD_CACHE_ENTRIES,
             );
         }
     } else if let Ok(mut guard) = field_cache().lock() {
         guard.remove(path);
     }
-    Ok(events)
+    Ok(result)
+}
+
+pub fn read_events(path: &Path) -> std::io::Result<Vec<Event>> {
+    read_events_cached_with(path, <[Event]>::to_vec)
+}
+
+/// Count complete events in `path` using the incremental [`field_cache`] cursor
+/// without cloning the cached `Vec<Event>`. Returns `Ok(0)` when missing.
+pub fn read_event_count(path: &Path) -> std::io::Result<usize> {
+    read_events_cached_with(path, <[Event]>::len)
 }
 
 /// Incrementally read events appended after byte `offset`. Returns the newly
@@ -644,5 +720,50 @@ mod tests {
             .expect_err("oversized ledger line must return InvalidData");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds 128 byte limit"));
+    }
+
+    #[test]
+    fn read_event_count_tracks_appends_truncations_and_errors() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.jsonl");
+        assert_eq!(read_event_count(&missing).unwrap(), 0);
+
+        let path = dir.path().join("count.jsonl");
+        let e1 = Event::new(Actor::Human, None, Kind::Message { body: "one".into() });
+        let e2 = Event::new(Actor::Human, None, Kind::Message { body: "two".into() });
+        append_event(&path, &e1).unwrap();
+        assert_eq!(read_event_count(&path).unwrap(), 1);
+        append_event(&path, &e2).unwrap();
+        assert_eq!(read_event_count(&path).unwrap(), 2);
+        assert_eq!(read_event_count(&path).unwrap(), 2);
+
+        replace_events(&path, &[e1]).unwrap();
+        assert_eq!(read_event_count(&path).unwrap(), 1);
+
+        let dir_path = dir.path().join("subdir");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(read_event_count(&dir_path).is_err());
+    }
+
+    #[test]
+    fn field_cache_state_evicts_least_recently_used_entries() {
+        let mut cache = FieldCacheState::default();
+        for i in 0..4 {
+            cache.insert_capped(
+                PathBuf::from(format!("field-{i}.jsonl")),
+                CachedField {
+                    offset: i as u64 + 1,
+                    first_line: vec![i as u8],
+                    events: Vec::new(),
+                    last_used: 0,
+                },
+                3,
+            );
+        }
+        assert_eq!(cache.entries.len(), 3);
+        assert!(!cache.entries.contains_key(Path::new("field-0.jsonl")));
+        assert!(cache.entries.contains_key(Path::new("field-1.jsonl")));
+        assert!(cache.entries.contains_key(Path::new("field-2.jsonl")));
+        assert!(cache.entries.contains_key(Path::new("field-3.jsonl")));
     }
 }

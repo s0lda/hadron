@@ -33,15 +33,25 @@ impl DaemonHook for NoopDaemonHook {
 }
 
 /// Advance `last_offset` after a watcher notification, resetting to `0` if
-/// `field.jsonl` shrank below `last_offset` (e.g. `/clear` or truncation) so
-/// `RpcPushEvent::FieldAppended` push notifications never stall.
+/// `field.jsonl` shrank below `last_offset` OR its bounded leading-line
+/// fingerprint changed (e.g. `/clear`, truncation, or same-or-larger
+/// `replace_events` rewrite) so `RpcPushEvent::FieldAppended` push
+/// notifications never stall or seek into the middle of a replaced file.
 fn poll_field_append_for_bridge(
     field_path: &std::path::Path,
     last_offset: &mut u64,
+    last_first_line: &mut Vec<u8>,
 ) -> Option<(Vec<hadron_lattice::Event>, u64)> {
     let mut reset = false;
+    let current_first_line = hadron_lattice::io::read_first_line_fingerprint(field_path).ok();
     if let Ok(meta) = std::fs::metadata(field_path) {
         if meta.len() < *last_offset {
+            *last_offset = 0;
+            reset = true;
+        }
+    }
+    if let Some(ref cur_fp) = current_first_line {
+        if !last_first_line.is_empty() && cur_fp != last_first_line {
             *last_offset = 0;
             reset = true;
         }
@@ -49,7 +59,17 @@ fn poll_field_append_for_bridge(
     let (events, next_offset) = hadron_lattice::io::read_new(field_path, *last_offset).ok()?;
     if reset || next_offset != *last_offset || !events.is_empty() {
         *last_offset = next_offset;
+        if let Some(cur_fp) = current_first_line {
+            *last_first_line = cur_fp;
+        } else {
+            last_first_line.clear();
+        }
         return Some((events, next_offset));
+    }
+    if last_first_line.is_empty() {
+        if let Some(cur_fp) = current_first_line {
+            *last_first_line = cur_fp;
+        }
     }
     None
 }
@@ -108,13 +128,18 @@ impl Engine {
             let mut last_offset = std::fs::metadata(&bridge_field_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
+            let mut last_first_line =
+                hadron_lattice::io::read_first_line_fingerprint(&bridge_field_path)
+                    .unwrap_or_default();
             while !*bridge_shutdown.borrow() && bridge_shutdown.has_changed().is_ok() {
                 if watcher.wait(Duration::from_millis(200)) {
                     let _ = bridge_change_tx.try_send(());
                     bridge_wake_notify.notify_one();
-                    if let Some((events, next_offset)) =
-                        poll_field_append_for_bridge(&bridge_field_path, &mut last_offset)
-                    {
+                    if let Some((events, next_offset)) = poll_field_append_for_bridge(
+                        &bridge_field_path,
+                        &mut last_offset,
+                        &mut last_first_line,
+                    ) {
                         bridge_dispatcher.publish(
                             hadron_lattice::wire::RpcPushEvent::FieldAppended {
                                 next_offset,
@@ -246,10 +271,10 @@ impl Engine {
                 break;
             }
 
-            let before = crate::field::read_events(self.field_path()).map(|e| e.len()).unwrap_or(0);
+            let before = hadron_lattice::io::read_event_count(self.field_path()).unwrap_or(0);
             if let Err(e) = self.run_until_quiesce().await {
                 term::error(Source::Gluon, &format!("excite error in daemon (continuing): {e:#}"));
-                let events_after = crate::field::read_events(self.field_path()).map(|ev| ev.len()).unwrap_or(0);
+                let events_after = hadron_lattice::io::read_event_count(self.field_path()).unwrap_or(0);
                 if events_after == before {
                     let orch_exists = self.roster().iter().any(|c| c.flavor == hadron_lattice::Flavor::Orchestrator);
                     let body = if orch_exists {
@@ -269,7 +294,7 @@ impl Engine {
                         .await;
                 }
             }
-            let after = crate::field::read_events(self.field_path()).map(|e| e.len()).unwrap_or(0);
+            let after = hadron_lattice::io::read_event_count(self.field_path()).unwrap_or(0);
             if after > before {
                 term::info(Source::Gluon, &format!("appended {} event(s) → {after} total", after - before));
                 let next_offset = std::fs::metadata(self.field_path())
@@ -639,8 +664,10 @@ mod tests {
         );
         hadron_lattice::io::append_events(&field, &[e1, e2]).unwrap();
         let mut offset = std::fs::metadata(&field).unwrap().len();
+        let mut first_line =
+            hadron_lattice::io::read_first_line_fingerprint(&field).unwrap_or_default();
         assert!(offset > 0);
-        assert!(poll_field_append_for_bridge(&field, &mut offset).is_none());
+        assert!(poll_field_append_for_bridge(&field, &mut offset, &mut first_line).is_none());
 
         // Truncate to empty (/clear): offset resets to 0 and notification fires.
         std::fs::OpenOptions::new()
@@ -648,7 +675,7 @@ mod tests {
             .truncate(true)
             .open(&field)
             .unwrap();
-        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset)
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset, &mut first_line)
             .expect("truncation to 0 must reset and notify");
         assert!(evs.is_empty());
         assert_eq!(next, 0);
@@ -661,7 +688,7 @@ mod tests {
             Kind::Message { body: "x".repeat(400) },
         );
         hadron_lattice::io::append_event(&field, &big).unwrap();
-        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset).unwrap();
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset, &mut first_line).unwrap();
         assert_eq!(evs.len(), 1);
         assert!(next > 400);
 
@@ -678,10 +705,25 @@ mod tests {
         hadron_lattice::io::append_event(&field, &small).unwrap();
         let small_len = std::fs::metadata(&field).unwrap().len();
         assert!(small_len < offset);
-        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset)
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset, &mut first_line)
             .expect("smaller rewritten file must reset offset and yield new event");
         assert_eq!(evs.len(), 1);
         assert_eq!(next, small_len);
         assert_eq!(offset, small_len);
+
+        // Same-or-larger replace_events rewrite changes first_line fingerprint and must reset to 0.
+        let replacement = Event::new(
+            Actor::Human,
+            None,
+            Kind::Message { body: "y".repeat(600) },
+        );
+        hadron_lattice::io::replace_events(&field, &[replacement]).unwrap();
+        let replaced_len = std::fs::metadata(&field).unwrap().len();
+        assert!(replaced_len >= offset);
+        let (evs, next) = poll_field_append_for_bridge(&field, &mut offset, &mut first_line)
+            .expect("larger rewrite with new first_line must reset offset and yield new event");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(next, replaced_len);
+        assert_eq!(offset, replaced_len);
     }
 }

@@ -64,8 +64,7 @@ impl RpcDispatcher {
             "engine/status" => {
                 let quarks = self.actor_bus.active_quarks().await;
                 let event_count = self.field_path.as_ref()
-                    .and_then(|p| hadron_lattice::io::read_events(p).ok())
-                    .map(|e| e.len())
+                    .and_then(|p| hadron_lattice::io::read_event_count(p).ok())
                     .unwrap_or(0);
                 JsonRpcResponse::success(
                     &request.id,
@@ -295,56 +294,11 @@ impl RpcDispatcher {
 /// Maximum bytes read from `field.jsonl` per `field/poll` RPC request (and max single line length).
 pub(super) const MAX_FIELD_POLL_READ_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Count complete JSONL events in `field` by streaming one line at a time without
-/// allocating a whole-file `Vec<Event>`. Returns `Ok(0)` when the file does not exist.
+/// Count complete JSONL events in `field` via SSOT
+/// [`hadron_lattice::io::read_event_count`] (incremental cache, zero `Vec<Event>` clone).
+/// Returns `Ok(0)` when the file does not exist.
 pub(super) fn count_field_events(field: &std::path::Path) -> std::io::Result<usize> {
-    use std::io::{BufRead, BufReader, Read};
-
-    let file = match std::fs::File::open(field) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut reader = BufReader::new(file);
-    let mut line_bytes = Vec::new();
-    let mut count = 0usize;
-    loop {
-        line_bytes.clear();
-        let n = (&mut reader)
-            .take(MAX_FIELD_POLL_READ_BYTES.saturating_add(1))
-            .read_until(b'\n', &mut line_bytes)?;
-        if n == 0 {
-            break;
-        }
-        if line_bytes.len() as u64 > MAX_FIELD_POLL_READ_BYTES && !line_bytes.ends_with(b"\n") {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("field event line exceeds {MAX_FIELD_POLL_READ_BYTES} byte read cap"),
-            ));
-        }
-        if !line_bytes.ends_with(b"\n") {
-            break;
-        }
-        let Ok(raw) = std::str::from_utf8(&line_bytes) else {
-            continue;
-        };
-        let text = raw.trim();
-        if text.is_empty() {
-            continue;
-        }
-        if serde_json::from_str::<hadron_lattice::Event>(text).is_ok() {
-            count += 1;
-        } else {
-            let iter =
-                serde_json::Deserializer::from_str(text).into_iter::<hadron_lattice::Event>();
-            for item in iter {
-                if item.is_ok() {
-                    count += 1;
-                }
-            }
-        }
-    }
-    Ok(count)
+    hadron_lattice::io::read_event_count(field)
 }
 
 /// Read a page of complete events from `field` starting at byte `offset`, returning

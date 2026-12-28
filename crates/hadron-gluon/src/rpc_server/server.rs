@@ -214,18 +214,24 @@ mod tests {
     use hadron_lattice::wire::JsonRpcRequest;
     use tokio::net::TcpStream;
 
-    async fn send_and_read_line(stream: &mut TcpStream, req: &JsonRpcRequest) -> String {
+    async fn try_send_and_read_line(
+        stream: &mut TcpStream,
+        req: &JsonRpcRequest,
+    ) -> std::io::Result<String> {
         let (reader, mut writer) = stream.split();
         let encoded = format!("{}\n", serde_json::to_string(req).unwrap());
-        writer.write_all(encoded.as_bytes()).await.unwrap();
-        writer.flush().await.unwrap();
+        writer.write_all(encoded.as_bytes()).await?;
+        writer.flush().await?;
         let mut buf_reader = BufReader::new(reader);
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(2), buf_reader.read_line(&mut line))
             .await
-            .unwrap()
-            .unwrap();
-        line
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "rpc test read timeout"))??;
+        Ok(line)
+    }
+
+    async fn send_and_read_line(stream: &mut TcpStream, req: &JsonRpcRequest) -> String {
+        try_send_and_read_line(stream, req).await.unwrap()
     }
 
     #[tokio::test]
@@ -252,26 +258,43 @@ mod tests {
         assert!(!send_and_read_line(&mut c1, &status_req).await.is_empty());
         assert!(!send_and_read_line(&mut c2, &status_req).await.is_empty());
 
-        // 3rd concurrent connection is rejected cleanly (closed immediately).
+        // 3rd concurrent connection is rejected cleanly (closed immediately or reset).
         let mut c3 = TcpStream::connect(addr).await.unwrap();
         let mut byte = [0u8; 1];
-        let n = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut byte))
+        let rejected = match tokio::time::timeout(Duration::from_secs(2), c3.read(&mut byte))
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(n, 0, "connection over cap must be closed");
+        {
+            Ok(0) => true,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                true
+            }
+            other => panic!("expected rejected connection over cap, got {other:?}"),
+        };
+        assert!(rejected, "connection over cap must be closed");
 
         // Dropping one active client frees a slot for a new connection.
         drop(c1);
         let mut c4 = None;
-        for _ in 0..20 {
-            let mut candidate = TcpStream::connect(addr).await.unwrap();
-            let line = send_and_read_line(&mut candidate, &status_req).await;
-            if !line.is_empty() {
-                c4 = Some(candidate);
-                break;
+        for _ in 0..40 {
+            let Ok(mut candidate) = TcpStream::connect(addr).await else {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                continue;
+            };
+            match try_send_and_read_line(&mut candidate, &status_req).await {
+                Ok(line) if !line.is_empty() => {
+                    c4 = Some(candidate);
+                    break;
+                }
+                Ok(_) | Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(c4.is_some(), "slot must be released after client disconnects");
 

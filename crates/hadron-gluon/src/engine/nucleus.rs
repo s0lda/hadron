@@ -534,13 +534,88 @@ const NOTE_EMBED_BODY_CHARS: usize = 2048;
 /// a non-pinned nucleus lesson (prevents false positives on negative-control queries).
 const NUCLEUS_SEMANTIC_COSINE_FLOOR: f32 = 0.30;
 
+const MAX_NOTE_CACHE_ENTRIES: usize = 512;
+const MAX_NOTE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
 struct CachedNote {
-    mtime: Option<std::time::SystemTime>,
-    parsed: ParsedNote,
+    mtime: std::time::SystemTime,
+    byte_size: usize,
+    last_used: u64,
+    parsed: std::sync::Arc<ParsedNote>,
 }
 
-static NOTE_CACHE: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, CachedNote>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+#[derive(Default)]
+struct NoteCacheState {
+    entries: std::collections::HashMap<std::path::PathBuf, CachedNote>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl NoteCacheState {
+    fn get(
+        &mut self,
+        path: &std::path::Path,
+        current_mtime: std::time::SystemTime,
+    ) -> Option<std::sync::Arc<ParsedNote>> {
+        let hit = self.entries.get(path)?.mtime == current_mtime;
+        if !hit {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(path)?;
+        entry.last_used = tick;
+        Some(std::sync::Arc::clone(&entry.parsed))
+    }
+
+    fn insert_capped(
+        &mut self,
+        path: std::path::PathBuf,
+        mtime: std::time::SystemTime,
+        parsed: std::sync::Arc<ParsedNote>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        let byte_size = parsed.description.len().saturating_add(parsed.body.len());
+        if byte_size > max_bytes || max_entries == 0 {
+            if let Some(old) = self.entries.remove(&path) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+            }
+            return;
+        }
+        if let Some(old) = self.entries.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.entries.insert(
+            path,
+            CachedNote {
+                mtime,
+                byte_size,
+                last_used: tick,
+                parsed,
+            },
+        );
+        while self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+    }
+}
+
+static NOTE_CACHE: std::sync::LazyLock<std::sync::Mutex<NoteCacheState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(NoteCacheState::default()));
 
 fn parse_note_content(content: &str) -> ParsedNote {
     let mut pinned = false;
@@ -592,38 +667,42 @@ fn parse_note_content(content: &str) -> ParsedNote {
     }
 }
 
-fn read_and_parse_note(path: &std::path::Path) -> ParsedNote {
-    let current_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+fn empty_parsed_note() -> std::sync::Arc<ParsedNote> {
+    std::sync::Arc::new(ParsedNote {
+        description: String::new(),
+        pinned: false,
+        body: String::new(),
+        embedding: [0.0f32; hadron_lattice::semantic::EMBED_DIM],
+    })
+}
 
-    if let Ok(cache) = NOTE_CACHE.read() {
-        if let Some(cached) = cache.get(path) {
-            if cached.mtime == current_mtime {
-                return cached.parsed.clone();
-            }
+fn read_and_parse_note(path: &std::path::Path) -> std::sync::Arc<ParsedNote> {
+    let Ok(current_mtime) = fs::metadata(path).and_then(|m| m.modified()) else {
+        return empty_parsed_note();
+    };
+
+    if let Ok(mut cache) = NOTE_CACHE.lock() {
+        if let Some(cached) = cache.get(path, current_mtime) {
+            return cached;
         }
     }
 
-    let parsed = if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+    let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
         path,
         hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
-    ) {
-        parse_note_content(&content)
-    } else {
-        ParsedNote {
-            description: String::new(),
-            pinned: false,
-            body: String::new(),
-            embedding: [0.0f32; hadron_lattice::semantic::EMBED_DIM],
-        }
+    ) else {
+        // Never sticky-cache empty notes on transient read failures.
+        return empty_parsed_note();
     };
 
-    if let Ok(mut cache) = NOTE_CACHE.write() {
-        cache.insert(
+    let parsed = std::sync::Arc::new(parse_note_content(&content));
+    if let Ok(mut cache) = NOTE_CACHE.lock() {
+        cache.insert_capped(
             path.to_path_buf(),
-            CachedNote {
-                mtime: current_mtime,
-                parsed: parsed.clone(),
-            },
+            current_mtime,
+            std::sync::Arc::clone(&parsed),
+            MAX_NOTE_CACHE_ENTRIES,
+            MAX_NOTE_CACHE_BYTES,
         );
     }
 
@@ -699,6 +778,7 @@ pub(crate) fn rank_lessons(
         line_text: String,
         is_pinned: bool,
         score: f64,
+        note_data: std::sync::Arc<ParsedNote>,
     }
 
     let mut sections: Vec<Section> = Vec::new();
@@ -734,6 +814,7 @@ pub(crate) fn rank_lessons(
                         line_text: line.to_string(),
                         is_pinned,
                         score: if is_pinned { f64::INFINITY } else { 0.0 },
+                        note_data,
                     });
                 }
             }
@@ -756,8 +837,7 @@ pub(crate) fn rank_lessons(
             if lesson.is_pinned {
                 continue;
             }
-            let note_path = notes_dir.join(format!("{}.md", lesson.slug));
-            let note_data = read_and_parse_note(&note_path);
+            let note_data = &lesson.note_data;
 
             let slug_terms = lesson.slug.lowercase_words();
             let hook_terms = lesson.line_text.lowercase_words();
@@ -1594,6 +1674,53 @@ mod tests {
             !miss.contains("release-integrity"),
             "negative-control query must not leak unrelated note, got:\n{miss}"
         );
+    }
+
+    #[test]
+    fn note_cache_state_enforces_entry_and_byte_lru_caps() {
+        let now = std::time::SystemTime::UNIX_EPOCH;
+        let make_note = |body: &str| {
+            std::sync::Arc::new(super::ParsedNote {
+                description: String::new(),
+                pinned: false,
+                body: body.to_string(),
+                embedding: [0.0; hadron_lattice::semantic::EMBED_DIM],
+            })
+        };
+        let p0 = std::path::PathBuf::from("n0.md");
+        let p1 = std::path::PathBuf::from("n1.md");
+        let p2 = std::path::PathBuf::from("n2.md");
+
+        let mut cache = super::NoteCacheState::default();
+        cache.insert_capped(p0.clone(), now, make_note("aaaa"), 2, 100);
+        cache.insert_capped(p1.clone(), now, make_note("bbbb"), 2, 100);
+        // Touch p0 so p1 becomes LRU.
+        assert!(cache.get(&p0, now).is_some());
+        cache.insert_capped(p2.clone(), now, make_note("cccc"), 2, 100);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&p0));
+        assert!(!cache.entries.contains_key(&p1));
+        assert!(cache.entries.contains_key(&p2));
+
+        // Byte budget evicts LRU entries.
+        cache.insert_capped(std::path::PathBuf::from("big.md"), now, make_note("123456"), 10, 10);
+        assert!(cache.total_bytes <= 10, "total_bytes {} > 10", cache.total_bytes);
+
+        // Single note exceeding max_bytes is not cached (and evicts any stale copy).
+        let huge_path = std::path::PathBuf::from("huge.md");
+        cache.insert_capped(huge_path.clone(), now, make_note("12345678901"), 10, 10);
+        assert!(!cache.entries.contains_key(&huge_path));
+    }
+
+    #[test]
+    fn read_and_parse_note_does_not_sticky_cache_read_errors() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("unreadable.md");
+        // Directory triggers read failure while still having valid metadata mtime.
+        fs::create_dir(&path).unwrap();
+        let miss = super::read_and_parse_note(&path);
+        assert!(miss.body.is_empty());
+        assert!(!super::NOTE_CACHE.lock().unwrap().entries.contains_key(&path));
     }
 }
 
