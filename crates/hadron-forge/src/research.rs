@@ -162,7 +162,8 @@ pub fn write_research(root: &Root, input: &ResearchWriteInput) -> Result<Researc
     let rel_path = format!(".hadron/docs/research/{file_name}");
 
     let content = format_research_document(input, &date_str);
-    fs::write(&full_path, &content).map_err(|e| ForgeError::Io(e.to_string()))?;
+    hadron_lattice::json_store::write_text_atomic(&full_path, &content)
+        .map_err(ForgeError::Io)?;
 
     Ok(ResearchWriteOutput {
         rel_path,

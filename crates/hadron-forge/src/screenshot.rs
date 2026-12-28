@@ -127,7 +127,7 @@ impl ScreenshotManager {
             .map_err(|e| ForgeError::Io(format!("failed to create screenshots dir: {e}")))?;
 
         let byte_size = bytes.len() as u64;
-        fs::write(&target_path, bytes)
+        hadron_lattice::json_store::write_bytes_atomic(&target_path, &bytes)
             .map_err(|e| ForgeError::Io(format!("failed to write screenshot {target_path:?}: {e}")))?;
 
         let relative = target_path

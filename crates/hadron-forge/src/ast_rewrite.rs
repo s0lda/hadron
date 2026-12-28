@@ -1,7 +1,6 @@
 //! Pure logic for the `ast_rewrite` tool family.
 //! Structural pattern search and AST refactoring powered by Tree-sitter.
 
-use std::fs;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
@@ -168,7 +167,7 @@ pub fn rewrite_ast(
                     if let Some(pat) = pattern {
                         updated_source = updated_source.replace(pat, rep);
                     }
-                    fs::write(&abs_path, updated_source)
+                    hadron_lattice::json_store::write_text_atomic(&abs_path, &updated_source)
                         .map_err(|e| ForgeError::Io(format!("Failed writing {file_rel}: {e}")))?;
                     modified_files.push(file_rel.clone());
                 }
@@ -197,6 +196,7 @@ pub fn rewrite_ast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn ast_search_finds_matching_nodes() {
@@ -219,5 +219,35 @@ mod tests {
         assert_eq!(report.matches.len(), 1);
         assert_eq!(report.matches[0].node_kind, "function_item");
         assert!(report.matches[0].matched_text.contains("hello_world"));
+    }
+
+    #[test]
+    fn ast_rewrite_writes_atomically_without_stray_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let test_file = "rewrite.rs";
+        let file_path = dir.path().join(test_file);
+        fs::write(&file_path, "fn old_name() -> i32 { 1 }\n").unwrap();
+
+        let report = rewrite_ast(
+            &root,
+            &[test_file.to_string()],
+            Some("function_item"),
+            Some("old_name"),
+            Some("new_name"),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(report.modified_files, vec![test_file.to_string()]);
+        assert_eq!(
+            fs::read_to_string(&file_path).unwrap(),
+            "fn new_name() -> i32 { 1 }\n"
+        );
+        let has_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
+        assert!(!has_tmp, "no .tmp files should remain after ast_rewrite");
     }
 }

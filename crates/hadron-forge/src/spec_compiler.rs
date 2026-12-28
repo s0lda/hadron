@@ -361,9 +361,9 @@ pub fn compile_spec_and_plan(
             .map_err(|e| ForgeError::Io(format!("failed to create {}: {e}", dir.display())))?;
     }
 
-    fs::write(&spec_abs, &spec_content)
+    hadron_lattice::json_store::write_text_atomic(&spec_abs, &spec_content)
         .map_err(|e| ForgeError::Io(format!("failed to write spec to {}: {e}", spec_rel)))?;
-    fs::write(&plan_abs, &plan_content)
+    hadron_lattice::json_store::write_text_atomic(&plan_abs, &plan_content)
         .map_err(|e| ForgeError::Io(format!("failed to write plan to {}: {e}", plan_rel)))?;
 
     Ok(SpecCompileOutput {
@@ -503,8 +503,17 @@ mod tests {
         };
         assert!(dated(&before) || dated(&after), "{} / {}", output.spec_path, output.plan_path);
 
-        // Verify files on disk
-        assert!(root.path().join(&output.spec_path).exists());
-        assert!(root.path().join(&output.plan_path).exists());
+        // Verify files on disk and no stray .tmp files
+        let spec_file = root.path().join(&output.spec_path);
+        let plan_file = root.path().join(&output.plan_path);
+        assert!(spec_file.exists());
+        assert!(plan_file.exists());
+        for written in [&spec_file, &plan_file] {
+            let has_tmp = fs::read_dir(written.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
+            assert!(!has_tmp, "no .tmp files should remain next to {}", written.display());
+        }
     }
 }

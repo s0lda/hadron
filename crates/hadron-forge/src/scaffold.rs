@@ -319,8 +319,11 @@ pub fn add_dependencies(
             }
         }
 
-        std::fs::write(&manifest_path, new_lines.join("\n") + "\n")
-            .map_err(|e| ForgeError::Io(e.to_string()))?;
+        hadron_lattice::json_store::write_text_atomic(
+            &manifest_path,
+            &(new_lines.join("\n") + "\n"),
+        )
+        .map_err(ForgeError::Io)?;
 
         Ok(ScaffoldOutput {
             success: true,
@@ -355,7 +358,8 @@ pub fn add_dependencies(
 
         let updated = serde_json::to_string_pretty(&parsed)
             .map_err(|e| ForgeError::Rejected(e.to_string()))?;
-        std::fs::write(&manifest_path, updated + "\n").map_err(|e| ForgeError::Io(e.to_string()))?;
+        hadron_lattice::json_store::write_text_atomic(&manifest_path, &(updated + "\n"))
+            .map_err(ForgeError::Io)?;
 
         Ok(ScaffoldOutput {
             success: true,
@@ -695,7 +699,8 @@ r#"<!doctype html>
         if let Some(parent) = full_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
-        std::fs::write(&full_path, content).map_err(|e| ForgeError::Io(e.to_string()))?;
+        hadron_lattice::json_store::write_text_atomic(&full_path, &content)
+            .map_err(ForgeError::Io)?;
         created.push(rel_path.to_string());
     }
 

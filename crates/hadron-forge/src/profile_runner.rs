@@ -82,7 +82,8 @@ pub fn profile_command(
         if let Some(parent) = abs_svg.parent() {
             fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
-        fs::write(&abs_svg, svg).map_err(|e| ForgeError::Io(e.to_string()))?;
+        hadron_lattice::json_store::write_text_atomic(&abs_svg, &svg)
+            .map_err(ForgeError::Io)?;
         svg_path = Some(target_rel.to_string());
     }
 
