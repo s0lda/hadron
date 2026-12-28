@@ -18,7 +18,24 @@ pub(super) const TEST_FLOCK_UNLOCK_RULE: &str = "Test Flock Unlock Guard";
 pub(super) const COMMANDS_DOCS_PARITY_RULE: &str = "CommandsDocsParityGuard";
 pub(super) const UNBOUNDED_STREAM_READ_RULE: &str = "Unbounded Stream Read Guard";
 pub(super) const TOKIO_NOTIFY_WAITERS_RULE: &str = "Tokio Notify::notify_waiters Guard";
+pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
+
+/// Blocks bare unbounded `reqwest` clients/helpers (`reqwest::Client::new()`,
+/// `reqwest::blocking::Client::new()`, `reqwest::get()`, `reqwest::blocking::get()`)
+/// in production Rust code. Use `reqwest::Client::builder()` (or `blocking::Client::builder()`)
+/// with explicit `connect_timeout` / `read_timeout` / `timeout`.
+pub(super) fn has_unbounded_http_client_call(trimmed: &str) -> bool {
+    const CLIENT_NEW: &str = concat!("reqwest::Client::", "new(");
+    const BLOCKING_CLIENT_NEW: &str = concat!("reqwest::blocking::Client::", "new(");
+    const REQWEST_GET: &str = concat!("reqwest::", "get(");
+    const BLOCKING_GET: &str = concat!("reqwest::blocking::", "get(");
+    let code = strip_line_comments_and_strings(trimmed);
+    code.contains(CLIENT_NEW)
+        || code.contains(BLOCKING_CLIENT_NEW)
+        || code.contains(REQWEST_GET)
+        || code.contains(BLOCKING_GET)
+}
 
 /// Blocks `.notify_waiters()` in production Rust code because it drops wakeups
 /// when fired before `.notified().await` is registered; use `notify_one()` or
@@ -219,7 +236,10 @@ fn has_sync_wait_with_output(code: &str) -> bool {
 }
 
 fn has_sync_wait(code: &str) -> bool {
-    if code.contains("tokio::join!") || code.contains("tokio::try_join!") {
+    if code.contains("tokio::join!")
+        || code.contains("tokio::try_join!")
+        || (code.contains("tokio::time::timeout(") && code.contains(".await"))
+    {
         return false;
     }
     const ALLOWLISTED_WAIT_RECEIVERS: [&str; 3] =

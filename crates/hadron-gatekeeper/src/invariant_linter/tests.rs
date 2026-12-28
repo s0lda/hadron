@@ -2678,3 +2678,57 @@ diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/exampl
     assert!(violations[0].snippet.contains("x.lock"));
     assert!(violations[1].snippet.contains("y.lock"));
 }
+
+#[test]
+fn test_bounded_http_client_guard_blocks_unbounded_reqwest_and_allows_builders_tests_waivers() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/example.rs b/crates/hadron-gluon/src/adapter/example.rs
++++ b/crates/hadron-gluon/src/adapter/example.rs
+@@ -1,1 +1,20 @@ fn http_examples()
++    let bad_async = reqwest::Client::new();
++    let bad_blocking = reqwest::blocking::Client::new();
++    let _bad_get = reqwest::get(\"https://example.test\").await?;
++    let _bad_bget = reqwest::blocking::get(\"https://example.test\")?;
++    let ok_builder = reqwest::Client::builder().connect_timeout(d).read_timeout(d).build()?;
++    let ok_blocking = reqwest::blocking::Client::builder().timeout(d).build()?;
++    // reqwest::Client::new() in comment is allowed
++    let _doc = \"reqwest::Client::new()\";
++    let waived = reqwest::Client::new(); // hadron-allow(bounded-http-client-guard): deliberate
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _c = reqwest::Client::new();
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Bounded Http Client Guard")
+        .collect();
+    assert_eq!(violations.len(), 4, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_async"));
+    assert!(violations[1].snippet.contains("bad_blocking"));
+    assert!(violations[2].snippet.contains("_bad_get"));
+    assert!(violations[3].snippet.contains("_bad_bget"));
+}
+
+#[test]
+fn test_backend_unbounded_subprocess_guard_allows_tokio_timeout_child_wait() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src/adapter/runner.rs
++++ b/crates/hadron-gluon/src/adapter/runner.rs
+@@ -220,1 +220,6 @@ async fn wait_example()
++    let ok = tokio::time::timeout(d, child.wait()).await;
++    let bad_sync = child.wait()?;
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "Backend Unbounded Subprocess Guard")
+        .collect();
+    assert_eq!(violations.len(), 1, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_sync"));
+}

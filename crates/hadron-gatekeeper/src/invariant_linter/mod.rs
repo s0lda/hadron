@@ -20,12 +20,13 @@ use guards::{
     has_prod_lock_unwrap_or_expect, has_raw_git_or_gh_command, has_raw_powershell_command,
     has_render_global_atomic_bool, has_sh_pipe_into_grep_quiet, has_silent_persistence_error_drop,
     has_sync_fs_io, has_sync_path_stat, has_sync_registry_io, has_ui_subprocess_call,
-    has_unguarded_git_diff, has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join,
-    has_window_zoom_window_call, line_enables_sh_pipefail, load_repo_sh_has_pipefail,
-    update_absolute_chain_on_line, update_resizable_panel_chain_on_line,
-    CanvasMouseUpDeselectTracker, CanvasSizingTracker, CommandsDocsParityTracker,
-    LockfileCreateNewTracker, TestFlockTracker, UnboundedStreamReadTracker,
-    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, TOKIO_NOTIFY_WAITERS_RULE,
+    has_unguarded_git_diff, has_unguarded_rail_bare_key_binding, has_unbounded_http_client_call,
+    has_unjailed_mcp_root_join, has_window_zoom_window_call, line_enables_sh_pipefail,
+    load_repo_sh_has_pipefail, update_absolute_chain_on_line,
+    update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
+    CommandsDocsParityTracker, LockfileCreateNewTracker, TestFlockTracker,
+    UnboundedStreamReadTracker, BOUNDED_HTTP_CLIENT_RULE, CHAMBER_RENDER_GLOBAL_ATOMIC_RULE,
+    SHELL_PIPEFAIL_GREP_Q_RULE, TOKIO_NOTIFY_WAITERS_RULE,
 };
 use paths::{
     is_atomic_write_ssot_path, is_backend_subprocess_guarded_path, is_chamber_render_path,
@@ -869,6 +870,27 @@ impl InvariantLinter {
                             line_number: current_line,
                             snippet: format!(
                                 "{trimmed} // use notify_one() or tokio::sync::watch::channel instead of notify_waiters()"
+                            ),
+                        },
+                    );
+                }
+
+                // 19c. Bounded Http Client Guard: bare `reqwest::Client::new()` / `reqwest::get()`
+                // have no connect or read timeout and can hang turns indefinitely.
+                if is_prod_rs
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unbounded_http_client_call(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: BOUNDED_HTTP_CLIENT_RULE.to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: format!(
+                                "{trimmed} // use reqwest::Client::builder() with explicit connect_timeout/read_timeout/timeout"
                             ),
                         },
                     );
