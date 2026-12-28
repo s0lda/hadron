@@ -760,20 +760,21 @@ impl super::Chamber {
 
         // Surface in-flight merge gates and Gluon system operations
         for gate_act in &self.last_gate_activities {
-            let detail = if gate_act.detail.is_empty() {
-                format!("merging `{}`", gate_act.quark.as_str())
-            } else {
-                widgets::humanize_activity_detail(&gate_act.detail)
-            };
             let elapsed_secs = gate_act
                 .started
                 .or(Some(gate_act.at))
                 .map(|st| (now - st).num_seconds().max(0) as u64);
+            let (detail, is_long_wait) = widgets::format_gate_capsule_detail(
+                gate_act.quark.as_str(),
+                &gate_act.detail,
+                elapsed_secs,
+            );
             active.push(widgets::QuarkLiveCapsule {
                 quark_id: "gluon".to_string(),
                 doing: hadron_lattice::live::Doing::Gating,
                 detail,
                 elapsed_secs,
+                is_long_wait,
             });
         }
 
@@ -793,6 +794,7 @@ impl super::Chamber {
                     doing: gluon_act.doing,
                     detail,
                     elapsed_secs,
+                    is_long_wait: false,
                 });
             }
         }
@@ -926,7 +928,11 @@ impl super::Chamber {
                             (theme::halo_reasoning(), IconName::Bot, "speaking")
                         }
                         hadron_lattice::live::Doing::Gating => {
-                            (theme::halo_active(), IconName::CircleCheck, "gating")
+                            if cap.is_long_wait {
+                                (theme::warning().into(), IconName::TriangleAlert, "gating")
+                            } else {
+                                (theme::halo_active(), IconName::CircleCheck, "gating")
+                            }
                         }
                     };
 
@@ -1012,7 +1018,11 @@ impl super::Chamber {
                                 .flex_1()
                                 .min_w_0()
                                 .text_xs()
-                                .text_color(theme::text_secondary())
+                                .text_color(if cap.is_long_wait {
+                                    theme::warning()
+                                } else {
+                                    theme::text_secondary()
+                                })
                                 .whitespace_nowrap()
                                 .truncate()
                                 .child(cap.detail),

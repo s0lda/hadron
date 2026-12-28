@@ -374,6 +374,69 @@ pub(super) struct QuarkLiveCapsule {
     pub doing: hadron_lattice::live::Doing,
     pub detail: String,
     pub elapsed_secs: Option<u64>,
+    pub is_long_wait: bool,
+}
+
+pub(super) const GATE_QUEUED_WARN_SECS: u64 = 180;
+pub(super) const GATE_ACTIVE_WARN_SECS: u64 = 900;
+
+fn format_gate_wait(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins == 0 {
+        format!("{secs}s")
+    } else if rem == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m{rem:02}s")
+    }
+}
+
+/// Format a `Doing::Gating` live capsule detail line, surfacing the gated quark
+/// name and flagging long waits (`>180s` queued for merge gate or `>900s`
+/// active gating). Pure and UTF-8-safe; returns `(detail, is_long_wait)` so the
+/// caller can pair the text with vector `IconName::TriangleAlert` / warning color.
+pub(super) fn format_gate_capsule_detail(
+    quark_id: &str,
+    raw_detail: &str,
+    elapsed_secs: Option<u64>,
+) -> (String, bool) {
+    let trimmed_quark = quark_id.trim();
+    let trimmed_detail = raw_detail.trim();
+    let base = if trimmed_detail.is_empty() {
+        if trimmed_quark.is_empty() {
+            "merging branch".to_string()
+        } else {
+            format!("merging `{trimmed_quark}`")
+        }
+    } else {
+        let humanized = humanize_activity_detail(trimmed_detail);
+        let mentions_quark = !trimmed_quark.is_empty()
+            && humanized
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .any(|tok| tok == trimmed_quark);
+        if trimmed_quark.is_empty() || mentions_quark {
+            humanized
+        } else {
+            format!("@{trimmed_quark} · {humanized}")
+        }
+    };
+    let is_queued = trimmed_detail
+        .to_ascii_lowercase()
+        .contains("queued for merge gate");
+    let warning = match elapsed_secs {
+        Some(secs) if is_queued && secs > GATE_QUEUED_WARN_SECS => {
+            Some(format!("queued {} — check /gate-status", format_gate_wait(secs)))
+        }
+        Some(secs) if !is_queued && secs > GATE_ACTIVE_WARN_SECS => {
+            Some(format!("gating {} — check /gate-status", format_gate_wait(secs)))
+        }
+        _ => None,
+    };
+    match warning {
+        Some(warn) => (format!("{base} · {warn}"), true),
+        None => (base, false),
+    }
 }
 
 /// Humanize verbose raw tool step strings into concise, scannable command-plane labels.
@@ -480,6 +543,7 @@ pub(super) fn active_quarks_rich_with_tasks(
                     doing: act.doing,
                     detail,
                     elapsed_secs,
+                    is_long_wait: false,
                 })
             } else if matches!(r.state, QuarkState::Excited | QuarkState::Thinking)
                 || active_task.is_some()
@@ -500,6 +564,7 @@ pub(super) fn active_quarks_rich_with_tasks(
                     doing,
                     detail,
                     elapsed_secs,
+                    is_long_wait: false,
                 })
             } else {
                 None
@@ -2045,15 +2110,88 @@ mod tests {
         assert_eq!(gate_act.detail, "running test suite · quark/cli-agy/01M");
         assert!(gate_act.started.is_some());
 
+        let elapsed = gate_act.started.map(|st| (chrono::Utc::now() - st).num_seconds().max(0) as u64);
+        let (detail, is_long_wait) =
+            format_gate_capsule_detail(gate_act.quark.as_str(), &gate_act.detail, elapsed);
         let cap = QuarkLiveCapsule {
             quark_id: "gluon".to_string(),
             doing: hadron_lattice::live::Doing::Gating,
-            detail: gate_act.detail.clone(),
-            elapsed_secs: gate_act.started.map(|st| (chrono::Utc::now() - st).num_seconds().max(0) as u64),
+            detail,
+            elapsed_secs: elapsed,
+            is_long_wait,
         };
         assert_eq!(cap.quark_id, "gluon");
         assert_eq!(cap.doing, hadron_lattice::live::Doing::Gating);
         assert!(cap.elapsed_secs.unwrap_or(0) >= 15);
+        assert!(!cap.is_long_wait);
+    }
+
+    #[test]
+    fn test_format_gate_capsule_detail_surfaces_quark_and_warns_on_long_waits() {
+        // Normal gating with quark already in branch token: no redundant prefix, no warning.
+        let (detail, warn) = format_gate_capsule_detail(
+            "cli-agy",
+            "running test suite · quark/cli-agy/01M",
+            Some(90),
+        );
+        assert_eq!(detail, "running test suite · quark/cli-agy/01M");
+        assert!(!warn);
+
+        // Quark missing from detail (and partial substring "agy" must not suppress "@agy"):
+        let (detail, warn) =
+            format_gate_capsule_detail("agy", "running test suite · quark/cli-agy/01M", Some(45));
+        assert_eq!(detail, "@agy · running test suite · quark/cli-agy/01M");
+        assert!(!warn);
+
+        // Blank detail falls back to merging `<quark>`.
+        let (detail, warn) = format_gate_capsule_detail("acp-agy", "  ", Some(10));
+        assert_eq!(detail, "merging `acp-agy`");
+        assert!(!warn);
+
+        // Queued boundary: 180s normal, 181s warns.
+        let (detail, warn) = format_gate_capsule_detail(
+            "cli-agy",
+            "queued for merge gate · quark/cli-agy/01M",
+            Some(GATE_QUEUED_WARN_SECS),
+        );
+        assert!(!warn);
+        assert!(!detail.contains("check /gate-status"));
+
+        let (detail, warn) = format_gate_capsule_detail(
+            "cli-agy",
+            "queued for merge gate · quark/cli-agy/01M",
+            Some(GATE_QUEUED_WARN_SECS + 30),
+        );
+        assert!(warn);
+        assert_eq!(
+            detail,
+            "queued for merge gate · quark/cli-agy/01M · queued 3m30s — check /gate-status"
+        );
+
+        // Active gating boundary: 900s normal, 901s warns.
+        let (_, warn_at_limit) = format_gate_capsule_detail(
+            "cli-agy",
+            "running test suite · quark/cli-agy/01M",
+            Some(GATE_ACTIVE_WARN_SECS),
+        );
+        assert!(!warn_at_limit);
+
+        let (detail, warn_over) = format_gate_capsule_detail(
+            "cli-agy",
+            "running test suite · quark/cli-agy/01M",
+            Some(GATE_ACTIVE_WARN_SECS + 60),
+        );
+        assert!(warn_over);
+        assert_eq!(
+            detail,
+            "running test suite · quark/cli-agy/01M · gating 16m — check /gate-status"
+        );
+
+        // UTF-8 safety with multi-byte characters.
+        let (detail, warn) =
+            format_gate_capsule_detail("cli-agy", "queued for merge gate · éàü日本語", Some(200));
+        assert!(warn);
+        assert!(detail.starts_with("@cli-agy · queued for merge gate · éàü日本語"));
     }
 
     #[test]
