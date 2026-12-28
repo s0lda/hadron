@@ -1043,13 +1043,13 @@ pub fn record_artifact_sweep(hadron_dir: &Path, reap: &ArtifactReap) -> std::io:
         .create(true)
         .append(true)
         .open(hadron_dir.join(ARTIFACT_SWEEP_LOG))?;
-    writeln!(
-        log,
-        "{} swept files={} bytes={}",
+    let line = format!(
+        "{} swept files={} bytes={}\n",
         chrono::Utc::now().to_rfc3339(),
         reap.files_removed,
         reap.bytes_removed,
-    )
+    );
+    log.write_all(line.as_bytes())
 }
 
 /// Remove every immediate child of `dir` whose **newest atime anywhere inside
@@ -2646,6 +2646,47 @@ pub(crate) mod tests {
             lines[0]
         );
         assert!(lines[1].contains("files=0"), "a zero sweep is still recorded: {}", lines[1]);
+    }
+
+    #[test]
+    fn concurrent_record_artifact_sweep_writes_complete_uninterleaved_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads = 16usize;
+        let per_thread = 10usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let path = dir.path().to_path_buf();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..per_thread {
+                        record_artifact_sweep(
+                            &path,
+                            &ArtifactReap {
+                                files_removed: (t * 100 + i) as u64,
+                                bytes_removed: (t * 1000 + i) as u64,
+                            },
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let log = std::fs::read_to_string(dir.path().join(ARTIFACT_SWEEP_LOG)).unwrap();
+        assert!(log.ends_with('\n'), "log must end with newline");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), threads * per_thread, "lost or merged line: {log}");
+        for line in lines {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(parts.len(), 4, "interleaved or malformed sweep line: {line:?}");
+            assert_eq!(parts[1], "swept");
+            assert!(parts[2].starts_with("files="), "bad files field: {line:?}");
+            assert!(parts[3].starts_with("bytes="), "bad bytes field: {line:?}");
+        }
     }
 
     #[test]

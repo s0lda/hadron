@@ -1705,6 +1705,8 @@ impl UnboundedStreamReadTracker {
                         let expr_prefix = before.rsplit(['{', '}']).next().unwrap_or(before);
                         let bounded_inline = has_bounded_take(expr_prefix);
                         let bounded_chain = !crosses_brace && self.in_take_chain;
+                        let bounded_var = extract_receiver_ident(expr_prefix)
+                            .is_some_and(|ident| self.bounded_vars.contains(ident));
                         let from_stdin_inline = expr_prefix.contains(STDIN_CALL);
                         let from_stdin_chain = !crosses_brace && self.in_stdin_chain;
                         let from_stdin_var = extract_receiver_ident(expr_prefix)
@@ -1712,6 +1714,7 @@ impl UnboundedStreamReadTracker {
                         if (from_stdin_inline || from_stdin_chain || from_stdin_var)
                             && !bounded_inline
                             && !bounded_chain
+                            && !bounded_var
                         {
                             violated = true;
                         }
@@ -1767,6 +1770,14 @@ impl UnboundedStreamReadTracker {
             let has_stdin = seg.contains(STDIN_CALL);
             let has_buf_reader = contains_buf_reader_ctor(seg);
             let has_wait_with_output = seg.contains(WAIT_WITH_OUTPUT_CALL);
+            let has_unawaited_wait_with_output = |text: &str| -> bool {
+                text.rfind(WAIT_WITH_OUTPUT_CALL).is_some_and(|pos| {
+                    !contains_await_token(&text[pos + WAIT_WITH_OUTPUT_CALL.len()..])
+                })
+            };
+            let unawaited_wait_with_output = has_unawaited_wait_with_output(seg);
+            let consumes_await =
+                !seg.contains('{') && !seg.contains('}') && contains_await_token(seg);
 
             if let Some(ref var) = active_let {
                 if has_take || self.in_take_chain {
@@ -1799,7 +1810,7 @@ impl UnboundedStreamReadTracker {
                 self.in_take_chain = has_bounded_take(tail);
                 self.in_stdin_chain = tail.contains(STDIN_CALL) && !self.in_take_chain;
                 self.in_buf_reader_chain = contains_buf_reader_ctor(tail) && !self.in_take_chain;
-                self.in_wait_with_output_chain = tail.contains(WAIT_WITH_OUTPUT_CALL);
+                self.in_wait_with_output_chain = has_unawaited_wait_with_output(tail);
                 self.pending_let_var = extract_let_binding_ident(tail);
             } else {
                 if has_take {
@@ -1811,8 +1822,10 @@ impl UnboundedStreamReadTracker {
                 } else if has_buf_reader {
                     self.in_buf_reader_chain = true;
                 }
-                if has_wait_with_output {
+                if unawaited_wait_with_output {
                     self.in_wait_with_output_chain = true;
+                } else if has_wait_with_output || consumes_await {
+                    self.in_wait_with_output_chain = false;
                 }
                 if active_let.is_some() {
                     self.pending_let_var = active_let;

@@ -3003,3 +3003,78 @@ diff --git a/crates/hadron-gluon/src/stream_example.rs b/crates/hadron-gluon/src
 fn test_unbounded_stream_read_guard_zero_false_positives_across_workspace() {
     assert_zero_rule_violations_across_workspace(UNBOUNDED_STREAM_READ_RULE);
 }
+
+#[test]
+fn test_unbounded_stream_read_guard_clears_wait_chain_on_comma_lines_and_respects_bounded_stdin_var() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/comma_and_stdin.rs b/crates/hadron-gluon/src/comma_and_stdin.rs
++++ b/crates/hadron-gluon/src/comma_and_stdin.rs
+@@ -1,1 +1,29 @@ async fn cases()
++    let _ = match kind {
++        A => child.wait_with_output().await,
++        B => sibling_fut.await,
++    };
++    let _ = match kind {
++        A => child
++            .wait_with_output()
++            .await,
++        B => sibling_after_multiline.await,
++    };
++    let _ = (
++        first_child.wait_with_output().await,
++        second_sibling.await,
++    );
++    let _ = (
++        done_child.wait_with_output().await, pending_child.wait_with_output()
++            .await,
++        after_pair.await,
++    );
++    let mut limited = std::io::stdin().take(MAX_BYTES);
++    limited.read_to_string(&mut buf)?;
++    let _ = (
++        std::io::stdin(),
++        limited.read_to_string(&mut buf),
++    );
++    let _ = (
++        std::io::stdin(),
++        raw_stdin.read_to_string(&mut buf),
++    );
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert_eq!(
+        violations.len(),
+        6,
+        "expected only the 5 wait_with_output awaits and 1 unbounded stdin chain read, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("child.wait_with_output().await,"));
+    assert!(violations[1].snippet.contains(".await,"));
+    assert!(violations[2].snippet.contains("first_child.wait_with_output().await,"));
+    assert!(violations[3].snippet.contains("done_child.wait_with_output().await,"));
+    assert!(violations[4].snippet.contains(".await,"));
+    assert!(violations[5].snippet.contains("raw_stdin.read_to_string(&mut buf)"));
+
+    // Context line `.wait_with_output().await,` must not taint a newly added sibling `.await,`.
+    let context_diff = "\
+diff --git a/crates/hadron-gluon/src/context_comma.rs b/crates/hadron-gluon/src/context_comma.rs
++++ b/crates/hadron-gluon/src/context_comma.rs
+@@ -1,3 +1,4 @@ async fn ctx_case()
+     let _ = match kind {
+         A => child.wait_with_output().await,
++        B => new_sibling.await,
+     };
+";
+    let ctx_violations: Vec<InvariantViolation> = linter
+        .lint_diff(context_diff)
+        .into_iter()
+        .filter(|v| v.rule_name == UNBOUNDED_STREAM_READ_RULE)
+        .collect();
+    assert!(
+        ctx_violations.is_empty(),
+        "context wait_with_output().await, must not flag added sibling .await: {ctx_violations:?}"
+    );
+}
