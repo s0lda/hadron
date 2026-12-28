@@ -23,6 +23,18 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.27",
+        date: Some("2026-12-28"),
+        added: &[
+            "Upgraded SSOT Atomic Write Guard (hadron-gatekeeper): Extended SSOT Atomic Write Guard in InvariantLinter to block all raw production std::fs::write, fs::write, and tokio::fs::write calls outside crates/hadron-lattice/src/json_store.rs (preserving ad-hoc .tmp rename checks, comment/string/waiver/#[cfg(test)] exemptions, and adding a workspace-wide zero-false-positive regression test)",
+        ],
+        changed: &[],
+        fixed: &[
+            "Zero-Non-Atomic-Write Closure Across All Crates (hadron-forge, hadron-gluon, hadron-chamber): Migrated all 17 remaining production fs::write sites (incl. agy_acp.py/requirements.txt bridge materialization, AST conflict healing, folded test logs, update log, .gitignore init/append, and all hadron-forge writers) onto SSOT write_text_atomic/write_bytes_atomic with zero-stray-.tmp tests",
+            "Panic-Free Mention Parsing (hadron-chamber): Replaced the remaining 2 production .unwrap() calls in mentions.rs with if let Some / while let Some pattern matches",
+        ],
+    },
+    Release {
         version: "0.34.26",
         date: Some("2026-12-28"),
         added: &[

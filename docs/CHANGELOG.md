@@ -5,6 +5,18 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.27] - 2026-12-28
+
+### Added
+- **Upgraded `SSOT Atomic Write Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Extended `SSOT Atomic Write Guard` (`has_fs_write`) to block all raw production `std::fs::write`, `fs::write`, and `tokio::fs::write` calls at identifier boundaries outside SSOT `crates/hadron-lattice/src/json_store.rs` (preserving ad-hoc `.tmp` `fs::rename` detection and exempting comments/strings, `#[cfg(test)]`, and `hadron-allow(ssot-atomic-write-guard)` waivers), backed by unit tests and a workspace-wide zero-false-positive regression scan across all production `.rs` files in `crates/`.
+
+### Fixed
+- **Zero-Non-Atomic-Write Closure Across All Workspace Crates (`hadron-forge`, `hadron-gluon`, `hadron-chamber`)**:
+  - Migrated all 17 remaining non-atomic production `fs::write` sites across `hadron-forge` (`ast_rewrite.rs`, `flamegraph.rs`, `profile_runner.rs`, `research.rs`, `scaffold.rs`, `screenshot.rs`, `spec_compiler.rs`), `hadron-gluon` (`adapter/bridge.rs` eliminating concurrent `agy_acp.py`/`requirements.txt` truncation races, `merge/ast_healer.rs`, `sliding_pruner.rs`), and `hadron-chamber` (`app/update.rs`, `vcs/mod.rs`) onto SSOT `hadron_lattice::json_store::{write_text_atomic, write_bytes_atomic}`, verified with unit tests proving zero stray `.tmp` files remain.
+- **Panic-Free Mention Parsing (`hadron-chamber`)**:
+  - Replaced the last 2 production `.unwrap()` calls in `crates/hadron-chamber/src/app/mentions.rs` with `if let Some` and `while let Some` pattern matches.
+
 ## [0.34.26] - 2026-12-28
 
 ### Added
