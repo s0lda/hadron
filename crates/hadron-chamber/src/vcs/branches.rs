@@ -789,7 +789,7 @@ pub fn prune_worktrees_and_branches(repo_root: &Path, mode: PruneMode) -> String
                 details.push(format!(
                     "- `{}` -> skipped (archive tag `{tag}` missing or points to a different commit than `{}`)",
                     b.name,
-                    &sha[..sha.len().min(8)]
+                    short_sha(&sha)
                 ));
                 continue;
             }
@@ -919,5 +919,21 @@ pub fn unabandon_branch(repo_root: &Path, slug: &str) -> String {
         format!("Restored branch `{branch_name}` at `{tag}` ({tag_sha}).")
     } else {
         format!("Could not create branch `{branch_name}` from `{tag}` — branch may already exist.")
+    }
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(8).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_sha;
+
+    #[test]
+    fn short_sha_is_utf8_safe() {
+        assert_eq!(short_sha("0123456789abcdef"), "01234567");
+        assert_eq!(short_sha("🚀é🚀é🚀é🚀é🚀"), "🚀é🚀é🚀é🚀é");
+        assert_eq!(short_sha("short"), "short");
     }
 }

@@ -7,7 +7,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use crate::exec::{exec, Program};
-use crate::file::{resolve_jailed_path, ForgeError, Root};
+use crate::file::{resolve_jailed_path_for_write, ForgeError, Root};
 use crate::flamegraph::{calculate_hotspots, generate_flamegraph_svg, parse_folded_stacks, HotspotFrame};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub fn profile_command(
             ProfileType::Heap => format!("Heap Profile: {} {:?}", command, args),
         };
         let svg = generate_flamegraph_svg(&stacks, total_samples, &title);
-        let abs_svg = resolve_jailed_path(root, target_rel)?;
+        let abs_svg = resolve_jailed_path_for_write(root, target_rel)?;
         if let Some(parent) = abs_svg.parent() {
             fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
@@ -127,5 +127,27 @@ mod tests {
         assert!(!report.top_hotspots.is_empty());
         assert!(report.svg_path.is_some());
         assert!(temp.path().join(".hadron/screenshots/git_profile.svg").exists());
+    }
+
+    #[test]
+    fn profile_command_rejects_svg_write_into_readonly_external_root() {
+        let ext_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let ext = crate::file::ExternalRoot::new(ext_dir.path(), crate::file::ExternalAccess::ReadOnly).unwrap();
+        let root = Root::new(repo.path()).allowing(ext);
+        let out_svg = ext_dir.path().join("out.svg");
+
+        let err = profile_command(
+            &root,
+            "git",
+            &["status".to_string()],
+            ProfileType::Cpu,
+            5,
+            5,
+            Some(out_svg.to_str().unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(err, ForgeError::OutsideRoot);
+        assert!(!out_svg.exists());
     }
 }

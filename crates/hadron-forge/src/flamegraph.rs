@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use serde::{Deserialize, Serialize};
 
-use crate::file::{resolve_jailed_path, ForgeError, Root};
+use crate::file::{resolve_jailed_path, resolve_jailed_path_for_write, ForgeError, Root};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -237,7 +237,7 @@ pub fn run_flamegraph(
         let svg_title = title.unwrap_or("CPU Flamegraph Profile");
         let svg = generate_flamegraph_svg(&stacks, total_samples, svg_title);
         let target_rel = output_svg_rel.unwrap_or(".hadron/screenshots/flamegraph.svg");
-        let abs_svg = resolve_jailed_path(root, target_rel)?;
+        let abs_svg = resolve_jailed_path_for_write(root, target_rel)?;
         if let Some(parent) = abs_svg.parent() {
             fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
@@ -323,5 +323,42 @@ mod tests {
         assert!(svg.contains("&lt;script&gt;alert(&apos;x&quot;&amp;éééééééééé&apos;)&lt;/script&gt;"));
         assert!(!svg.contains("<script>"), "raw XML tags must be escaped in SVG output");
         assert!(svg.contains("…"), "long UTF-8 frame label should be truncated with ellipsis");
+    }
+
+    #[test]
+    fn run_flamegraph_allows_reading_readonly_external_root_but_blocks_svg_write() {
+        let ext_dir = tempfile::tempdir().unwrap();
+        let folded = ext_dir.path().join("stacks.folded");
+        fs::write(&folded, "main;work 42\n").unwrap();
+        let out_svg = ext_dir.path().join("out.svg");
+
+        let repo = tempfile::tempdir().unwrap();
+        let ext = crate::file::ExternalRoot::new(ext_dir.path(), crate::file::ExternalAccess::ReadOnly).unwrap();
+        let root = Root::new(repo.path()).allowing(ext);
+
+        // Reading folded file from ReadOnly external root works.
+        let report = run_flamegraph(
+            &root,
+            FlamegraphAction::TopHotspots,
+            None,
+            Some(folded.to_str().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.total_samples, 42);
+
+        // Writing SVG into ReadOnly external root is blocked.
+        let err = run_flamegraph(
+            &root,
+            FlamegraphAction::RenderSvg,
+            Some("main;work 42\n"),
+            None,
+            Some(out_svg.to_str().unwrap()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, ForgeError::OutsideRoot);
+        assert!(!out_svg.exists());
     }
 }

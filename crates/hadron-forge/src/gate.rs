@@ -549,8 +549,8 @@ pub fn run_acceptance_suite(
     if let Some(ref screen_check) = config.verify_screenshots {
         let t0 = std::time::Instant::now();
         let dir_path = match &screen_check.check_dir {
-            Some(custom) => root.path().join(custom),
-            None => root.path().join(".hadron").join("screenshots"),
+            Some(custom) => crate::file::resolve_jailed_path(root, custom)?,
+            None => crate::file::resolve_jailed_path(root, ".hadron/screenshots")?,
         };
         let count = if dir_path.is_dir() {
             std::fs::read_dir(&dir_path)
@@ -963,6 +963,31 @@ mod tests {
             resolve_preflight_scope(&root, "main", true, false),
             PreflightScope::Workspace
         );
+    }
+
+    #[test]
+    fn acceptance_gate_rejects_screenshot_check_dir_outside_root() {
+        let outside = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = Root::new(repo.path());
+
+        for bad_dir in [
+            "../../outside".to_string(),
+            outside.path().to_string_lossy().into_owned(),
+        ] {
+            let cfg = AcceptanceSuiteConfig {
+                base: None,
+                run_unit_tests: false,
+                run_lint_check: false,
+                verify_process_lifecycle: None,
+                verify_screenshots: Some(ScreenshotVerificationCheck {
+                    check_dir: Some(bad_dir),
+                    min_count: 1,
+                }),
+                custom_commands: vec![],
+            };
+            assert_eq!(run_acceptance_suite(&root, &cfg), Err(ForgeError::OutsideRoot));
+        }
     }
 }
 

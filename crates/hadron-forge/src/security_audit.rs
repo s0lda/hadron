@@ -122,10 +122,16 @@ pub fn run_security_audit(
 
     if let Some(targets) = &config.target_paths {
         for target in targets {
-            let full = root.path().join(target);
-            if full.exists() && full.is_file() {
+            let full = crate::file::resolve_jailed_path(root, target)?;
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
                 files_to_scan.push(full);
-            } else if full.exists() && full.is_dir() {
+            } else if meta.is_dir() {
                 collect_files_recursive(&full, &ignore_list, &mut files_to_scan);
             }
         }
@@ -188,13 +194,19 @@ fn collect_files_recursive(dir: &Path, ignores: &[String], out: &mut Vec<std::pa
 
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let path_str = path.to_string_lossy();
         if ignores.iter().any(|ig| path_str.contains(ig)) {
             continue;
         }
-        if path.is_dir() {
+        if meta.is_dir() {
             collect_files_recursive(&path, ignores, out);
-        } else if path.is_file() {
+        } else if meta.is_file() {
             out.push(path);
         }
     }
@@ -451,5 +463,54 @@ fn get_user(id: u64) {
 
         assert_eq!(read_audit_file_bounded(&file, content.len()).as_deref(), Some(content));
         assert_eq!(read_audit_file_bounded(&file, content.len() - 1), None);
+    }
+
+    #[test]
+    fn security_audit_rejects_outside_targets_and_skips_symlinks() {
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("outside.ts");
+        std::fs::write(
+            &outside_file,
+            "function run(cmd: string) { const cp = require('child_process'); cp.exec(`echo ${cmd}`); }\n",
+        )
+        .unwrap();
+
+        let repo = tempdir().unwrap();
+        let root = Root::new(repo.path());
+
+        let traversal_cfg = SecurityAuditConfig {
+            target_paths: Some(vec!["../../outside.ts".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_security_audit(&root, &traversal_cfg),
+            Err(ForgeError::OutsideRoot)
+        );
+
+        let abs_cfg = SecurityAuditConfig {
+            target_paths: Some(vec![outside_file.to_string_lossy().into_owned()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_security_audit(&root, &abs_cfg),
+            Err(ForgeError::OutsideRoot)
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, repo.path().join("escaped.ts")).unwrap();
+            let report = run_security_audit(&root, &SecurityAuditConfig::default()).unwrap();
+            assert_eq!(report.scanned_files_count, 0);
+            assert!(report.findings.is_empty());
+
+            let explicit_link = SecurityAuditConfig {
+                target_paths: Some(vec!["escaped.ts".into()]),
+                ..Default::default()
+            };
+            assert_eq!(
+                run_security_audit(&root, &explicit_link),
+                Err(ForgeError::OutsideRoot)
+            );
+        }
     }
 }

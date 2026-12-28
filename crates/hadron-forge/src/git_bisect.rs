@@ -159,7 +159,7 @@ pub fn run_git_bisect(
     let summary = match &first_bad_commit {
         Some(c) => format!(
             "Bisect completed in {} steps. First bad commit is {} ('{}') by {}",
-            steps_taken, &c.commit_hash[..c.commit_hash.len().min(8)], c.subject, c.author
+            steps_taken, short_commit_hash(&c.commit_hash), c.subject, c.author
         ),
         None => format!("Bisect evaluated {} commits across {} steps without isolating a regression.", commits.len(), steps_taken),
     };
@@ -172,6 +172,10 @@ pub fn run_git_bisect(
         first_bad_commit,
         summary,
     })
+}
+
+fn short_commit_hash(hash: &str) -> String {
+    hash.chars().take(8).collect()
 }
 
 #[cfg(test)]
@@ -206,5 +210,12 @@ mod tests {
         assert_eq!(bisect_search(&commits, |_| true), None);
         // All bad
         assert_eq!(bisect_search(&commits, |_| false), Some(0));
+    }
+
+    #[test]
+    fn short_commit_hash_is_utf8_safe() {
+        assert_eq!(short_commit_hash("abcdef012345"), "abcdef01");
+        assert_eq!(short_commit_hash("ééééééééé"), "éééééééé");
+        assert_eq!(short_commit_hash("a🚀b"), "a🚀b");
     }
 }

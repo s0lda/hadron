@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
-use crate::file::{resolve_jailed_path, ForgeError, Root};
+use crate::file::{resolve_jailed_path, resolve_jailed_path_for_write, ForgeError, Root};
 use crate::lang::{lang_for_path, Lang};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,8 +119,13 @@ pub fn rewrite_ast(
     let mut all_matches = Vec::new();
     let mut modified_files = Vec::new();
 
+    let will_write = !dry_run && replacement.is_some();
     for file_rel in files {
-        let abs_path = resolve_jailed_path(root, file_rel)?;
+        let abs_path = if will_write {
+            resolve_jailed_path_for_write(root, file_rel)?
+        } else {
+            resolve_jailed_path(root, file_rel)?
+        };
         if !abs_path.is_file() {
             continue;
         }
@@ -249,5 +254,46 @@ mod tests {
             .flatten()
             .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
         assert!(!has_tmp, "no .tmp files should remain after ast_rewrite");
+    }
+
+    #[test]
+    fn ast_rewrite_blocks_write_into_readonly_external_root_but_allows_dry_run() {
+        let ext_dir = tempfile::tempdir().unwrap();
+        let ext_file = ext_dir.path().join("ext.rs");
+        fs::write(&ext_file, "fn old_name() -> i32 { 1 }\n").unwrap();
+
+        let repo = tempfile::tempdir().unwrap();
+        let ext = crate::file::ExternalRoot::new(ext_dir.path(), crate::file::ExternalAccess::ReadOnly).unwrap();
+        let root = Root::new(repo.path()).allowing(ext);
+        let ext_path_str = ext_file.to_string_lossy().into_owned();
+
+        // Dry-run search on ReadOnly external root succeeds.
+        let dry = rewrite_ast(
+            &root,
+            &[ext_path_str.clone()],
+            Some("function_item"),
+            Some("old_name"),
+            Some("new_name"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.matches.len(), 1);
+        assert!(dry.modified_files.is_empty());
+
+        // Non-dry-run write on ReadOnly external root is rejected.
+        let err = rewrite_ast(
+            &root,
+            &[ext_path_str],
+            Some("function_item"),
+            Some("old_name"),
+            Some("new_name"),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err, ForgeError::OutsideRoot);
+        assert_eq!(
+            fs::read_to_string(&ext_file).unwrap(),
+            "fn old_name() -> i32 { 1 }\n"
+        );
     }
 }

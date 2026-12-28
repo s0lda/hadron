@@ -3,9 +3,9 @@
 //! Provides structured research creation, listing, and inspection under `.hadron/docs/research/`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
-use crate::file::{ForgeError, Root};
+use crate::file::{resolve_jailed_path, resolve_jailed_path_for_write, ForgeError, Root};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResearchDocSummary {
@@ -142,11 +142,26 @@ pub fn format_research_document(input: &ResearchWriteInput, date_str: &str) -> S
     )
 }
 
-pub fn write_research(root: &Root, input: &ResearchWriteInput) -> Result<ResearchWriteOutput, ForgeError> {
-    let clean_slug = input.slug.trim().trim_matches('/');
-    if clean_slug.is_empty() {
+fn validate_research_slug(slug: &str) -> Result<&str, ForgeError> {
+    let clean = slug.trim();
+    if clean.is_empty() {
         return Err(ForgeError::Rejected("slug cannot be empty".into()));
     }
+    if clean.len() > 128
+        || clean == "."
+        || clean == ".."
+        || clean.contains("..")
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ForgeError::OutsideRoot);
+    }
+    Ok(clean)
+}
+
+pub fn write_research(root: &Root, input: &ResearchWriteInput) -> Result<ResearchWriteOutput, ForgeError> {
+    let clean_slug = validate_research_slug(&input.slug)?;
 
     let date_str = current_date_str();
     let file_name = if clean_slug.ends_with(".md") {
@@ -155,11 +170,11 @@ pub fn write_research(root: &Root, input: &ResearchWriteInput) -> Result<Researc
         format!("{date_str}-{clean_slug}-research.md")
     };
 
-    let dir = research_dir_of(root);
-    fs::create_dir_all(&dir).map_err(|e| ForgeError::Io(e.to_string()))?;
-
-    let full_path = dir.join(&file_name);
     let rel_path = format!(".hadron/docs/research/{file_name}");
+    let full_path = resolve_jailed_path_for_write(root, &rel_path)?;
+    if let Some(dir) = full_path.parent() {
+        fs::create_dir_all(dir).map_err(|e| ForgeError::Io(e.to_string()))?;
+    }
 
     let content = format_research_document(input, &date_str);
     hadron_lattice::json_store::write_text_atomic(&full_path, &content)
@@ -174,7 +189,7 @@ pub fn write_research(root: &Root, input: &ResearchWriteInput) -> Result<Researc
 }
 
 pub fn list_research(root: &Root) -> Result<Vec<ResearchDocSummary>, ForgeError> {
-    let dir = research_dir_of(root);
+    let dir = resolve_jailed_path(root, ".hadron/docs/research")?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -184,11 +199,16 @@ pub fn list_research(root: &Root) -> Result<Vec<ResearchDocSummary>, ForgeError>
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
             let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or_default().to_string();
             let rel_path = format!(".hadron/docs/research/{filename}");
-            let metadata = entry.metadata().ok();
-            let size_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+            let size_bytes = meta.len();
             let content = hadron_lattice::json_store::read_bounded_utf8(
                 &path,
                 crate::file::MAX_FORGE_FILE_BYTES,
@@ -210,11 +230,7 @@ pub fn list_research(root: &Root) -> Result<Vec<ResearchDocSummary>, ForgeError>
 }
 
 pub fn read_research(root: &Root, rel_or_abs_path: &str) -> Result<String, ForgeError> {
-    let path = if Path::new(rel_or_abs_path).is_absolute() {
-        PathBuf::from(rel_or_abs_path)
-    } else {
-        root.path().join(rel_or_abs_path.trim_start_matches('/'))
-    };
+    let path = resolve_jailed_path(root, rel_or_abs_path)?;
 
     if !path.exists() {
         return Err(ForgeError::NotFound);
@@ -257,5 +273,67 @@ mod tests {
         let list = list_research(&root).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "Dynamic Theme Engine Architecture");
+    }
+
+    #[test]
+    fn read_research_rejects_traversal_and_outside_absolute_paths() {
+        let outside = tempdir().unwrap();
+        let secret_file = outside.path().join("outside.txt");
+        fs::write(&secret_file, "outside-content").unwrap();
+
+        let repo = tempdir().unwrap();
+        let root = Root::new(repo.path());
+
+        assert_eq!(
+            read_research(&root, secret_file.to_str().unwrap()),
+            Err(ForgeError::OutsideRoot)
+        );
+        assert_eq!(
+            read_research(&root, "../../outside.txt"),
+            Err(ForgeError::OutsideRoot)
+        );
+        assert_eq!(
+            read_research(&root, ".hadron/docs/research/does-not-exist.md"),
+            Err(ForgeError::NotFound)
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = repo.path().join(".hadron/docs/research");
+            fs::create_dir_all(&link_dir).unwrap();
+            let link_path = link_dir.join("escape.md");
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+            assert_eq!(
+                read_research(&root, ".hadron/docs/research/escape.md"),
+                Err(ForgeError::OutsideRoot)
+            );
+            assert!(list_research(&root).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn write_research_rejects_traversal_slugs() {
+        let repo = tempdir().unwrap();
+        let root = Root::new(repo.path());
+
+        for bad_slug in ["../../../../tmp/pwn.md", "sub/file.md", "..", "a\\b.md"] {
+            let input = ResearchWriteInput {
+                slug: bad_slug.to_string(),
+                title: "Bad".to_string(),
+                author: None,
+                target_area: None,
+                executive_summary: None,
+                key_findings: None,
+                constraints: None,
+                trade_offs: None,
+                recommendations: None,
+                custom_body: None,
+            };
+            assert_eq!(
+                write_research(&root, &input),
+                Err(ForgeError::OutsideRoot),
+                "slug '{bad_slug}' must be rejected"
+            );
+        }
     }
 }

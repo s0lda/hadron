@@ -10,10 +10,97 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::file::{ForgeError, Root};
+use crate::file::{resolve_jailed_path, resolve_jailed_path_for_write, ForgeError, Root};
+
+fn resolve_scaffold_dir(root: &Root, subdir: Option<&str>, for_write: bool) -> Result<PathBuf, ForgeError> {
+    let sub = subdir.unwrap_or(".");
+    let target = if sub.is_empty() { "." } else { sub };
+    if for_write {
+        resolve_jailed_path_for_write(root, target)
+    } else {
+        resolve_jailed_path(root, target)
+    }
+}
+
+fn resolve_scaffold_child(
+    root: &Root,
+    sub_path: &Path,
+    child: &str,
+    for_write: bool,
+) -> Result<PathBuf, ForgeError> {
+    let joined = sub_path.join(child);
+    let joined_str = joined.to_str().ok_or(ForgeError::OutsideRoot)?;
+    if for_write {
+        resolve_jailed_path_for_write(root, joined_str)
+    } else {
+        resolve_jailed_path(root, joined_str)
+    }
+}
+
+fn validate_project_name(name: &str) -> Result<(), ForgeError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ForgeError::Rejected(format!(
+            "Invalid project name '{name}': only ASCII letters, digits, '-', '_', and '.' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dependency_spec(dep: &DependencySpec) -> Result<(), ForgeError> {
+    if dep.name.is_empty()
+        || dep.name.len() > 128
+        || dep.name.contains("..")
+        || !dep
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '/'))
+    {
+        return Err(ForgeError::Rejected(format!(
+            "Invalid dependency name '{}'",
+            dep.name
+        )));
+    }
+    if let Some(ver) = &dep.version {
+        if ver.is_empty()
+            || ver.len() > 64
+            || !ver.chars().all(|c| {
+                c.is_ascii_graphic()
+                    && !matches!(c, '"' | '\\' | '[' | ']' | '{' | '}')
+            })
+        {
+            return Err(ForgeError::Rejected(format!(
+                "Invalid dependency version '{ver}'"
+            )));
+        }
+    }
+    if let Some(feats) = &dep.features {
+        for feat in feats {
+            if feat.is_empty()
+                || feat.len() > 64
+                || !feat
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            {
+                return Err(ForgeError::Rejected(format!(
+                    "Invalid dependency feature '{feat}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Supported project boilerplate templates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,16 +249,12 @@ pub fn scaffold_project(root: &Root, input: &ScaffoldInput) -> Result<ScaffoldOu
 
 /// Detects project technology stack based on manifests and source directory structure.
 pub fn detect_project_stack(root: &Root, subdir: Option<&str>) -> Result<DetectedStack, ForgeError> {
-    let sub = subdir.unwrap_or(".");
-    let sub_path = if sub == "." || sub.is_empty() {
-        root.path().to_path_buf()
-    } else {
-        root.path().join(sub)
-    };
+    let sub_path = resolve_scaffold_dir(root, subdir, false)?;
 
     if sub_path.join("Cargo.toml").exists() {
+        let manifest_path = resolve_scaffold_child(root, &sub_path, "Cargo.toml", false)?;
         let manifest_content = crate::file::read_bounded_text(
-            &sub_path.join("Cargo.toml"),
+            &manifest_path,
             crate::file::MAX_FORGE_FILE_BYTES,
         )?;
         let dep_count = manifest_content
@@ -194,8 +277,9 @@ pub fn detect_project_stack(root: &Root, subdir: Option<&str>) -> Result<Detecte
             dependency_count: dep_count,
         })
     } else if sub_path.join("package.json").exists() {
+        let manifest_path = resolve_scaffold_child(root, &sub_path, "package.json", false)?;
         let manifest_content = crate::file::read_bounded_text(
-            &sub_path.join("package.json"),
+            &manifest_path,
             crate::file::MAX_FORGE_FILE_BYTES,
         )?;
         let is_ts = sub_path.join("tsconfig.json").exists();
@@ -274,15 +358,13 @@ pub fn add_dependencies(
     subdir: Option<&str>,
     deps: &[DependencySpec],
 ) -> Result<ScaffoldOutput, ForgeError> {
-    let sub = subdir.unwrap_or(".");
-    let sub_path = if sub == "." || sub.is_empty() {
-        root.path().to_path_buf()
-    } else {
-        root.path().join(sub)
-    };
+    for dep in deps {
+        validate_dependency_spec(dep)?;
+    }
+    let sub_path = resolve_scaffold_dir(root, subdir, true)?;
 
     if sub_path.join("Cargo.toml").exists() {
-        let manifest_path = sub_path.join("Cargo.toml");
+        let manifest_path = resolve_scaffold_child(root, &sub_path, "Cargo.toml", true)?;
         let content = crate::file::read_bounded_text(
             &manifest_path,
             crate::file::MAX_FORGE_FILE_BYTES,
@@ -333,7 +415,7 @@ pub fn add_dependencies(
             message: format!("Added {} dependencies to Cargo.toml", deps.len()),
         })
     } else if sub_path.join("package.json").exists() {
-        let manifest_path = sub_path.join("package.json");
+        let manifest_path = resolve_scaffold_child(root, &sub_path, "package.json", true)?;
         let content = crate::file::read_bounded_text(
             &manifest_path,
             crate::file::MAX_FORGE_FILE_BYTES,
@@ -375,18 +457,14 @@ pub fn add_dependencies(
 
 /// Audits manifest files for vulnerable or wildcard dependencies.
 fn audit_manifest_dependencies(root: &Root, subdir: Option<&str>) -> Result<Vec<String>, ForgeError> {
-    let sub = subdir.unwrap_or(".");
-    let sub_path = if sub == "." || sub.is_empty() {
-        root.path().to_path_buf()
-    } else {
-        root.path().join(sub)
-    };
+    let sub_path = resolve_scaffold_dir(root, subdir, false)?;
 
     let mut issues = vec![];
 
     if sub_path.join("Cargo.toml").exists() {
+        let manifest_path = resolve_scaffold_child(root, &sub_path, "Cargo.toml", false)?;
         let content = crate::file::read_bounded_text(
-            &sub_path.join("Cargo.toml"),
+            &manifest_path,
             crate::file::MAX_FORGE_FILE_BYTES,
         )?;
         for (i, line) in content.lines().enumerate() {
@@ -397,8 +475,9 @@ fn audit_manifest_dependencies(root: &Root, subdir: Option<&str>) -> Result<Vec<
     }
 
     if sub_path.join("package.json").exists() {
+        let manifest_path = resolve_scaffold_child(root, &sub_path, "package.json", false)?;
         let content = crate::file::read_bounded_text(
-            &sub_path.join("package.json"),
+            &manifest_path,
             crate::file::MAX_FORGE_FILE_BYTES,
         )?;
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -429,15 +508,8 @@ fn init_template_files(
     name: &str,
     template: ProjectTemplate,
 ) -> Result<Vec<String>, ForgeError> {
-    let sub_path = if subdir == "." || subdir.is_empty() {
-        root.path().to_path_buf()
-    } else {
-        root.path().join(subdir)
-    };
-
-    if !sub_path.starts_with(root.path()) {
-        return Err(ForgeError::OutsideRoot);
-    }
+    validate_project_name(name)?;
+    let sub_path = resolve_scaffold_dir(root, Some(subdir), true)?;
 
     std::fs::create_dir_all(&sub_path).map_err(|e| ForgeError::Io(e.to_string()))?;
 
@@ -695,7 +767,7 @@ r#"<!doctype html>
     }
 
     for (rel_path, content) in files_to_write {
-        let full_path = sub_path.join(rel_path);
+        let full_path = resolve_scaffold_child(root, &sub_path, rel_path, true)?;
         if let Some(parent) = full_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ForgeError::Io(e.to_string()))?;
         }
@@ -794,5 +866,106 @@ mod tests {
         )
         .unwrap();
         assert!(audit_out.success);
+    }
+
+    #[test]
+    fn scaffold_rejects_path_traversal_outside_root_and_readonly_external() {
+        let outside = tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("Cargo.toml"),
+            "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n[dependencies]\n",
+        )
+        .unwrap();
+
+        let repo = tempdir().unwrap();
+        let root = Root::new(repo.path());
+
+        let outside_abs = outside.path().to_string_lossy().to_string();
+        for bad_dir in ["../../outside", outside_abs.as_str()] {
+            assert_eq!(
+                detect_project_stack(&root, Some(bad_dir)),
+                Err(ForgeError::OutsideRoot)
+            );
+            assert_eq!(
+                audit_manifest_dependencies(&root, Some(bad_dir)),
+                Err(ForgeError::OutsideRoot)
+            );
+            assert_eq!(
+                add_dependencies(
+                    &root,
+                    Some(bad_dir),
+                    &[DependencySpec {
+                        name: "serde".into(),
+                        version: Some("1.0".into()),
+                        dev: None,
+                        features: None,
+                    }]
+                ),
+                Err(ForgeError::OutsideRoot)
+            );
+            assert_eq!(
+                init_template_files(&root, bad_dir, "good-app", ProjectTemplate::StaticHtml),
+                Err(ForgeError::OutsideRoot)
+            );
+        }
+
+        // ReadOnly external root permits read actions but rejects writes.
+        let ext = crate::file::ExternalRoot::new(outside.path(), crate::file::ExternalAccess::ReadOnly).unwrap();
+        let ro_root = Root::new(repo.path()).allowing(ext);
+        assert!(detect_project_stack(&ro_root, Some(&outside_abs)).is_ok());
+        assert_eq!(
+            init_template_files(&ro_root, &outside_abs, "good-app", ProjectTemplate::StaticHtml),
+            Err(ForgeError::OutsideRoot)
+        );
+        assert_eq!(
+            add_dependencies(
+                &ro_root,
+                Some(&outside_abs),
+                &[DependencySpec {
+                    name: "serde".into(),
+                    version: Some("1.0".into()),
+                    dev: None,
+                    features: None,
+                }]
+            ),
+            Err(ForgeError::OutsideRoot)
+        );
+    }
+
+    #[test]
+    fn scaffold_rejects_template_and_dependency_injection() {
+        let repo = tempdir().unwrap();
+        let root = Root::new(repo.path());
+
+        for bad_name in [
+            "",
+            "..",
+            "bad\"name",
+            "app</title><script>alert(1)</script>",
+            "app` + process.exit(1) + `",
+            "app\n[evil]",
+        ] {
+            let err = init_template_files(&root, "app", bad_name, ProjectTemplate::ViteVanillaTs)
+                .unwrap_err();
+            assert!(matches!(err, ForgeError::Rejected(_)), "expected Rejected for {bad_name:?}, got {err:?}");
+        }
+
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\n",
+        )
+        .unwrap();
+        let err = add_dependencies(
+            &root,
+            None,
+            &[DependencySpec {
+                name: "serde".into(),
+                version: Some("1.0\"\nevil = \"*".into()),
+                dev: None,
+                features: None,
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, ForgeError::Rejected(_)));
     }
 }
