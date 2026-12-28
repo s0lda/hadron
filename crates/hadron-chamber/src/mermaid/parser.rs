@@ -3,6 +3,35 @@
 use super::ast::*;
 use std::collections::HashMap;
 
+/// Strip an ASCII prefix case-insensitively without slicing across UTF-8 boundaries.
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Find the byte index of an ASCII needle case-insensitively. Because ASCII bytes
+/// (`0x00..=0x7F`) never occur inside multi-byte UTF-8 sequences, any match starts
+/// and ends on valid UTF-8 character boundaries in `haystack`.
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    debug_assert!(needle.is_ascii());
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return Some(0);
+    }
+    let hay_bytes = haystack.as_bytes();
+    if hay_bytes.len() < needle_bytes.len() {
+        return None;
+    }
+    hay_bytes
+        .windows(needle_bytes.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_bytes))
+}
+
 /// Parse Mermaid source code into a structured diagram AST.
 pub fn parse_mermaid(source: &str) -> Result<MermaidDiagram, String> {
     let clean_lines = preprocess_lines(source);
@@ -74,8 +103,8 @@ fn parse_flowchart(lines: &[String]) -> Result<MermaidDiagram, String> {
         }
 
         // Subgraph start: `subgraph title` or `subgraph id [title]`
-        if line.to_lowercase().starts_with("subgraph") {
-            let rest = line[8..].trim();
+        if let Some(rest) = strip_ascii_prefix_ignore_case(line, "subgraph") {
+            let rest = rest.trim();
             let (sub_id, title) = parse_subgraph_header(rest, subgraphs.len());
             active_subgraph = Some(sub_id.clone());
             subgraphs.push(MermaidSubgraph {
@@ -155,7 +184,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 1. Triple parens: (((text))) - DoubleCircle
     if let Some(start) = input.find("(((") {
         if let Some(end) = input.rfind(")))") {
-            if end > start {
+            if end >= start + 3 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 3..end].trim();
                 return (id, Some((unquote(label), NodeShape::DoubleCircle)));
@@ -166,7 +195,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 2. Stadium: ([text])
     if let Some(start) = input.find("([") {
         if let Some(end) = input.rfind("])") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Stadium)));
@@ -177,7 +206,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 3. Subroutine: [[text]]
     if let Some(start) = input.find("[[") {
         if let Some(end) = input.rfind("]]") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Subroutine)));
@@ -188,7 +217,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 4. Cylinder: [(text)]
     if let Some(start) = input.find("[(") {
         if let Some(end) = input.rfind(")]") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Cylinder)));
@@ -199,7 +228,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 5. Circle: ((text))
     if let Some(start) = input.find("((") {
         if let Some(end) = input.rfind("))") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Circle)));
@@ -210,7 +239,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 6. Hexagon: {{text}}
     if let Some(start) = input.find("{{") {
         if let Some(end) = input.rfind("}}") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Hexagon)));
@@ -221,7 +250,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 7. Parallelogram: [/text/] or [\text\]
     if let Some(start) = input.find("[/") {
         if let Some(end) = input.rfind("/]") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Parallelogram)));
@@ -232,7 +261,7 @@ pub fn parse_node_definition(input: &str) -> (String, Option<(String, NodeShape)
     // 8. Trapezoid: [/text\]
     if let Some(start) = input.find("[/") {
         if let Some(end) = input.rfind("\\]") {
-            if end > start {
+            if end >= start + 2 {
                 let id = input[..start].trim().to_string();
                 let label = input[start + 2..end].trim();
                 return (id, Some((unquote(label), NodeShape::Trapezoid)));
@@ -534,17 +563,17 @@ fn parse_sequence(lines: &[String]) -> Result<MermaidDiagram, String> {
         }
 
         // Note [over|right of|left of]
-        if line.to_lowercase().starts_with("note ") {
-            let rest = line[5..].trim();
+        if let Some(rest) = strip_ascii_prefix_ignore_case(line, "note ") {
+            let rest = rest.trim();
             let (placement, p_part, text) = if let Some(colon) = rest.find(':') {
                 let head = rest[..colon].trim();
                 let text = rest[colon + 1..].trim().to_string();
-                let (pl, part_names) = if head.to_lowercase().starts_with("over ") {
-                    (NotePlacement::Over, &head[5..])
-                } else if head.to_lowercase().starts_with("right of ") {
-                    (NotePlacement::RightOf, &head[9..])
-                } else if head.to_lowercase().starts_with("left of ") {
-                    (NotePlacement::LeftOf, &head[8..])
+                let (pl, part_names) = if let Some(names) = strip_ascii_prefix_ignore_case(head, "over ") {
+                    (NotePlacement::Over, names)
+                } else if let Some(names) = strip_ascii_prefix_ignore_case(head, "right of ") {
+                    (NotePlacement::RightOf, names)
+                } else if let Some(names) = strip_ascii_prefix_ignore_case(head, "left of ") {
+                    (NotePlacement::LeftOf, names)
                 } else {
                     (NotePlacement::Over, head)
                 };
@@ -617,11 +646,13 @@ fn parse_pie(lines: &[String]) -> Result<MermaidDiagram, String> {
     let mut slices = Vec::new();
 
     let first_line = &lines[0];
-    if first_line.to_lowercase().contains("showdata") {
+    if find_ascii_ignore_case(first_line, "showdata").is_some() {
         show_data = true;
     }
-    if let Some(idx) = first_line.to_lowercase().find("title ") {
-        title = Some(first_line[idx + 6..].trim().to_string());
+    if let Some(idx) = find_ascii_ignore_case(first_line, "title ") {
+        if let Some(rest) = first_line.get(idx + 6..) {
+            title = Some(rest.trim().to_string());
+        }
     }
 
     for line in &lines[1..] {
@@ -630,8 +661,8 @@ fn parse_pie(lines: &[String]) -> Result<MermaidDiagram, String> {
             continue;
         }
 
-        if line.to_lowercase().starts_with("title ") {
-            title = Some(line[6..].trim().to_string());
+        if let Some(rest) = strip_ascii_prefix_ignore_case(line, "title ") {
+            title = Some(rest.trim().to_string());
             continue;
         }
 
@@ -772,4 +803,42 @@ fn parse_class(lines: &[String]) -> Result<MermaidDiagram, String> {
     }
 
     Ok(MermaidDiagram::Class(ClassDiagram { classes, relations }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_handles_unicode_case_folding_without_byte_slice_panics() {
+        // 'İ' (U+0130, 2 bytes) lowercases to "i\u{0307}" (3 bytes), shifting byte offsets.
+        // Previously `first_line.to_lowercase().find("title ")` sliced `&first_line[idx + 6..]`
+        // right into the multi-byte emoji '🎉' and panicked.
+        let pie = "pie İ title 🎉\n  \"Alpha\" : 60\n  \"Beta\" : 40\n";
+        let diagram = parse_mermaid(pie).expect("pie with İ before title must parse");
+        let MermaidDiagram::Pie(p) = diagram else {
+            panic!("expected pie diagram");
+        };
+        assert_eq!(p.title.as_deref(), Some("🎉"));
+        assert_eq!(p.slices.len(), 2);
+
+        // Flowchart with 'İ'/'ſ' prefix near subgraph and degenerate overlapping brackets `[/]`.
+        let flow = "flowchart TD\n  İubgraph [x]\n  SUBGRAPH Core [\"Core\"]\n    A[/] --> B[Ok]\n  end\n";
+        let diagram = parse_mermaid(flow).expect("flowchart with Unicode/brackets must parse");
+        let MermaidDiagram::Flowchart(f) = diagram else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(f.subgraphs.len(), 1);
+        assert_eq!(f.subgraphs[0].title, "Core");
+
+        // Sequence diagram with mixed-case Note + Unicode characters.
+        let seq = "sequenceDiagram\n  NOTE RIGHT OF Alice: İ🎉\n  İote over Bob: skip\n";
+        let diagram = parse_mermaid(seq).expect("sequence diagram with Unicode must parse");
+        let MermaidDiagram::Sequence(s) = diagram else {
+            panic!("expected sequence diagram");
+        };
+        assert_eq!(s.notes.len(), 1);
+        assert_eq!(s.notes[0].placement, NotePlacement::RightOf);
+        assert_eq!(s.notes[0].text, "İ🎉");
+    }
 }

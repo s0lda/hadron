@@ -97,6 +97,33 @@ pub fn compute_impact(
     (direct_crates, downstream)
 }
 
+/// Parse `git status --porcelain` lines into workspace-relative paths without stripping
+/// leading status columns (`" M foo.rs"`) or slicing across UTF-8 character boundaries.
+fn parse_porcelain_changed_files(stdout: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in stdout.lines() {
+        if line.as_bytes().get(2) != Some(&b' ') {
+            continue;
+        }
+        let (Some(code), Some(raw_path)) = (line.get(..2), line.get(3..)) else {
+            continue;
+        };
+        let path = if code.starts_with('R') || code.starts_with('C') {
+            raw_path
+                .split_once(" -> ")
+                .map(|(_, dest)| dest)
+                .unwrap_or(raw_path)
+        } else {
+            raw_path
+        };
+        let cleaned = path.trim_end().trim_matches('"');
+        if !cleaned.is_empty() {
+            files.push(cleaned.to_string());
+        }
+    }
+    files
+}
+
 /// Query git for modified files since a given ref (defaults to HEAD~1 or HEAD).
 pub fn get_changed_files(
     root: &Root,
@@ -123,14 +150,7 @@ pub fn get_changed_files(
             // Fallback to git status --porcelain
             let status_args = vec!["status".to_string(), "--porcelain".to_string()];
             let status_res = exec(root, Program::Git, &status_args, EXEC_DEADLINE)?;
-            let mut files = Vec::new();
-            for line in status_res.stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.len() > 3 {
-                    files.push(trimmed[3..].trim().to_string());
-                }
-            }
-            Ok(files)
+            Ok(parse_porcelain_changed_files(&status_res.stdout))
         }
     }
 }
@@ -247,5 +267,31 @@ mod tests {
         let changed = vec!["crates/hadron-chamber/src/main.rs".to_string()];
         let (direct, _) = compute_impact(&pkgs, &changed, dir.path());
         assert_eq!(direct.into_iter().collect::<Vec<_>>(), vec!["hadron"]);
+    }
+
+    #[test]
+    fn parse_porcelain_preserves_leading_space_renames_and_utf8_paths() {
+        let porcelain = concat!(
+            " M foo.rs\n",
+            "M  bar.rs\n",
+            " M é.rs\n",
+            "R  old.rs -> new_é.rs\n",
+            "C  src/a.rs -> \"src/with space.rs\"\n",
+            "?? untracked.rs\n",
+            "🎉malformed\n",
+            "short\n",
+        );
+        let files = parse_porcelain_changed_files(porcelain);
+        assert_eq!(
+            files,
+            vec![
+                "foo.rs",
+                "bar.rs",
+                "é.rs",
+                "new_é.rs",
+                "src/with space.rs",
+                "untracked.rs",
+            ]
+        );
     }
 }

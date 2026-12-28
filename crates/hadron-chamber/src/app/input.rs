@@ -664,13 +664,9 @@ impl super::Chamber {
         };
         let new_text = cand.new_text.clone();
         let value = self.input.read(cx).value().to_string();
-        let mut cursor = self.input.read(cx).cursor().min(value.len());
-        while cursor > 0 && !value.is_char_boundary(cursor) {
-            cursor -= 1;
-        }
-        let start = card.start.min(cursor);
-        let new_value = format!("{}{}{}", &value[..start], new_text, &value[cursor..]);
-        let new_cursor = start + new_text.len();
+        let raw_cursor = self.input.read(cx).cursor();
+        let (new_value, new_cursor) =
+            splice_completion_utf8_safe(&value, card.start, raw_cursor, &new_text);
         self.ghost_completion = None;
         self.input.update(cx, |state, cx| {
             state.set_value(new_value, window, cx);
@@ -718,6 +714,28 @@ impl super::Chamber {
             cx,
         );
     }
+}
+
+/// Splice `new_text` over `value[raw_start..raw_cursor]`, clamping both byte
+/// offsets downward to valid UTF-8 character boundaries so stale completion
+/// offsets can never panic mid-character.
+fn splice_completion_utf8_safe(
+    value: &str,
+    raw_start: usize,
+    raw_cursor: usize,
+    new_text: &str,
+) -> (String, usize) {
+    let mut cursor = raw_cursor.min(value.len());
+    while cursor > 0 && !value.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let mut start = raw_start.min(cursor);
+    while start > 0 && !value.is_char_boundary(start) {
+        start -= 1;
+    }
+    let new_value = format!("{}{}{}", &value[..start], new_text, &value[cursor..]);
+    let new_cursor = start + new_text.len();
+    (new_value, new_cursor)
 }
 
 const AUDIT_DIFF_CHAT_USAGE: &str = "Usage: `/audit-diff [--working-tree | --staged | --base <ref> | --commit <rev>] [--head <ref>] [--liveness] [--strict]`";
@@ -2083,6 +2101,21 @@ mod tests {
             ),
             Some("Compare @src/a.rs @src/b.rs ".to_string())
         );
+    }
+
+    #[test]
+    fn splice_completion_utf8_safe_clamps_mid_char_start_and_cursor() {
+        // "🎉" occupies bytes 0..4; raw_start=2 and raw_cursor=6 land mid-char on "🎉" / "é".
+        let value = "🎉é@ag";
+        let (out, next_cursor) = splice_completion_utf8_safe(value, 2, 5, "@Agy ");
+        assert_eq!(out, "@Agy é@ag");
+        assert_eq!(next_cursor, "@Agy ".len());
+
+        // Normal completion after multi-byte prefix.
+        let (out2, next_cursor2) =
+            splice_completion_utf8_safe("🚀 @ag tail", "🚀 ".len(), "🚀 @ag".len(), "@Agy");
+        assert_eq!(out2, "🚀 @Agy tail");
+        assert_eq!(next_cursor2, "🚀 @Agy".len());
     }
 }
 

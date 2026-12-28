@@ -1734,3 +1734,24 @@ fn init_repository_writes_gitignore_atomically_with_no_tmp() {
         .collect();
     assert!(existing_tmps.is_empty(), "gitignore append must leave no stray .tmp files");
 }
+
+#[test]
+fn parse_git_statuses_skips_malformed_multibyte_lines_without_panicking() {
+    let porcelain = concat!(
+        " M src/lib.rs\n",
+        "A  café.rs\n",
+        "D  gone.rs\n",
+        "R  old.rs -> renamed_é.rs\n",
+        "?? \"quoted path.rs\"\n",
+        "🎉foo\n",
+        "Mébar\n",
+        "éé\n",
+    );
+    let map = parse_git_statuses(porcelain);
+    assert_eq!(map.get("src/lib.rs"), Some(&GitStatus::Modified));
+    assert_eq!(map.get("café.rs"), Some(&GitStatus::Added));
+    assert_eq!(map.get("gone.rs"), Some(&GitStatus::Deleted));
+    assert_eq!(map.get("renamed_é.rs"), Some(&GitStatus::Modified));
+    assert_eq!(map.get("quoted path.rs"), Some(&GitStatus::Added));
+    assert_eq!(map.len(), 5);
+}

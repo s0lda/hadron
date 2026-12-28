@@ -147,39 +147,49 @@ fn run_git(repo_root: &Path, args: &[&str]) -> String {
     run_git_stdout_bounded(repo_root, args).unwrap_or_default()
 }
 
-pub fn get_git_statuses(repo_root: &Path) -> std::collections::HashMap<String, GitStatus> {
+pub(crate) fn parse_git_statuses(porcelain: &str) -> std::collections::HashMap<String, GitStatus> {
     let mut statuses = std::collections::HashMap::new();
-    if let Some(cleaned) = run_git_stdout_bounded(repo_root, &["status", "--porcelain"]) {
-        for line in cleaned.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let code = &line[0..2];
-            let path_part = &line[3..];
-            let path = if code.starts_with('R') {
-                if let Some(pos) = path_part.find(" -> ") {
-                    &path_part[pos + 4..]
-                } else {
-                    path_part
-                }
+    for line in porcelain.lines() {
+        if line.len() < 4 || line.as_bytes().get(2) != Some(&b' ') {
+            continue;
+        }
+        let (Some(code), Some(path_part)) = (line.get(0..2), line.get(3..)) else {
+            continue;
+        };
+        let path = if code.starts_with('R') {
+            if let Some((_, dest)) = path_part.split_once(" -> ") {
+                dest
             } else {
                 path_part
-            };
-            let path = path.trim_matches('"').to_string();
-
-            let status = if code.contains('D') {
-                GitStatus::Deleted
-            } else if code.contains('A') || code.contains('?') {
-                GitStatus::Added
-            } else if code.contains('M') || code.contains('R') || code.contains('T') {
-                GitStatus::Modified
-            } else {
-                continue;
-            };
-            statuses.insert(path, status);
+            }
+        } else {
+            path_part
+        };
+        let path = path.trim_matches('"').to_string();
+        if path.is_empty() {
+            continue;
         }
+
+        let status = if code.contains('D') {
+            GitStatus::Deleted
+        } else if code.contains('A') || code.contains('?') {
+            GitStatus::Added
+        } else if code.contains('M') || code.contains('R') || code.contains('T') {
+            GitStatus::Modified
+        } else {
+            continue;
+        };
+        statuses.insert(path, status);
     }
     statuses
+}
+
+pub fn get_git_statuses(repo_root: &Path) -> std::collections::HashMap<String, GitStatus> {
+    if let Some(cleaned) = run_git_stdout_bounded(repo_root, &["status", "--porcelain"]) {
+        parse_git_statuses(&cleaned)
+    } else {
+        std::collections::HashMap::new()
+    }
 }
 
 /// Formats a repository root path for display in the UI (e.g. `~/dev/project/`),

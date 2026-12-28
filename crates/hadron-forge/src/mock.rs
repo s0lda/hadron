@@ -8,7 +8,7 @@
 //! 2. Request journaling: All incoming requests are captured in-memory for verification.
 //! 3. Deterministic teardown: Stopping a mock server terminates the listener and drops open sockets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, RwLock};
 
 use crate::file::ForgeError;
+
+/// Maximum time to wait for a mock client to send its HTTP request before closing.
+const MOCK_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of requests retained in a mock server's in-memory journal (oldest evicted).
+const MAX_RECORDED_REQUESTS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MockRoute {
@@ -60,7 +65,7 @@ pub struct MockServerSummary {
 struct MockInstance {
     port: u16,
     routes: Arc<RwLock<Vec<MockRoute>>>,
-    requests: Arc<RwLock<Vec<RecordedRequest>>>,
+    requests: Arc<RwLock<VecDeque<RecordedRequest>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -90,7 +95,7 @@ impl MockServerManager {
         })?.port();
 
         let routes = Arc::new(RwLock::new(Vec::new()));
-        let requests = Arc::new(RwLock::new(Vec::new()));
+        let requests = Arc::new(RwLock::new(VecDeque::new()));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let routes_clone = Arc::clone(&routes);
@@ -159,7 +164,7 @@ impl MockServerManager {
         } else {
             0
         };
-        Ok(reqs[skip..].to_vec())
+        Ok(reqs.iter().skip(skip).cloned().collect())
     }
 
     /// Assert that a request matching specific criteria arrived.
@@ -232,13 +237,39 @@ impl MockServerManager {
     }
 }
 
+fn push_bounded_request(
+    req_list: &mut VecDeque<RecordedRequest>,
+    req: RecordedRequest,
+    max_requests: usize,
+) {
+    if max_requests == 0 {
+        req_list.clear();
+        return;
+    }
+    while req_list.len() >= max_requests {
+        req_list.pop_front();
+    }
+    req_list.push_back(req);
+}
+
 async fn handle_client(
+    stream: TcpStream,
+    routes: Arc<RwLock<Vec<MockRoute>>>,
+    requests: Arc<RwLock<VecDeque<RecordedRequest>>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    handle_client_with_timeout(stream, routes, requests, MOCK_CLIENT_READ_TIMEOUT).await
+}
+
+async fn handle_client_with_timeout(
     mut stream: TcpStream,
     routes: Arc<RwLock<Vec<MockRoute>>>,
-    requests: Arc<RwLock<Vec<RecordedRequest>>>,
+    requests: Arc<RwLock<VecDeque<RecordedRequest>>>,
+    read_timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut buffer = [0u8; 8192];
-    let n = stream.read(&mut buffer).await?;
+    let n = tokio::time::timeout(read_timeout, stream.read(&mut buffer))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "mock client read timed out"))??;
     if n == 0 {
         return Ok(());
     }
@@ -284,14 +315,18 @@ async fn handle_client(
     // Record request
     {
         let mut req_list = requests.write().await;
-        req_list.push(RecordedRequest {
-            timestamp_ms: now_ms,
-            method: method.clone(),
-            path: path.clone(),
-            query,
-            headers: headers.clone(),
-            body: body.clone(),
-        });
+        push_bounded_request(
+            &mut req_list,
+            RecordedRequest {
+                timestamp_ms: now_ms,
+                method: method.clone(),
+                path: path.clone(),
+                query,
+                headers: headers.clone(),
+                body: body.clone(),
+            },
+            MAX_RECORDED_REQUESTS,
+        );
     }
 
     // Check matching route
@@ -407,5 +442,51 @@ mod tests {
 
         // Stop server
         assert!(manager.stop(summary.port).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn handle_client_times_out_stalled_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stalled_client = TcpStream::connect(addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+
+        let err = handle_client_with_timeout(
+            server_stream,
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(RwLock::new(VecDeque::new())),
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("stalled client must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got {err}"
+        );
+    }
+
+    #[test]
+    fn push_bounded_request_evicts_oldest_beyond_cap() {
+        let mut reqs = VecDeque::new();
+        for i in 0..(MAX_RECORDED_REQUESTS + 5) {
+            push_bounded_request(
+                &mut reqs,
+                RecordedRequest {
+                    timestamp_ms: i as u64,
+                    method: "GET".to_string(),
+                    path: format!("/item/{i}"),
+                    query: None,
+                    headers: HashMap::new(),
+                    body: String::new(),
+                },
+                MAX_RECORDED_REQUESTS,
+            );
+        }
+        assert_eq!(reqs.len(), MAX_RECORDED_REQUESTS);
+        assert_eq!(reqs.front().unwrap().path, "/item/5");
+        assert_eq!(
+            reqs.back().unwrap().path,
+            format!("/item/{}", MAX_RECORDED_REQUESTS + 4)
+        );
     }
 }

@@ -391,18 +391,31 @@ const MAX_HTTP_MESSAGE: usize = 32 * 1024 * 1024;
 async fn read_http_request(
     stream: &mut TcpStream,
 ) -> std::io::Result<Option<(String, BTreeMap<String, String>, Vec<u8>)>> {
+    read_http_request_bounded(stream, MAX_HTTP_MESSAGE).await
+}
+
+async fn read_http_request_bounded(
+    stream: &mut TcpStream,
+    max_message: usize,
+) -> std::io::Result<Option<(String, BTreeMap<String, String>, Vec<u8>)>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i;
         }
-        let n = stream.read(&mut chunk).await?;
+        let max_head_buf = max_message.saturating_add(1);
+        let remaining = max_head_buf.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Err(std::io::Error::other("request head too large"));
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).await?;
         if n == 0 {
             return Ok(None);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_HTTP_MESSAGE {
+        if buf.len() > max_message && buf.windows(4).position(|w| w == b"\r\n\r\n").is_none() {
             return Err(std::io::Error::other("request head too large"));
         }
     };
@@ -411,16 +424,17 @@ async fn read_http_request(
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)
-        .min(MAX_HTTP_MESSAGE);
-    let mut body = buf[head_end + 4..].to_vec();
+        .min(max_message);
+    let initial_body = &buf[head_end + 4..];
+    let mut body = initial_body[..initial_body.len().min(body_len)].to_vec();
     while body.len() < body_len {
-        let n = stream.read(&mut chunk).await?;
+        let to_read = (body_len - body.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).await?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(body_len);
     Ok(Some((start_line, headers, body)))
 }
 
@@ -939,5 +953,38 @@ mod tests {
         let listed = list_cassettes(&root).unwrap();
         let names: Vec<&str> = listed.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["valid_a", "valid_b"]);
+    }
+
+    #[tokio::test]
+    async fn read_http_request_bounded_caps_body_and_rejects_oversized_head() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Body larger than max_message is strictly capped without overshooting.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let payload = "POST /cap HTTP/1.1\r\nContent-Length: 500\r\n\r\n";
+        let body_bytes = vec![b'x'; 500];
+        client.write_all(payload.as_bytes()).await.unwrap();
+        client.write_all(&body_bytes).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let (start_line, _headers, body) = read_http_request_bounded(&mut server, 64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(start_line, "POST /cap HTTP/1.1");
+        assert_eq!(body.len(), 64);
+
+        // 2. Oversized head without CRLFCRLF is rejected.
+        let mut client2 = TcpStream::connect(addr).await.unwrap();
+        let (mut server2, _) = listener.accept().await.unwrap();
+        client2.write_all(&vec![b'A'; 128]).await.unwrap();
+        client2.shutdown().await.unwrap();
+
+        let err = read_http_request_bounded(&mut server2, 64)
+            .await
+            .expect_err("oversized head must be rejected");
+        assert!(err.to_string().contains("request head too large"));
     }
 }

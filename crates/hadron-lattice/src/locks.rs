@@ -56,7 +56,8 @@ impl FileLockGuard {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    if let Err(err) = writeln!(file, "pid={}", std::process::id()) {
+                    let payload = format!("pid={}\n", std::process::id());
+                    if let Err(err) = file.write_all(payload.as_bytes()) {
                         crate::term::warn(
                             crate::term::Source::Gluon,
                             &format!("failed to write pid to lockfile {}: {err}", lock_path.display()),
@@ -480,6 +481,8 @@ mod tests {
             )
             .expect("stale lockfile must be evicted and re-acquired");
             assert!(lock_path.is_file());
+            let written = std::fs::read_to_string(&lock_path).unwrap();
+            assert_eq!(written, format!("pid={}\n", std::process::id()));
         }
         assert!(!lock_path.exists(), "lockfile must be removed on Drop");
     }

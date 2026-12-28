@@ -100,7 +100,7 @@ pub fn generate_changelog(commits: &[ConventionalCommit]) -> String {
     let mut others = Vec::new();
 
     for c in commits {
-        let short_hash = if c.hash.len() > 7 { &c.hash[..7] } else { &c.hash };
+        let short_hash: String = c.hash.chars().take(7).collect();
         let scope_str = c.scope.as_ref().map(|s| format!("**({})**: ", s)).unwrap_or_default();
         let entry = format!("- {}{}{} ({})", if c.is_breaking { "🚨 **BREAKING**: " } else { "" }, scope_str, c.description, short_hash);
 
@@ -209,5 +209,18 @@ mod tests {
 
         let bump = determine_bump(&[c1, c2]);
         assert_eq!(bump, SemVerBump::Minor);
+    }
+
+    #[test]
+    fn generate_changelog_truncates_non_ascii_hash_without_panicking() {
+        let commit = ConventionalCommit {
+            hash: "🎉é🚀abcdef123".to_string(),
+            commit_type: "fix".to_string(),
+            scope: Some("utf8".to_string()),
+            description: "handle multibyte hash".to_string(),
+            is_breaking: false,
+        };
+        let md = generate_changelog(&[commit]);
+        assert!(md.contains("(🎉é🚀abcd)"));
     }
 }

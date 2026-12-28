@@ -1360,10 +1360,13 @@ impl SyntaxPalette {
 #[cfg(feature = "gui")]
 pub fn parse_hex_color(s: &str) -> Option<gpui::Rgba> {
     let trimmed = s.trim().trim_start_matches('#');
+    if !trimmed.is_ascii() {
+        return None;
+    }
     if trimmed.len() == 6 {
-        let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+        let r = u8::from_str_radix(trimmed.get(0..2)?, 16).ok()?;
+        let g = u8::from_str_radix(trimmed.get(2..4)?, 16).ok()?;
+        let b = u8::from_str_radix(trimmed.get(4..6)?, 16).ok()?;
         Some(gpui::Rgba {
             r: r as f32 / 255.0,
             g: g as f32 / 255.0,
@@ -1371,10 +1374,10 @@ pub fn parse_hex_color(s: &str) -> Option<gpui::Rgba> {
             a: 1.0,
         })
     } else if trimmed.len() == 8 {
-        let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
-        let a = u8::from_str_radix(&trimmed[6..8], 16).ok()?;
+        let r = u8::from_str_radix(trimmed.get(0..2)?, 16).ok()?;
+        let g = u8::from_str_radix(trimmed.get(2..4)?, 16).ok()?;
+        let b = u8::from_str_radix(trimmed.get(4..6)?, 16).ok()?;
+        let a = u8::from_str_radix(trimmed.get(6..8)?, 16).ok()?;
         Some(gpui::Rgba {
             r: r as f32 / 255.0,
             g: g as f32 / 255.0,
@@ -2370,6 +2373,23 @@ mod tests {
             None,
             "oversized chamber.json must be rejected by bounded read"
         );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn parse_hex_color_handles_valid_and_rejects_multibyte_utf8_without_panicking() {
+        let rgb = parse_hex_color("#ff8000").expect("valid 6-digit hex");
+        assert!((rgb.r - 1.0).abs() < 1e-6);
+        assert!((rgb.a - 1.0).abs() < 1e-6);
+
+        let rgba = parse_hex_color("00ff0080").expect("valid 8-digit hex");
+        assert!((rgba.g - 1.0).abs() < 1e-6);
+        assert!((rgba.a - (128.0 / 255.0)).abs() < 1e-6);
+
+        // 6-byte and 8-byte non-ASCII strings must return None without UTF-8 slice panics.
+        for bad in ["#🎉ab", "ééé", "#🎉🎉", "#🚀ab!", "#zzzzzz", ""] {
+            assert_eq!(parse_hex_color(bad), None, "{bad:?} must return None");
+        }
     }
 }
 
