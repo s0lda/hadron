@@ -225,7 +225,7 @@ async fn wait_child_bounded(
     program: &str,
     timeout: std::time::Duration,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    match tokio::time::timeout(timeout, child.wait()).await {
+    match tokio::time::timeout(timeout, async { child.wait().await }).await {
         Ok(res) => Ok(res?),
         Err(_) => {
             child_guard.kill_now();
