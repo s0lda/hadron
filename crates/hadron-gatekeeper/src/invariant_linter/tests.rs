@@ -118,7 +118,11 @@ fn test_invariant_linter_catches_ui_render_thread_io_and_allows_background_exec(
          +        let _ = std::fs::read_to_string(\"ok_in_bg\");\n\
          +    }});\n"
     );
-    let violations = linter.lint_diff(&diff);
+    let violations: Vec<_> = linter
+        .lint_diff(&diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 2, "expected 2 violations, got: {violations:?}");
     assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
 }
@@ -230,7 +234,11 @@ fn test_invariant_linter_catches_ui_io_in_settings_widgets_and_app_mod() {
          +    let _ = std::fs::read_to_string(\"ok_pre_window_run\");\n\
          +}}\n"
     );
-    let violations = linter.lint_diff(&diff);
+    let violations: Vec<_> = linter
+        .lint_diff(&diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 6, "expected 6 UI I/O violations, got: {violations:?}");
     assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
     assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/settings/identity.rs");
@@ -261,7 +269,11 @@ diff --git a/crates/hadron-chamber/src/app/reload.rs b/crates/hadron-chamber/src
 @@ -50,1 +50,3 @@ fn reload_if_changed(&mut self, cx: &mut Context<Self>)
 +    let _ = fs::metadata(\"bad_reload_stat\");
 ";
-    let violations = linter.lint_diff(diff);
+    let violations: Vec<_> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 2, "expected 2 UI I/O violations, got: {violations:?}");
     assert!(violations.iter().all(|v| v.rule_name == "UI Render-Thread I/O Guard"));
     assert_eq!(violations[0].file_path, "crates/hadron-chamber/src/app/actions.rs");
@@ -283,7 +295,11 @@ diff --git a/crates/hadron-chamber/src/app/actions/eval_cmd.rs b/crates/hadron-c
 +    let _ = std::fs::read_to_string(\"ok_pure_helper\");
 +}
 ";
-    let violations = linter.lint_diff(diff);
+    let violations: Vec<_> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == "UI Render-Thread I/O Guard")
+        .collect();
     assert_eq!(violations.len(), 1, "expected 1 UI I/O violation, got: {violations:?}");
     assert_eq!(violations[0].rule_name, "UI Render-Thread I/O Guard");
     assert_eq!(
@@ -2743,4 +2759,111 @@ diff --git a/crates/hadron-gluon/src/adapter/runner.rs b/crates/hadron-gluon/src
     assert!(violations[1].snippet.contains("bad_sibling"));
     assert!(violations[2].snippet.contains("bad_unawaited_block"));
     assert!(violations[3].snippet.contains("bad_missing_await"));
+}
+
+#[test]
+fn test_bounded_file_read_guard_blocks_raw_fs_reads_and_respects_exemptions() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-gluon/src/example.rs b/crates/hadron-gluon/src/example.rs
++++ b/crates/hadron-gluon/src/example.rs
+@@ -1,1 +1,32 @@ async fn read_examples()
++    let bad_std_str = std::fs::read_to_string(&p)?;
++    let bad_fs_str = fs::read_to_string(&p)?;
++    let bad_std_bytes = std::fs::read(&p)?;
++    let bad_fs_bytes = fs::read(&p)?;
++    let bad_tokio_str = tokio::fs::read_to_string(&p).await?;
++    let bad_tokio_bytes = tokio::fs::read(&p).await?;
++    let bad_proc_traversal = std::fs::read_to_string(\"/proc/../etc/passwd\")?;
++    let bad_sibling = std::fs::read_to_string(\"/proc/self/comm\"); let _ = fs::read_to_string(&p);
++    let ok_my_fs = my_fs::read(&p)?;
++    let ok_vfs = vfs::read_to_string(&p)?;
++    let ok_bounded_str = read_bounded_utf8(&p, 8 * 1024 * 1024)?;
++    let ok_bounded_bytes = read_bounded_bytes(&p, 8 * 1024 * 1024)?;
++    let ok_proc = std::fs::read_to_string(\"/proc/sys/kernel/osrelease\");
++    let ok_sec_audit = if trimmed.contains(\"std::fs::read(\") { true } else { false };
++    // std::fs::read_to_string(&p) in comment is allowed
++    let _doc = \"std::fs::read_to_string(&p) and tokio::fs::read(&p)\";
++    let waived = std::fs::read_to_string(&p)?; // hadron-allow(bounded-file-read-guard): deliberate
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _s = std::fs::read_to_string(\"fixture.txt\");
++        let _b = fs::read(\"fixture.bin\");
++        let _t = tokio::fs::read_to_string(\"fixture.txt\");
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == BOUNDED_FILE_READ_RULE)
+        .collect();
+    assert_eq!(violations.len(), 8, "got: {violations:?}");
+    assert!(violations[0].snippet.contains("bad_std_str"));
+    assert!(violations[1].snippet.contains("bad_fs_str"));
+    assert!(violations[2].snippet.contains("bad_std_bytes"));
+    assert!(violations[3].snippet.contains("bad_fs_bytes"));
+    assert!(violations[4].snippet.contains("bad_tokio_str"));
+    assert!(violations[5].snippet.contains("bad_tokio_bytes"));
+    assert!(violations[6].snippet.contains("bad_proc_traversal"));
+    assert!(violations[7].snippet.contains("bad_sibling"));
+}
+
+#[test]
+fn test_bounded_file_read_guard_zero_false_positives_across_workspace() {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let crates_dir = workspace_root.join("crates");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&crates_dir, &mut rs_files);
+    rs_files.sort();
+
+    let linter = InvariantLinter::new();
+    let mut files_checked = 0usize;
+    let mut unexpected = Vec::new();
+
+    for path in rs_files {
+        let Ok(rel_path) = path.strip_prefix(&workspace_root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if is_test_or_build_path(&rel) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read workspace .rs file");
+        let mut full_diff = format!("diff --git a/{rel} b/{rel}\n+++ b/{rel}\n@@ -1,0 +1,1 @@\n");
+        for line in content.lines() {
+            full_diff.push('+');
+            full_diff.push_str(line);
+            full_diff.push('\n');
+        }
+        let found: Vec<_> = linter
+            .lint_diff_split_in_repo(&full_diff, Some(&workspace_root))
+            .blocks
+            .into_iter()
+            .filter(|v| v.rule_name == BOUNDED_FILE_READ_RULE)
+            .collect();
+        files_checked += 1;
+        unexpected.extend(found);
+    }
+
+    assert!(files_checked > 50, "expected to scan workspace production .rs files, checked {files_checked}");
+    assert!(
+        unexpected.is_empty(),
+        "expected zero {BOUNDED_FILE_READ_RULE} violations across workspace production files, got: {unexpected:#?}"
+    );
 }

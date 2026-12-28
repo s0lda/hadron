@@ -1,3 +1,8 @@
+/// Bounded ceiling for small `/proc/<pid>/{comm,stat,status}` pseudo-files.
+const MAX_PROC_META_BYTES: usize = 64 * 1024;
+/// Bounded ceiling for `/proc/<pid>/{cmdline,environ}` pseudo-files.
+const MAX_PROC_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Check if `pid` is currently alive and matches `expected_name`.
 pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
     #[cfg(unix)]
@@ -6,7 +11,7 @@ pub fn is_process_alive(pid: u32, expected_name: &str) -> bool {
             .join(pid.to_string())
             .join("comm");
         if proc_comm.exists() {
-            if let Ok(comm) = std::fs::read_to_string(proc_comm) {
+            if let Ok(comm) = crate::json_store::read_bounded_utf8(&proc_comm, MAX_PROC_META_BYTES) {
                 return comm.trim() == expected_name;
             }
             return false;
@@ -79,7 +84,7 @@ pub fn is_process_alive_named_in_dir(pid: u32, dir: &std::path::Path, expected_n
         let wsl_proc = crate::wsl::format_wsl_unc_path(&distro, std::path::Path::new("/proc"));
         if wsl_proc.is_dir() {
             let comm_path = wsl_proc.join(pid.to_string()).join("comm");
-            return std::fs::read_to_string(comm_path)
+            return crate::json_store::read_bounded_utf8(&comm_path, MAX_PROC_META_BYTES)
                 .map(|c| matches_process_image_name(c.trim(), expected_name))
                 .unwrap_or(false);
         }
@@ -197,7 +202,8 @@ fn parse_proc_pid_dir(proc_base: &std::path::Path, pid: u32) -> Option<ProcessIn
         return None;
     }
 
-    let stat_content = std::fs::read_to_string(pid_dir.join("stat")).ok()?;
+    let stat_content =
+        crate::json_store::read_bounded_utf8(&pid_dir.join("stat"), MAX_PROC_META_BYTES).ok()?;
     let open_paren = stat_content.find('(')?;
     let close_paren = stat_content.rfind(')')?;
     let comm = stat_content[open_paren + 1..close_paren].to_string();
@@ -207,7 +213,9 @@ fn parse_proc_pid_dir(proc_base: &std::path::Path, pid: u32) -> Option<ProcessIn
     let ppid: u32 = parts.next()?.parse().ok()?;
 
     let mut rss_bytes = None;
-    if let Ok(status_content) = std::fs::read_to_string(pid_dir.join("status")) {
+    if let Ok(status_content) =
+        crate::json_store::read_bounded_utf8(&pid_dir.join("status"), MAX_PROC_META_BYTES)
+    {
         for line in status_content.lines() {
             if line.starts_with("VmRSS:") {
                 let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -221,24 +229,26 @@ fn parse_proc_pid_dir(proc_base: &std::path::Path, pid: u32) -> Option<ProcessIn
         }
     }
 
-    let raw_cmdline = match std::fs::read(pid_dir.join("cmdline")) {
-        Ok(bytes) if !bytes.is_empty() => {
-            let args: Vec<String> = bytes
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect();
-            if args.is_empty() {
-                comm.clone()
-            } else {
-                args.join(" ")
+    let raw_cmdline =
+        match crate::json_store::read_bounded_bytes(&pid_dir.join("cmdline"), MAX_PROC_TEXT_BYTES) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let args: Vec<String> = bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                if args.is_empty() {
+                    comm.clone()
+                } else {
+                    args.join(" ")
+                }
             }
-        }
-        _ => comm.clone(),
-    };
+            _ => comm.clone(),
+        };
 
     let cwd = std::fs::read_link(pid_dir.join("cwd")).ok();
-    let environ_bytes = std::fs::read(pid_dir.join("environ")).ok();
+    let environ_bytes =
+        crate::json_store::read_bounded_bytes(&pid_dir.join("environ"), MAX_PROC_TEXT_BYTES).ok();
     let cmdline = enrich_cmdline_with_worktree_and_env(
         &raw_cmdline,
         cwd.as_deref(),

@@ -19,7 +19,60 @@ pub(super) const COMMANDS_DOCS_PARITY_RULE: &str = "CommandsDocsParityGuard";
 pub(super) const UNBOUNDED_STREAM_READ_RULE: &str = "Unbounded Stream Read Guard";
 pub(super) const TOKIO_NOTIFY_WAITERS_RULE: &str = "Tokio Notify::notify_waiters Guard";
 pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
+pub(super) const BOUNDED_FILE_READ_RULE: &str = "Bounded File Read Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
+
+/// Blocks raw unbounded `std::fs::read_to_string(`, `fs::read_to_string(`,
+/// `std::fs::read(`, `fs::read(`, `tokio::fs::read_to_string(`, and `tokio::fs::read(`
+/// in production Rust code. Use `hadron_lattice::json_store::{read_bounded_utf8, read_bounded_bytes}`
+/// (or `File::open` + `.take(max + 1)`). Exempts comments/strings, literal `"/proc/..."`
+/// pseudo-file reads without `..`, `#[cfg(test)]`, and `hadron-allow(bounded-file-read-guard)`.
+pub(super) fn has_unbounded_file_read_call(trimmed: &str) -> bool {
+    const PATTERNS: [&str; 6] = [
+        concat!("std::fs::read_to_", "string("),
+        concat!("tokio::fs::read_to_", "string("),
+        concat!("fs::read_to_", "string("),
+        concat!("std::fs::", "read("),
+        concat!("tokio::fs::", "read("),
+        concat!("fs::", "read("),
+    ];
+    let code_masked = mask_line_comments_and_strings(trimmed);
+    let code_no_comments = strip_line_comments_only(trimmed);
+    debug_assert_eq!(code_masked.len(), code_no_comments.len());
+
+    let bytes = code_masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched_len: Option<usize> = None;
+        for pat in PATTERNS {
+            if code_masked[i..].starts_with(pat) {
+                let prev_is_ident = i > 0
+                    && code_masked[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !prev_is_ident {
+                    matched_len = Some(pat.len());
+                    break;
+                }
+            }
+        }
+        if let Some(pat_len) = matched_len {
+            let open_paren = i + pat_len - 1;
+            let is_proc_literal = find_matching_delim(&code_no_comments, open_paren, b'(', b')')
+                .map(|close_paren| &code_no_comments[open_paren + 1..close_paren])
+                .and_then(extract_quoted_string_literal)
+                .is_some_and(|s| s.starts_with("/proc/") && !s.contains(".."));
+            if !is_proc_literal {
+                return true;
+            }
+            i += pat_len;
+            continue;
+        }
+        i += code_masked[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
 
 /// Blocks bare unbounded `reqwest` clients/helpers (`reqwest::Client::new()`,
 /// `reqwest::Client::default()`, `reqwest::blocking::Client::new()`,
