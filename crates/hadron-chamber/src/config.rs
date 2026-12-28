@@ -1632,7 +1632,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Read preferences from an explicit path; missing or malformed → defaults.
 pub fn load_from(path: &Path) -> ChamberPrefs {
-    match std::fs::read_to_string(path) {
+    match hadron_lattice::json_store::read_bounded_utf8(path, MAX_CHAMBER_PREFS_BYTES) {
         Ok(text) => match ChamberPrefs::from_versioned_json(&text) {
             Ok((prefs, migrated)) => {
                 if migrated {

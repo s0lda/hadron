@@ -73,7 +73,12 @@ impl TournamentSpec {
     }
 
     pub fn load_active(hadron_dir: &std::path::Path) -> Option<Self> {
-        let content = std::fs::read_to_string(Self::active_path(hadron_dir)).ok()?;
+        const MAX_TOURNAMENT_FILE_BYTES: usize = 8 * 1024 * 1024;
+        let content = hadron_lattice::json_store::read_bounded_utf8(
+            &Self::active_path(hadron_dir),
+            MAX_TOURNAMENT_FILE_BYTES,
+        )
+        .ok()?;
         serde_json::from_str(&content).ok()
     }
 }

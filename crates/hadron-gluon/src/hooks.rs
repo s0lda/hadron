@@ -945,6 +945,14 @@ fn ensure_executable(hook_path: &Path, existing: Option<&std::fs::Metadata>) -> 
     Ok(())
 }
 
+/// Maximum byte size accepted when reading a git hook script (`1 MiB`).
+const MAX_GIT_HOOK_BYTES: usize = 1024 * 1024;
+
+fn read_hook_file_bounded(hook_path: &Path, max_bytes: usize) -> Result<String, String> {
+    hadron_lattice::json_store::read_bounded_utf8(hook_path, max_bytes)
+        .map_err(|e| format!("failed to read {}: {e}", hook_path.display()))
+}
+
 fn install_single_hook(
     loc: &ResolvedHooksLocation,
     kind: GitHookKind,
@@ -954,10 +962,7 @@ fn install_single_hook(
     let hook_path = loc.hooks_dir.join(kind.filename());
     let existing_meta = validate_hook_file_target(&hook_path)?;
     let existing_content = match &existing_meta {
-        Some(_) => Some(
-            std::fs::read_to_string(&hook_path)
-                .map_err(|e| format!("failed to read {}: {e}", hook_path.display()))?,
-        ),
+        Some(_) => Some(read_hook_file_bounded(&hook_path, MAX_GIT_HOOK_BYTES)?),
         None => None,
     };
 
@@ -997,8 +1002,7 @@ fn uninstall_single_hook(loc: &ResolvedHooksLocation, kind: GitHookKind) -> Resu
         return Ok(format!("{}: not installed", kind.filename()));
     };
     let existing_perms = existing_meta.permissions();
-    let content = std::fs::read_to_string(&hook_path)
-        .map_err(|e| format!("failed to read {}: {e}", hook_path.display()))?;
+    let content = read_hook_file_bounded(&hook_path, MAX_GIT_HOOK_BYTES)?;
 
     match strip_managed_block(&content)? {
         UninstallContentResult::NotInstalled => Ok(format!("{}: not installed", kind.filename())),
@@ -1053,8 +1057,7 @@ fn inspect_single_hook(
         });
     };
     let executable = is_executable_meta(&meta);
-    let content = std::fs::read_to_string(&hook_path)
-        .map_err(|e| format!("failed to read {}: {e}", hook_path.display()))?;
+    let content = read_hook_file_bounded(&hook_path, MAX_GIT_HOOK_BYTES)?;
 
     match find_managed_block(&content) {
         Ok(Some(span)) => {
@@ -2029,5 +2032,39 @@ mod tests {
         );
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("symlink"), "{out}");
+    }
+
+    #[test]
+    fn read_hook_file_bounded_rejects_oversized_hook_without_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+        init_git_repo(dir.path());
+        let pre_commit = dir.path().join(".git/hooks/pre-commit");
+        let small = "#!/bin/sh\necho ok\n";
+        std::fs::write(&pre_commit, small).unwrap();
+        assert_eq!(
+            read_hook_file_bounded(&pre_commit, small.len()).unwrap(),
+            small
+        );
+        let err = read_hook_file_bounded(&pre_commit, small.len() - 1)
+            .expect_err("hook exceeding cap must fail");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+
+        // Exceeding MAX_GIT_HOOK_BYTES fails install cleanly without clobbering the existing hook.
+        let oversized = vec![b'#'; MAX_GIT_HOOK_BYTES + 16];
+        std::fs::write(&pre_commit, &oversized).unwrap();
+        let (code, out) = execute_hook_cli(
+            &parse_hook_args(argv(&["hook", "install"])).unwrap(),
+            dir.path(),
+        );
+        assert_eq!(code, 1, "oversized hook must fail install: {out}");
+        assert!(
+            out.contains("exceeds"),
+            "install error must report byte ceiling: {out}"
+        );
+        assert_eq!(
+            std::fs::metadata(&pre_commit).unwrap().len() as usize,
+            oversized.len(),
+            "failed bounded read must not clobber existing hook file"
+        );
     }
 }

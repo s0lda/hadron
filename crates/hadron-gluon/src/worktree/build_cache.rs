@@ -138,8 +138,9 @@ impl BuildCacheMesh {
 
     /// Query the recorded `target/` cache binding metadata for `worktree_id`, if initialized.
     pub fn read_worktree_binding(&self, worktree_id: &str) -> Option<serde_json::Value> {
+        const MAX_BINDING_FILE_BYTES: usize = 64 * 1024;
         let binding_path = self.worktrees_root().join(worktree_id).join("binding.json");
-        let raw = fs::read_to_string(binding_path).ok()?;
+        let raw = hadron_lattice::json_store::read_bounded_utf8(&binding_path, MAX_BINDING_FILE_BYTES).ok()?;
         serde_json::from_str(&raw).ok()
     }
 

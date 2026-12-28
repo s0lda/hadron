@@ -85,7 +85,10 @@ fn load_dir(dir: &Path) -> Vec<Preon> {
     paths
         .into_iter()
         .filter_map(|path| {
-            let text = match fs::read_to_string(&path) {
+            let text = match hadron_lattice::json_store::read_bounded_utf8(
+                &path,
+                hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+            ) {
                 Ok(t) => t,
                 // Unreadable (non-UTF-8, permissions, …) — warn rather than skip
                 // silently, mirroring the missing-`name:` case below: an authoring

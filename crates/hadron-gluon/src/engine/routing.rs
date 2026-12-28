@@ -7,7 +7,6 @@ use hadron_lattice::{
 
 use crate::router::{human_mentions, next_pending, parse_all_addressees};
 use crate::skills;
-use std::fs;
 
 use super::*;
 use super::nucleus::{
@@ -925,7 +924,13 @@ impl super::Engine {
             // the one part of separation-of-duties the engine can actually prove.
             let plan_author = skills::plan_ref(&task_desc)
                 .map(|rel| workspace_root.join(rel))
-                .and_then(|path| fs::read_to_string(path).ok())
+                .and_then(|path| {
+                    hadron_lattice::json_store::read_bounded_utf8(
+                        &path,
+                        hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+                    )
+                    .ok()
+                })
                 .and_then(|md| skills::plan_author(&md));
 
             // Hub-and-spoke: a worker with a live orchestrator reports to it and only

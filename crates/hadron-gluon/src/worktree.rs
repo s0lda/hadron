@@ -61,6 +61,9 @@ pub fn trees_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(".hadron").join("trees")
 }
 
+const MAX_GIT_REF_FILE_BYTES: usize = 64 * 1024;
+const MAX_PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
+
 /// The branch a quark's assignment branches *from*, and the branch it may never
 /// sit on. Resolved, not hardcoded: `origin/HEAD` if a remote names one, else
 /// whichever of `main`/`master` actually exists, else `init.defaultBranch`.
@@ -68,14 +71,20 @@ pub fn default_branch(repo_root: &Path) -> String {
     let dot_git = repo_root.join(".git");
     if dot_git.is_dir() {
         let origin_head = dot_git.join("refs").join("remotes").join("origin").join("HEAD");
-        if let Ok(content) = std::fs::read_to_string(&origin_head) {
+        if let Ok(content) =
+            hadron_lattice::json_store::read_bounded_utf8(&origin_head, MAX_GIT_REF_FILE_BYTES)
+        {
             if let Some(name) = content.trim().strip_prefix("ref: refs/remotes/origin/") {
                 if !name.is_empty() {
                     return name.to_string();
                 }
             }
         }
-        let packed = std::fs::read_to_string(dot_git.join("packed-refs")).unwrap_or_default();
+        let packed = hadron_lattice::json_store::read_bounded_utf8(
+            &dot_git.join("packed-refs"),
+            MAX_PACKED_REFS_BYTES,
+        )
+        .unwrap_or_default();
         if !origin_head.is_file() && !packed.contains("refs/remotes/origin/HEAD") {
             for candidate in ["main", "master"] {
                 let ref_file = dot_git.join("refs").join("heads").join(candidate);
@@ -142,7 +151,8 @@ fn resolve_git_dir_fast(path: &Path) -> Option<PathBuf> {
         return Some(dot_git);
     }
     if meta.is_file() {
-        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let content =
+            hadron_lattice::json_store::read_bounded_utf8(&dot_git, MAX_GIT_REF_FILE_BYTES).ok()?;
         let raw = content.trim().strip_prefix("gitdir:")?.trim();
         if let Some((distro, _)) = hadron_lattice::wsl::parse_wsl_unc_path(path) {
             if raw.starts_with('/') {
@@ -162,7 +172,10 @@ fn resolve_git_dir_fast(path: &Path) -> Option<PathBuf> {
 /// The branch HEAD points at, or `None` when HEAD is detached.
 pub fn current_branch(path: &Path) -> Option<String> {
     if let Some(gitdir) = resolve_git_dir_fast(path) {
-        if let Ok(head_content) = std::fs::read_to_string(gitdir.join("HEAD")) {
+        if let Ok(head_content) = hadron_lattice::json_store::read_bounded_utf8(
+            &gitdir.join("HEAD"),
+            MAX_GIT_REF_FILE_BYTES,
+        ) {
             let trimmed = head_content.trim();
             if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
                 if !branch.is_empty() {

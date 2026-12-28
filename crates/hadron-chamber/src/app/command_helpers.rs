@@ -149,9 +149,7 @@ pub(super) fn gather_health_summary(field_path: &std::path::Path, repo_root: &st
         .parent()
         .unwrap_or_else(|| std::path::Path::new(".hadron"))
         .join("gluon.lock");
-    let daemon_pid = std::fs::read_to_string(&lock_path)
-        .ok()
-        .and_then(|c| c.trim().parse::<u32>().ok());
+    let daemon_pid = crate::sys::read_lock_pid(&lock_path);
     let pid_alive = daemon_pid.map_or(false, |pid| {
         hadron_lattice::sys::is_process_alive_in_dir(pid, field_path)
     });
@@ -272,7 +270,11 @@ pub(super) fn add_skill_to_repo(
                     src.display()
                 ));
             };
-            let content = std::fs::read_to_string(&src).map_err(|e| {
+            let content = hadron_lattice::json_store::read_bounded_utf8(
+                &src,
+                crate::sys::MAX_WORKSPACE_FILE_BYTES,
+            )
+            .map_err(|e| {
                 format!(
                     "`/add-skill @{path_arg}` — could not read `{}`: {e}",
                     src.display()
@@ -1052,7 +1054,10 @@ pub(super) fn read_nucleus_notes_dir(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        match std::fs::read_to_string(&path) {
+        match hadron_lattice::json_store::read_bounded_utf8(
+            &path,
+            crate::workspace_io::MAX_NUCLEUS_DOC_BYTES,
+        ) {
             Ok(body) => {
                 map.insert(name, body);
             }
@@ -1687,6 +1692,28 @@ HADRON_COMMIT\tdef5678\tBob\tchore: empty commit
         assert!(
             formatted.contains("timed out"),
             "formatted diagnostic should surface timeout reason, got: {formatted}"
+        );
+    }
+
+    #[test]
+    fn add_skill_to_repo_rejects_oversized_source_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big_skill = dir.path().join("huge-skill.md");
+        let oversized = vec![b'a'; crate::sys::MAX_WORKSPACE_FILE_BYTES + 1];
+        std::fs::write(&big_skill, &oversized).expect("write oversized skill");
+
+        let err = add_skill_to_repo(
+            dir.path(),
+            crate::text::AddSkillSource::Path("huge-skill.md".to_string()),
+        )
+        .expect_err("oversized /add-skill source must be rejected");
+        assert!(
+            err.contains("exceeds") && err.contains("byte limit"),
+            "error should report byte cap, got: {err}"
+        );
+        assert!(
+            !dir.path().join(".hadron/skills/huge-skill.md").exists(),
+            "rejected oversized skill must not be written into .hadron/skills"
         );
     }
 }

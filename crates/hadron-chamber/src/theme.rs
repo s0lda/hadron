@@ -365,10 +365,13 @@ pub fn load_custom_themes_from_dir(dir: &std::path::Path) -> Vec<crate::config::
     let mut themes = Vec::new();
     let mut migrated_ids = std::collections::HashSet::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
+        const MAX_THEME_FILE_BYTES: usize = 1024 * 1024;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Ok(content) =
+                    hadron_lattice::json_store::read_bounded_utf8(&path, MAX_THEME_FILE_BYTES)
+                {
                     if let Ok((theme, migrated)) =
                         crate::config::ThemeDefinition::from_versioned_json(&content)
                     {

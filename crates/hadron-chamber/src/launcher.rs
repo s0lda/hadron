@@ -495,7 +495,10 @@ fn pid_names_a_live_gluon(proc_root: &std::path::Path, pid: u32) -> bool {
     if !proc_root.is_dir() {
         return true;
     }
-    match std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm")) {
+    match hadron_lattice::json_store::read_bounded_utf8(
+        &proc_root.join(pid.to_string()).join("comm"),
+        4 * 1024,
+    ) {
         Ok(comm) => comm.trim() == GLUON_COMM,
         Err(_) => false,
     }

@@ -532,7 +532,10 @@ pub fn custom_skill_names(repo_root: Option<&std::path::Path>) -> Vec<String> {
                         names.push(stem.to_string());
                     }
                 }
-                if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                    &path,
+                    crate::sys::MAX_WORKSPACE_FILE_BYTES,
+                ) {
                     let (front, _) = hadron_gluon::skills::split_front_matter(&content);
                     if let Some(id) = front.and_then(|f| hadron_gluon::skills::front_matter_value(f, "name")) {
                         if seen.insert(id.to_string()) {
@@ -969,7 +972,12 @@ pub fn nucleus_body(workspace_root: &std::path::Path, budget_bytes: usize) -> St
     let index_path = workspace_root.join(".hadron").join("nucleus").join("index.md");
     let notes_dir = workspace_root.join(".hadron").join("nucleus").join("notes");
 
-    let (index_bytes, lessons_count) = if let Ok(content) = std::fs::read_to_string(&index_path) {
+    let (index_bytes, lessons_count) = if let Ok(content) =
+        hadron_lattice::json_store::read_bounded_utf8(
+            &index_path,
+            crate::workspace_io::MAX_NUCLEUS_DOC_BYTES,
+        )
+    {
         let bytes = content.len();
         // The ENGINE's predicate, not a local one — `/nucleus` and the over-budget
         // summary must agree on what counts, or the command is a second opinion.
@@ -1054,7 +1062,7 @@ pub fn doctor_body_with_fonts(
 
     // 1. Daemon lock check
     let lock_path = repo_root.join(".hadron").join("gluon.lock");
-    let daemon_status = match std::fs::read_to_string(&lock_path).ok().and_then(|c| c.trim().parse::<u32>().ok()) {
+    let daemon_status = match crate::sys::read_lock_pid(&lock_path) {
         Some(pid) if hadron_lattice::sys::inspect::is_process_alive_in_dir(pid, repo_root) => format!("[ok] Daemon PID `{pid}` running (`gluon.lock`)"),
         Some(pid) => format!("[warn] Stale daemon PID `{pid}` in `gluon.lock` (process inactive)"),
         None => format!("[warn] No active daemon PID found in `gluon.lock`"),
@@ -1123,7 +1131,10 @@ pub fn compact_nucleus_index(workspace_root: &std::path::Path, _target_arg: &str
     let index_path = workspace_root.join(".hadron").join("nucleus").join("index.md");
     let notes_dir = workspace_root.join(".hadron").join("nucleus").join("notes");
 
-    let content = match std::fs::read_to_string(&index_path) {
+    let content = match hadron_lattice::json_store::read_bounded_utf8(
+        &index_path,
+        crate::workspace_io::MAX_NUCLEUS_DOC_BYTES,
+    ) {
         Ok(c) => c,
         Err(e) => return format!("Could not read nucleus index at `{}`: {e}", index_path.display()),
     };

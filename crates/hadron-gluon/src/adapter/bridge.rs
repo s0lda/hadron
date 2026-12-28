@@ -79,10 +79,13 @@ pub fn manifest_path() -> anyhow::Result<PathBuf> {
     Ok(bridge_dir()?.join("manifest.json"))
 }
 
+/// Maximum byte size accepted when reading bridge manifest/script/requirements files.
+const MAX_BRIDGE_FILE_BYTES: usize = 1024 * 1024;
+
 /// Read the existing manifest from disk if present and parseable.
 pub fn read_manifest() -> Option<BridgeManifest> {
     let path = manifest_path().ok()?;
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = hadron_lattice::json_store::read_bounded_utf8(&path, MAX_BRIDGE_FILE_BYTES).ok()?;
     serde_json::from_str(&content).ok()
 }
 
@@ -135,7 +138,9 @@ pub fn materialize_script() -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating bridge directory {}", dir.display()))?;
     let path = dir.join("agy_acp.py");
-    let stale = std::fs::read_to_string(&path).map(|existing| existing != AGY_ACP_PY).unwrap_or(true);
+    let stale = hadron_lattice::json_store::read_bounded_utf8(&path, MAX_BRIDGE_FILE_BYTES)
+        .map(|existing| existing != AGY_ACP_PY)
+        .unwrap_or(true);
     if stale {
         std::fs::write(&path, AGY_ACP_PY)
             .with_context(|| format!("writing bridge script to {}", path.display()))?;
@@ -144,7 +149,9 @@ pub fn materialize_script() -> anyhow::Result<PathBuf> {
     // Materialize requirements.txt alongside agy_acp.py for clear documentation and manual tooling.
     let reqs_path = dir.join("requirements.txt");
     let reqs_content = REQUIRED_PACKAGES.join("\n") + "\n";
-    let reqs_stale = std::fs::read_to_string(&reqs_path).map(|existing| existing != reqs_content).unwrap_or(true);
+    let reqs_stale = hadron_lattice::json_store::read_bounded_utf8(&reqs_path, MAX_BRIDGE_FILE_BYTES)
+        .map(|existing| existing != reqs_content)
+        .unwrap_or(true);
     if reqs_stale {
         if let Err(e) = std::fs::write(&reqs_path, reqs_content) {
             hadron_lattice::term::warn(

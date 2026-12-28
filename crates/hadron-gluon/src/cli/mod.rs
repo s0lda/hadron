@@ -820,10 +820,10 @@ pub async fn run() {
     let running_team = team;
     let last_seen_repo: Option<String> = team_path
         .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok());
+        .and_then(|p| hadron_lattice::json_store::read_bounded_utf8(p, MAX_TEAM_POLL_BYTES).ok());
     let last_seen_global: Option<String> = global_path
         .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok());
+        .and_then(|p| hadron_lattice::json_store::read_bounded_utf8(p, MAX_TEAM_POLL_BYTES).ok());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -1117,8 +1117,10 @@ fn load_resolved_team(
     resolve_team(&repo, &global)
 }
 
+const MAX_TEAM_POLL_BYTES: usize = 8 * 1024 * 1024;
+
 fn poll_team_file(path: &Path, last_seen: &mut Option<String>) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = hadron_lattice::json_store::read_bounded_utf8(path, MAX_TEAM_POLL_BYTES).ok()?;
     if last_seen.as_deref() == Some(text.as_str()) {
         return None;
     }

@@ -229,7 +229,7 @@ pub fn read_turn_capture(
         if mtime + std::time::Duration::from_millis(20) < started {
             return None;
         }
-        std::fs::read_to_string(p).ok()
+        hadron_lattice::json_store::read_bounded_utf8(p, MAX_STATUSLINE_STDIN_BYTES).ok()
     };
 
     let out_name = out.file_name();

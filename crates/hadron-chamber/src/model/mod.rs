@@ -531,7 +531,10 @@ pub enum SessionsCacheLoad {
 
 impl SessionsIndexCache {
     pub fn load_state(cache_path: &std::path::Path) -> SessionsCacheLoad {
-        let content = match std::fs::read_to_string(cache_path) {
+        let content = match hadron_lattice::json_store::read_bounded_utf8(
+            cache_path,
+            hadron_lattice::json_store::MAX_JSON_STORE_BYTES,
+        ) {
             Ok(c) => c,
             Err(_) => {
                 return SessionsCacheLoad::Rebuild {

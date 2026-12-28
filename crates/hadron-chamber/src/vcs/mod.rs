@@ -302,30 +302,35 @@ pub fn init_repository(repo_root: &Path) -> anyhow::Result<String> {
     }
 
     // Ensure .gitignore exists with .hadron/trees/ and .hadron/gluon.lock
+    const MAX_GITIGNORE_BYTES: usize = 1024 * 1024;
     let gitignore_path = repo_root.join(".gitignore");
-    if gitignore_path.exists() {
-        let existing = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
-        let mut to_append = Vec::new();
-        if !existing.contains(".hadron/trees") {
-            to_append.push(".hadron/trees/");
-        }
-        if !existing.contains(".hadron/gluon.lock") {
-            to_append.push(".hadron/gluon.lock");
-        }
-        if !to_append.is_empty() {
-            let mut updated = existing;
-            if !updated.ends_with('\n') && !updated.is_empty() {
-                updated.push('\n');
+    match hadron_lattice::json_store::read_bounded_utf8(&gitignore_path, MAX_GITIGNORE_BYTES) {
+        Ok(existing) => {
+            let mut to_append = Vec::new();
+            if !existing.contains(".hadron/trees") {
+                to_append.push(".hadron/trees/");
             }
-            for item in to_append {
-                updated.push_str(item);
-                updated.push('\n');
+            if !existing.contains(".hadron/gluon.lock") {
+                to_append.push(".hadron/gluon.lock");
             }
-            std::fs::write(&gitignore_path, updated)?;
+            if !to_append.is_empty() {
+                let mut updated = existing;
+                if !updated.ends_with('\n') && !updated.is_empty() {
+                    updated.push('\n');
+                }
+                for item in to_append {
+                    updated.push_str(item);
+                    updated.push('\n');
+                }
+                std::fs::write(&gitignore_path, updated)?;
+            }
         }
-    } else {
-        let content = "# Hadron worktrees and daemon runtime lock\n.hadron/trees/\n.hadron/gluon.lock\n";
-        std::fs::write(&gitignore_path, content)?;
+        Err(e) if e.is_not_found() => {
+            let content =
+                "# Hadron worktrees and daemon runtime lock\n.hadron/trees/\n.hadron/gluon.lock\n";
+            std::fs::write(&gitignore_path, content)?;
+        }
+        Err(e) => return Err(e.into_io_error().into()),
     }
 
     if !has_commits(repo_root) {

@@ -7,6 +7,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Maximum byte size accepted when retrieving a single CAS artifact (`64 MiB`).
+pub const MAX_CAS_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct SemanticCas {
     root_dir: PathBuf,
@@ -98,13 +101,18 @@ impl SemanticCas {
             .unwrap_or(false)
     }
 
-    /// Retrieves artifact data for `key_hash`.
+    /// Retrieves artifact data for `key_hash`, bounded to [`MAX_CAS_ARTIFACT_BYTES`].
     pub fn retrieve(&self, key_hash: &str) -> io::Result<Option<Vec<u8>>> {
+        self.retrieve_bounded(key_hash, MAX_CAS_ARTIFACT_BYTES)
+    }
+
+    /// Retrieves artifact data for `key_hash`, enforcing an explicit `max_bytes` ceiling.
+    pub fn retrieve_bounded(&self, key_hash: &str, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
         let path = self.resolve_key_path(key_hash)?;
-        if path.is_file() {
-            Ok(Some(fs::read(path)?))
-        } else {
-            Ok(None)
+        match hadron_lattice::json_store::read_bounded_bytes(&path, max_bytes) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e.into_io_error()),
         }
     }
 
@@ -203,5 +211,27 @@ mod tests {
 
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
         assert_eq!(cas.stats().unwrap().entries, 0);
+    }
+
+    #[test]
+    fn test_cas_retrieve_bounded_rejects_oversized_artifact() {
+        let tmp = tempdir().unwrap();
+        let cas = SemanticCas::new(tmp.path()).unwrap();
+        let key = "bounded-artifact-key";
+        let payload = vec![b'x'; 128];
+        cas.store(key, &payload).unwrap();
+
+        assert_eq!(cas.retrieve_bounded(key, 128).unwrap(), Some(payload));
+
+        let err = cas
+            .retrieve_bounded(key, 64)
+            .expect_err("oversized CAS entry must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds 64 byte limit"),
+            "unexpected error: {err}"
+        );
+
+        assert_eq!(cas.retrieve_bounded("nonexistent-key", 64).unwrap(), None);
     }
 }

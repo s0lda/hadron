@@ -60,7 +60,11 @@ use crate::nucleus_status::is_lesson_line;
 
 /// Read the lessons index. Returns full text and false (truncation removed in Task 4).
 pub(super) fn read_nucleus_index(path: &std::path::Path) -> (String, bool) {
-    let raw = fs::read_to_string(path).unwrap_or_default();
+    let raw = hadron_lattice::json_store::read_bounded_utf8(
+        path,
+        hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+    )
+    .unwrap_or_default();
     (raw, false)
 }
 
@@ -132,7 +136,10 @@ fn read_invariant_dir(dir: &std::path::Path) -> Vec<(String, String)> {
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let stem = name.strip_suffix(".md")?.to_string();
-            match fs::read_to_string(e.path()) {
+            match hadron_lattice::json_store::read_bounded_utf8(
+                &e.path(),
+                hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+            ) {
                 Ok(body) => Some((stem, body)),
                 Err(err) => {
                     // Loud, not silent: an unreadable rule file is a rule the quark
@@ -398,13 +405,19 @@ pub(super) fn build_invariants_for_task(
     // law"): the human types the command and reads the heading, and two spellings
     // of one concept read as two features.
     if let Some(path) = global_laws_path() {
-        if let Ok(body) = fs::read_to_string(&path) {
+        if let Ok(body) = hadron_lattice::json_store::read_bounded_utf8(
+            &path,
+            hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+        ) {
             if !body.trim().is_empty() {
                 combined.push_str(&format!("\n# Your standard laws\n{}\n", body.trim()));
             }
         }
     }
-    if let Ok(body) = fs::read_to_string(repo_laws_path(workspace_root)) {
+    if let Ok(body) = hadron_lattice::json_store::read_bounded_utf8(
+        &repo_laws_path(workspace_root),
+        hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+    ) {
         if !body.trim().is_empty() {
             combined.push_str(&format!("\n# This project's standard laws\n{}\n", body.trim()));
         }
@@ -590,7 +603,10 @@ fn read_and_parse_note(path: &std::path::Path) -> ParsedNote {
         }
     }
 
-    let parsed = if let Ok(content) = fs::read_to_string(path) {
+    let parsed = if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+        path,
+        hadron_gatekeeper::nucleus_linter::MAX_NUCLEUS_LINT_DOC_BYTES,
+    ) {
         parse_note_content(&content)
     } else {
         ParsedNote {

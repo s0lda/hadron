@@ -33,12 +33,19 @@ impl QuarkProbe {
             return None;
         }
 
-        let wchan = fs::read_to_string(proc_path.join("wchan"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
+        const MAX_PROC_PROBE_BYTES: usize = 64 * 1024;
+        let wchan = hadron_lattice::json_store::read_bounded_utf8(
+            &proc_path.join("wchan"),
+            MAX_PROC_PROBE_BYTES,
+        )
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
 
         // Read statm: 2nd value is resident set size (in pages)
-        let vm_rss_kb = if let Ok(statm) = fs::read_to_string(proc_path.join("statm")) {
+        let vm_rss_kb = if let Ok(statm) = hadron_lattice::json_store::read_bounded_utf8(
+            &proc_path.join("statm"),
+            MAX_PROC_PROBE_BYTES,
+        ) {
             let parts: Vec<&str> = statm.split_whitespace().collect();
             if parts.len() >= 2 {
                 parts[1].parse::<u64>().unwrap_or(0) * 4 // assume 4KB pages
@@ -51,7 +58,10 @@ impl QuarkProbe {
 
         // Enumerate child processes from task/<pid>/children if available
         let mut child_pids = Vec::new();
-        if let Ok(children_str) = fs::read_to_string(proc_path.join(format!("task/{pid}/children"))) {
+        if let Ok(children_str) = hadron_lattice::json_store::read_bounded_utf8(
+            &proc_path.join(format!("task/{pid}/children")),
+            MAX_PROC_PROBE_BYTES,
+        ) {
             for token in children_str.split_whitespace() {
                 if let Ok(cpid) = token.parse::<u32>() {
                     child_pids.push(cpid);

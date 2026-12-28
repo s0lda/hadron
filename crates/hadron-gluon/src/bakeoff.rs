@@ -365,7 +365,12 @@ impl BakeOffManager {
     /// accepting full `BakeOffManager` payloads, `TournamentSpec` payloads, or
     /// lightweight UI `/bakeoff` bootstrap JSON objects.
     pub fn load_active(hadron_dir: &std::path::Path) -> Option<Self> {
-        let content = std::fs::read_to_string(Self::active_path(hadron_dir)).ok()?;
+        const MAX_BAKEOFF_FILE_BYTES: usize = 8 * 1024 * 1024;
+        let content = hadron_lattice::json_store::read_bounded_utf8(
+            &Self::active_path(hadron_dir),
+            MAX_BAKEOFF_FILE_BYTES,
+        )
+        .ok()?;
         if let Ok(mut mgr) = serde_json::from_str::<Self>(&content) {
             if mgr.spec_id.is_empty() && !mgr.task_description.is_empty() {
                 mgr.spec_id = mgr.task_description.clone();

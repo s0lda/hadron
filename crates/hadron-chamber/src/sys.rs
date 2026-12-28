@@ -1183,9 +1183,12 @@ pub fn is_wsl() -> bool {
         static IS_WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *IS_WSL.get_or_init(|| {
             std::env::var("WSL_DISTRO_NAME").is_ok()
-                || std::fs::read_to_string("/proc/version")
-                    .map(|v| v.to_lowercase().contains("microsoft") || v.contains("WSL"))
-                    .unwrap_or(false)
+                || hadron_lattice::json_store::read_bounded_utf8(
+                    Path::new("/proc/version"),
+                    4 * 1024,
+                )
+                .map(|v| v.to_lowercase().contains("microsoft") || v.contains("WSL"))
+                .unwrap_or(false)
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -1911,12 +1914,15 @@ pub fn resolve_gluon_binary() -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+/// Maximum byte size accepted for a `gluon.lock` PID file (`64 B`).
+pub const MAX_LOCK_PID_BYTES: usize = 64;
+
 /// Read the daemon's PID from a `gluon.lock` file. Returns `None` when the file is
-/// missing, empty, or does not hold a parseable integer — the case that made the
+/// missing, empty, oversized, or does not hold a parseable integer — the case that made the
 /// "close gluon on exit" option appear broken: a daemon from a build predating PID
 /// tracking holds the lock but leaves it empty, so there is nothing to terminate.
 pub fn read_lock_pid(lock_path: &Path) -> Option<u32> {
-    std::fs::read_to_string(lock_path)
+    hadron_lattice::json_store::read_bounded_utf8(lock_path, MAX_LOCK_PID_BYTES)
         .ok()
         .and_then(|content| content.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
 }
@@ -3673,6 +3679,25 @@ mod tests {
                 "unlocked gluon.lock must report not running"
             );
         }
+    }
+
+    #[test]
+    fn read_lock_pid_rejects_oversized_lock_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("gluon.lock");
+
+        std::fs::write(&lock_path, "4242\n").expect("write normal pid");
+        assert_eq!(read_lock_pid(&lock_path), Some(4242));
+
+        let mut oversized = String::from("4242\n");
+        oversized.push_str(&"x".repeat(MAX_LOCK_PID_BYTES));
+        assert!(oversized.len() > MAX_LOCK_PID_BYTES);
+        std::fs::write(&lock_path, &oversized).expect("write oversized lock");
+        assert_eq!(
+            read_lock_pid(&lock_path),
+            None,
+            "oversized gluon.lock must return None rather than reading unbounded data"
+        );
     }
 }
 

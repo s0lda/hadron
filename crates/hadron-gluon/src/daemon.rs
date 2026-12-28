@@ -171,11 +171,15 @@ impl Engine {
                                 if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
                                     let key = stem.to_string();
                                     if seen_gates.get(&key) != Some(&mtime) {
-                                        let quark = std::fs::read_to_string(&path)
-                                            .ok()
-                                            .and_then(|raw| serde_json::from_str::<hadron_lattice::Activity>(&raw).ok())
-                                            .map(|a| a.quark.as_str().to_string())
-                                            .unwrap_or_else(|| key.clone());
+                                        const MAX_GATE_ACTIVITY_BYTES: usize = 256 * 1024;
+                                        let quark = hadron_lattice::json_store::read_bounded_utf8(
+                                            &path,
+                                            MAX_GATE_ACTIVITY_BYTES,
+                                        )
+                                        .ok()
+                                        .and_then(|raw| serde_json::from_str::<hadron_lattice::Activity>(&raw).ok())
+                                        .map(|a| a.quark.as_str().to_string())
+                                        .unwrap_or_else(|| key.clone());
                                         live_dispatcher.publish(
                                             hadron_lattice::wire::RpcPushEvent::GateUpdated {
                                                 quark,
