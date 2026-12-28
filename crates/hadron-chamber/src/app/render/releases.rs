@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.26",
+        date: Some("2026-12-28"),
+        added: &[
+            "Promoted Bounded File Read Guard (hadron-gatekeeper): Promoted Bounded File Read Guard in InvariantLinter blocking raw std::fs::read*, fs::read*, and tokio::fs::read* in added production Rust diffs (exempting comments/strings, #[cfg(test)], waivers, and literal /proc/ reads without ..) with a workspace-wide zero-false-positive regression test",
+        ],
+        changed: &[
+            "Semver Dependency Refresh & RUSTSEC-2026-0724 Remediation (Cargo.lock): Updated 32 semver-compatible dependencies (gpui-component/gpui-base/gpui-kit-assets 1.2.0, tokio 1.55.1, thiserror 2.0.27, flate2 1.2.0, syn 3.0.12, proc-macro2 1.0.113, zbus 6.9.0 & 5.19.1) while keeping exact 0.3.0 pins on gpui/gpui_platform/gpui_renderer_wgpu",
+        ],
+        fixed: &[
+            "Zero-Unbounded-File-Read Closure Across All Crates (hadron-lattice, hadron-forge, hadron-gatekeeper, hadron-gluon, hadron-chamber): Migrated every remaining production fs::read/read_to_string call (incl. /proc reads in sys/inspect.rs) onto SSOT read_bounded_utf8/read_bounded_bytes, deduplicated gluon.lock reads onto sys::read_lock_pid (64 B cap), eliminated metadata.len()/exists() TOCTOU races, and replaced full-file header reads in binary_bloat.rs and cache_guard.rs with fixed 4-byte/8-byte File::take reads",
+        ],
+    },
+    Release {
         version: "0.34.25",
         date: Some("2026-12-28"),
         added: &[

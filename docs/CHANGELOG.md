@@ -5,6 +5,22 @@ All notable changes to Hadron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.26] - 2026-12-28
+
+### Added
+- **Promoted `Bounded File Read Guard` in `InvariantLinter` (`hadron-gatekeeper`)**:
+  - Promoted `Bounded File Read Guard` (`has_unbounded_file_read_call`) blocking raw `std::fs::read*`, `fs::read*`, and `tokio::fs::read*` calls in added production Rust code (exempting comments/strings via `mask_line_comments_and_strings`, `#[cfg(test)]`, `hadron-allow(bounded-file-read-guard): ...` waivers, and literal `"/proc/..."` calls without `..`), backed by unit tests and a workspace-wide zero-false-positive regression scan across all production `.rs` files in `crates/`.
+
+### Changed
+- **Semver Dependency Refresh & `RUSTSEC-2026-0724` Remediation (`Cargo.lock`)**:
+  - Refreshed 32 semver-compatible dependencies (`gpui-component`/`gpui-base`/`gpui-kit-assets 1.1.0 → 1.2.0`, `tokio 1.55.0 → 1.55.1`, `thiserror 2.0.24 → 2.0.27`, `flate2 1.1.11 → 1.2.0`, `syn 3.0.10 → 3.0.12`, `proc-macro2 1.0.107 → 1.0.113`, `zbus 6.8.0 → 6.9.0` and `5.19.0 → 5.19.1`) while preserving exact `0.3.0` pins on `gpui`, `gpui_platform`, and `gpui_renderer_wgpu`. Both `zbus 6.9.0` and `5.19.1` contain the upstream fix for `RUSTSEC-2026-0724`.
+
+### Fixed
+- **Zero-Unbounded-File-Read Closure Across All 6 Workspace Crates (`hadron-lattice`, `hadron-forge`, `hadron-gatekeeper`, `hadron-gluon`, `hadron-chamber`)**:
+  - Migrated all remaining production `fs::read` / `fs::read_to_string` sites (52 files across all 6 workspace crates, including `/proc` reads in `hadron-lattice/src/sys/inspect.rs` bounded to `64 KiB` metadata / `8 MiB` `cmdline`/`environ`) onto SSOT `hadron_lattice::json_store::{read_bounded_utf8, read_bounded_bytes}` and deduplicated `gluon.lock` PID reads onto `hadron_chamber::sys::read_lock_pid` (`MAX_LOCK_PID_BYTES = 64`).
+  - Eliminated `metadata.len()` / `exists()` TOCTOU races in `wire/protocol.rs`, `artifacts.rs`, `templates.rs`, `schedules.rs`, `nucleus_distill.rs`, `cas.rs`, `engine.rs`, and `vcs/mod.rs` while preserving `is_not_found()` semantics and fail-closed oversize/IO error propagation.
+  - Replaced full-binary reads for 4-byte ELF magic (`hadron-forge/src/binary_bloat.rs`) and 8-byte `.rlib` archive headers (`hadron-gatekeeper/src/cache_guard.rs`) with fixed `File::open` + `.take(4)` / `.take(8)` header reads.
+
 ## [0.34.25] - 2026-12-28
 
 ### Added
