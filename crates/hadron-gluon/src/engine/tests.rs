@@ -8853,6 +8853,233 @@ async fn reaction_events_are_strictly_non_waking_and_notebook_populates_prompt_a
     assert!(scratch.contains("Track cache warmups across rotations"));
 }
 
+/// Regression test for the `my-cloud` 2-hour deadlock:
+/// With a 1-permit `gate_semaphore`, Worker A (`worker`) holds the sole permit inside
+/// `gates: JoinSet` while Orchestrator (`orch`) receives a new assignment with an
+/// unlanded superseded branch. Previously `run_until_quiesce` awaited
+/// `self.merge_gate(&orch, &old_turn_tree).await` inline on the main loop task —
+/// deadlocking permanently waiting for the permit held inside unread `gates`.
+#[tokio::test]
+async fn superseded_branch_gate_does_not_deadlock_on_single_permit_semaphore_with_sibling_in_gates() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TriggeringGateRunner {
+        field_path: std::path::PathBuf,
+        triggered_new_orch_assignment: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::merge::MergeRunner for TriggeringGateRunner {
+        async fn tests(&self, wt: &crate::worktree::Worktree) -> anyhow::Result<(bool, String)> {
+            // While `worker` holds the sole `gate_semaphore` permit inside `gates: JoinSet`,
+            // append a brand-new human assignment for `orch` (which still has an unlanded
+            // superseded branch `orch_old.txt`) and yield briefly so `FIELD_POLL` wakes
+            // `run_until_quiesce` BEFORE `worker`'s gate finishes — and also returns cleanly
+            // so `PreGateOutcome::Ready { permit }` sits in `gates` holding the permit.
+            if wt.quark.as_str() == "worker"
+                && !self
+                    .triggered_new_orch_assignment
+                    .swap(true, Ordering::SeqCst)
+            {
+                append_event(
+                    &self.field_path,
+                    &Event::new(
+                        Actor::Human,
+                        None,
+                        Kind::Message { body: "@orch second task".into() },
+                    ),
+                )?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            Ok((true, "ok".into()))
+        }
+
+        fn land(
+            &self,
+            repo_root: &std::path::Path,
+            wt: &crate::worktree::Worktree,
+            base: &str,
+        ) -> anyhow::Result<crate::merge::Landed> {
+            crate::merge::land(repo_root, wt, base)
+        }
+    }
+
+    struct OrchTwoPhaseQuark {
+        id: QuarkId,
+        turns: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::quark::Quark for OrchTwoPhaseQuark {
+        fn id(&self) -> QuarkId {
+            self.id.clone()
+        }
+        fn flavor(&self) -> Flavor {
+            Flavor::Orchestrator
+        }
+        fn energy(&self) -> EnergyState {
+            EnergyState::Available
+        }
+        async fn excite(&mut self, turn: Projection) -> anyhow::Result<TurnOutcome> {
+            let n = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
+            let cwd = turn.cwd;
+            if n == 1 {
+                // Write on assignment 1 branch and delegate to `@worker` so assignment 1
+                // stays unlanded (becoming a superseded branch when `@orch second task` arrives).
+                std::fs::write(cwd.join("orch_old.txt"), "from assignment 1")?;
+                Ok(TurnOutcome {
+                    message: Some("@worker write worker.txt".into()),
+                    ..Default::default()
+                })
+            } else {
+                std::fs::write(cwd.join("orch_new.txt"), "from assignment 2")?;
+                Ok(TurnOutcome {
+                    message: Some("all done".into()),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    let repo = git_init_repo();
+    let root = repo.path().to_path_buf();
+    std::fs::create_dir_all(root.join(".hadron")).unwrap();
+    let field = root.join(".hadron").join("field.jsonl");
+    seed_mode(&field, Some("orch"), Mode::Bypass);
+    seed_mode(&field, Some("worker"), Mode::Bypass);
+    append_event(
+        &field,
+        &Event::new(Actor::Human, None, Kind::Message { body: "@orch first task".into() }),
+    )
+    .unwrap();
+
+    let runner = Arc::new(TriggeringGateRunner {
+        field_path: field.clone(),
+        triggered_new_orch_assignment: AtomicBool::new(false),
+    });
+
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![
+            Box::new(OrchTwoPhaseQuark {
+                id: QuarkId::new("orch"),
+                turns: AtomicUsize::new(0),
+            }),
+            Box::new(ReportingWriter {
+                id: QuarkId::new("worker"),
+                file: "worker.txt",
+                reply: "worker finished",
+            }),
+        ],
+        20,
+    )
+    .with_git(root.clone())
+    .with_merge_gate(runner)
+    .with_max_concurrent_gates(1);
+
+    tokio::time::timeout(Duration::from_secs(15), engine.run_until_quiesce())
+        .await
+        .expect("superseded-branch gate must NOT deadlock on 1-permit gate_semaphore")
+        .unwrap();
+
+    assert!(root.join("worker.txt").exists(), "worker branch must land");
+    assert!(
+        root.join("orch_old.txt").exists(),
+        "superseded orchestrator branch must land asynchronously via gates JoinSet"
+    );
+    assert!(
+        root.join("orch_new.txt").exists(),
+        "orchestrator's second assignment must run and land after superseded branch gates"
+    );
+}
+
+/// Regression test: when `StepEvent::Gate` receives an `Err` from `run_pre_gate`,
+/// the engine must emit a terminal `QuarkState::Error` status, a `Severity::Error`
+/// Gluon notice, and clear the quark's `live/<quark>.json` file rather than leaving
+/// the quark stranded as `Excited`.
+#[tokio::test]
+async fn gate_error_emits_terminal_error_status_notice_and_clears_live() {
+    struct CrashingGateRunner;
+
+    #[async_trait::async_trait]
+    impl crate::merge::MergeRunner for CrashingGateRunner {
+        async fn tests(&self, _wt: &crate::worktree::Worktree) -> anyhow::Result<(bool, String)> {
+            anyhow::bail!("synthetic gate runner crash")
+        }
+        fn land(
+            &self,
+            repo_root: &std::path::Path,
+            wt: &crate::worktree::Worktree,
+            base: &str,
+        ) -> anyhow::Result<crate::merge::Landed> {
+            crate::merge::land(repo_root, wt, base)
+        }
+    }
+
+    let repo = git_init_repo();
+    let root = repo.path().to_path_buf();
+    std::fs::create_dir_all(root.join(".hadron")).unwrap();
+    let field = root.join(".hadron").join("field.jsonl");
+    seed_mode(&field, Some("w"), Mode::Bypass);
+    let assign_ev = Event::new(
+        Actor::Human,
+        None,
+        Kind::Message { body: "@w write w.txt".into() },
+    );
+    let assign_id = assign_ev.id;
+    append_event(&field, &assign_ev).unwrap();
+
+    let live_dir = hadron_lattice::live::live_dir(&field);
+    let w_id = QuarkId::new("w");
+    let _ = hadron_lattice::live::publish(
+        &live_dir,
+        &hadron_lattice::Activity::new(
+            w_id.clone(),
+            hadron_lattice::live::Doing::Working,
+            "writing file",
+        ),
+    );
+
+    let mut engine = Engine::new(
+        field.clone(),
+        vec![Box::new(ReportingWriter {
+            id: w_id.clone(),
+            file: "w.txt",
+            reply: "done",
+        })],
+        10,
+    )
+    .with_git(root.clone())
+    .with_merge_gate(Arc::new(CrashingGateRunner));
+
+    let res = engine.run_until_quiesce().await;
+    assert!(res.is_err(), "crashing merge gate must surface Err");
+
+    let events = read_events(&field).unwrap();
+    let has_terminal_error = events.iter().any(|e| {
+        e.from == Actor::Quark(w_id.clone())
+            && e.answers == Some(assign_id)
+            && matches!(e.kind, Kind::Status { state: QuarkState::Error })
+    });
+    assert!(
+        has_terminal_error,
+        "gate error must emit terminal QuarkState::Error answering the assignment instead of stranding Excited"
+    );
+    let has_error_notice = events.iter().any(|e| {
+        e.from == Actor::Gluon
+            && e.severity == Some(hadron_lattice::Severity::Error)
+            && matches!(&e.kind, Kind::Message { body } if body.contains("synthetic gate runner crash"))
+    });
+    assert!(
+        has_error_notice,
+        "gate error must emit a Severity::Error Gluon notice with the failure cause"
+    );
+    assert!(
+        hadron_lattice::live::read(&live_dir, &w_id, chrono::Utc::now()).is_none(),
+        "gate error must clear the quark's live activity file"
+    );
+}
+
 
 
 

@@ -68,25 +68,23 @@ async fn until_silent_with_error_grace(
     let mut effective_deadline = deadline;
     let mut last_sign = std::time::Instant::now();
     let mut newest_seen: Option<chrono::DateTime<chrono::Utc>> = None;
-    let mut in_error_detail = false;
+    // Track when the quark FIRST entered an error state separately from `last_sign`.
+    // Repeated error-state updates MUST NOT reset `last_sign` or `error_started`
+    // (otherwise a loop emitting error updates every <180s defeats the error grace
+    // window until the 4h wall-clock ceiling). Only healthy non-error activity or
+    // `live::clear` (between retry attempts) clears `error_started`.
+    let mut error_started: Option<std::time::Instant> = None;
     loop {
         let tick = (effective_deadline / 4)
             .min(std::time::Duration::from_secs(5))
             .max(std::time::Duration::from_millis(10));
         tokio::time::sleep(tick).await;
         if let Some(activity) = hadron_lattice::live::read(live_dir, quark, chrono::Utc::now()) {
-            let is_error_detail = activity.is_error_state();
-            if is_error_detail {
-                in_error_detail = true;
-                // Start/refresh the error grace window from when each error step arrived
-                // rather than retroactively counting healthy work or earlier attempts.
-                if newest_seen.is_none_or(|seen| activity.at > seen) {
-                    newest_seen = Some(activity.at);
-                    last_sign = std::time::Instant::now();
-                }
+            if activity.is_error_state() {
+                error_started.get_or_insert_with(std::time::Instant::now);
                 effective_deadline = deadline.min(error_grace);
             } else {
-                in_error_detail = false;
+                error_started = None;
                 effective_deadline = deadline;
                 if newest_seen.is_none_or(|seen| activity.at > seen) {
                     newest_seen = Some(activity.at);
@@ -94,22 +92,56 @@ async fn until_silent_with_error_grace(
                 }
             }
         } else if let Some(age) = hadron_lattice::live::last_heartbeat_age(live_dir, quark) {
-            if !in_error_detail && age < last_sign.elapsed() {
+            if error_started.is_none() && age < last_sign.elapsed() {
                 last_sign = std::time::Instant::now()
                     .checked_sub(age)
                     .unwrap_or_else(std::time::Instant::now);
             }
-        } else if in_error_detail {
+        } else if error_started.is_some() {
             // The live file was removed (`clear_live` between retry attempts): restore the
             // normal turn deadline so the fresh retry attempt is not clamped to error_grace.
-            in_error_detail = false;
+            error_started = None;
             effective_deadline = deadline;
         }
         let silent_for = last_sign.elapsed();
-        if silent_for >= effective_deadline {
+        if silent_for >= deadline {
             return silent_for;
         }
+        if let Some(err_since) = error_started {
+            if err_since.elapsed() >= error_grace {
+                return silent_for;
+            }
+        }
     }
+}
+
+/// Upper bound on the pre-turn cross-worktree conflict radar so a slow/wedged
+/// `git` subprocess in a sibling worktree can never stall dispatch.
+const CROSS_WORKTREE_CONFLICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Differentiates async merge-gate tasks running in `run_until_quiesce`'s
+/// `gates: JoinSet`. Both normal turn completions and superseded-branch gates
+/// MUST run inside `gates` so the dispatch loop never awaits `gate_semaphore`
+/// inline (which deadlocks on a 1-permit semaphore whenever a finished sibling
+/// `PreGateOutcome::Ready { permit }` is waiting unread in `gates`).
+enum GateTaskKind {
+    TurnCompletion {
+        assignment: Option<ulid::Ulid>,
+        outcome: TurnOutcome,
+        edit_info: Option<(Vec<String>, String)>,
+    },
+    Superseded {
+        pending_driver: Driver,
+    },
+}
+
+struct GateTaskResult {
+    target: QuarkId,
+    lane: Lane,
+    tree: TurnTree,
+    heartbeat: super::merge::GateHeartbeat,
+    pre_res: anyhow::Result<super::merge::PreGateOutcome>,
+    kind: GateTaskKind,
 }
 
 /// Run a quark excitation future guarded by both a silence/liveness watchdog (`stall_deadline`)
@@ -359,16 +391,7 @@ impl super::Engine {
             Option<ulid::Ulid>,
             anyhow::Result<TurnOutcome>,
         )> = JoinSet::new();
-        let mut gates: JoinSet<(
-            QuarkId,
-            Lane,
-            TurnTree,
-            Option<ulid::Ulid>,
-            TurnOutcome,
-            Option<(Vec<String>, String)>,
-            super::merge::GateHeartbeat,
-            anyhow::Result<super::merge::PreGateOutcome>,
-        )> = JoinSet::new();
+        let mut gates: JoinSet<GateTaskResult> = JoinSet::new();
         // Tracks workers already dispatched mid-turn from an in-flight orchestrator's
         // live draft stream so `finish_turn_with_gate` does not re-dispatch them when
         // the orchestrator's turn eventually completes.
@@ -387,6 +410,12 @@ impl super::Engine {
         // Tracks disabled/depleted seats already skipped silently for a `@team` broadcast
         // assignment so repeated poll ticks within the same run do not spam daemon logs.
         let mut skipped_broadcast_seats: HashSet<(QuarkId, ulid::Ulid)> = HashSet::new();
+        // When an async superseded-branch gate parks without a handback or `Waiting`
+        // (e.g., target checkout is dirty so `merge::land` blocked the merge), preserve
+        // the pending follow-up driver so the next loop pass still dispatches it on the
+        // existing unmerged branch (`old_assignment`) rather than swallowing the message.
+        let mut superseded_continuations: HashMap<(QuarkId, Lane), (Driver, ulid::Ulid)> =
+            HashMap::new();
         // The first turn error wins; siblings still run to completion (and still get
         // their terminal status) so a single failure can't strand the rest as
         // forever-Excited in the field.
@@ -453,6 +482,7 @@ impl super::Engine {
                     error_recovery_context.remove(target);
                     turn_auto_retries.retain(|(id, _), _| id != target);
                     orchestrator_crash_retries.retain(|(id, _), _| id != target);
+                    superseded_continuations.retain(|(id, _), _| id != target);
                 }
 
                 // Mid-turn live delegation: if an in-flight orchestrator streamed
@@ -1047,7 +1077,6 @@ impl super::Engine {
 
                     // Worktree discipline (on iff `with_git`): the quark works in its
                     // own checkout, on its own branch, and never in the human's tree.
-                    let mut branch_assignment: Option<ulid::Ulid> = None;
                     if let Some(root) = self.repo_root.clone() {
                         // No task-bearing driver ⇒ no assignment ⇒ no branch to cut.
                         // Refuse rather than commit a quark's work to an unnamed branch.
@@ -1067,6 +1096,12 @@ impl super::Engine {
                         // Gate a superseded assignment branch: if this quark's worktree is sitting
                         // on a branch from a PREVIOUS assignment that has unlanded commits, gate and
                         // land that previous branch before cutting the new assignment branch.
+                        //
+                        // MUST run asynchronously inside `gates: JoinSet` (never inline via
+                        // `self.merge_gate(...).await`): on a 1-permit `gate_semaphore`, awaiting
+                        // `gate_semaphore.acquire_owned()` on the main `run_until_quiesce` task
+                        // permanently self-deadlocks whenever a finished sibling gate's
+                        // `PreGateOutcome::Ready { permit }` is waiting unread in `gates`.
                         //
                         // Exception: when resuming an interrupted turn (`resuming_interrupted`),
                         // the previous branch holds half-finished WIP commits from the turn we just
@@ -1095,7 +1130,7 @@ impl super::Engine {
                                                 base,
                                                 assignment: old_assignment,
                                             };
-                                            if self.merge.is_some() {
+                                            if let Some(runner) = self.merge.clone() {
                                                 self.append(
                                                     Event::new(
                                                         Actor::Gluon,
@@ -1111,57 +1146,65 @@ impl super::Engine {
                                                     .with_severity(hadron_lattice::Severity::Info),
                                                 )
                                                 .await?;
-                                                match self.merge_gate(&target, &old_turn_tree).await {
-                                                    Ok(true) => {
-                                                        events = read_events(&self.field_path)?;
-                                                        let has_pending_handback_or_waiting = events
-                                                            .iter()
-                                                            .rev()
-                                                            .find_map(|e| {
-                                                                if e.from == Actor::Quark(target.clone()) {
-                                                                    if let Kind::Status { state } = &e.kind {
-                                                                        return Some(*state == QuarkState::Waiting);
-                                                                    }
-                                                                }
-                                                                if Self::is_gate_handback(e, &target, old_assignment) {
-                                                                    return Some(true);
-                                                                }
-                                                                None
-                                                            })
-                                                            .unwrap_or(false);
-                                                        if has_pending_handback_or_waiting {
-                                                            spawned_any = true;
-                                                            continue;
-                                                        }
-                                                        branch_assignment = Some(old_assignment);
+                                                let heartbeat = self
+                                                    .start_gate_heartbeat(&target, &old_turn_tree.wt.branch);
+                                                let key = (target.clone(), lane);
+                                                let target_c = target.clone();
+                                                let shadow_gate = Arc::clone(&self.shadow_gate);
+                                                let gate_semaphore = Arc::clone(&self.gate_semaphore);
+                                                let fast_path_docs_only = self.fast_path_docs_only;
+                                                let rpc_dispatcher = self.rpc_dispatcher.clone();
+                                                let pending_driver = driver.clone();
+                                                let gate_abort = gates.spawn(async move {
+                                                    let pre_res = Self::run_pre_gate(
+                                                        runner,
+                                                        &old_turn_tree,
+                                                        &heartbeat,
+                                                        &shadow_gate,
+                                                        &gate_semaphore,
+                                                        fast_path_docs_only,
+                                                        rpc_dispatcher,
+                                                    )
+                                                    .await;
+                                                    GateTaskResult {
+                                                        target: target_c,
+                                                        lane,
+                                                        tree: old_turn_tree,
+                                                        heartbeat,
+                                                        pre_res,
+                                                        kind: GateTaskKind::Superseded {
+                                                            pending_driver,
+                                                        },
                                                     }
-                                                    Ok(false) => {
-                                                        events = read_events(&self.field_path)?;
-                                                    }
-                                                    Err(e) => {
-                                                        self.reroute_blocked_with_severity(
-                                                            &target,
-                                                            &format!(
-                                                                "gating `{old_branch}` (a previous assignment of `{}`) failed: {e:#}",
-                                                                target.as_str()
-                                                            ),
-                                                            hadron_lattice::Severity::Error,
-                                                        )
-                                                        .await?;
-                                                        spawned_any = true;
-                                                        continue;
-                                                    }
-                                                }
+                                                });
+                                                in_flight.enter_gate(key, gate_abort);
+                                                spawned_any = true;
+                                                continue;
                                             }
                                         } else {
                                             // Fails harmlessly when no rebase is in progress.
-                                            let _ = crate::snapshot::git(&wt_dir, &["rebase", "--abort"]);
-                                            if let Err(e) = archive_superseded_branch(&root, &old_wt, &base) {
+                                            let wt_for_archive = wt_dir.clone();
+                                            let root_for_archive = root.clone();
+                                            let target_name = target.as_str().to_string();
+                                            let old_branch_c = old_branch.clone();
+                                            let archive_res = tokio::task::spawn_blocking(move || {
+                                                let _ = crate::snapshot::git(
+                                                    &wt_for_archive,
+                                                    &["rebase", "--abort"],
+                                                );
+                                                archive_superseded_branch(&root_for_archive, &old_wt, &base)
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| {
+                                                Err(anyhow::anyhow!(
+                                                    "archive superseded branch task panicked: {e}"
+                                                ))
+                                            });
+                                            if let Err(e) = archive_res {
                                                 term::warn(
                                                     Source::Gluon,
                                                     &format!(
-                                                        "{}: superseded branch `{old_branch}` left unarchived: {e:#}",
-                                                        target.as_str()
+                                                        "{target_name}: superseded branch `{old_branch_c}` left unarchived: {e:#}",
                                                     ),
                                                 );
                                             }
@@ -1177,10 +1220,31 @@ impl super::Engine {
                         lane,
                         quark,
                         driver,
-                        branch_assignment,
+                        branch_assignment: None,
                         resuming_interrupted,
                         resuming_error_recovery,
                     });
+                }
+
+                for ((target, lane), (driver, old_assignment)) in superseded_continuations.drain() {
+                    let key = (target.clone(), lane);
+                    if in_flight.contains(&key)
+                        || rebooted.contains(&target)
+                        || ready_candidates.iter().any(|c| c.target == target && c.lane == lane)
+                    {
+                        continue;
+                    }
+                    if let Some(quark) = self.quarks.get(&target).and_then(|l| l.get(lane)).cloned() {
+                        ready_candidates.push(ReadyCandidate {
+                            target,
+                            lane,
+                            quark,
+                            driver: Some(driver),
+                            branch_assignment: Some(old_assignment),
+                            resuming_interrupted: false,
+                            resuming_error_recovery: false,
+                        });
+                    }
                 }
 
                 // Provision worktrees for all ready candidates in the batch. When
@@ -1338,21 +1402,37 @@ impl super::Engine {
                         }
 
                         // Pre-turn peer conflict radar (run asynchronously on blocking pool only
-                        // when multiple quarks are active concurrently, avoiding 4xN git spawns on solo turns).
+                        // when multiple quarks are active concurrently, avoiding 4xN git spawns on solo turns,
+                        // and bounded so a wedged sibling git subprocess can never stall dispatch).
                         if in_flight.len() + provisioned.len() > 1 {
                             let root_for_conflicts = root.clone();
-                            if let Ok(Ok(conflicts)) = tokio::task::spawn_blocking(move || {
-                                let root_obj = hadron_forge::file::Root::new(root_for_conflicts);
-                                hadron_forge::peers::detect_cross_worktree_conflicts(&root_obj)
-                            })
+                            match tokio::time::timeout(
+                                CROSS_WORKTREE_CONFLICT_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    let root_obj = hadron_forge::file::Root::new(root_for_conflicts);
+                                    hadron_forge::peers::detect_cross_worktree_conflicts(&root_obj)
+                                }),
+                            )
                             .await
                             {
-                                if conflicts.conflicts_detected > 0 {
-                                    term::info(
+                                Ok(Ok(Ok(conflicts))) => {
+                                    if conflicts.conflicts_detected > 0 {
+                                        term::info(
+                                            Source::Gluon,
+                                            &format!(
+                                                "cross-worktree conflict radar: {} conflicting file entries detected across active peers",
+                                                conflicts.conflicts.len()
+                                            ),
+                                        );
+                                    }
+                                }
+                                Ok(Ok(Err(_))) | Ok(Err(_)) => {}
+                                Err(_) => {
+                                    term::warn(
                                         Source::Gluon,
                                         &format!(
-                                            "cross-worktree conflict radar: {} conflicting file entries detected across active peers",
-                                            conflicts.conflicts.len()
+                                            "cross-worktree conflict radar timed out after {}s; continuing dispatch",
+                                            CROSS_WORKTREE_CONFLICT_TIMEOUT.as_secs()
                                         ),
                                     );
                                 }
@@ -1591,21 +1671,7 @@ impl super::Engine {
                         tokio::task::JoinError,
                     >,
                 ),
-                Gate(
-                    Result<
-                        (
-                            QuarkId,
-                            Lane,
-                            TurnTree,
-                            Option<ulid::Ulid>,
-                            TurnOutcome,
-                            Option<(Vec<String>, String)>,
-                            super::merge::GateHeartbeat,
-                            anyhow::Result<super::merge::PreGateOutcome>,
-                        ),
-                        tokio::task::JoinError,
-                    >,
-                ),
+                Gate(Result<GateTaskResult, tokio::task::JoinError>),
                 Tick,
             }
 
@@ -1674,16 +1740,18 @@ impl super::Engine {
                                         rpc_dispatcher,
                                     )
                                     .await;
-                                    (
+                                    GateTaskResult {
                                         target,
                                         lane,
-                                        t,
-                                        assignment,
-                                        outcome,
-                                        edit_info,
+                                        tree: t,
                                         heartbeat,
                                         pre_res,
-                                    )
+                                        kind: GateTaskKind::TurnCompletion {
+                                            assignment,
+                                            outcome,
+                                            edit_info,
+                                        },
+                                    }
                                 });
                                 in_flight.enter_gate(key, gate_abort);
                             }
@@ -1731,6 +1799,13 @@ impl super::Engine {
                             }
                             Err(err) => {
                                 mid_turn_dispatched.remove(&target);
+                                self.emit_terminal_gate_error(
+                                    &target,
+                                    assignment,
+                                    "merge gate preparation",
+                                    &err,
+                                )
+                                .await;
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
@@ -1940,70 +2015,156 @@ impl super::Engine {
                     }
                 },
                 StepEvent::Gate(gated) => match gated {
-                    Ok((target, lane, t, assignment, outcome, edit_info, heartbeat, pre_res)) => {
+                    Ok(GateTaskResult {
+                        target,
+                        lane,
+                        tree: t,
+                        heartbeat,
+                        pre_res,
+                        kind,
+                    }) => {
                         let key = (target.clone(), lane);
                         in_flight.remove(&key);
-                        let already_dispatched =
-                            mid_turn_dispatched.remove(&target).unwrap_or_default();
-                        let rotate_session = should_rotate_session(&outcome.usage);
-                        let rotation_gate_note = match &pre_res {
-                            Ok(super::merge::PreGateOutcome::Ready { passed: false, tail, .. }) => {
-                                Some(format!("merge gate FAILED: {tail}"))
-                            }
-                            Ok(super::merge::PreGateOutcome::Conflicted { err, .. }) => {
-                                Some(format!("merge gate conflicted: {err}"))
-                            }
-                            Ok(super::merge::PreGateOutcome::AuditRejected { reason, .. }) => {
-                                Some(format!("merge gate audit rejected: {reason}"))
-                            }
-                            Err(err) => Some(format!("merge gate error: {err:#}")),
-                            _ => None,
-                        };
-                        match pre_res {
-                            Ok(pre_outcome) => {
-                                if let Err(err) = self
-                                    .finish_turn_with_gate(
+                        match kind {
+                            GateTaskKind::TurnCompletion {
+                                assignment,
+                                outcome,
+                                edit_info,
+                            } => {
+                                let already_dispatched =
+                                    mid_turn_dispatched.remove(&target).unwrap_or_default();
+                                let rotate_session = should_rotate_session(&outcome.usage);
+                                let rotation_gate_note = match &pre_res {
+                                    Ok(super::merge::PreGateOutcome::Ready {
+                                        passed: false,
+                                        tail,
+                                        ..
+                                    }) => Some(format!("merge gate FAILED: {tail}")),
+                                    Ok(super::merge::PreGateOutcome::Conflicted { err, .. }) => {
+                                        Some(format!("merge gate conflicted: {err}"))
+                                    }
+                                    Ok(super::merge::PreGateOutcome::AuditRejected {
+                                        reason,
+                                        ..
+                                    }) => Some(format!("merge gate audit rejected: {reason}")),
+                                    Err(err) => Some(format!("merge gate error: {err:#}")),
+                                    _ => None,
+                                };
+                                match pre_res {
+                                    Ok(pre_outcome) => {
+                                        if let Err(err) = self
+                                            .finish_turn_with_gate(
+                                                &target,
+                                                outcome,
+                                                Some(&t),
+                                                assignment,
+                                                Some(edit_info),
+                                                Some((pre_outcome, heartbeat)),
+                                                &already_dispatched,
+                                            )
+                                            .await
+                                        {
+                                            if first_err.is_none() {
+                                                first_err = Some(err);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        drop(heartbeat);
+                                        self.emit_terminal_gate_error(
+                                            &target,
+                                            assignment,
+                                            "merge gate",
+                                            &err,
+                                        )
+                                        .await;
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                                if rotate_session {
+                                    self.persist_rotation_handoff(
                                         &target,
-                                        outcome,
                                         Some(&t),
                                         assignment,
-                                        Some(edit_info),
-                                        Some((pre_outcome, heartbeat)),
-                                        &already_dispatched,
+                                        rotation_gate_note,
                                     )
-                                    .await
-                                {
-                                    if first_err.is_none() {
-                                        first_err = Some(err);
+                                    .await;
+                                    if let Some(quark) = self
+                                        .quarks
+                                        .get(&target)
+                                        .and_then(|lanes| lanes.get(lane))
+                                        .cloned()
+                                    {
+                                        term::info(
+                                            Source::Gluon,
+                                            &format!(
+                                                "rotating session for {} (post-turn context >= 70%)",
+                                                target.as_str()
+                                            ),
+                                        );
+                                        quark.lock().await.reset_session();
                                     }
                                 }
                             }
-                            Err(err) => {
+                            GateTaskKind::Superseded { pending_driver } => {
+                                let gate_res = match pre_res {
+                                    Ok(pre_outcome) => {
+                                        self.merge_gate_body(&target, &t, Some(pre_outcome), &heartbeat)
+                                            .await
+                                    }
+                                    Err(err) => Err(err),
+                                };
                                 drop(heartbeat);
-                                if first_err.is_none() {
-                                    first_err = Some(err);
+                                match gate_res {
+                                    Ok(true) => {
+                                        let fresh_events =
+                                            read_events(&self.field_path).unwrap_or_default();
+                                        let has_pending_handback_or_waiting = fresh_events
+                                            .iter()
+                                            .rev()
+                                            .find_map(|e| {
+                                                if e.from == Actor::Quark(target.clone()) {
+                                                    if let Kind::Status { state } = &e.kind {
+                                                        return Some(*state == QuarkState::Waiting);
+                                                    }
+                                                }
+                                                if Self::is_gate_handback(e, &target, t.assignment) {
+                                                    return Some(true);
+                                                }
+                                                None
+                                            })
+                                            .unwrap_or(false);
+                                        if !has_pending_handback_or_waiting {
+                                            superseded_continuations.insert(
+                                                (target.clone(), lane),
+                                                (pending_driver, t.assignment),
+                                            );
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        let live_dir = hadron_lattice::live::live_dir(&self.field_path);
+                                        let _ = hadron_lattice::live::clear(&live_dir, &target);
+                                        if let Err(reroute_err) = self
+                                            .reroute_blocked_with_severity(
+                                                &target,
+                                                &format!(
+                                                    "gating `{}` (a previous assignment of `{}`) failed: {err:#}",
+                                                    t.wt.branch,
+                                                    target.as_str()
+                                                ),
+                                                hadron_lattice::Severity::Error,
+                                            )
+                                            .await
+                                        {
+                                            if first_err.is_none() {
+                                                first_err = Some(reroute_err);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if rotate_session {
-                            self.persist_rotation_handoff(
-                                &target,
-                                Some(&t),
-                                assignment,
-                                rotation_gate_note,
-                            )
-                            .await;
-                            if let Some(quark) =
-                                self.quarks.get(&target).and_then(|lanes| lanes.get(lane)).cloned()
-                            {
-                                term::info(
-                                    Source::Gluon,
-                                    &format!(
-                                        "rotating session for {} (post-turn context >= 70%)",
-                                        target.as_str()
-                                    ),
-                                );
-                                quark.lock().await.reset_session();
                             }
                         }
                     }
@@ -2046,6 +2207,61 @@ impl super::Engine {
         }
 
         Ok(())
+    }
+
+    /// Emit a terminal `QuarkState::Error` status, a `Severity::Error` Gluon notice
+    /// (addressed to `@orchestrator` when a worker failed), and clear the quark's
+    /// live activity file when `prepare_async_gate` or `StepEvent::Gate` fails,
+    /// preventing the quark from staying stranded as `Excited` in the field.
+    async fn emit_terminal_gate_error(
+        &self,
+        target: &QuarkId,
+        assignment: Option<ulid::Ulid>,
+        stage: &str,
+        err: &anyhow::Error,
+    ) {
+        let live_dir = hadron_lattice::live::live_dir(&self.field_path);
+        let _ = hadron_lattice::live::clear(&live_dir, target);
+        let err_to = self.orchestrator_id().filter(|orch_id| orch_id != target);
+        let body = format!(
+            "Quark `{}` {stage} failed: {}",
+            target.as_str(),
+            super::quote_paths(&format!("{err:#}")),
+        );
+        if let Err(io_err) = self
+            .append(
+                Event::new(Actor::Gluon, err_to, Kind::Message { body })
+                    .with_severity(hadron_lattice::Severity::Error),
+            )
+            .await
+        {
+            term::warn(
+                Source::Gluon,
+                &format!(
+                    "failed to append {stage} error notice for {}: {io_err:#}",
+                    target.as_str()
+                ),
+            );
+        }
+        if let Err(io_err) = self
+            .append(
+                Event::new(
+                    Actor::Quark(target.clone()),
+                    None,
+                    Kind::Status { state: QuarkState::Error },
+                )
+                .answering(assignment),
+            )
+            .await
+        {
+            term::warn(
+                Source::Gluon,
+                &format!(
+                    "failed to append terminal Error status for {} after {stage} failure: {io_err:#}",
+                    target.as_str()
+                ),
+            );
+        }
     }
 
     /// Persist a compact one-shot [`hadron_lattice::quark_state::RotationHandoff`] right

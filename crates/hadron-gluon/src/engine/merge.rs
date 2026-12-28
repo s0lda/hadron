@@ -975,7 +975,12 @@ impl super::Engine {
         } else {
             heartbeat.set_stage(&format!("syncing branch onto {}", t.base));
             let rebase_started = std::time::Instant::now();
-            let synced = runner.sync(&t.wt, &t.base);
+            let runner_sync = Arc::clone(&runner);
+            let wt_sync = t.wt.clone();
+            let base_sync = t.base.clone();
+            let synced = tokio::task::spawn_blocking(move || runner_sync.sync(&wt_sync, &base_sync))
+                .await
+                .unwrap_or_else(|e| crate::merge::Synced::Conflicted(format!("sync task panicked: {e}")));
             heartbeat.record_rebase_ms(rebase_started.elapsed().as_millis() as u64);
             match synced {
                 crate::merge::Synced::Conflicted(err) => {
@@ -1001,7 +1006,14 @@ impl super::Engine {
         // `land` audits again (Rule 4) in case `base` moves before landing.
         heartbeat.set_stage("auditing branch diff");
         let audit_started = std::time::Instant::now();
-        let audit_result = crate::merge::audit_branch_diff(&t.wt.path, &t.base, &t.wt.branch);
+        let audit_path = t.wt.path.clone();
+        let audit_base = t.base.clone();
+        let audit_branch = t.wt.branch.clone();
+        let audit_result = tokio::task::spawn_blocking(move || {
+            crate::merge::audit_branch_diff(&audit_path, &audit_base, &audit_branch)
+        })
+        .await
+        .unwrap_or_else(|e| crate::merge::DiffAudit::Unavailable(format!("audit task panicked: {e}")));
         heartbeat.record_audit_ms(audit_started.elapsed().as_millis() as u64);
         let rule_warnings = match audit_result {
             crate::merge::DiffAudit::Clean => Vec::new(),
@@ -1453,7 +1465,19 @@ impl super::Engine {
                 // `Blocked` instead — a turn-completion, which answers the grant and
                 // closes the loop — exactly as every other merge refusal already does.
                 heartbeat.set_stage("checking AST conflicts");
-                let conflicts = forge_block_conflicts(&root, &t.wt.path, root);
+                let root_for_ast = root.clone();
+                let wt_for_ast = t.wt.path.clone();
+                let conflicts = tokio::task::spawn_blocking(move || {
+                    forge_block_conflicts(&root_for_ast, &wt_for_ast, &root_for_ast)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    term::warn(
+                        Source::Gluon,
+                        &format!("AST conflict check task panicked (non-fatal): {e}"),
+                    );
+                    Vec::new()
+                });
                 if !conflicts.is_empty() {
                     let details = conflicts
                         .iter()
@@ -1487,7 +1511,16 @@ impl super::Engine {
                 let strategy = hadron_lattice::team_for_field(&self.field_path)
                     .map(|p| hadron_lattice::load_team(&p).merge_strategy())
                     .unwrap_or_default();
-                let landed = match runner.land_with_strategy(root, &t.wt, &t.base, strategy) {
+                let runner_land = Arc::clone(runner);
+                let root_land = root.clone();
+                let wt_land = t.wt.clone();
+                let base_land = t.base.clone();
+                let land_res = tokio::task::spawn_blocking(move || {
+                    runner_land.land_with_strategy(&root_land, &wt_land, &base_land, strategy)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("merge land task panicked: {e}")));
+                let landed = match land_res {
                     Ok(landed) => landed,
                     Err(e) => {
                         record_quark_turn_outcome(

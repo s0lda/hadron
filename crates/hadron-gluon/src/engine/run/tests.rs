@@ -96,6 +96,57 @@ async fn until_silent_clamps_deadline_on_typed_is_error_activity() {
 }
 
 #[tokio::test]
+async fn until_silent_repeating_error_updates_do_not_extend_error_grace() {
+    let temp = tempfile::tempdir().unwrap();
+    let qid = QuarkId::new("test-quark-repeat-err");
+    let live_dir = temp.path().to_path_buf();
+
+    let mut initial = hadron_lattice::live::Activity::new(
+        qid.clone(),
+        hadron_lattice::live::Doing::Working,
+        "error message",
+    );
+    crate::adapter::telemetry::TurnTelemetrySink::publish_activity(&live_dir, &mut initial);
+
+    // Continuously publish brand-new error-state updates with strictly newer timestamps
+    // well inside `error_grace` (every 25ms vs 120ms grace). Under the old bug, each
+    // update reset `last_sign`, extending the grace window indefinitely up to `deadline`.
+    let live_bg = live_dir.clone();
+    let qid_bg = qid.clone();
+    let emitter = tokio::spawn(async move {
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let mut next = hadron_lattice::live::Activity::new(
+                qid_bg.clone(),
+                hadron_lattice::live::Doing::Working,
+                "error message",
+            );
+            crate::adapter::telemetry::TurnTelemetrySink::publish_activity(&live_bg, &mut next);
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let _silent = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        until_silent_with_error_grace(
+            &live_dir,
+            &qid,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(120),
+        ),
+    )
+    .await
+    .expect("repeating error updates must NOT stall until_silent_with_error_grace past error_grace");
+    emitter.abort();
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1200),
+        "repeating error updates must trip error_grace (~620ms with 500ms initial tick) well before the 2s deadline, took {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn until_silent_restores_deadline_when_error_recovers() {
     let temp = tempfile::tempdir().unwrap();
     let qid = QuarkId::new("test-quark");
