@@ -51,7 +51,7 @@ pub fn query_nucleus_semantic(
             .unwrap_or_default()
             .to_string();
 
-        let content = match fs::read_to_string(&path) {
+        let content = match crate::json_store::read_bounded_utf8(&path, 8 * 1024 * 1024) {
             Ok(c) => c,
             Err(_) => continue,
         };

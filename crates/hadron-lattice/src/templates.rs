@@ -372,17 +372,16 @@ fn read_template_file(
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(None);
     }
-    if meta.len() > MAX_TEMPLATE_BYTES as u64 {
-        return Err(format!(
-            "template `{slug}` exceeds maximum size of {MAX_TEMPLATE_BYTES} bytes"
-        ));
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if raw.len() > MAX_TEMPLATE_BYTES {
-        return Err(format!(
-            "template `{slug}` exceeds maximum size of {MAX_TEMPLATE_BYTES} bytes"
-        ));
-    }
+    let raw = match crate::json_store::read_bounded_utf8(path, MAX_TEMPLATE_BYTES) {
+        Ok(raw) => raw,
+        Err(e) if e.is_not_found() => return Ok(None),
+        Err(e) if e.is_too_large() => {
+            return Err(format!(
+                "template `{slug}` exceeds maximum size of {MAX_TEMPLATE_BYTES} bytes"
+            ));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let (tmpl_meta, body) = parse_template_markdown(&raw);
     Ok(Some(PromptTemplate {
         slug: slug.to_string(),

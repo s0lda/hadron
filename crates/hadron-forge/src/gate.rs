@@ -90,8 +90,11 @@ fn touch_entrypoint_file(
     path: &std::path::Path,
     touched: &mut Vec<String>,
 ) -> Result<(), ForgeError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| ForgeError::Io(format!("read {}: {e}", path.display())))?;
+    let bytes = hadron_lattice::json_store::read_bounded_bytes(
+        path,
+        crate::file::MAX_FORGE_FILE_BYTES,
+    )
+    .map_err(|e| ForgeError::Io(e.to_string()))?;
     hadron_lattice::json_store::write_bytes_atomic(path, &bytes).map_err(ForgeError::Io)?;
     if let Ok(rel) = path.strip_prefix(root_path) {
         touched.push(rel.to_string_lossy().replace('\\', "/"));

@@ -79,7 +79,10 @@ impl BatchEditTransaction {
         // 1. Validation phase
         for op in &self.edits {
             if op.path.exists() {
-                let content = match fs::read_to_string(&op.path) {
+                let content = match hadron_lattice::json_store::read_bounded_utf8(
+                    &op.path,
+                    crate::file::MAX_FORGE_FILE_BYTES,
+                ) {
                     Ok(c) => c,
                     Err(e) => {
                         return Err(BatchEditRollbackError {

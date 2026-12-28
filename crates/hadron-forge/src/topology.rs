@@ -111,7 +111,10 @@ impl WorkspaceTopologyGraph {
                                 continue;
                             }
                             let mut crate_name = dir_name.clone();
-                            if let Ok(content) = fs::read_to_string(&cargo_toml) {
+                            if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                &cargo_toml,
+                crate::file::MAX_FORGE_FILE_BYTES,
+            ) {
                                 if let Some(pkg_name) = parse_package_name(&content) {
                                     crate_name = pkg_name;
                                 }
@@ -150,7 +153,10 @@ impl WorkspaceTopologyGraph {
 
             // Extract dependencies from Cargo.toml
             let cargo_toml = dir_path.join("Cargo.toml");
-            if let Ok(content) = fs::read_to_string(&cargo_toml) {
+            if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                &cargo_toml,
+                crate::file::MAX_FORGE_FILE_BYTES,
+            ) {
                 for known in &known_crate_names {
                     if known != crate_name && cargo_toml_depends_on(&content, known) {
                         graph.add_dependency(crate_name, known);
@@ -178,7 +184,10 @@ impl WorkspaceTopologyGraph {
                         .to_string();
 
                     let mut imports = Vec::new();
-                    if let Ok(code) = fs::read_to_string(&file_path) {
+                    if let Ok(code) = hadron_lattice::json_store::read_bounded_utf8(
+                        &file_path,
+                        crate::file::MAX_FORGE_FILE_BYTES,
+                    ) {
                         for line in code.lines() {
                             let trimmed = line.trim();
                             if trimmed.starts_with("mod ")
@@ -265,7 +274,10 @@ impl WorkspaceTopologyGraph {
 }
 
 fn parse_workspace_members(root_cargo_toml: &Path) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(root_cargo_toml) else {
+    let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+        root_cargo_toml,
+        crate::file::MAX_FORGE_FILE_BYTES,
+    ) else {
         return Vec::new();
     };
     let mut in_workspace = false;

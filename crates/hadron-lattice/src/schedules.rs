@@ -214,7 +214,7 @@ impl ScheduleRegistry {
         if !path.is_file() {
             anyhow::bail!("missing task prompt file: {}", path.display());
         }
-        std::fs::read_to_string(&path)
+        crate::json_store::read_bounded_utf8(&path, 8 * 1024 * 1024)
             .map_err(|e| anyhow::anyhow!("could not read {}: {e}", path.display()))
     }
 
@@ -246,10 +246,11 @@ impl ScheduleRegistry {
     /// transparently migrating legacy `v0` files to [`SCHEDULES_SCHEMA_VERSION`] (`1`) on disk.
     pub fn load(repo_root: &Path) -> anyhow::Result<Self> {
         let file = Self::schedules_file(repo_root);
-        if !file.exists() {
-            return Ok(Self::default());
-        }
-        let content = std::fs::read_to_string(&file)?;
+        let content = match crate::json_store::read_bounded_utf8(&file, 8 * 1024 * 1024) {
+            Ok(content) => content,
+            Err(e) if e.is_not_found() => return Ok(Self::default()),
+            Err(e) => return Err(anyhow::Error::new(e)),
+        };
         let (reg, migrated) = Self::from_versioned_json(&content)
             .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", file.display()))?;
         if migrated {

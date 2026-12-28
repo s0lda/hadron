@@ -64,20 +64,27 @@ pub fn write_distilled_lesson(repo_root: &Path, lesson: &CandidateLesson) -> Res
 
     let pointer_line = format!("- [{slug}](notes/{slug}.md) — {hook}\n", slug = lesson.slug);
 
-    if index_path.exists() {
-        let existing = fs::read_to_string(&index_path)?;
-        if !existing.contains(&lesson.slug) {
-            let mut updated = existing;
-            if !updated.ends_with('\n') {
-                updated.push('\n');
+    match crate::json_store::read_bounded_utf8(&index_path, crate::promoter::MAX_NUCLEUS_INDEX_BYTES)
+    {
+        Ok(existing) => {
+            if !existing.contains(&lesson.slug) {
+                let mut updated = existing;
+                if !updated.ends_with('\n') {
+                    updated.push('\n');
+                }
+                updated.push_str(&pointer_line);
+                crate::json_store::write_text_atomic(&index_path, &updated)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
-            updated.push_str(&pointer_line);
-            crate::json_store::write_text_atomic(&index_path, &updated)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
-    } else {
-        crate::json_store::write_text_atomic(&index_path, &format!("# Memory Index\n\n{pointer_line}"))
+        Err(e) if e.is_not_found() => {
+            crate::json_store::write_text_atomic(
+                &index_path,
+                &format!("# Memory Index\n\n{pointer_line}"),
+            )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Err(e) => return Err(anyhow::Error::new(e)),
     }
 
     Ok(note_path)

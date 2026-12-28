@@ -212,7 +212,13 @@ fn added_candidates(workspace_root: &Path, diff: &str) -> Vec<Candidate> {
                     .then(|| path.to_string());
                 file_lines = file
                     .as_ref()
-                    .and_then(|f| std::fs::read_to_string(workspace_root.join(f)).ok())
+                    .and_then(|f| {
+                        hadron_lattice::json_store::read_bounded_utf8(
+                            &workspace_root.join(f),
+                            8 * 1024 * 1024,
+                        )
+                        .ok()
+                    })
                     .map(|s| s.lines().map(str::to_string).collect())
                     .unwrap_or_default();
                 let refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
@@ -487,7 +493,10 @@ fn count_references(root: &Path, candidates: &[Candidate], finder: Option<Refere
         .collect();
     let mut counts = vec![(0usize, 0usize); candidates.len()];
     for path in production_rs_files(root) {
-        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&path, 8 * 1024 * 1024)
+        else {
+            continue;
+        };
         let lines: Vec<&str> = content.lines().collect();
         let cfg_mask = CfgTestTracker::cfg_test_line_mask(&lines);
         let use_mask = use_statement_line_mask(&lines);

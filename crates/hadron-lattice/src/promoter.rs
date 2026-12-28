@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const MAX_NUCLEUS_INDEX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_NUCLEUS_INDEX_BYTES: usize = 8 * 1024 * 1024;
 
 fn read_existing_index(index_path: &Path) -> io::Result<String> {
     match crate::json_store::read_bounded_utf8(index_path, MAX_NUCLEUS_INDEX_BYTES) {

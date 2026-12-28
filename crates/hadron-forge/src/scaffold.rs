@@ -170,8 +170,10 @@ pub fn detect_project_stack(root: &Root, subdir: Option<&str>) -> Result<Detecte
     };
 
     if sub_path.join("Cargo.toml").exists() {
-        let manifest_content = std::fs::read_to_string(sub_path.join("Cargo.toml"))
-            .map_err(|e| ForgeError::Io(e.to_string()))?;
+        let manifest_content = crate::file::read_bounded_text(
+            &sub_path.join("Cargo.toml"),
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )?;
         let dep_count = manifest_content
             .lines()
             .filter(|l| l.contains('=') && !l.trim().starts_with('#') && !l.trim().starts_with('['))
@@ -192,8 +194,10 @@ pub fn detect_project_stack(root: &Root, subdir: Option<&str>) -> Result<Detecte
             dependency_count: dep_count,
         })
     } else if sub_path.join("package.json").exists() {
-        let manifest_content = std::fs::read_to_string(sub_path.join("package.json"))
-            .map_err(|e| ForgeError::Io(e.to_string()))?;
+        let manifest_content = crate::file::read_bounded_text(
+            &sub_path.join("package.json"),
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )?;
         let is_ts = sub_path.join("tsconfig.json").exists();
         let is_vite = manifest_content.contains("vite");
         let is_next = manifest_content.contains("next");
@@ -279,7 +283,10 @@ pub fn add_dependencies(
 
     if sub_path.join("Cargo.toml").exists() {
         let manifest_path = sub_path.join("Cargo.toml");
-        let content = std::fs::read_to_string(&manifest_path).map_err(|e| ForgeError::Io(e.to_string()))?;
+        let content = crate::file::read_bounded_text(
+            &manifest_path,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )?;
         let mut new_lines = vec![];
         let mut added = false;
 
@@ -324,7 +331,10 @@ pub fn add_dependencies(
         })
     } else if sub_path.join("package.json").exists() {
         let manifest_path = sub_path.join("package.json");
-        let content = std::fs::read_to_string(&manifest_path).map_err(|e| ForgeError::Io(e.to_string()))?;
+        let content = crate::file::read_bounded_text(
+            &manifest_path,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )?;
         let mut parsed: serde_json::Value = serde_json::from_str(&content)
             .map_err(|e| ForgeError::Rejected(format!("Invalid package.json: {e}")))?;
 
@@ -371,8 +381,10 @@ fn audit_manifest_dependencies(root: &Root, subdir: Option<&str>) -> Result<Vec<
     let mut issues = vec![];
 
     if sub_path.join("Cargo.toml").exists() {
-        let content = std::fs::read_to_string(sub_path.join("Cargo.toml"))
-            .map_err(|e| ForgeError::Io(e.to_string()))?;
+        let content = crate::file::read_bounded_text(
+            &sub_path.join("Cargo.toml"),
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )?;
         for (i, line) in content.lines().enumerate() {
             if line.contains("= \"*\"") || line.contains("version = \"*\"") {
                 issues.push(format!("Cargo.toml line {}: Wildcard version '*' is insecure and non-reproducible: {}", i + 1, line.trim()));
@@ -381,8 +393,10 @@ fn audit_manifest_dependencies(root: &Root, subdir: Option<&str>) -> Result<Vec<
     }
 
     if sub_path.join("package.json").exists() {
-        let content = std::fs::read_to_string(sub_path.join("package.json"))
-            .map_err(|e| ForgeError::Io(e.to_string()))?;
+        let content = crate::file::read_bounded_text(
+            &sub_path.join("package.json"),
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )?;
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
             for section in &["dependencies", "devDependencies"] {
                 if let Some(map) = parsed.get(*section).and_then(|s| s.as_object()) {

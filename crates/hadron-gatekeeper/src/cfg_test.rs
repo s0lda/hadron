@@ -329,7 +329,8 @@ pub(crate) fn load_repo_rs_cfg_test_mask(
     if !canon_file.starts_with(&canon_root) {
         return Vec::new();
     }
-    let Ok(content) = std::fs::read_to_string(&canon_file) else {
+    let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&canon_file, 8 * 1024 * 1024)
+    else {
         return Vec::new();
     };
     let lines: Vec<&str> = content.lines().collect();

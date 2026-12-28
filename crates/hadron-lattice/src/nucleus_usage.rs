@@ -67,10 +67,10 @@ pub fn usage_ledger_path(nucleus_root: &Path) -> PathBuf {
 /// error — never silently treated as empty, which would overwrite it on next record.
 pub fn load_usage_ledger(nucleus_root: &Path) -> Result<NucleusUsageLedger, String> {
     let path = usage_ledger_path(nucleus_root);
-    let raw = match std::fs::read_to_string(&path) {
+    let raw = match crate::json_store::read_bounded_utf8(&path, 8 * 1024 * 1024) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NucleusUsageLedger::default()),
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
+        Err(e) if e.is_not_found() => return Ok(NucleusUsageLedger::default()),
+        Err(e) => return Err(e.to_string()),
     };
     let ledger: NucleusUsageLedger =
         serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;

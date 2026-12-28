@@ -1064,7 +1064,8 @@ pub(super) fn load_repo_sh_has_pipefail(
     if !canon_file.starts_with(&canon_root) {
         return false;
     }
-    let Ok(content) = std::fs::read_to_string(&canon_file) else {
+    let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(&canon_file, 8 * 1024 * 1024)
+    else {
         return false;
     };
     content

@@ -6,6 +6,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -58,11 +59,11 @@ pub fn verify_shared_rlib_integrity(target_dir: &Path) -> std::io::Result<CacheI
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("rlib") {
             total += 1;
-            if let Ok(bytes) = fs::read(&path) {
-                if bytes.is_empty() || (bytes.len() >= 8 && &bytes[..8] != b"!<arch>\n") {
-                    corrupted.push(path);
-                }
-            } else {
+            let mut header = Vec::with_capacity(8);
+            let read_ok = fs::File::open(&path)
+                .and_then(|file| file.take(8).read_to_end(&mut header))
+                .is_ok();
+            if !read_ok || header.is_empty() || (header.len() >= 8 && &header[..8] != b"!<arch>\n") {
                 corrupted.push(path);
             }
         }

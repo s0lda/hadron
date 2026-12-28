@@ -109,7 +109,9 @@ impl DynamicNucleusInjector {
                 if fallback_slug == "index" || fallback_slug == "features" || fallback_slug == "invariants" {
                     continue;
                 }
-                if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(content) =
+                    crate::json_store::read_bounded_utf8(&path, 8 * 1024 * 1024)
+                {
                     notes.push(Self::parse_note(&content, fallback_slug));
                 }
             }

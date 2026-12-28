@@ -198,7 +198,7 @@ pub fn run_flamegraph(
     let content = match (folded_file, folded_content) {
         (Some(file), _) => {
             let abs_path = resolve_jailed_path(root, file)?;
-            fs::read_to_string(&abs_path)
+            crate::file::read_bounded_text(&abs_path, crate::file::MAX_FORGE_FILE_BYTES)
                 .map_err(|e| ForgeError::Io(format!("Failed reading folded stack file {file}: {e}")))?
         }
         (None, Some(text)) => text.to_string(),

@@ -102,8 +102,11 @@ pub fn save(dir: &Path, quark: &QuarkId, buckets: &[QuotaBucket]) -> std::io::Re
 /// consumer ([`is_bucket_live`] / [`depleted_bucket_for_model`]), not here, so
 /// a caller that wants to know "was there ever a window" can still see one
 /// that has lapsed.
+const MAX_QUOTA_FILE_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn load(dir: &Path, quark: &QuarkId) -> Vec<QuotaBucket> {
-    let Ok(body) = std::fs::read_to_string(file_for(dir, quark)) else {
+    let Ok(body) = crate::json_store::read_bounded_utf8(&file_for(dir, quark), MAX_QUOTA_FILE_BYTES)
+    else {
         return Vec::new();
     };
     serde_json::from_str(&body).unwrap_or_default()

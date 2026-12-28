@@ -149,13 +149,9 @@ pub fn list_artifacts(repo_root: &Path) -> Result<Vec<ArtifactMeta>> {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            let Ok(file_meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if file_meta.len() > MAX_ENVELOPE_FILE_BYTES {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(content) =
+                crate::json_store::read_bounded_utf8(&path, MAX_ENVELOPE_FILE_BYTES as usize)
+            {
                 if let Ok(stored) = serde_json::from_str::<StoredArtifact>(&content) {
                     if crate::json_store::check_schema_version(
                         &path,
@@ -182,16 +178,17 @@ pub fn read_artifact_full(repo_root: &Path, id: &str) -> Result<(ArtifactMeta, A
     validate_artifact_id(id)?;
     let dir = artifacts_dir(repo_root);
     let target_path = dir.join(format!("{id}.json"));
-    let file_meta = fs::metadata(&target_path)
-        .with_context(|| format!("Artifact {id} not found at {:?}", target_path))?;
-    if file_meta.len() > MAX_ENVELOPE_FILE_BYTES {
-        bail!(
-            "artifact `{id}` file ({} bytes) exceeds maximum envelope size ({MAX_ENVELOPE_FILE_BYTES})",
-            file_meta.len()
-        );
-    }
-    let content = fs::read_to_string(&target_path)
-        .with_context(|| format!("Artifact {id} not found at {:?}", target_path))?;
+    let content =
+        match crate::json_store::read_bounded_utf8(&target_path, MAX_ENVELOPE_FILE_BYTES as usize) {
+            Ok(content) => content,
+            Err(e) if e.is_too_large() => bail!(
+                "artifact `{id}` file exceeds maximum envelope size ({MAX_ENVELOPE_FILE_BYTES})"
+            ),
+            Err(e) => {
+                return Err(anyhow::Error::new(e))
+                    .with_context(|| format!("Artifact {id} not found at {:?}", target_path));
+            }
+        };
     let stored: StoredArtifact = serde_json::from_str(&content)?;
     crate::json_store::check_schema_version(
         &target_path,

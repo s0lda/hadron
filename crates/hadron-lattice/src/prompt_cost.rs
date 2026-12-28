@@ -55,10 +55,14 @@ pub fn save(dir: &Path, quark: &QuarkId, breakdown: &PromptBreakdown) -> std::io
         .map_err(std::io::Error::other)
 }
 
+const MAX_PROMPT_COST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LATEST_MARKER_BYTES: usize = 1024;
+
 /// The breakdown last persisted for this quark. `None` if it has never run a
-/// turn through this path, or the file is missing/unreadable/malformed.
+/// turn through this path, or the file is missing/unreadable/oversized/malformed.
 pub fn load(dir: &Path, quark: &QuarkId) -> Option<PromptBreakdown> {
-    let body = std::fs::read_to_string(file_for(dir, quark)).ok()?;
+    let body = crate::json_store::read_bounded_utf8(&file_for(dir, quark), MAX_PROMPT_COST_BYTES)
+        .ok()?;
     serde_json::from_str(&body).ok()
 }
 
@@ -71,7 +75,9 @@ pub fn load(dir: &Path, quark: &QuarkId) -> Option<PromptBreakdown> {
 /// or older quarks earlier in `roster_ids` from shadowing the quark that
 /// actually ran the latest prompt.
 pub fn load_latest(dir: &Path, roster_ids: &[String]) -> Option<(String, PromptBreakdown)> {
-    if let Ok(marker_raw) = std::fs::read_to_string(latest_marker_file(dir)) {
+    if let Ok(marker_raw) =
+        crate::json_store::read_bounded_utf8(&latest_marker_file(dir), MAX_LATEST_MARKER_BYTES)
+    {
         let marker_id = marker_raw.trim();
         if !marker_id.is_empty()
             && (roster_ids.is_empty() || roster_ids.iter().any(|id| id == marker_id))

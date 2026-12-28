@@ -805,7 +805,7 @@ pub fn detect_wslconfig_advisory(repo_root: &Path) -> Option<WslConfigAdvisory> 
             return None;
         }
         let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
-        let content = std::fs::read_to_string(profile.join(".wslconfig")).ok();
+        let content = crate::json_store::read_bounded_utf8(&profile.join(".wslconfig"), 8 * 1024 * 1024).ok();
         Some(parse_wslconfig_advisory(content.as_deref(), logical_cpus))
     }
     #[cfg(not(windows))]
@@ -825,7 +825,13 @@ pub fn detect_wslconfig_advisory(repo_root: &Path) -> Option<WslConfigAdvisory> 
                 // avoids repeated slow `/mnt/c/Users/*` 9P directory scans.
                 let capped = std::fs::read_dir("/mnt/c/Users")
                     .ok()?
-                    .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join(".wslconfig")).ok())
+                    .filter_map(|e| {
+                        crate::json_store::read_bounded_utf8(
+                            &e.ok()?.path().join(".wslconfig"),
+                            8 * 1024 * 1024,
+                        )
+                        .ok()
+                    })
                     .map(|content| parse_wslconfig_advisory(Some(&content), logical_cpus))
                     .find(|a| matches!(a, WslConfigAdvisory::Capped { .. }));
                 Some(capped.unwrap_or_else(|| parse_wslconfig_advisory(None, logical_cpus)))

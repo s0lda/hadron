@@ -114,12 +114,18 @@ pub fn audit_directory_for_secrets(root: &Root, scan_paths: Option<Vec<String>>)
         };
 
         if abs.is_file() {
-            if let Ok(content) = fs::read_to_string(&abs) {
+            if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                &abs,
+                crate::file::MAX_FORGE_FILE_BYTES,
+            ) {
                 all_findings.extend(scan_for_secrets(&target, &content));
             }
         } else if abs.is_dir() {
             for entry in walkdir_simple(&abs) {
-                if let Ok(content) = fs::read_to_string(&entry) {
+                if let Ok(content) = hadron_lattice::json_store::read_bounded_utf8(
+                    &entry,
+                    crate::file::MAX_FORGE_FILE_BYTES,
+                ) {
                     let rel = entry.strip_prefix(root.path()).unwrap_or(&entry).to_string_lossy();
                     all_findings.extend(scan_for_secrets(&rel, &content));
                 }

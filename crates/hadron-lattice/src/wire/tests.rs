@@ -94,6 +94,22 @@ mod tests {
     }
 
     #[test]
+    fn test_read_rpc_metadata_rejects_oversized_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let field_dir = tmp.path();
+        let target = rpc_metadata_path(field_dir);
+        let pad = " ".repeat(MAX_RPC_METADATA_BYTES as usize + 1);
+        let oversized = format!(
+            "{{\"addr\":\"127.0.0.1:45678\",\"pid\":12345,\"version\":\"0.34.25\",\"platform\":\"linux\"}}{pad}"
+        );
+        std::fs::write(&target, oversized).unwrap();
+        assert!(
+            read_rpc_metadata(field_dir).is_none(),
+            "oversized gluon.rpc exceeding MAX_RPC_METADATA_BYTES must be rejected"
+        );
+    }
+
+    #[test]
     fn test_jsonrpc_response_rejects_unknown_fields() {
         let with_extra = r#"{"jsonrpc":"2.0","id":"req-1","result":{"ok":true},"extra":123}"#;
         assert!(

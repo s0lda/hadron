@@ -158,8 +158,10 @@ pub fn parse_team(text: &str) -> std::io::Result<Team> {
 /// rather than an error.
 ///
 /// The lossy wrapper over [`parse_team`]: one parser, two error policies.
+const MAX_TEAM_FILE_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn load_team(path: &Path) -> Team {
-    match std::fs::read_to_string(path) {
+    match crate::json_store::read_bounded_utf8(path, MAX_TEAM_FILE_BYTES) {
         Ok(text) => parse_team(&text).unwrap_or_default(),
         Err(_) => Team::default(),
     }

@@ -285,10 +285,11 @@ pub fn write_rpc_metadata(field_dir: &std::path::Path, meta: &RpcEndpointMetadat
 pub fn read_rpc_metadata(field_dir: &std::path::Path) -> Option<RpcEndpointMetadata> {
     let target = rpc_metadata_path(field_dir);
     let file_meta = std::fs::metadata(&target).ok()?;
-    if !file_meta.is_file() || file_meta.len() > MAX_RPC_METADATA_BYTES {
+    if !file_meta.is_file() {
         return None;
     }
-    let content = std::fs::read_to_string(&target).ok()?;
+    let content =
+        crate::json_store::read_bounded_utf8(&target, MAX_RPC_METADATA_BYTES as usize).ok()?;
     let meta: RpcEndpointMetadata = serde_json::from_str(&content).ok()?;
     LoopbackRpcAddr::parse(&meta.addr).ok()?;
     Some(meta)

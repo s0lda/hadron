@@ -248,10 +248,13 @@ pub fn clear(dir: &Path, quark: &QuarkId) -> std::io::Result<()> {
     }
 }
 
+const MAX_LIVE_ACTIVITY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Read one quark's activity. `None` means idle — which includes a file that is
-/// unreadable, malformed, or **stale**: none of those are a working quark.
+/// unreadable, malformed, oversized, or **stale**: none of those are a working quark.
 pub fn read(dir: &Path, quark: &QuarkId, now: DateTime<Utc>) -> Option<Activity> {
-    let body = std::fs::read_to_string(file_for(dir, quark)).ok()?;
+    let body = crate::json_store::read_bounded_utf8(&file_for(dir, quark), MAX_LIVE_ACTIVITY_BYTES)
+        .ok()?;
     let activity: Activity = serde_json::from_str(&body).ok()?;
     activity.is_fresh(now).then_some(activity)
 }
@@ -262,7 +265,7 @@ pub fn read(dir: &Path, quark: &QuarkId, now: DateTime<Utc>) -> Option<Activity>
 pub fn touch_heartbeat(dir: &Path, quark: &QuarkId) -> std::io::Result<()> {
     let now = Utc::now();
     let path = file_for(dir, quark);
-    let activity = std::fs::read_to_string(&path)
+    let activity = crate::json_store::read_bounded_utf8(&path, MAX_LIVE_ACTIVITY_BYTES)
         .ok()
         .and_then(|body| serde_json::from_str::<Activity>(&body).ok())
         .map(|mut prev| {
@@ -283,7 +286,7 @@ pub fn touch_heartbeat(dir: &Path, quark: &QuarkId) -> std::io::Result<()> {
 /// watchdog can measure silence windows up to the full stall deadline (e.g. 15m).
 pub fn last_heartbeat_age(dir: &Path, quark: &QuarkId) -> Option<std::time::Duration> {
     let path = file_for(dir, quark);
-    if let Ok(body) = std::fs::read_to_string(&path) {
+    if let Ok(body) = crate::json_store::read_bounded_utf8(&path, MAX_LIVE_ACTIVITY_BYTES) {
         if let Ok(activity) = serde_json::from_str::<Activity>(&body) {
             let delta = Utc::now().signed_duration_since(activity.at);
             return Some(delta.to_std().unwrap_or(std::time::Duration::ZERO));
@@ -339,7 +342,9 @@ pub fn gates(dir: &Path, now: DateTime<Utc>) -> Vec<Activity> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries
         .filter_map(|e| e.ok())
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|e| {
+            crate::json_store::read_bounded_utf8(&e.path(), MAX_LIVE_ACTIVITY_BYTES).ok()
+        })
         .filter_map(|body| serde_json::from_str::<Activity>(&body).ok())
         .filter(|a| a.is_fresh(now))
         .collect()

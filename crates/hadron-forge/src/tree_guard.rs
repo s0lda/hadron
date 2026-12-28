@@ -56,7 +56,11 @@ impl TreeGuard {
         let path = path.as_ref().to_path_buf();
         let metadata = fs::metadata(&path)?;
         let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let content = fs::read(&path)?;
+        let content = hadron_lattice::json_store::read_bounded_bytes(
+            &path,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        )
+        .map_err(|e| e.into_io_error())?;
         let hash = Self::hash_bytes(&content);
 
         self.watched.insert(path, WatchedSnapshot {
@@ -75,7 +79,10 @@ impl TreeGuard {
             None => return Ok(()),
         };
 
-        let current_bytes = match fs::read(&path) {
+        let current_bytes = match hadron_lattice::json_store::read_bounded_bytes(
+            &path,
+            crate::file::MAX_FORGE_FILE_BYTES,
+        ) {
             Ok(b) => b,
             Err(_) => {
                 return Err(StaleBufferConflict {

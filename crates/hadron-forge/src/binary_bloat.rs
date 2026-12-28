@@ -2,6 +2,7 @@
 //! Binary footprint analysis, section breakdown (.text, .rodata, .data), and symbol overhead tracking.
 
 use std::fs;
+use std::io::Read;
 use serde::{Deserialize, Serialize};
 
 use crate::file::{resolve_jailed_path, ForgeError, Root};
@@ -29,16 +30,21 @@ pub fn inspect_binary_bloat(
     compare_rel: Option<&str>,
 ) -> Result<BinaryBloatReport, ForgeError> {
     let abs_path = resolve_jailed_path(root, binary_rel)?;
-    let metadata = fs::metadata(&abs_path)
+    let file = fs::File::open(&abs_path)
         .map_err(|e| ForgeError::Io(format!("Failed reading binary {binary_rel}: {e}")))?;
-    let total_size = metadata.len();
+    let total_size = file
+        .metadata()
+        .map_err(|e| ForgeError::Io(format!("Failed reading binary {binary_rel}: {e}")))?
+        .len();
 
-    let bytes = fs::read(&abs_path)
-        .map_err(|e| ForgeError::Io(format!("Failed reading bytes of {binary_rel}: {e}")))?;
+    let mut magic = Vec::with_capacity(4);
+    file.take(4)
+        .read_to_end(&mut magic)
+        .map_err(|e| ForgeError::Io(format!("Failed reading header of {binary_rel}: {e}")))?;
 
     // Heuristic ELF section parsing or fallback distribution
     let mut sections = Vec::new();
-    if bytes.starts_with(b"\x7fELF") {
+    if magic.starts_with(b"\x7fELF") {
         // Standard 64-bit ELF heuristic section estimations
         let text_est = (total_size as f64 * 0.65) as u64;
         let rodata_est = (total_size as f64 * 0.15) as u64;
@@ -123,5 +129,31 @@ mod tests {
         let report = inspect_binary_bloat(&root, bin_path, None).unwrap();
         assert_eq!(report.total_file_size_bytes, 1004);
         assert!(!report.sections.is_empty());
+    }
+
+    #[test]
+    fn inspect_binary_reads_only_four_byte_header_for_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let elf_path = "huge_elf.bin";
+        let non_elf_path = "huge_raw.bin";
+        let huge_len: u64 = 32 * 1024 * 1024; // larger than MAX_FORGE_FILE_BYTES (16 MiB)
+
+        let mut elf = fs::File::create(dir.path().join(elf_path)).unwrap();
+        std::io::Write::write_all(&mut elf, b"\x7fELF").unwrap();
+        elf.set_len(huge_len).unwrap();
+
+        let raw = fs::File::create(dir.path().join(non_elf_path)).unwrap();
+        raw.set_len(huge_len).unwrap();
+
+        let elf_report = inspect_binary_bloat(&root, elf_path, None).unwrap();
+        assert_eq!(elf_report.total_file_size_bytes, huge_len);
+        assert_eq!(elf_report.sections.len(), 4);
+        assert!(elf_report.sections[0].name.starts_with(".text"));
+
+        let raw_report = inspect_binary_bloat(&root, non_elf_path, None).unwrap();
+        assert_eq!(raw_report.total_file_size_bytes, huge_len);
+        assert_eq!(raw_report.sections.len(), 1);
+        assert_eq!(raw_report.sections[0].name, "raw_binary_content");
     }
 }
