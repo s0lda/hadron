@@ -3,7 +3,6 @@
 //! Provides structured research creation, listing, and inspection under `.hadron/docs/research/`.
 
 use std::fs;
-use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use crate::file::{resolve_jailed_path, resolve_jailed_path_for_write, ForgeError, Root};
 
@@ -43,10 +42,6 @@ pub struct ResearchWriteOutput {
     pub full_path: String,
     pub title: String,
     pub bytes_written: usize,
-}
-
-pub fn research_dir_of(root: &Root) -> PathBuf {
-    root.path().join(".hadron").join("docs").join("research")
 }
 
 fn current_date_str() -> String {

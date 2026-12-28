@@ -128,9 +128,39 @@ pub fn commit_diff(repo_root: &Path, commit: &str) -> Option<Vec<FileDiff>> {
 }
 
 type MergeCacheKey = (std::path::PathBuf, String, String);
+pub(super) const MAX_MERGED_CACHE_ENTRIES: usize = 2048;
+const UNMERGED_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 pub(super) static MERGED_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<MergeCacheKey, (bool, std::time::Instant)>>,
 > = std::sync::OnceLock::new();
+
+fn insert_merged_cache_entry(
+    map: &mut std::collections::HashMap<MergeCacheKey, (bool, std::time::Instant)>,
+    key: MergeCacheKey,
+    merged: bool,
+    now: std::time::Instant,
+) {
+    if !map.contains_key(&key) && map.len() >= MAX_MERGED_CACHE_ENTRIES {
+        // First evict expired unmerged entries so valid merged entries stay cached.
+        map.retain(|_, (is_merged, ts)| *is_merged || now.duration_since(*ts) < UNMERGED_CACHE_TTL);
+
+        // If still at capacity, evict the oldest entries (preferring unmerged before merged)
+        // down to 75% capacity to amortize eviction cost.
+        if map.len() >= MAX_MERGED_CACHE_ENTRIES {
+            let target_len = MAX_MERGED_CACHE_ENTRIES * 3 / 4;
+            let to_remove = map.len().saturating_sub(target_len).max(1);
+            let mut entries: Vec<(MergeCacheKey, bool, std::time::Instant)> = map
+                .iter()
+                .map(|(k, &(m, ts))| (k.clone(), m, ts))
+                .collect();
+            entries.sort_by_key(|(_, is_merged, ts)| (*is_merged, *ts));
+            for (evict_key, _, _) in entries.into_iter().take(to_remove) {
+                map.remove(&evict_key);
+            }
+        }
+    }
+    map.insert(key, (merged, now));
+}
 
 /// Clear cached `false` (unmerged) entries from [`is_commit_merged`] so newly landed
 /// commits are re-checked immediately when branch refs or plan DAG caches update,
@@ -171,7 +201,7 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
     }
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let cache = MERGED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (
@@ -182,7 +212,7 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
     let now = Instant::now();
     if let Ok(guard) = cache.lock() {
         if let Some(&(merged, ts)) = guard.get(&key) {
-            if merged || now.duration_since(ts) < Duration::from_secs(5) {
+            if merged || now.duration_since(ts) < UNMERGED_CACHE_TTL {
                 return merged;
             }
         }
@@ -193,7 +223,7 @@ fn is_single_commit_merged(repo_root: &Path, clean_commit: &str, target_branch: 
         &["merge-base", "--is-ancestor", clean_commit, target_branch],
     );
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, (merged, now));
+        insert_merged_cache_entry(&mut guard, key, merged, now);
     }
     merged
 }
@@ -297,4 +327,75 @@ pub fn parse_diff(raw: &str) -> Vec<FileDiff> {
     }
 
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn merged_cache_evicts_expired_unmerged_entries_before_valid_merged_entries() {
+        let mut map: HashMap<MergeCacheKey, (bool, Instant)> = HashMap::new();
+        let now = Instant::now();
+        let expired = now
+            .checked_sub(UNMERGED_CACHE_TTL + Duration::from_secs(10))
+            .unwrap_or(now);
+
+        // Fill cache with half valid merged entries and half expired unmerged entries.
+        let half = MAX_MERGED_CACHE_ENTRIES / 2;
+        for i in 0..half {
+            map.insert(
+                (PathBuf::from("/repo"), format!("merged{i:04}"), "main".into()),
+                (true, expired),
+            );
+            map.insert(
+                (PathBuf::from("/repo"), format!("stale{i:04}"), "main".into()),
+                (false, expired),
+            );
+        }
+        assert_eq!(map.len(), MAX_MERGED_CACHE_ENTRIES);
+
+        let fresh_key = (PathBuf::from("/repo"), "newcommit".into(), "main".into());
+        insert_merged_cache_entry(&mut map, fresh_key.clone(), true, now);
+
+        assert!(map.contains_key(&fresh_key));
+        assert!(map.len() <= MAX_MERGED_CACHE_ENTRIES);
+        // If `checked_sub` succeeded (non-zero monotonic uptime), all expired unmerged entries
+        // were evicted and all valid merged entries were preserved.
+        if now.duration_since(expired) >= UNMERGED_CACHE_TTL {
+            assert_eq!(map.len(), half + 1);
+            assert!(map.contains_key(&(PathBuf::from("/repo"), "merged0000".into(), "main".into())));
+            assert!(!map.contains_key(&(PathBuf::from("/repo"), "stale0000".into(), "main".into())));
+        }
+    }
+
+    #[test]
+    fn merged_cache_caps_size_and_evicts_oldest_when_full_of_merged_entries() {
+        let mut map: HashMap<MergeCacheKey, (bool, Instant)> = HashMap::new();
+        let base = Instant::now();
+
+        for i in 0..(MAX_MERGED_CACHE_ENTRIES + 100) {
+            let ts = base + Duration::from_millis(i as u64);
+            let key = (PathBuf::from("/repo"), format!("c{i:06}"), "main".into());
+            insert_merged_cache_entry(&mut map, key, true, ts);
+            assert!(
+                map.len() <= MAX_MERGED_CACHE_ENTRIES,
+                "cache exceeded cap: {} > {}",
+                map.len(),
+                MAX_MERGED_CACHE_ENTRIES
+            );
+        }
+
+        let oldest = (PathBuf::from("/repo"), "c000000".into(), "main".into());
+        let newest = (
+            PathBuf::from("/repo"),
+            format!("c{:06}", MAX_MERGED_CACHE_ENTRIES + 99),
+            "main".into(),
+        );
+        assert!(!map.contains_key(&oldest), "oldest entry should have been evicted");
+        assert!(map.contains_key(&newest), "newest entry must be retained");
+    }
 }

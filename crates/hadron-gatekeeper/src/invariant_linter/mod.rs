@@ -21,12 +21,13 @@ use guards::{
     has_render_global_atomic_bool, has_sh_pipe_into_grep_quiet, has_silent_persistence_error_drop,
     has_sync_fs_io, has_sync_path_stat, has_sync_registry_io, has_ui_subprocess_call,
     has_unbounded_file_read_call, has_unbounded_http_client_call, has_unguarded_git_diff,
-    has_unguarded_rail_bare_key_binding, has_unjailed_mcp_root_join, has_window_zoom_window_call,
-    line_enables_sh_pipefail, load_repo_sh_has_pipefail, update_absolute_chain_on_line,
-    update_resizable_panel_chain_on_line, CanvasMouseUpDeselectTracker, CanvasSizingTracker,
-    CommandsDocsParityTracker, LockfileCreateNewTracker, TestFlockTracker,
-    UnboundedStreamReadTracker, BOUNDED_FILE_READ_RULE, BOUNDED_HTTP_CLIENT_RULE,
-    CHAMBER_RENDER_GLOBAL_ATOMIC_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, SSOT_ATOMIC_WRITE_RULE,
+    has_unguarded_rail_bare_key_binding, has_unjailed_forge_root_join, has_unjailed_mcp_root_join,
+    has_window_zoom_window_call, line_enables_sh_pipefail, load_repo_sh_has_pipefail,
+    update_absolute_chain_on_line, update_resizable_panel_chain_on_line,
+    CanvasMouseUpDeselectTracker, CanvasSizingTracker, CommandsDocsParityTracker,
+    LockfileCreateNewTracker, TestFlockTracker, UnboundedStreamReadTracker,
+    BOUNDED_FILE_READ_RULE, BOUNDED_HTTP_CLIENT_RULE, CHAMBER_RENDER_GLOBAL_ATOMIC_RULE,
+    FORGE_ROOT_JAIL_RULE, SHELL_PIPEFAIL_GREP_Q_RULE, SSOT_ATOMIC_WRITE_RULE,
     TOKIO_NOTIFY_WAITERS_RULE,
 };
 use paths::{
@@ -40,6 +41,16 @@ use scanners::{
     has_event_handler_opener, has_window_state_hook, is_background_offload_marker,
     is_comment_line, is_fn_boundary, is_ui_render_signature,
 };
+pub(crate) fn strip_line_comments_only(line: &str) -> String {
+    scanners::strip_line_comments_only(line)
+}
+
+fn is_forge_src_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    norm.ends_with(".rs")
+        && norm.contains("crates/hadron-forge/src/")
+        && !norm.ends_with("crates/hadron-forge/src/file.rs")
+}
 
 const PROJECT_RULE_REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -692,6 +703,27 @@ impl InvariantLinter {
                         None,
                         InvariantViolation {
                             rule_name: "MCP Tool Root Jail Guard".to_string(),
+                            file_path: current_file.clone(),
+                            line_number: current_line,
+                            snippet: trimmed.to_string(),
+                        },
+                    );
+                }
+
+                // 12b. Forge Root Jail Guard: `crates/hadron-forge/src/` (outside SSOT `file.rs`)
+                // must route paths through `resolve_jailed_path` / `resolve_jailed_path_for_write`,
+                // never raw `root.path().join(...)` / `self.root.path().join(...)` / `self.root.join(...)`.
+                if is_prod_rs
+                    && is_forge_src_path(&current_file)
+                    && !is_comment_or_string_line(trimmed)
+                    && has_unjailed_forge_root_join(trimmed)
+                {
+                    push_unless_waived(
+                        &mut violations,
+                        trimmed,
+                        None,
+                        InvariantViolation {
+                            rule_name: FORGE_ROOT_JAIL_RULE.to_string(),
                             file_path: current_file.clone(),
                             line_number: current_line,
                             snippet: trimmed.to_string(),

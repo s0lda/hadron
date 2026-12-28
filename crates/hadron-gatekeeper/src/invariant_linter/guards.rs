@@ -22,6 +22,7 @@ pub(super) const BOUNDED_HTTP_CLIENT_RULE: &str = "Bounded Http Client Guard";
 pub(super) const BOUNDED_FILE_READ_RULE: &str = "Bounded File Read Guard";
 pub(super) const SSOT_ATOMIC_WRITE_RULE: &str = "SSOT Atomic Write Guard";
 pub(super) const RAW_LOCKFILE_CREATE_NEW_RULE: &str = "Raw Lockfile create_new Guard";
+pub(super) const FORGE_ROOT_JAIL_RULE: &str = "Forge Root Jail Guard";
 
 /// Blocks raw unbounded `std::fs::read_to_string(`, `fs::read_to_string(`,
 /// `std::fs::read(`, `fs::read(`, `tokio::fs::read_to_string(`, and `tokio::fs::read(`
@@ -977,6 +978,31 @@ pub(super) fn has_unjailed_mcp_root_join(trimmed: &str) -> bool {
         .replace("self.root.join(\".hadron\")", "__ALLOWLISTED_HADRON_JOIN__");
     let code = strip_line_comments_and_strings(&sanitized);
     code.contains("self.root.join(") || code.contains("self.root.path().join(")
+}
+
+/// Detect raw `root.path().join(...)` / `self.root.path().join(...)` / `self.root.join(...)`
+/// in `crates/hadron-forge/src/` outside `file.rs` SSOT. Allowlists constant `.hadron/screenshots`
+/// directory getter (without trailing `.join(...)`) and hardcoded project marker `.is_file()` probes.
+pub(super) fn has_unjailed_forge_root_join(trimmed: &str) -> bool {
+    let no_comments = strip_line_comments_only(trimmed);
+    let sanitized = no_comments
+        .replace(
+            "self.root.path().join(\".hadron\").join(\"screenshots\")",
+            "__ALLOWLISTED_SCREENSHOTS_DIR__",
+        )
+        .replace(
+            "root.path().join(\"Cargo.toml\").is_file()",
+            "__ALLOWLISTED_MARKER__",
+        )
+        .replace(
+            "markers.iter().any(|m| root.path().join(m).is_file())",
+            "__ALLOWLISTED_MARKER__",
+        );
+    let code = strip_line_comments_and_strings(&sanitized);
+    code.contains("__ALLOWLISTED_SCREENSHOTS_DIR__.join(")
+        || contains_ident_token(&code, "root.path().join(")
+        || code.contains("self.root.path().join(")
+        || code.contains("self.root.join(")
 }
 
 pub(super) fn has_prod_danger_token_call(trimmed: &str) -> bool {

@@ -3107,3 +3107,54 @@ diff --git a/crates/hadron-gluon/src/context_comma.rs b/crates/hadron-gluon/src/
         "context wait_with_output().await, must not flag added sibling .await: {ctx_violations:?}"
     );
 }
+
+#[test]
+fn test_forge_root_jail_guard_blocks_unjailed_root_joins_and_respects_exemptions() {
+    let linter = InvariantLinter::new();
+    let diff = "\
+diff --git a/crates/hadron-forge/src/file.rs b/crates/hadron-forge/src/file.rs
++++ b/crates/hadron-forge/src/file.rs
+@@ -188,1 +188,2 @@ fn resolve()
++    let full_path = root.path().join(rel_path);
+diff --git a/crates/hadron-forge/src/spec_compiler.rs b/crates/hadron-forge/src/spec_compiler.rs
++++ b/crates/hadron-forge/src/spec_compiler.rs
+@@ -355,1 +355,20 @@ pub fn compile_spec_and_plan()
++    let bad_root = root.path().join(&spec_rel);
++    let bad_self_path = self.root.path().join(&plan_rel);
++    let bad_self = self.root.join(&plan_rel);
++    let bad_chained = self.root.path().join(\".hadron\").join(\"screenshots\").join(name);
++    let ok_getter = self.root.path().join(\".hadron\").join(\"screenshots\");
++    let ok_cargo = root.path().join(\"Cargo.toml\").is_file();
++    let ok_markers = markers.iter().any(|m| root.path().join(m).is_file());
++    let ok_other = dir.path().join(rel);
++    // root.path().join(rel) in comment is ignored
++    let _msg = \"never call root.path().join(rel)\";
++    let waived = root.path().join(rel); // hadron-allow(forge-root-jail-guard): intentional
++#[cfg(test)]
++mod tests {
++    fn ok_in_test() {
++        let _ = root.path().join(\"fixture.md\");
++        let _ = self.root.join(\"fixture.md\");
++    }
++}
+";
+    let violations: Vec<InvariantViolation> = linter
+        .lint_diff(diff)
+        .into_iter()
+        .filter(|v| v.rule_name == FORGE_ROOT_JAIL_RULE)
+        .collect();
+    assert_eq!(
+        violations.len(),
+        4,
+        "expected 4 Forge Root Jail Guard violations, got: {violations:?}"
+    );
+    assert!(violations[0].snippet.contains("bad_root"));
+    assert!(violations[1].snippet.contains("bad_self_path"));
+    assert!(violations[2].snippet.contains("bad_self"));
+    assert!(violations[3].snippet.contains("bad_chained"));
+}
+
+#[test]
+fn test_forge_root_jail_guard_zero_false_positives_across_workspace() {
+    assert_zero_rule_violations_across_workspace(FORGE_ROOT_JAIL_RULE);
+}

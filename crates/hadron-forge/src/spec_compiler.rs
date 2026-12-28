@@ -12,7 +12,7 @@ use std::fs;
 
 use serde::{Deserialize, Serialize};
 
-use crate::file::{ForgeError, Root};
+use crate::file::{resolve_jailed_path_for_write, ForgeError, Root};
 
 /// Structured task input for compiling a spec and implementation plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,8 +353,16 @@ pub fn compile_spec_and_plan(
     let spec_content = render_design_spec(&date_str, input, &tasks);
     let plan_content = render_implementation_plan(input, &tasks);
 
-    let spec_abs = root.path().join(&spec_rel);
-    let plan_abs = root.path().join(&plan_rel);
+    let canonical_root = hadron_lattice::sys::paths::canonicalize(root.path())
+        .map_err(|e| ForgeError::Io(e.to_string()))?;
+    let expected_specs_dir = canonical_root.join(".hadron").join("docs").join("specs");
+    let expected_plans_dir = canonical_root.join(".hadron").join("docs").join("plans");
+
+    let spec_abs = resolve_jailed_path_for_write(root, &spec_rel)?;
+    let plan_abs = resolve_jailed_path_for_write(root, &plan_rel)?;
+    if !spec_abs.starts_with(&expected_specs_dir) || !plan_abs.starts_with(&expected_plans_dir) {
+        return Err(ForgeError::OutsideRoot);
+    }
 
     for dir in [spec_abs.parent(), plan_abs.parent()].into_iter().flatten() {
         fs::create_dir_all(dir)
@@ -515,5 +523,59 @@ mod tests {
                 .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"));
             assert!(!has_tmp, "no .tmp files should remain next to {}", written.display());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spec_compiler_rejects_symlinked_docs_dirs_escaping_root() {
+        use crate::file::{ExternalAccess, ExternalRoot};
+
+        let outside = tempfile::tempdir().unwrap();
+        let ext_ro = ExternalRoot::new(outside.path(), ExternalAccess::ReadOnly).unwrap();
+
+        for sub in ["specs", "plans"] {
+            let repo = tempfile::tempdir().unwrap();
+            let docs_dir = repo.path().join(".hadron/docs");
+            fs::create_dir_all(&docs_dir).unwrap();
+            std::os::unix::fs::symlink(outside.path(), docs_dir.join(sub)).unwrap();
+
+            let root = Root::new(repo.path().to_path_buf()).allowing(ext_ro.clone());
+            let input = SpecCompileInput {
+                goal: "Escape test".to_string(),
+                slug: "symlink-escape-test".to_string(),
+                tech_stack: None,
+                architecture_overview: None,
+                tasks: vec![],
+            };
+            let err = compile_spec_and_plan(&root, &input)
+                .expect_err("symlinked docs subdir pointing outside root must fail");
+            assert_eq!(err, ForgeError::OutsideRoot, "subdir {sub} should fail OutsideRoot");
+        }
+
+        assert!(
+            fs::read_dir(outside.path()).unwrap().next().is_none(),
+            "outside directory must remain completely untouched"
+        );
+
+        // Also reject in-repo symlink escaping `.hadron/docs/specs` into `<root>/src`.
+        let repo_in = tempfile::tempdir().unwrap();
+        let src_dir = repo_in.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let docs_dir = repo_in.path().join(".hadron/docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+        std::os::unix::fs::symlink(&src_dir, docs_dir.join("specs")).unwrap();
+        let root_in = Root::new(repo_in.path().to_path_buf());
+        let input_in = SpecCompileInput {
+            goal: "In-repo symlink escape".to_string(),
+            slug: "in-repo-symlink-escape".to_string(),
+            tech_stack: None,
+            architecture_overview: None,
+            tasks: vec![],
+        };
+        assert_eq!(
+            compile_spec_and_plan(&root_in, &input_in),
+            Err(ForgeError::OutsideRoot)
+        );
+        assert!(fs::read_dir(&src_dir).unwrap().next().is_none());
     }
 }

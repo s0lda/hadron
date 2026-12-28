@@ -274,10 +274,16 @@ impl RedTeamAuditor {
             return;
         }
 
+        // Strip `//` and inline `/* ... */` comments (preserving string literals) before
+        // code heuristics so prose in comments cannot trigger false positives. Waiver parsing
+        // still inspects raw `trimmed` because `hadron-allow(...)` lives in comments.
+        let code_owned = crate::invariant_linter::strip_line_comments_only(trimmed);
+        let code = code_owned.trim();
+
         // 2. Command Injection
-        if (trimmed.contains("Command::new(\"sh\").arg(\"-c\")")
-            || trimmed.contains("Command::new(\"bash\").arg(\"-c\")"))
-            && (trimmed.contains("format!(") || trimmed.contains("+"))
+        if (code.contains("Command::new(\"sh\").arg(\"-c\")")
+            || code.contains("Command::new(\"bash\").arg(\"-c\")"))
+            && (code.contains("format!(") || code.contains('+'))
             && !line_waives_rule(trimmed, "command-injection")
         {
             findings.push(RedTeamFinding {
@@ -292,7 +298,7 @@ impl RedTeamAuditor {
         }
 
         // 3. Dangerous Path Traversal (test paths already exempted above via SSOT `is_test_path`)
-        if (trimmed.contains(".join(\"..\")") || trimmed.contains(".join(\"../") || trimmed.contains("Path::new(\"../"))
+        if (code.contains(".join(\"..\")") || code.contains(".join(\"../") || code.contains("Path::new(\"../"))
             && !line_waives_rule(trimmed, "path-traversal")
         {
             findings.push(RedTeamFinding {
@@ -307,10 +313,10 @@ impl RedTeamAuditor {
         }
 
         // 4. Critical Error Suppression / Swallowed Locks
-        if trimmed.starts_with("let _ =")
-            && (trimmed.contains(".lock().unwrap()")
-                || trimmed.contains("fs::remove_dir_all")
-                || trimmed.contains("fs::remove_file"))
+        if code.starts_with("let _ =")
+            && (code.contains(".lock().unwrap()")
+                || code.contains("fs::remove_dir_all")
+                || code.contains("fs::remove_file"))
             && !line_waives_rule(trimmed, "error-suppression")
         {
             findings.push(RedTeamFinding {
@@ -340,8 +346,8 @@ impl RedTeamAuditor {
         }
 
         // 6. Invariant Violations: Absolute coordinate conflicts
-        if trimmed.contains(".absolute()")
-            && trimmed.contains(".left_0()")
+        if code.contains(".absolute()")
+            && code.contains(".left_0()")
             && !line_waives_rule(trimmed, "invariant-violation")
         {
             findings.push(RedTeamFinding {
@@ -356,7 +362,7 @@ impl RedTeamAuditor {
         }
 
         // 7. Memory Leak Pattern
-        if (trimmed.contains("std::mem::forget(") || trimmed.contains("Box::leak("))
+        if (code.contains("std::mem::forget(") || code.contains("Box::leak("))
             && !line_waives_rule(trimmed, "unsafe-pattern")
         {
             findings.push(RedTeamFinding {
@@ -771,5 +777,63 @@ mod tests {
         assert!(!secret_report.passed, "SecretLeak must NEVER be waivable");
         assert_eq!(secret_report.findings.len(), 1);
         assert_eq!(secret_report.findings[0].category, FindingCategory::SecretLeak);
+    }
+
+    #[test]
+    fn test_red_team_ignores_comments_for_code_heuristics_but_keeps_real_code_and_secrets() {
+        let auditor = RedTeamAuditor::new();
+
+        // Full-line, doc, trailing, and inline block comments mentioning Checks 2, 3, 4, 6, 7
+        // must produce zero false positives.
+        let comment_only_diff = concat!(
+            "+++ b/crates/hadron-gluon/src/example.rs\n",
+            "@@ -1,0 +1,11 @@\n",
+            "+// Never call Command::new(\"sh\").arg(\"-c\").arg(format!(\"rm {}\", x))\n",
+            "+/// Avoid .join(\"../escape\") and Path::new(\"../escape\")\n",
+            "+// let _ = fs::remove_file(&p);\n",
+            "+let _ = benign(); // previously let _ = fs::remove_dir_all(&p)\n",
+            "+div().absolute() // intentionally omit .left_0() per invariant\n",
+            "+/* avoid .absolute().left_0() and Box::leak(x) */\n",
+            "+drop(handle); // never std::mem::forget(handle) or Box::leak(handle)\n",
+            "+let p = resolve_jailed(root, rel)?; // replaces base.join(\"..\")\n",
+            "+let url = \"https://example.com\"; // Command::new(\"bash\").arg(\"-c\") + arg\n",
+        );
+        let comment_report = auditor.audit_diff(comment_only_diff);
+        assert!(
+            comment_report.findings.is_empty(),
+            "expected zero false positives from comments, got: {:?}",
+            comment_report.findings
+        );
+
+        // Real code with trailing comments MUST still be caught for Checks 2, 3, 4, 6, 7,
+        // and secrets inside comments MUST still be rejected.
+        let fake_secret = concat!("sk-", "ant-commentsecret1234567890abcdef");
+        let real_code_diff = format!(
+            concat!(
+                "+++ b/crates/hadron-gluon/src/example.rs\n",
+                "@@ -1,0 +1,6 @@\n",
+                "+let _ = Command::new(\"sh\").arg(\"-c\").arg(format!(\"echo {{}}\", x)); // trailing\n",
+                "+let p = base.join(\"../escape\"); // trailing\n",
+                "+let _ = fs::remove_file(&p); // trailing\n",
+                "+div().absolute().left_0() // trailing\n",
+                "+let _ = Box::leak(Box::new(1)); // trailing\n",
+                "+// leaked in comment: {secret}\n",
+            ),
+            secret = fake_secret,
+        );
+        let real_report = auditor.audit_diff(&real_code_diff);
+        assert!(!real_report.passed);
+        assert_eq!(
+            real_report.findings.len(),
+            6,
+            "expected all 5 real code findings + 1 comment secret finding, got: {:?}",
+            real_report.findings
+        );
+        assert!(real_report.findings.iter().any(|f| f.category == FindingCategory::CommandInjection));
+        assert!(real_report.findings.iter().any(|f| f.category == FindingCategory::PathTraversal));
+        assert!(real_report.findings.iter().any(|f| f.category == FindingCategory::ErrorSuppression));
+        assert!(real_report.findings.iter().any(|f| f.category == FindingCategory::InvariantViolation));
+        assert!(real_report.findings.iter().any(|f| f.category == FindingCategory::UnsafePattern));
+        assert!(real_report.findings.iter().any(|f| f.category == FindingCategory::SecretLeak));
     }
 }
