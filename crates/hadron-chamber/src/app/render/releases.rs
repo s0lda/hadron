@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.25",
+        date: Some("2026-12-28"),
+        added: &[
+            "Live Merge-Gate Capsule Transparency & Long-Wait Warnings (hadron-chamber): Surfaced the gated quark name on live gating capsules and added long-wait indicators when queued past 180s or gating past 900s (pure zero-I/O display formatting)",
+            "Promoted Bounded Http Client Guard & Per-Call Timeout Check (hadron-gatekeeper): Promoted Bounded Http Client Guard in InvariantLinter blocking unbounded reqwest client/helper constructors in production diffs and tightened Backend Unbounded Subprocess Guard to per-call tokio timeout checks",
+        ],
+        changed: &[],
+        fixed: &[
+            "Superseded-Branch Merge-Gate Self-Deadlock & Non-Blocking Gates (hadron-gluon): Moved superseded-branch merge gates onto the async JoinSet so 1-permit gate semaphores can never self-deadlock against completed sibling gates, routed continuations through all dispatch guards, offloaded sync git/AST gate work to spawn_blocking, bounded conflict radar to 15s, and emitted terminal QuarkState::Error on gate/finish failures",
+            "Progress-Tied CLI/ACP Heartbeats, Error-State Watchdog & Bounded Timeouts (hadron-gluon): Capped silent CLI heartbeats to 180s since last real stdout, stopped touch_heartbeat on no-op ACP updates, fixed until_silent_with_error_grace so repeated errors do not reset last_sign, added 30s/300s HTTP timeouts in adapter/local, and bounded post-select ProcessRunner child waits to 10s with forced teardown",
+        ],
+    },
+    Release {
         version: "0.34.24",
         date: Some("2026-12-24"),
         added: &[
