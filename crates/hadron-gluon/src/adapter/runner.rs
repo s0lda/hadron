@@ -241,49 +241,375 @@ async fn wait_child_bounded(
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 256 * 1024;
 const STDERR_TRUNCATED_PREFIX: &str = "[stderr truncated; showing tail]\n";
 
-/// Drain `pipe` completely (so the child cannot stall on a full pipe buffer) while
-/// retaining only the latest `max_bytes` tail bytes.
-async fn read_bounded_stderr_tail<R: tokio::io::AsyncRead + Unpin>(
-    mut pipe: R,
+/// Maximum bytes retained per stdout line in streaming subprocess runners.
+const MAX_SUBPROCESS_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total stdout bytes accumulated in memory for a subprocess invocation.
+const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+/// Chunk size used when draining the remainder of an oversized stdout line to `\n`.
+const LINE_DRAIN_CHUNK_BYTES: usize = 64 * 1024;
+const STDOUT_TRUNCATED_SUFFIX: &str = "\n[stdout truncated at byte limit]\n";
+
+/// Rolling tail accumulator for subprocess stderr so bytes read before a
+/// `tokio::select!` cancellation are preserved while bounding memory to `max_bytes`.
+struct BoundedTailBuffer {
+    tail: Vec<u8>,
     max_bytes: usize,
-) -> String {
+    truncated: bool,
+}
+
+impl BoundedTailBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            tail: Vec::new(),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn push_slice(&mut self, data: &[u8]) {
+        if self.max_bytes == 0 {
+            if !data.is_empty() {
+                self.truncated = true;
+            }
+            return;
+        }
+        if data.len() >= self.max_bytes {
+            if !self.tail.is_empty() || data.len() > self.max_bytes {
+                self.truncated = true;
+            }
+            self.tail.clear();
+            self.tail.extend_from_slice(&data[data.len() - self.max_bytes..]);
+        } else {
+            let new_len = self.tail.len() + data.len();
+            if new_len > self.max_bytes {
+                self.truncated = true;
+                self.tail.drain(..new_len - self.max_bytes);
+            }
+            self.tail.extend_from_slice(data);
+        }
+    }
+
+    fn finish(&self) -> String {
+        let body = String::from_utf8_lossy(&self.tail);
+        if self.truncated {
+            format!("{STDERR_TRUNCATED_PREFIX}{body}")
+        } else {
+            body.into_owned()
+        }
+    }
+}
+
+/// Bounded head accumulator for non-streaming subprocess stdout so the pipe is
+/// drained completely (no full-pipe deadlock) while retaining at most `max_bytes`.
+struct BoundedHeadBuffer {
+    head: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl BoundedHeadBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn push_slice(&mut self, data: &[u8]) {
+        let remaining = self.max_bytes.saturating_sub(self.head.len());
+        if data.len() <= remaining {
+            self.head.extend_from_slice(data);
+        } else {
+            if remaining > 0 {
+                self.head.extend_from_slice(&data[..remaining]);
+            }
+            self.truncated = true;
+        }
+    }
+
+    fn finish(&self) -> String {
+        let body = String::from_utf8_lossy(&self.head);
+        if self.truncated {
+            format!("{body}{STDOUT_TRUNCATED_SUFFIX}")
+        } else {
+            body.into_owned()
+        }
+    }
+}
+
+/// Drain `pipe` completely (so the child cannot stall on a full pipe buffer) while
+/// retaining only the latest `buf.max_bytes` tail bytes.
+async fn read_bounded_stderr_tail_into<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    buf: &mut BoundedTailBuffer,
+) {
     use tokio::io::AsyncReadExt;
 
     let mut chunk = [0u8; 8192];
-    let mut tail: Vec<u8> = Vec::new();
-    let mut truncated = false;
     loop {
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let data = &chunk[..n];
-                if max_bytes == 0 {
-                    truncated = true;
-                    continue;
+            Ok(n) => buf.push_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// Drain `pipe` completely while retaining at most the first `buf.max_bytes` bytes.
+async fn read_bounded_stdout_into<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    buf: &mut BoundedHeadBuffer,
+) {
+    use tokio::io::AsyncReadExt;
+
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.push_slice(&chunk[..n]),
+        }
+    }
+}
+
+#[cfg(test)]
+async fn read_bounded_stderr_tail<R: tokio::io::AsyncRead + Unpin>(
+    pipe: R,
+    max_bytes: usize,
+) -> String {
+    let mut buf = BoundedTailBuffer::new(max_bytes);
+    read_bounded_stderr_tail_into(pipe, &mut buf).await;
+    buf.finish()
+}
+
+#[cfg(test)]
+async fn read_bounded_stdout<R: tokio::io::AsyncRead + Unpin>(
+    pipe: R,
+    max_bytes: usize,
+) -> String {
+    let mut buf = BoundedHeadBuffer::new(max_bytes);
+    read_bounded_stdout_into(pipe, &mut buf).await;
+    buf.finish()
+}
+
+/// Read one `\n`-delimited line from `reader`, retaining at most `max_line_bytes`
+/// of content (excluding trailing `\r`/`\n`) and draining any excess bytes of an
+/// oversized line to the next `\n` (or EOF) in bounded chunks so a newline-less
+/// burst can neither OOM nor stall the child's pipe.
+async fn read_bounded_async_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_line_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    // Allow +2 bytes so an exact-length line terminated by `\r\n` fits without
+    // falsely tripping truncation.
+    let limit = (max_line_bytes as u64).saturating_add(2);
+    let mut buf = Vec::new();
+    let n = (&mut *reader).take(limit).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+
+    let mut truncated = false;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        if buf.len() > max_line_bytes {
+            buf.truncate(max_line_bytes);
+            truncated = true;
+        }
+    } else if (n as u64) < limit {
+        // Hit EOF before `\n` and before the take limit.
+        if buf.len() > max_line_bytes {
+            buf.truncate(max_line_bytes);
+            truncated = true;
+        }
+    } else {
+        // Hit `limit` without seeing `\n`: oversized line. Drain remainder in
+        // bounded chunks so the next call resumes cleanly at the next line.
+        truncated = true;
+        buf.truncate(max_line_bytes);
+        let mut discard = Vec::new();
+        loop {
+            discard.clear();
+            let drained = (&mut *reader)
+                .take(LINE_DRAIN_CHUNK_BYTES as u64)
+                .read_until(b'\n', &mut discard)
+                .await?;
+            if drained == 0 || discard.last() == Some(&b'\n') {
+                break;
+            }
+        }
+    }
+
+    Ok(Some((String::from_utf8_lossy(&buf).into_owned(), truncated)))
+}
+
+/// Append `text` to `out` without exceeding `max_bytes` of UTF-8 content
+/// (slicing on a char boundary when needed). Appends `STDOUT_TRUNCATED_SUFFIX`
+/// once upon hitting the ceiling and ignores further content.
+fn push_bounded_stdout(
+    out: &mut String,
+    truncated: &mut bool,
+    text: &str,
+    max_bytes: usize,
+) {
+    if *truncated || text.is_empty() {
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(out.len());
+    if text.len() <= remaining {
+        out.push_str(text);
+        return;
+    }
+    let mut cut = remaining;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&text[..cut]);
+    out.push_str(STDOUT_TRUNCATED_SUFFIX);
+    *truncated = true;
+}
+
+/// Parse one streaming JSON line (`AgyStreamJson` or `Ndjson`) and fold its text
+/// delta and token spend into the bounded accumulators.
+fn apply_stream_line(
+    stream_format: &hadron_lattice::StreamFormat,
+    line: &str,
+    stdout_accumulated: &mut String,
+    stdout_truncated: &mut bool,
+    usage: &mut Option<hadron_lattice::TokenSpend>,
+    max_stdout_bytes: usize,
+) {
+    match stream_format {
+        hadron_lattice::StreamFormat::AgyStreamJson => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                let evt = v.get("event").and_then(|e| e.as_str());
+                if evt == Some("agent_response") {
+                    if let Some(delta) = v.get("text_delta").and_then(|t| t.as_str()) {
+                        push_bounded_stdout(
+                            stdout_accumulated,
+                            stdout_truncated,
+                            delta,
+                            max_stdout_bytes,
+                        );
+                    }
+                } else if evt == Some("step_update") {
+                    if let Some(su) = v.get("step_update") {
+                        if su.get("step_type").and_then(|s| s.as_str()) == Some("agent_response") {
+                            if let Some(delta) = su.get("text_delta").and_then(|t| t.as_str()) {
+                                push_bounded_stdout(
+                                    stdout_accumulated,
+                                    stdout_truncated,
+                                    delta,
+                                    max_stdout_bytes,
+                                );
+                            }
+                        }
+                    }
+                } else if evt == Some("result") {
+                    let res_obj = v.get("result").unwrap_or(&v);
+                    if stdout_accumulated.is_empty() {
+                        if let Some(resp) = res_obj.get("response").and_then(|r| r.as_str()) {
+                            push_bounded_stdout(
+                                stdout_accumulated,
+                                stdout_truncated,
+                                resp,
+                                max_stdout_bytes,
+                            );
+                        }
+                    }
+                    if let Some(u) = res_obj.get("usage") {
+                        let in_tok = u.get("input_tokens").and_then(|n| n.as_u64()).map(|n| n as u32);
+                        let out_tok = u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                        let think_tok = u.get("thinking_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                        let cache_read = u.get("cache_read_tokens").and_then(|n| n.as_u64()).map(|n| n as u32);
+                        *usage = Some(hadron_lattice::TokenSpend {
+                            input: in_tok,
+                            output: Some(out_tok + think_tok),
+                            cache_read,
+                            cache_write: None,
+                        });
+                    }
+                } else if let Some(delta) = v.get("text_delta").and_then(|t| t.as_str()) {
+                    push_bounded_stdout(
+                        stdout_accumulated,
+                        stdout_truncated,
+                        delta,
+                        max_stdout_bytes,
+                    );
                 }
-                if data.len() >= max_bytes {
-                    if !tail.is_empty() || data.len() > max_bytes {
-                        truncated = true;
+            }
+        }
+        hadron_lattice::StreamFormat::Ndjson {
+            text_delta_path,
+            input_tokens_path,
+            output_tokens_path,
+        } => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(path) = text_delta_path {
+                    if let Some(delta) = v.pointer(path).and_then(|t| t.as_str()) {
+                        push_bounded_stdout(
+                            stdout_accumulated,
+                            stdout_truncated,
+                            delta,
+                            max_stdout_bytes,
+                        );
                     }
-                    tail.clear();
-                    tail.extend_from_slice(&data[data.len() - max_bytes..]);
-                } else {
-                    let new_len = tail.len() + data.len();
-                    if new_len > max_bytes {
-                        truncated = true;
-                        tail.drain(..new_len - max_bytes);
-                    }
-                    tail.extend_from_slice(data);
+                }
+                let in_tok = input_tokens_path
+                    .as_ref()
+                    .and_then(|p| v.pointer(p))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as u32);
+                let out_tok = output_tokens_path
+                    .as_ref()
+                    .and_then(|p| v.pointer(p))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as u32);
+                if in_tok.is_some() || out_tok.is_some() {
+                    *usage = Some(hadron_lattice::TokenSpend {
+                        input: in_tok,
+                        output: out_tok,
+                        cache_read: None,
+                        cache_write: None,
+                    });
                 }
             }
         }
     }
-    let body = String::from_utf8_lossy(&tail);
-    if truncated {
-        format!("{STDERR_TRUNCATED_PREFIX}{body}")
-    } else {
-        body.into_owned()
+}
+
+/// Resolve the subprocess exit status (reusing `child_exit` if `child.wait()` already
+/// completed in a `select!` arm), disarm `child_guard`, and format any non-zero exit
+/// error with `strip_wsl_noise`.
+async fn finish_child_status(
+    child: &mut tokio::process::Child,
+    child_guard: &mut ChildProcessGuard,
+    child_exit: Option<std::io::Result<std::process::ExitStatus>>,
+    program: &str,
+    stderr: &str,
+) -> anyhow::Result<i32> {
+    let status = match child_exit {
+        Some(res) => res?,
+        None => wait_child_bounded(child, child_guard, program, CHILD_WAIT_TIMEOUT).await?,
+    };
+    child_guard.disarm();
+    if !status.success() {
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = hadron_lattice::wsl::strip_wsl_noise(stderr);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            return Err(anyhow::anyhow!("{program} exited with {code}"));
+        }
+        return Err(anyhow::anyhow!("{program} exited with {code}: {detail}"));
     }
+    Ok(status.code().unwrap_or(0))
 }
 
 /// Timeout for reaping `HADRON_WSL_TAG` Linux descendants inside WSL.
@@ -420,136 +746,105 @@ impl CliRunner for ProcessRunner {
         }
 
         if let Some(stream_spec) = &inv.stream {
-            use tokio::io::AsyncBufReadExt;
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
             let stream_format = stream_spec.format.clone();
 
-            let stderr_fut = async move {
-                match stderr_pipe {
-                    Some(pipe) => read_bounded_stderr_tail(pipe, MAX_SUBPROCESS_STDERR_BYTES).await,
-                    None => String::new(),
-                }
-            };
-            let stdout_fut = async move {
-                let mut usage = None;
-                let mut stdout_accumulated = String::new();
-                if let Some(pipe) = stdout_pipe {
-                    let mut reader = tokio::io::BufReader::new(pipe).lines();
-                    while let Ok(Some(line)) = reader.next_line().await {
-                        match &stream_format {
-                            hadron_lattice::StreamFormat::AgyStreamJson => {
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                                    let evt = v.get("event").and_then(|e| e.as_str());
-                                    if evt == Some("agent_response") {
-                                        if let Some(delta) = v.get("text_delta").and_then(|t| t.as_str()) {
-                                            stdout_accumulated.push_str(delta);
-                                        }
-                                    } else if evt == Some("step_update") {
-                                        if let Some(su) = v.get("step_update") {
-                                            if su.get("step_type").and_then(|s| s.as_str()) == Some("agent_response") {
-                                                if let Some(delta) = su.get("text_delta").and_then(|t| t.as_str()) {
-                                                    stdout_accumulated.push_str(delta);
-                                                }
-                                            }
-                                        }
-                                    } else if evt == Some("result") {
-                                        let res_obj = v.get("result").unwrap_or(&v);
-                                        if stdout_accumulated.is_empty() {
-                                            if let Some(resp) = res_obj.get("response").and_then(|r| r.as_str()) {
-                                                stdout_accumulated.push_str(resp);
-                                            }
-                                        }
-                                        if let Some(u) = res_obj.get("usage") {
-                                            let in_tok = u.get("input_tokens").and_then(|n| n.as_u64()).map(|n| n as u32);
-                                            let out_tok = u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
-                                            let think_tok = u.get("thinking_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
-                                            let cache_read = u.get("cache_read_tokens").and_then(|n| n.as_u64()).map(|n| n as u32);
-                                            usage = Some(hadron_lattice::TokenSpend {
-                                                input: in_tok,
-                                                output: Some(out_tok + think_tok),
-                                                cache_read,
-                                                cache_write: None,
-                                            });
-                                        }
-                                    } else if let Some(delta) = v.get("text_delta").and_then(|t| t.as_str()) {
-                                        stdout_accumulated.push_str(delta);
-                                    }
-                                }
-                            }
-                            hadron_lattice::StreamFormat::Ndjson { text_delta_path, input_tokens_path, output_tokens_path } => {
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                                    if let Some(path) = text_delta_path {
-                                        if let Some(delta) = v.pointer(path).and_then(|t| t.as_str()) {
-                                            stdout_accumulated.push_str(delta);
-                                        }
-                                    }
-                                    let in_tok = input_tokens_path.as_ref().and_then(|p| v.pointer(p)).and_then(|n| n.as_u64()).map(|n| n as u32);
-                                    let out_tok = output_tokens_path.as_ref().and_then(|p| v.pointer(p)).and_then(|n| n.as_u64()).map(|n| n as u32);
-                                    if in_tok.is_some() || out_tok.is_some() {
-                                        usage = Some(hadron_lattice::TokenSpend {
-                                            input: in_tok,
-                                            output: out_tok,
-                                            cache_read: None,
-                                            cache_write: None,
-                                        });
-                                    }
-                                }
-                            }
+            let mut stdout_accumulated = String::new();
+            let mut stdout_truncated = false;
+            let mut usage: Option<hadron_lattice::TokenSpend> = None;
+            let mut stderr_buf = BoundedTailBuffer::new(MAX_SUBPROCESS_STDERR_BYTES);
+            let mut child_exit: Option<std::io::Result<std::process::ExitStatus>> = None;
+
+            {
+                let stdout_fut = async {
+                    if let Some(pipe) = stdout_pipe {
+                        let mut reader = tokio::io::BufReader::new(pipe);
+                        while let Ok(Some((line, _line_truncated))) =
+                            read_bounded_async_line(&mut reader, MAX_SUBPROCESS_LINE_BYTES).await
+                        {
+                            apply_stream_line(
+                                &stream_format,
+                                &line,
+                                &mut stdout_accumulated,
+                                &mut stdout_truncated,
+                                &mut usage,
+                                MAX_SUBPROCESS_STDOUT_BYTES,
+                            );
                         }
                     }
+                };
+                let stderr_fut = async {
+                    if let Some(pipe) = stderr_pipe {
+                        read_bounded_stderr_tail_into(pipe, &mut stderr_buf).await;
+                    }
+                };
+
+                tokio::select! {
+                    _ = async { tokio::join!(stdout_fut, stderr_fut) } => {}
+                    exit_res = async {
+                        let res = child.wait().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        res
+                    } => {
+                        child_exit = Some(exit_res);
+                    }
                 }
-                (stdout_accumulated, usage)
-            };
-            let ((stdout_accumulated, usage), stderr) = tokio::select! {
-                res = async { tokio::join!(stdout_fut, stderr_fut) } => res,
-                _ = async {
-                    let _ = child.wait().await;
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                } => {
-                    ((String::new(), None), String::new())
-                }
-            };
-            let status = wait_child_bounded(
+            }
+
+            let stderr = stderr_buf.finish();
+            let exit = finish_child_status(
                 &mut child,
                 &mut child_guard,
+                child_exit,
                 &inv.program,
-                CHILD_WAIT_TIMEOUT,
+                &stderr,
             )
             .await?;
-            child_guard.disarm();
-            if !status.success() {
-                let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
-                let detail = hadron_lattice::wsl::strip_wsl_noise(&stderr);
-                let detail = detail.trim();
-                if detail.is_empty() {
-                    return Err(anyhow::anyhow!("{} exited with {code}", inv.program));
-                } else {
-                    return Err(anyhow::anyhow!("{} exited with {code}: {detail}", inv.program));
+            Ok(CliResult { stdout: stdout_accumulated, exit, usage })
+        } else {
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+
+            let mut stdout_buf = BoundedHeadBuffer::new(MAX_SUBPROCESS_STDOUT_BYTES);
+            let mut stderr_buf = BoundedTailBuffer::new(MAX_SUBPROCESS_STDERR_BYTES);
+            let mut child_exit: Option<std::io::Result<std::process::ExitStatus>> = None;
+
+            {
+                let stdout_fut = async {
+                    if let Some(pipe) = stdout_pipe {
+                        read_bounded_stdout_into(pipe, &mut stdout_buf).await;
+                    }
+                };
+                let stderr_fut = async {
+                    if let Some(pipe) = stderr_pipe {
+                        read_bounded_stderr_tail_into(pipe, &mut stderr_buf).await;
+                    }
+                };
+
+                tokio::select! {
+                    _ = async { tokio::join!(stdout_fut, stderr_fut) } => {}
+                    exit_res = async {
+                        let res = child.wait().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        res
+                    } => {
+                        child_exit = Some(exit_res);
+                    }
                 }
             }
-            Ok(CliResult { stdout: stdout_accumulated, exit: status.code().unwrap_or(0), usage })
-        } else {
-            let output_res = child.wait_with_output().await;
-            child_guard.disarm();
-            let output = output_res?;
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-            if !output.status.success() {
-                let code = output
-                    .status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "signal".to_string());
-                return Err(anyhow::anyhow!(
-                    "{} exited with {code}: {}",
-                    inv.program,
-                    stderr.trim()
-                ));
-            }
-
-            Ok(CliResult { stdout, exit: output.status.code().unwrap_or(0), usage: None })
+            let stdout = stdout_buf.finish();
+            let stderr = stderr_buf.finish();
+            let exit = finish_child_status(
+                &mut child,
+                &mut child_guard,
+                child_exit,
+                &inv.program,
+                &stderr,
+            )
+            .await?;
+            Ok(CliResult { stdout, exit, usage: None })
         }
     }
 
@@ -559,7 +854,7 @@ impl CliRunner for ProcessRunner {
         on_line: &mut (dyn for<'a> FnMut(&'a str) -> bool + Send),
     ) -> anyhow::Result<CliResult> {
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let wsl_parsed = hadron_lattice::wsl::parse_wsl_unc_path(&inv.cwd);
         let (prog, args) = inv.resolve_execution_command();
@@ -637,66 +932,93 @@ impl CliRunner for ProcessRunner {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let stderr_handle = tokio::spawn(async move {
-            match stderr_pipe {
-                Some(pipe) => read_bounded_stderr_tail(pipe, MAX_SUBPROCESS_STDERR_BYTES).await,
-                None => String::new(),
-            }
-        });
-        let stdout_fut = async move {
-            let mut stdout_accumulated = String::new();
-            let mut aborted_early = false;
-            if let Some(pipe) = stdout_pipe {
-                let mut reader = tokio::io::BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let keep_going = on_line(&line);
-                    stdout_accumulated.push_str(&line);
-                    stdout_accumulated.push('\n');
-                    if !keep_going {
-                        aborted_early = true;
-                        break;
+        let mut stdout_accumulated = String::new();
+        let mut stdout_truncated = false;
+        let mut aborted_early = false;
+        let mut stderr_buf = BoundedTailBuffer::new(MAX_SUBPROCESS_STDERR_BYTES);
+        let mut child_exit: Option<std::io::Result<std::process::ExitStatus>> = None;
+
+        {
+            let stdout_fut = async {
+                if let Some(pipe) = stdout_pipe {
+                    let mut reader = tokio::io::BufReader::new(pipe);
+                    while let Ok(Some((line, _line_truncated))) =
+                        read_bounded_async_line(&mut reader, MAX_SUBPROCESS_LINE_BYTES).await
+                    {
+                        let keep_going = on_line(&line);
+                        push_bounded_stdout(
+                            &mut stdout_accumulated,
+                            &mut stdout_truncated,
+                            &line,
+                            MAX_SUBPROCESS_STDOUT_BYTES,
+                        );
+                        push_bounded_stdout(
+                            &mut stdout_accumulated,
+                            &mut stdout_truncated,
+                            "\n",
+                            MAX_SUBPROCESS_STDOUT_BYTES,
+                        );
+                        if !keep_going {
+                            aborted_early = true;
+                            break;
+                        }
                     }
                 }
+            };
+            let stderr_fut = async {
+                if let Some(pipe) = stderr_pipe {
+                    read_bounded_stderr_tail_into(pipe, &mut stderr_buf).await;
+                }
+            };
+            tokio::pin!(stderr_fut);
+            let mut stderr_done = false;
+
+            tokio::select! {
+                _ = async {
+                    let mut stdout_done = false;
+                    tokio::pin!(stdout_fut);
+                    while !stdout_done {
+                        tokio::select! {
+                            _ = &mut stdout_fut => {
+                                stdout_done = true;
+                            }
+                            _ = &mut stderr_fut, if !stderr_done => {
+                                stderr_done = true;
+                            }
+                        }
+                    }
+                } => {}
+                exit_res = async {
+                    let res = child.wait().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    res
+                } => {
+                    child_exit = Some(exit_res);
+                }
             }
-            (stdout_accumulated, aborted_early)
-        };
-        let (stdout_accumulated, aborted_early) = tokio::select! {
-            res = stdout_fut => res,
-            _ = async {
-                let _ = child.wait().await;
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            } => {
-                (String::new(), false)
+            if aborted_early {
+                child_guard.kill_now();
+                let _ = child.start_kill();
             }
-        };
-        if aborted_early {
-            child_guard.kill_now();
-            let _ = child.start_kill();
+            if !stderr_done && child_exit.is_none() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    &mut stderr_fut,
+                )
+                .await;
+            }
         }
-        let stderr = tokio::time::timeout(std::time::Duration::from_millis(500), stderr_handle)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let status = wait_child_bounded(
+
+        let stderr = stderr_buf.finish();
+        let exit = finish_child_status(
             &mut child,
             &mut child_guard,
+            child_exit,
             &inv.program,
-            CHILD_WAIT_TIMEOUT,
+            &stderr,
         )
         .await?;
-        child_guard.disarm();
-        if !status.success() {
-            let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
-            let detail = hadron_lattice::wsl::strip_wsl_noise(&stderr);
-            let detail = detail.trim();
-            if detail.is_empty() {
-                return Err(anyhow::anyhow!("{} exited with {code}", inv.program));
-            } else {
-                return Err(anyhow::anyhow!("{} exited with {code}: {detail}", inv.program));
-            }
-        }
-        Ok(CliResult { stdout: stdout_accumulated, exit: status.code().unwrap_or(0), usage: None })
+        Ok(CliResult { stdout: stdout_accumulated, exit, usage: None })
     }
 }
 
@@ -1422,6 +1744,218 @@ mod tests {
             .expect("wait on killed child");
         assert!(!status.success(), "timed-out child must have been killed");
         assert_eq!(super::CHILD_WAIT_TIMEOUT, std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_async_line_handles_under_exact_crlf_and_oversized_drain() {
+        // Under limit, exact limit (\n and \r\n), over-limit by 1 (\n and \r\n),
+        // multi-chunk oversized line (> 64 KiB) followed by a normal line, and EOF without \n.
+        let mut input = Vec::new();
+        input.extend_from_slice(b"abc\n");
+        input.extend_from_slice(b"12345\n");
+        input.extend_from_slice(b"67890\r\n");
+        input.extend_from_slice(b"123456\n");
+        input.extend_from_slice(b"abcdef\r\n");
+        input.extend_from_slice(b"HEAD!");
+        input.extend_from_slice(&vec![b'Z'; super::LINE_DRAIN_CHUNK_BYTES * 2 + 123]);
+        input.extend_from_slice(b"\nafter\n");
+        input.extend_from_slice(b"tail");
+
+        let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input));
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("abc".to_string(), false))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("12345".to_string(), false))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("67890".to_string(), false))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("12345".to_string(), true))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("abcde".to_string(), true))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("HEAD!".to_string(), true))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("after".to_string(), false))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut reader, 5).await.unwrap(),
+            Some(("tail".to_string(), false))
+        );
+        assert_eq!(super::read_bounded_async_line(&mut reader, 5).await.unwrap(), None);
+
+        // Zero-byte cap must still distinguish empty line from non-empty truncated line.
+        let mut zero_reader = tokio::io::BufReader::new(std::io::Cursor::new(b"\r\nabc\n".as_slice()));
+        assert_eq!(
+            super::read_bounded_async_line(&mut zero_reader, 0).await.unwrap(),
+            Some((String::new(), false))
+        );
+        assert_eq!(
+            super::read_bounded_async_line(&mut zero_reader, 0).await.unwrap(),
+            Some((String::new(), true))
+        );
+        assert_eq!(super::read_bounded_async_line(&mut zero_reader, 0).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stdout_and_push_bounded_stdout_enforce_caps_and_utf8_boundaries() {
+        let under = super::read_bounded_stdout(std::io::Cursor::new(b"hello"), 16).await;
+        assert_eq!(under, "hello");
+
+        let exact = super::read_bounded_stdout(std::io::Cursor::new(vec![b'a'; 16]), 16).await;
+        assert_eq!(exact, "a".repeat(16));
+        assert!(!exact.contains("truncated"));
+
+        let mut big = b"PREFIX-".to_vec();
+        big.extend_from_slice(&vec![b'b'; 20_000]);
+        let over = super::read_bounded_stdout(std::io::Cursor::new(big), 16).await;
+        assert!(over.starts_with("PREFIX-bbbbbbbbb"), "got: {over}");
+        assert!(over.ends_with(super::STDOUT_TRUNCATED_SUFFIX), "got: {over}");
+        assert_eq!(over.len(), 16 + super::STDOUT_TRUNCATED_SUFFIX.len());
+
+        // Multi-byte UTF-8 boundary truncation must never split a char or panic.
+        let mut acc = String::new();
+        let mut truncated = false;
+        super::push_bounded_stdout(&mut acc, &mut truncated, "🦀🦀🦀", 5);
+        assert!(truncated);
+        assert_eq!(acc, format!("🦀{}", super::STDOUT_TRUNCATED_SUFFIX));
+        // Further pushes are ignored once truncated.
+        super::push_bounded_stdout(&mut acc, &mut truncated, "ignored", 5);
+        assert_eq!(acc, format!("🦀{}", super::STDOUT_TRUNCATED_SUFFIX));
+        assert_eq!(super::MAX_SUBPROCESS_LINE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(super::MAX_SUBPROCESS_STDOUT_BYTES, 32 * 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_runner_preserves_stdout_and_usage_when_grandchild_holds_fd_open() {
+        // 1. Streaming `ProcessRunner::run` (AgyStreamJson): child emits response + usage,
+        // spawns a grandchild holding stdout/stderr open for 2s, and exits 0 immediately.
+        let stream_script = concat!(
+            "printf '%s\\n' ",
+            "'{\"event\":\"agent_response\",\"text_delta\":\"preserved-\"}' ",
+            "'{\"event\":\"agent_response\",\"text_delta\":\"stdout\"}' ",
+            "'{\"event\":\"result\",\"response\":\"preserved-stdout\",\"usage\":{\"input_tokens\":42,\"output_tokens\":10,\"thinking_tokens\":5}}'; ",
+            "(sleep 2) & exit 0"
+        );
+        let t0 = std::time::Instant::now();
+        let out = ProcessRunner
+            .run(CliInvocation {
+                program: "sh".into(),
+                args: vec!["-c".into(), stream_script.into()],
+                stdin: String::new(),
+                cwd: std::env::temp_dir(),
+                env: RedactedEnv::default(),
+                stream: Some(hadron_lattice::StreamSpec {
+                    format: hadron_lattice::StreamFormat::AgyStreamJson,
+                    flags: vec![],
+                }),
+                sandbox: hadron_gatekeeper::SandboxMode::Off,
+            })
+            .await
+            .expect("streaming run should succeed even with inherited-FD grandchild");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(1500),
+            "should return after 200ms grace, not wait 2s for grandchild (took {:?})",
+            t0.elapsed()
+        );
+        assert_eq!(out.stdout, "preserved-stdout");
+        let u = out.usage.expect("usage must be preserved across select! grace exit");
+        assert_eq!(u.input, Some(42));
+        assert_eq!(u.output, Some(15));
+
+        // 2. `ProcessRunner::run_streaming`: callback lines and accumulated stdout must survive.
+        let mut seen = Vec::new();
+        let t1 = std::time::Instant::now();
+        let out_stream = ProcessRunner
+            .run_streaming(
+                CliInvocation {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "printf 'line-one\\nline-two\\n'; (sleep 2) & exit 0".into(),
+                    ],
+                    stdin: String::new(),
+                    cwd: std::env::temp_dir(),
+                    env: RedactedEnv::default(),
+                    stream: None,
+                    sandbox: hadron_gatekeeper::SandboxMode::Off,
+                },
+                &mut |line| {
+                    seen.push(line.to_string());
+                    true
+                },
+            )
+            .await
+            .expect("run_streaming should succeed even with inherited-FD grandchild");
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(1500),
+            "run_streaming should return after 200ms grace (took {:?})",
+            t1.elapsed()
+        );
+        assert_eq!(seen, vec!["line-one", "line-two"]);
+        assert_eq!(out_stream.stdout, "line-one\nline-two\n");
+
+        // 3. Non-streaming `ProcessRunner::run`: stdout must survive inherited-FD grandchild too.
+        let t2 = std::time::Instant::now();
+        let out_plain = ProcessRunner
+            .run(CliInvocation {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf 'non-stream-preserved\\n'; (sleep 2) & exit 0".into(),
+                ],
+                stdin: String::new(),
+                cwd: std::env::temp_dir(),
+                env: RedactedEnv::default(),
+                stream: None,
+                sandbox: hadron_gatekeeper::SandboxMode::Off,
+            })
+            .await
+            .expect("non-streaming run should succeed even with inherited-FD grandchild");
+        assert!(
+            t2.elapsed() < std::time::Duration::from_millis(1500),
+            "non-streaming run should return after 200ms grace (took {:?})",
+            t2.elapsed()
+        );
+        assert_eq!(out_plain.stdout, "non-stream-preserved\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_runner_non_streaming_strips_wsl_noise_on_error() {
+        let err = ProcessRunner
+            .run(CliInvocation {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf 'wsl: Failed to translate path\\n<3>WSL (12) ERROR: noise\\nreal-failure-detail\\n' >&2; exit 7".into(),
+                ],
+                stdin: String::new(),
+                cwd: std::env::temp_dir(),
+                env: RedactedEnv::default(),
+                stream: None,
+                sandbox: hadron_gatekeeper::SandboxMode::Off,
+            })
+            .await
+            .expect_err("nonzero exit must return error");
+        let msg = err.to_string();
+        assert!(msg.contains("real-failure-detail"), "real stderr must surface: {msg}");
+        assert!(!msg.contains("wsl: Failed"), "WSL noise must be stripped: {msg}");
+        assert!(!msg.contains("<3>WSL"), "WSL kernel noise must be stripped: {msg}");
+        assert!(msg.contains('7'), "exit code must surface: {msg}");
     }
 }
 
