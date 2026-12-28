@@ -9,7 +9,7 @@
 //! [`USER_HOME_TOKEN`](super::registry::USER_HOME_TOKEN)-anchored boot commands
 //! actually resolvable.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -135,14 +135,19 @@ pub fn is_bridge_up_to_date() -> bool {
 /// manager may not have touched. Cheap enough to call on every seat build.
 pub fn materialize_script() -> anyhow::Result<PathBuf> {
     let dir = bridge_dir()?;
-    std::fs::create_dir_all(&dir)
+    materialize_script_in(&dir)
+}
+
+fn materialize_script_in(dir: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)
         .with_context(|| format!("creating bridge directory {}", dir.display()))?;
     let path = dir.join("agy_acp.py");
     let stale = hadron_lattice::json_store::read_bounded_utf8(&path, MAX_BRIDGE_FILE_BYTES)
         .map(|existing| existing != AGY_ACP_PY)
         .unwrap_or(true);
     if stale {
-        std::fs::write(&path, AGY_ACP_PY)
+        hadron_lattice::json_store::write_text_atomic(&path, AGY_ACP_PY)
+            .map_err(anyhow::Error::msg)
             .with_context(|| format!("writing bridge script to {}", path.display()))?;
     }
 
@@ -153,7 +158,7 @@ pub fn materialize_script() -> anyhow::Result<PathBuf> {
         .map(|existing| existing != reqs_content)
         .unwrap_or(true);
     if reqs_stale {
-        if let Err(e) = std::fs::write(&reqs_path, reqs_content) {
+        if let Err(e) = hadron_lattice::json_store::write_text_atomic(&reqs_path, &reqs_content) {
             hadron_lattice::term::warn(
                 hadron_lattice::term::Source::Acp,
                 &format!("writing bridge requirements.txt failed (non-fatal): {e}"),
@@ -457,6 +462,37 @@ mod tests {
         assert_eq!(parsed, manifest);
 
         let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must leave no temp files");
+    }
+
+    #[test]
+    fn test_materialize_script_in_writes_atomically_with_no_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridges").join("agy");
+
+        let script_path = materialize_script_in(&dir).unwrap();
+        assert_eq!(script_path, dir.join("agy_acp.py"));
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), AGY_ACP_PY);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("requirements.txt")).unwrap(),
+            REQUIRED_PACKAGES.join("\n") + "\n"
+        );
+
+        // Overwriting stale script & requirements refreshes atomically without stray temp files.
+        std::fs::write(&script_path, "stale").unwrap();
+        std::fs::write(dir.join("requirements.txt"), "stale").unwrap();
+        materialize_script_in(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), AGY_ACP_PY);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("requirements.txt")).unwrap(),
+            REQUIRED_PACKAGES.join("\n") + "\n"
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))

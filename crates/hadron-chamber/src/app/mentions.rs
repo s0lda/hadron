@@ -749,8 +749,7 @@ pub(super) fn resolve_mention_names_with_files(
             let mut trailing = String::new();
             let mut consumed_bytes = 0usize;
 
-            if rest.starts_with('"') || rest.starts_with('\'') {
-                let quote_char = rest.chars().next().unwrap();
+            if let Some(quote_char) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
                 let after_quote = &rest[quote_char.len_utf8()..];
                 if let Some(end_q) = after_quote.find(|ch| ch == quote_char || ch == '\n') {
                     if after_quote.as_bytes().get(end_q) == Some(&(quote_char as u8)) {
@@ -779,8 +778,7 @@ pub(super) fn resolve_mention_names_with_files(
 
                     let mut test_token = current_sub.as_str();
                     let mut test_trailing = String::new();
-                    while !test_token.is_empty() {
-                        let last_char = test_token.chars().next_back().unwrap();
+                    while let Some(last_char) = test_token.chars().next_back() {
                         if last_char == ')' {
                             let prefix = &test_token[..test_token.len() - 1];
                             let opens = prefix.chars().filter(|&c| c == '(').count();

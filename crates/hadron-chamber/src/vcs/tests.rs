@@ -1702,3 +1702,35 @@ fn is_cargo_lock_alert_remediated_rejects_oversized_lockfile() {
         "oversized Cargo.lock must fail closed instead of allocating unbounded memory"
     );
 }
+
+#[test]
+fn init_repository_writes_gitignore_atomically_with_no_tmp() {
+    // 1. Fresh repo creates .gitignore atomically with no stray .tmp files.
+    let fresh = tempfile::tempdir().unwrap();
+    let msg = init_repository(fresh.path()).expect("init fresh repo");
+    assert!(msg.contains("Initialized Git repository"), "{msg}");
+    let gitignore = std::fs::read_to_string(fresh.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains(".hadron/trees/"));
+    assert!(gitignore.contains(".hadron/gluon.lock"));
+    let fresh_tmps: Vec<_> = std::fs::read_dir(fresh.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(fresh_tmps.is_empty(), "fresh init must leave no stray .tmp files");
+
+    // 2. Existing .gitignore missing hadron entries appends atomically with no stray .tmp files.
+    let existing = tempfile::tempdir().unwrap();
+    std::fs::write(existing.path().join(".gitignore"), "target/").unwrap();
+    init_repository(existing.path()).expect("init repo with existing .gitignore");
+    let updated = std::fs::read_to_string(existing.path().join(".gitignore")).unwrap();
+    assert!(updated.starts_with("target/\n"));
+    assert!(updated.contains(".hadron/trees/"));
+    assert!(updated.contains(".hadron/gluon.lock"));
+    let existing_tmps: Vec<_> = std::fs::read_dir(existing.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(existing_tmps.is_empty(), "gitignore append must leave no stray .tmp files");
+}

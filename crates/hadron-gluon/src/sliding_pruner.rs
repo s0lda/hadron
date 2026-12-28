@@ -192,7 +192,7 @@ impl SlidingContextPruner {
             .find(|l| l.contains("test result:"))
             .unwrap_or("test suite completed");
 
-        let folded = match std::fs::write(&log_file, raw) {
+        let folded = match hadron_lattice::json_store::write_text_atomic(&log_file, raw) {
             Ok(()) => format!(
                 "[Folded test output: {line_count} lines. Full log saved to {}]\n{}",
                 log_file.display(),
@@ -283,6 +283,22 @@ mod tests {
         assert!(did_fold);
         assert!(folded.contains("[Folded test output: 62 lines. Full log saved to"));
         assert!(folded.contains("test result: ok. 45 passed; 0 failed"));
+
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        let logs: Vec<_> = entries
+            .iter()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
+            .collect();
+        let tmps: Vec<_> = entries
+            .iter()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert_eq!(logs.len(), 1, "expected exactly one folded log file");
+        assert_eq!(std::fs::read_to_string(logs[0].path()).unwrap(), raw);
+        assert!(tmps.is_empty(), "atomic write must leave no stray .tmp files");
     }
 
     #[test]

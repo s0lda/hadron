@@ -322,13 +322,15 @@ pub fn init_repository(repo_root: &Path) -> anyhow::Result<String> {
                     updated.push_str(item);
                     updated.push('\n');
                 }
-                std::fs::write(&gitignore_path, updated)?;
+                hadron_lattice::json_store::write_text_atomic(&gitignore_path, &updated)
+                    .map_err(anyhow::Error::msg)?;
             }
         }
         Err(e) if e.is_not_found() => {
             let content =
                 "# Hadron worktrees and daemon runtime lock\n.hadron/trees/\n.hadron/gluon.lock\n";
-            std::fs::write(&gitignore_path, content)?;
+            hadron_lattice::json_store::write_text_atomic(&gitignore_path, content)
+                .map_err(anyhow::Error::msg)?;
         }
         Err(e) => return Err(e.into_io_error().into()),
     }

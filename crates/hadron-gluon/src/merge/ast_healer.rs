@@ -73,7 +73,7 @@ pub fn heal_rebase_conflicts(worktree_path: &Path) -> Result<bool, String> {
         match heal_conflicting_content(rel_path, &base_content, &ours_content, &theirs_content) {
             Some(resolved) => {
                 let full_path = worktree_path.join(rel_path);
-                if let Err(e) = std::fs::write(&full_path, resolved) {
+                if let Err(e) = hadron_lattice::json_store::write_text_atomic(&full_path, &resolved) {
                     return Err(format!("Failed to write healed merge to {rel_path}: {e}"));
                 }
                 if let Err(e) = git(worktree_path, &["add", rel_path]) {

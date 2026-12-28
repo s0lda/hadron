@@ -176,7 +176,7 @@ fn write_install_log_with_notes(notes: Option<&str>, command: &str, out: &Output
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    std::fs::write(&path, body).ok()?;
+    hadron_lattice::json_store::write_text_atomic(&path, &body).ok()?;
     Some(path)
 }
 
