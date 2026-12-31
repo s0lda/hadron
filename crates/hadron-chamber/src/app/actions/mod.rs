@@ -1130,15 +1130,12 @@ impl Chamber {
         cx.notify();
     }
 
-    /// Cycle the Git rail's subtab (Branches/Worktrees/Graph/Delegation) by `delta`, wrapping.
+    /// Cycle the Git rail's subtab (Branches/Worktrees/Changes/Graph/3-Way Diff/Remote) by `delta`, wrapping.
     pub(super) fn cycle_git_subtab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.right_rail_tab != RightRailTab::Git {
-            self.right_rail_tab = RightRailTab::Git;
-        }
         let n = GitSubtab::ALL.len() as isize;
         let cur = self.git_subtab.index() as isize;
-        self.git_subtab = GitSubtab::from_index((cur + delta).rem_euclid(n) as usize);
-        cx.notify();
+        let next = GitSubtab::from_index((cur + delta).rem_euclid(n) as usize);
+        self.select_git_subtab(next, cx);
     }
 
     /// Select a specific Git rail subtab.
@@ -1147,7 +1144,9 @@ impl Chamber {
             self.right_rail_tab = RightRailTab::Git;
         }
         self.git_subtab = subtab;
-        if matches!(subtab, GitSubtab::Worktrees | GitSubtab::Branches) {
+        if subtab == GitSubtab::Changes {
+            self.refresh_working_diff(cx);
+        } else if matches!(subtab, GitSubtab::Worktrees | GitSubtab::Branches) {
             self.refresh_git_worktrees(cx);
         }
         cx.notify();

@@ -1084,10 +1084,10 @@ index 111..222 100644
             "git.rs file headers must use file_icon_path and .truncate()"
         );
         assert!(
-            git_with_strings.contains("Kbd::label(\"j\")")
-                && git_with_strings.contains("Kbd::label(\"k\")")
-                && git_with_strings.contains("Kbd::label(\"Enter\")"),
-            "git.rs must render Kbd::label hints for j/k/Enter navigation"
+            git_prod.contains("widgets::kbd_hint(")
+                && git_prod.contains("git_nav_footer_hints(")
+                && git_with_strings.contains("\"git-nav-kbd-hints\""),
+            "git/mod.rs must render bottom-anchored #git-nav-kbd-hints via SSOT widgets::kbd_hint"
         );
         assert!(
             git_prod.contains("widgets::session_card()"),
@@ -1417,5 +1417,61 @@ index 111..222 100644
             prod[start..end].contains(".gap_2()"),
             "expanded_panel must use the commit line's gap_2: {}",
             &prod[start..end]
+        );
+    }
+
+    #[test]
+    fn git_nav_footer_hints_are_complete_and_graph_has_no_duplicate_shortcut_footer() {
+        use super::{git_nav_footer_hints, GitFooterHint};
+        use crate::app::tabs::GitSubtab;
+
+        assert_eq!(
+            git_nav_footer_hints(GitSubtab::Graph),
+            &[
+                GitFooterHint { keys: &["j", "k"], label: "navigate" },
+                GitFooterHint { keys: &["Enter"], label: "expand" },
+                GitFooterHint { keys: &["[", "]"], label: "subtab" },
+                GitFooterHint { keys: &[], label: "Right-click to copy" },
+            ]
+        );
+        for subtab in [GitSubtab::Branches, GitSubtab::Worktrees] {
+            assert_eq!(
+                git_nav_footer_hints(subtab),
+                &[
+                    GitFooterHint { keys: &["j", "k"], label: "navigate" },
+                    GitFooterHint { keys: &["Enter"], label: "inspect" },
+                    GitFooterHint { keys: &["[", "]"], label: "subtab" },
+                ]
+            );
+        }
+        for subtab in [GitSubtab::Changes, GitSubtab::Diff3Way, GitSubtab::Remote] {
+            assert_eq!(
+                git_nav_footer_hints(subtab),
+                &[GitFooterHint { keys: &["[", "]"], label: "subtab" }]
+            );
+        }
+
+        // Regression guard: `git/graph.rs` must never re-introduce a second inner shortcut bar;
+        // shortcuts live solely in the bottom-anchored `#git-nav-kbd-hints` footer in `git/mod.rs`.
+        let graph_prod = crate::app::widgets::prod_code_only(include_str!("graph.rs"));
+        let graph_with_strings =
+            crate::app::widgets::prod_code_with_strings(include_str!("graph.rs"));
+        assert!(
+            !graph_prod.contains("widgets::kbd_hint(") && !graph_prod.contains("Kbd::label("),
+            "git/graph.rs must not render a duplicate inner keyboard-hint footer"
+        );
+        assert!(
+            !graph_with_strings.contains("\"Right-click to copy\""),
+            "Right-click to copy belongs in git/mod.rs #git-nav-kbd-hints, not git/graph.rs"
+        );
+
+        let mod_prod = crate::app::widgets::prod_code_only(include_str!("mod.rs"));
+        let mod_with_strings = crate::app::widgets::prod_code_with_strings(include_str!("mod.rs"));
+        assert!(
+            mod_prod.contains("widgets::kbd_hint(")
+                && !mod_prod.contains("Kbd::label(")
+                && mod_with_strings.contains("\"git-nav-kbd-hints\"")
+                && mod_with_strings.contains("\"Right-click to copy\""),
+            "git/mod.rs must render the single consolidated #git-nav-kbd-hints bar via widgets::kbd_hint"
         );
     }

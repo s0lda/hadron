@@ -465,27 +465,6 @@ impl Chamber {
                 .into_any_element()
         };
 
-        let hint = |keys: &'static [&'static str], label: &'static str| {
-            let mut group = h_flex().flex_none().items_center().gap_1();
-            for key in keys {
-                group = group.child(widgets::kbd_hint(*key));
-            }
-            group.child(div().child(label))
-        };
-        let footer = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .pt_1()
-            .text_xs()
-            .text_color(theme::text_muted())
-            .child(hint(&["j", "k"], "Move"))
-            .child(hint(&["Enter"], "Expand"))
-            .child(hint(&["[", "]"], "Subtab"))
-            .child(div().child("Right-click to copy"));
-
         v_flex()
             .size_full()
             .gap_1()
@@ -493,7 +472,6 @@ impl Chamber {
             .child(header.flex_none())
             .child(search_bar.flex_none())
             .child(body)
-            .child(footer.flex_none())
     }
 
     /// One row of the commit graph, built on demand by the virtual list — so only the

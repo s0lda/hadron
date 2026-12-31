@@ -218,21 +218,22 @@ mod tests {
     #[test]
     fn canvas_preview_uses_ssot_widgets_and_glass_tokens() {
         let src = include_str!("canvas.rs");
-        assert!(src.contains("widgets::chip_button("));
-        assert!(src.contains("IconName::Close"));
-        assert!(src.contains("theme::glass_card()"));
-        assert!(src.contains("theme::hairline_border()"));
+        let prod = crate::app::widgets::prod_code_only(src);
+        let with_strings = crate::app::widgets::prod_code_with_strings(src);
+        assert!(prod.contains("widgets::chip_button("));
+        assert!(prod.contains("IconName::Close"));
+        assert!(prod.contains("theme::glass_card()"));
+        assert!(prod.contains("theme::hairline_border()"));
         assert!(
-            !src.contains('\u{00D7}'),
+            !with_strings.contains('\u{00D7}'),
             "canvas.rs must not contain raw multiplication-sign close glyph"
         );
-        let render_fn = src
+        let render_fn = prod
             .split("fn render_interactive_canvas_preview")
             .nth(1)
             .expect("render_interactive_canvas_preview present");
-        let body = render_fn.split("#[cfg(test)]").next().unwrap_or(render_fn);
-        assert!(!body.contains("theme::bg_base("));
-        assert!(!body.contains("theme::term_bg("));
-        assert!(!body.contains("theme::glass_highlight("));
+        assert!(!render_fn.contains("theme::bg_base("));
+        assert!(!render_fn.contains("theme::term_bg("));
+        assert!(!render_fn.contains("theme::glass_highlight("));
     }
 }

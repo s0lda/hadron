@@ -1501,16 +1501,25 @@ fn stats_kpi_tokens_and_active_quark_partitioning_stay_distinct_and_sorted() {
 
 #[test]
 fn stats_and_flamechart_ssot_tokens_and_polarity_guards() {
-    let stats_prod = [include_str!("mod.rs"), include_str!("eval.rs")].join("\n");
-    let flame_src = include_str!("../flamechart.rs");
-    let flame_prod = flame_src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(flame_src);
+    let stats_sources = [include_str!("mod.rs"), include_str!("eval.rs")];
+    let stats_prod = stats_sources
+        .into_iter()
+        .map(crate::app::widgets::prod_code_only)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stats_with_strings = stats_sources
+        .into_iter()
+        .map(crate::app::widgets::prod_code_with_strings)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let flame_prod = crate::app::widgets::prod_code_only(include_str!("../flamechart.rs"));
 
     assert!(
         stats_prod.contains("widgets::empty_state(") && stats_prod.contains(".min_w(px(108.0))"),
         "stats.rs must use SSOT widgets::empty_state and 108px min-width on KPI tiles"
     );
     assert!(
-        stats_prod.contains("\"Reliability & Incident Details\""),
+        stats_with_strings.contains("\"Reliability & Incident Details\""),
         "stats.rs must render non-zero reliability details inside a bordered callout box"
     );
     assert!(

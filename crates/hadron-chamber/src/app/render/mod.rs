@@ -186,6 +186,7 @@ impl Render for Chamber {
             .on_action(cx.listener(|this, _: &PrevGitSubtab, _, cx| this.cycle_git_subtab(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectGitBranches, _, cx| this.select_git_subtab(GitSubtab::Branches, cx)))
             .on_action(cx.listener(|this, _: &SelectGitWorktrees, _, cx| this.select_git_subtab(GitSubtab::Worktrees, cx)))
+            .on_action(cx.listener(|this, _: &SelectGitChanges, _, cx| this.select_git_subtab(GitSubtab::Changes, cx)))
             .on_action(cx.listener(|this, _: &SelectGitGraph, _, cx| this.select_git_subtab(GitSubtab::Graph, cx)))
             .on_action(cx.listener(|this, _: &SelectGitDiff3Way, _, cx| this.select_git_subtab(GitSubtab::Diff3Way, cx)))
             .on_action(cx.listener(|this, _: &SelectGitRemote, _, cx| this.select_git_subtab(GitSubtab::Remote, cx)))

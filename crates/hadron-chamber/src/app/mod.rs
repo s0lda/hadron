@@ -277,6 +277,7 @@ actions!(
         PrevGitSubtab,
         SelectGitBranches,
         SelectGitWorktrees,
+        SelectGitChanges,
         SelectGitGraph,
         SelectGitDiff3Way,
         SelectGitRemote,
@@ -294,7 +295,7 @@ actions!(
 /// Key-dispatch context for the chamber's window-level actions.
 const KEY_CONTEXT: &str = "Chamber";
 pub(super) const GIT_KEY_CONTEXT: &str = "GitRail";
-/// Key-binding predicate for bare-key Git rail shortcuts (`j`, `k`, `1`–`5`, `space`, etc.):
+/// Key-binding predicate for bare-key Git rail shortcuts (`j`, `k`, `1`–`6`, `space`, etc.):
 /// excludes nested `gpui_component::input::Input` focus so typing in `Git > Branches` search
 /// is never hijacked by rail navigation or subtab switching.
 const GIT_KEY_BINDING_CONTEXT: &str = "GitRail && !Input";
@@ -3096,7 +3097,7 @@ pub(super) const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "Git & Diffs",
         entries: &[
-            ShortcutEntry { keys: "Alt+1 .. Alt+5", description: "Jump to Git subtab (1..5 when Git rail focused)" },
+            ShortcutEntry { keys: "Alt+1 .. Alt+6", description: "Jump to Git subtab (1..6 when Git rail focused)" },
             ShortcutEntry { keys: "Alt+J / Alt+K", description: "Move Git cursor (J / K / Arrows when focused)" },
             ShortcutEntry { keys: "Alt+Enter", description: "Open selected Git item (Enter / Space when focused)" },
             ShortcutEntry { keys: "Alt+[ / Alt+]", description: "Cycle Git subtabs ([ / ] when Git rail focused)" },
@@ -3176,9 +3177,10 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Git Rail scoped shortcuts (when Git panel has focus, but NOT inside nested text inputs)
         KeyBinding::new("1", SelectGitBranches, Some(GIT_KEY_BINDING_CONTEXT)),
         KeyBinding::new("2", SelectGitWorktrees, Some(GIT_KEY_BINDING_CONTEXT)),
-        KeyBinding::new("3", SelectGitGraph, Some(GIT_KEY_BINDING_CONTEXT)),
-        KeyBinding::new("4", SelectGitDiff3Way, Some(GIT_KEY_BINDING_CONTEXT)),
-        KeyBinding::new("5", SelectGitRemote, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("3", SelectGitChanges, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("4", SelectGitGraph, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("5", SelectGitDiff3Way, Some(GIT_KEY_BINDING_CONTEXT)),
+        KeyBinding::new("6", SelectGitRemote, Some(GIT_KEY_BINDING_CONTEXT)),
         KeyBinding::new("j", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
         KeyBinding::new("k", PrevGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
         KeyBinding::new("down", NextGitItem, Some(GIT_KEY_BINDING_CONTEXT)),
@@ -3190,9 +3192,10 @@ fn default_key_bindings() -> Vec<KeyBinding> {
         // Git Rail global chords
         KeyBinding::new("alt-1", SelectGitBranches, None),
         KeyBinding::new("alt-2", SelectGitWorktrees, None),
-        KeyBinding::new("alt-3", SelectGitGraph, None),
-        KeyBinding::new("alt-4", SelectGitDiff3Way, None),
-        KeyBinding::new("alt-5", SelectGitRemote, None),
+        KeyBinding::new("alt-3", SelectGitChanges, None),
+        KeyBinding::new("alt-4", SelectGitGraph, None),
+        KeyBinding::new("alt-5", SelectGitDiff3Way, None),
+        KeyBinding::new("alt-6", SelectGitRemote, None),
         KeyBinding::new("alt-]", NextGitSubtab, None),
         KeyBinding::new("alt-[", PrevGitSubtab, None),
         KeyBinding::new("alt-j", NextGitItem, None),
@@ -4121,6 +4124,27 @@ mod tests {
         assert!(bindings
             .iter()
             .any(|b| b.contains("FocusWorkspaceSearch") && b.contains(r#"key: "f""#)));
+        // Git subtab shortcuts 1..6 and Alt+1..Alt+6 stay aligned with GitSubtab::ALL.
+        let expected_git_subtab_actions = [
+            ("1", "SelectGitBranches"),
+            ("2", "SelectGitWorktrees"),
+            ("3", "SelectGitChanges"),
+            ("4", "SelectGitGraph"),
+            ("5", "SelectGitDiff3Way"),
+            ("6", "SelectGitRemote"),
+        ];
+        assert_eq!(expected_git_subtab_actions.len(), GitSubtab::ALL.len());
+        for (digit, action) in expected_git_subtab_actions {
+            let key_needle = format!(r#"key: "{digit}""#);
+            assert!(
+                bindings.iter().any(|b| b.contains(action) && b.contains(&key_needle) && b.contains("alt: false")),
+                "missing bare Git rail key {digit} -> {action}"
+            );
+            assert!(
+                bindings.iter().any(|b| b.contains(action) && b.contains(&key_needle) && b.contains("alt: true")),
+                "missing global chord alt-{digit} -> {action}"
+            );
+        }
     }
 
     #[test]

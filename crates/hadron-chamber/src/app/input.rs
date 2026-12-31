@@ -1062,6 +1062,7 @@ pub(super) fn split_leading_commands_with_skills(
     let mut cmds = Vec::new();
     let mut body_lines: Vec<&str> = Vec::new();
     let mut in_fence = false;
+    let mut prev_stripped_command = false;
 
     // An UNBALANCED fence must not suppress commands. With a single stray ``` —
     // easily typed, and common when pasting a fragment — a toggle-on-first-sight
@@ -1087,11 +1088,13 @@ pub(super) fn split_leading_commands_with_skills(
         if fenced && line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             body_lines.push(line);
+            prev_stripped_command = false;
             i += 1;
             continue;
         }
         if in_fence {
             body_lines.push(line);
+            prev_stripped_command = false;
             i += 1;
             continue;
         }
@@ -1215,6 +1218,7 @@ pub(super) fn split_leading_commands_with_skills(
                         first_arg
                     };
                     cmds.push((cmd_name.to_string(), arg));
+                    prev_stripped_command = true;
                     if body_end < lines.len() {
                         i = body_end;
                         continue 'lines;
@@ -1225,16 +1229,38 @@ pub(super) fn split_leading_commands_with_skills(
         }
 
         match (consumed, rest.trim().is_empty()) {
-            (_, true) => {}
-            (true, false) => body_lines.push(rest.trim()),
-            (false, false) => body_lines.push(line),
+            (true, true) => {
+                prev_stripped_command = true;
+            }
+            (true, false) => {
+                body_lines.push(rest.trim());
+                prev_stripped_command = false;
+            }
+            (false, true) => {
+                // Preserve blank lines in prose so paragraph/list spacing matches Composer Preview 1:1.
+                // Collapse only a redundant blank line directly following a stripped command line.
+                if !(prev_stripped_command
+                    && body_lines.last().is_some_and(|l| l.trim().is_empty()))
+                {
+                    body_lines.push(line);
+                }
+                prev_stripped_command = false;
+            }
+            (false, false) => {
+                body_lines.push(line);
+                prev_stripped_command = false;
+            }
         }
         i += 1;
     }
 
-    let body = body_lines.join("\n");
-    let body = body.trim();
-    let body = (!body.is_empty()).then(|| body.to_string());
+    while body_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        body_lines.remove(0);
+    }
+    while body_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        body_lines.pop();
+    }
+    let body = (!body_lines.is_empty()).then(|| body_lines.join("\n"));
     (cmds, body)
 }
 
@@ -1448,6 +1474,48 @@ mod tests {
     fn an_indented_body_line_keeps_its_indentation() {
         let (_, body) = split_leading_commands("/clear\n- one\n    - nested");
         assert_eq!(body.as_deref(), Some("- one\n    - nested"));
+    }
+
+    /// Regression test for chat multiline / blank-line stripping on submit:
+    /// blank lines outside code fences must survive verbatim so sent messages match
+    /// Composer Preview 1:1 instead of collapsing paragraphs and bullet lists line-after-line.
+    #[test]
+    fn split_leading_commands_preserves_blank_lines_paragraphs_and_lists() {
+        let prose = "Intro paragraph.\n\nSecond paragraph:\n\n- point one\n  - nested point\n- point two\n\nClosing line.";
+        let (cmds, body) = split_leading_commands(prose);
+        assert!(cmds.is_empty());
+        assert_eq!(body.as_deref(), Some(prose));
+
+        // Multiple intentional blank lines and numbered lists stay intact.
+        let numbered = "Header\n\n1. First\n\n2. Second\n\n\nAfter gap";
+        let (cmds, body) = split_leading_commands(numbered);
+        assert!(cmds.is_empty());
+        assert_eq!(body.as_deref(), Some(numbered));
+
+        // Leading/trailing blank lines around a stripped slash command are trimmed,
+        // while interior paragraph breaks survive.
+        let with_leading_cmd = "/clear\n\nFirst para\n\nSecond para\n\n";
+        let (cmds, body) = split_leading_commands(with_leading_cmd);
+        assert_eq!(cmds, vec![("clear".to_string(), String::new())]);
+        assert_eq!(body.as_deref(), Some("First para\n\nSecond para"));
+
+        // A command spliced between two paragraphs collapses only the extra blank line
+        // left behind by removing the command line itself.
+        let with_mid_cmd = "Para one\n\n/toggle-roster\n\nPara two";
+        let (cmds, body) = split_leading_commands(with_mid_cmd);
+        assert_eq!(cmds, vec![("toggle-roster".to_string(), String::new())]);
+        assert_eq!(body.as_deref(), Some("Para one\n\nPara two"));
+
+        // Whitespace-only lines around a command still yield `None`.
+        let (cmds, body) = split_leading_commands("\n  \n/clear\n   \n");
+        assert_eq!(cmds, vec![("clear".to_string(), String::new())]);
+        assert_eq!(body, None);
+
+        // Blank lines inside code fences remain untouched alongside prose blank lines.
+        let fenced = "Before:\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\nAfter.";
+        let (cmds, body) = split_leading_commands(fenced);
+        assert!(cmds.is_empty());
+        assert_eq!(body.as_deref(), Some(fenced));
     }
 
     /// `Arity::Body` captures every remaining line verbatim, newlines and

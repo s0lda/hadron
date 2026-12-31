@@ -2115,10 +2115,41 @@ pub fn line_start_mentions(text: &str) -> Vec<&str> {
 /// An empty `task` is allowed (`a56a6d0f`): a bare `/team-brainstorm` posts
 /// `"@team Let's brainstorm together"`. Every word of the body is attributed to the
 /// human on screen, so it stays the trigger plus whatever they typed — nothing more.
+/// Returns `true` when `task` spans multiple lines or opens with a Markdown block
+/// construct (bullet/numbered list, heading, blockquote, or fenced code block) that
+/// would break if placed inline after `Let's <trigger>: `.
+fn task_needs_block_break(task: &str) -> bool {
+    if task.contains('\n') {
+        return true;
+    }
+    let first = task.trim_start();
+    if first.starts_with("- ")
+        || first.starts_with("* ")
+        || first.starts_with("+ ")
+        || first.starts_with("# ")
+        || first.starts_with("##")
+        || first.starts_with("> ")
+        || first.starts_with("```")
+        || first.starts_with("~~~")
+    {
+        return true;
+    }
+    let digits_len = first.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 {
+        let rest = &first[digits_len..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn skill_command_body(trigger: &str, target: &str, task: &str) -> String {
     let task = task.trim();
     if task.is_empty() {
         format!("@{target} Let's {trigger}")
+    } else if task_needs_block_break(task) {
+        format!("@{target} Let's {trigger}:\n\n{task}")
     } else {
         format!("@{target} Let's {trigger}: {task}")
     }
@@ -3423,6 +3454,36 @@ mod tests {
         assert_eq!(
             skill_command_body("brainstorm", "team", "  the session menu  "),
             "@team Let's brainstorm: the session menu",
+        );
+    }
+
+    /// Multiline tasks and Markdown block starters (lists, headings, quotes, code fences)
+    /// must begin on a fresh block after a blank line so Markdown structure is preserved.
+    #[test]
+    fn a_skill_command_preserves_multiline_and_markdown_block_formatting() {
+        assert_eq!(
+            skill_command_body("brainstorm", "team", "- item 1\n- item 2"),
+            "@team Let's brainstorm:\n\n- item 1\n- item 2",
+        );
+        assert_eq!(
+            skill_command_body("brainstorm", "Agy", "First paragraph\n\nSecond paragraph"),
+            "@Agy Let's brainstorm:\n\nFirst paragraph\n\nSecond paragraph",
+        );
+        assert_eq!(
+            skill_command_body("write a plan", "Agy", "1. Step one"),
+            "@Agy Let's write a plan:\n\n1. Step one",
+        );
+        assert_eq!(
+            skill_command_body("debate", "team", "## Option A"),
+            "@team Let's debate:\n\n## Option A",
+        );
+        assert_eq!(
+            skill_command_body("review", "Agy", "> quoted context"),
+            "@Agy Let's review:\n\n> quoted context",
+        );
+        assert_eq!(
+            skill_command_body("debug", "Agy", "```rust\npanic!();\n```"),
+            "@Agy Let's debug:\n\n```rust\npanic!();\n```",
         );
     }
 

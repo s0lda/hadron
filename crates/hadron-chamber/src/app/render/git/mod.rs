@@ -4,7 +4,6 @@ use gpui_component::collapsible::Collapsible;
 use gpui_component::diff::{
     Diff, DiffFile, DiffHoverHighlight, DiffInlineUnit, DiffMode, DiffParseOptions, DiffState,
 };
-use gpui_component::kbd::Kbd;
 
 /// Which collapsible-diff panel a toggle click targets. The Changes rail and the
 /// per-branch diff share one renderer (`file_diff_rows`) but keep independent
@@ -31,6 +30,36 @@ impl DiffPanel {
             Self::Branch => 1,
             Self::Commit => 2,
         }
+    }
+}
+
+/// One hint group displayed in the bottom-anchored `#git-nav-kbd-hints` footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::render::git) struct GitFooterHint {
+    pub keys: &'static [&'static str],
+    pub label: &'static str,
+}
+
+/// SSOT shortcut hints rendered once in the bottom-anchored `#git-nav-kbd-hints` bar
+/// for each [`GitSubtab`], eliminating duplicate inner footers inside subtab bodies.
+pub(in crate::app::render::git) fn git_nav_footer_hints(
+    selected: GitSubtab,
+) -> &'static [GitFooterHint] {
+    match selected {
+        GitSubtab::Graph => &[
+            GitFooterHint { keys: &["j", "k"], label: "navigate" },
+            GitFooterHint { keys: &["Enter"], label: "expand" },
+            GitFooterHint { keys: &["[", "]"], label: "subtab" },
+            GitFooterHint { keys: &[], label: "Right-click to copy" },
+        ],
+        GitSubtab::Branches | GitSubtab::Worktrees => &[
+            GitFooterHint { keys: &["j", "k"], label: "navigate" },
+            GitFooterHint { keys: &["Enter"], label: "inspect" },
+            GitFooterHint { keys: &["[", "]"], label: "subtab" },
+        ],
+        GitSubtab::Changes | GitSubtab::Diff3Way | GitSubtab::Remote => &[
+            GitFooterHint { keys: &["[", "]"], label: "subtab" },
+        ],
     }
 }
 
@@ -207,13 +236,7 @@ impl Chamber {
                 widgets::capsule_tab_pill(("git-subtab-pill", ix), is_selected)
                     .child(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.git_subtab = GitSubtab::from_index(ix);
-                        if this.git_subtab == GitSubtab::Changes {
-                            this.refresh_working_diff(cx);
-                        } else if matches!(this.git_subtab, GitSubtab::Worktrees | GitSubtab::Branches) {
-                            this.refresh_git_worktrees(cx);
-                        }
-                        cx.notify();
+                        this.select_git_subtab(GitSubtab::from_index(ix), cx);
                     }))
             }));
 
@@ -375,6 +398,7 @@ impl Chamber {
             .on_action(cx.listener(|this, _: &PrevGitSubtab, _, cx| this.cycle_git_subtab(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectGitBranches, _, cx| this.select_git_subtab(GitSubtab::Branches, cx)))
             .on_action(cx.listener(|this, _: &SelectGitWorktrees, _, cx| this.select_git_subtab(GitSubtab::Worktrees, cx)))
+            .on_action(cx.listener(|this, _: &SelectGitChanges, _, cx| this.select_git_subtab(GitSubtab::Changes, cx)))
             .on_action(cx.listener(|this, _: &SelectGitGraph, _, cx| this.select_git_subtab(GitSubtab::Graph, cx)))
             .on_action(cx.listener(|this, _: &SelectGitDiff3Way, _, cx| this.select_git_subtab(GitSubtab::Diff3Way, cx)))
             .on_action(cx.listener(|this, _: &SelectGitRemote, _, cx| this.select_git_subtab(GitSubtab::Remote, cx)))
@@ -391,34 +415,31 @@ impl Chamber {
             .min_h_0()
             .child(h_flex().flex_none().px_3().py_2().child(subtabs))
             .child(git_pane)
-            .when(
-                matches!(
-                    selected,
-                    GitSubtab::Branches | GitSubtab::Worktrees | GitSubtab::Graph
-                ),
-                |col| {
-                    col.child(
-                        h_flex()
-                            .id("git-nav-kbd-hints")
-                            .flex_none()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .px_3()
-                            .py_1()
-                            .border_t_1()
-                            .border_color(theme::hairline_border())
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(Kbd::label("j"))
-                            .child(Kbd::label("k"))
-                            .child("navigate")
-                            .child(div().px_1().child("·"))
-                            .child(Kbd::label("Enter"))
-                            .child("inspect"),
-                    )
-                },
-            )
+            .child({
+                let mut footer = h_flex()
+                    .id("git-nav-kbd-hints")
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(theme::hairline_border())
+                    .text_xs()
+                    .text_color(theme::text_muted());
+                for (ix, hint) in git_nav_footer_hints(selected).iter().enumerate() {
+                    if ix > 0 {
+                        footer = footer.child(div().px_1().child("·"));
+                    }
+                    let mut group = h_flex().flex_none().items_center().gap_1();
+                    for key in hint.keys {
+                        group = group.child(widgets::kbd_hint(*key));
+                    }
+                    footer = footer.child(group.child(hint.label));
+                }
+                footer
+            })
             .into_any_element()
     }
 
@@ -454,7 +475,7 @@ impl Chamber {
     }
 
     /// Refresh working-tree diff off the UI thread with sequence guarding.
-    pub(in crate::app::render) fn refresh_working_diff(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn refresh_working_diff(&mut self, cx: &mut Context<Self>) {
         self.git_working_diff_seq = self.git_working_diff_seq.wrapping_add(1);
         let seq = self.git_working_diff_seq;
         let root = crate::vcs::repo_root_of(&self.path).to_path_buf();
