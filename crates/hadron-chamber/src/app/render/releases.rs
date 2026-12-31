@@ -23,6 +23,19 @@ pub(super) struct Release {
 /// the version this binary was built at.
 pub(super) const RELEASES: &[Release] = &[
     Release {
+        version: "0.34.32",
+        date: Some("2026-12-31"),
+        added: &[],
+        changed: &[
+            "Semver Dependency Patch Refresh (Cargo.lock): Applied 31 semver-compatible patch and minor updates via cargo update (rmcp 3.17.1, serde_json 1.0.158, thiserror 2.0.28, hyper-util 0.1.23, bitflags 2.13.4, uuid 1.30.1, syn 3.0.14, tree-sitter-{cmake,swift}, zbus, zocket, zruntime, wasm-bindgen*)",
+        ],
+        fixed: &[
+            "Consolidated Git > Graph Shortcut Bar & Aligned Subtab Keys (hadron-chamber): Removed the duplicate inner shortcut footer from Git > Graph, consolidated complete SSOT kbd_hint shortcuts into the single bottom-anchored #git-nav-kbd-hints footer, added SelectGitChanges (3/Alt+3) aligned with 1-6/Alt+1-6 and SHORTCUT_GROUPS, and wired working-diff refresh across all Changes tab entries",
+            "Chat Composer Multiline & Blank-Line Fidelity (hadron-chamber): Preserved blank lines outside code fences in split_leading_commands_with_skills and added Markdown block breaks for multiline/list/heading tasks in skill_command_body so sent chat messages match Composer Preview 1:1, plus migrated remaining source-guard tests to stripped production helpers",
+            "Fail-Closed commits_ahead, Eval Gate-Latency Fallback & Timeout Stability (hadron-gluon): Propagated git/parse errors from worktree::commits_ahead instead of returning 0 (handling errors fail-closed across worktree, superseded-branch gating, halt reporting, and NoChanges verdicts), added _Gate timing: fallback with branch-scoped receipt dedup in eval, and widened the sub-200ms ChattyQuark test deadline to 500ms",
+        ],
+    },
+    Release {
         version: "0.34.31",
         date: Some("2026-12-28"),
         added: &[
