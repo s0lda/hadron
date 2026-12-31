@@ -575,20 +575,34 @@ impl super::Engine {
                     .answering(assignment),
                 )
                 .await?;
-            } else if !cancelled
-                && crate::worktree::commits_ahead(&t.wt, &t.base).unwrap_or(0) == 0
-            {
-                let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
-                super::merge::record_quark_turn_outcome(
-                    self,
-                    &hadron_dir,
-                    target,
-                    None,
-                    Some(&t.wt.branch),
-                    hadron_lattice::quark_state::TurnVerdict::NoChanges,
-                    &headline,
-                )
-                .await;
+            } else if !cancelled {
+                match crate::worktree::commits_ahead(&t.wt, &t.base) {
+                    Ok(0) => {
+                        let hadron_dir = hadron_lattice::hadron_dir_of(&self.field_path);
+                        super::merge::record_quark_turn_outcome(
+                            self,
+                            &hadron_dir,
+                            target,
+                            None,
+                            Some(&t.wt.branch),
+                            hadron_lattice::quark_state::TurnVerdict::NoChanges,
+                            &headline,
+                        )
+                        .await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        hadron_lattice::term::warn(
+                            hadron_lattice::term::Source::Gluon,
+                            &format!(
+                                "{}: commits_ahead failed for `{}` against `{}`: {e:#}; skipping NoChanges verdict",
+                                target.as_str(),
+                                t.wt.branch,
+                                t.base
+                            ),
+                        );
+                    }
+                }
             }
 
             // The assignment is COMPLETE — so its branch is gated for landing — when the

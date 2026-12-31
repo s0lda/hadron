@@ -2611,12 +2611,101 @@ fn extract_turn_latency_samples_by_quark(events: &[Event]) -> (Vec<f64>, BTreeMa
     (samples, per_quark)
 }
 
+fn parse_duration_token_secs(token: &str) -> Option<f64> {
+    let t = token.trim();
+    if let Some(ms_str) = t.strip_suffix("ms") {
+        let ms = ms_str.trim().parse::<f64>().ok()?;
+        return (ms.is_finite() && ms >= 0.0).then_some(ms / 1000.0);
+    }
+    if let Some(s_str) = t.strip_suffix('s') {
+        let s = s_str.trim().parse::<f64>().ok()?;
+        return (s.is_finite() && s >= 0.0).then_some(s);
+    }
+    None
+}
+
+fn parse_gate_timing_footer_secs(body: &str) -> Option<f64> {
+    let line = body
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("_Gate timing:"))?;
+    let inner = line.strip_suffix('_').unwrap_or(line);
+    let mut total = 0.0;
+    let mut saw_stage = false;
+    for seg in inner.split('·') {
+        let seg = seg.trim();
+        if seg.starts_with("scope:") {
+            continue;
+        }
+        for prefix in ["rebase ", "audit ", "test "] {
+            if let Some(val) = seg.strip_prefix(prefix) {
+                if let Some(secs) = parse_duration_token_secs(val) {
+                    total += secs;
+                    saw_stage = true;
+                }
+            }
+        }
+    }
+    saw_stage.then_some(total)
+}
+
+fn extract_gate_branch_from_notice(body: &str) -> Option<&str> {
+    let mut rest = body;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let end = after.find('`')?;
+        let candidate = after[..end].trim();
+        if !candidate.is_empty() && candidate.contains('/') && !candidate.contains(' ') {
+            return Some(candidate);
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
 fn extract_gate_latency_samples(events: &[Event]) -> Vec<f64> {
-    events
-        .iter()
-        .filter_map(|e| e.receipt.as_ref().and_then(|r| r.gate_secs))
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .collect()
+    let mut samples = Vec::new();
+    let mut remaining_receipts_by_branch: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for event in events {
+        if let Some(receipt) = event.receipt.as_ref() {
+            if let Some(secs) = receipt.gate_secs {
+                if secs.is_finite() && secs >= 0.0 {
+                    samples.push(secs);
+                    if !receipt.branch.is_empty() {
+                        *remaining_receipts_by_branch
+                            .entry(receipt.branch.as_str())
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for event in events {
+        if !matches!(event.from, Actor::Gluon) {
+            continue;
+        }
+        let Kind::Message { body } = &event.kind else {
+            continue;
+        };
+        let Some(secs) = parse_gate_timing_footer_secs(body) else {
+            continue;
+        };
+        if let Some(branch) = extract_gate_branch_from_notice(body) {
+            if let Some(count) = remaining_receipts_by_branch.get_mut(branch) {
+                if *count > 0 {
+                    *count -= 1;
+                    continue;
+                }
+            }
+        }
+        if secs.is_finite() && secs >= 0.0 {
+            samples.push(secs);
+        }
+    }
+
+    samples
 }
 
 fn extract_turn_error_payload(body: &str) -> Option<&str> {
@@ -3081,5 +3170,65 @@ mod trend_tests {
         );
         let roundtrip: TrajectoryTrendReport = serde_json::from_str(&json_str).unwrap();
         assert_eq!(roundtrip, trend);
+    }
+
+    #[test]
+    fn extract_gate_latency_falls_back_to_timing_footer_without_double_counting() {
+        let receipt_ev = |branch: &str, gate_secs: f64| {
+            let mut ev = Event::new(
+                Actor::Quark(QuarkId::new("acp-agy")),
+                Some(QuarkId::new("cli-agy")),
+                Kind::Message {
+                    body: "done".to_string(),
+                },
+            );
+            ev.receipt = Some(hadron_lattice::WorkerReceipt::from_parts(
+                branch,
+                Some("abcdef123456"),
+                &[],
+                hadron_lattice::GateVerdict::Passed,
+                Some(gate_secs),
+            ));
+            ev
+        };
+        let timing_notice = |body: &str| {
+            Event::new(
+                Actor::Gluon,
+                None,
+                Kind::Message {
+                    body: body.to_string(),
+                },
+            )
+        };
+
+        let events = vec![
+            // Matched pair on same branch -> receipt wins, counted once.
+            receipt_ev("quark/acp-agy/01SAME", 10.5),
+            timing_notice(
+                "merged `quark/acp-agy/01SAME` → `main` (fast-forward).\n\n_Gate timing: rebase 150ms · audit 1.2s · test 9.1s · scope: specific(hadron)_",
+            ),
+            // Second gate on same branch without receipt -> footer fallback included.
+            timing_notice(
+                "merged `quark/acp-agy/01SAME` → `main` (fast-forward).\n\n_Gate timing: rebase 200ms · audit 800ms · test 4.0s_",
+            ),
+            // Superseded/gluon-only gate with ms+s and scope -> footer fallback included.
+            timing_notice(
+                "could not merge `quark/cli-agy/02ONLY` → `main`:\n\n_Gate timing: rebase 172ms · audit 1.6s_",
+            ),
+            // Non-gluon message quoting timing footer -> ignored.
+            Event::new(
+                Actor::Quark(QuarkId::new("cli-agy")),
+                None,
+                Kind::Message {
+                    body: "quoted:\n\n_Gate timing: rebase 500ms · audit 2.0s_".to_string(),
+                },
+            ),
+        ];
+
+        let samples = extract_gate_latency_samples(&events);
+        assert_eq!(samples.len(), 3, "got {samples:?}");
+        assert!((samples[0] - 10.5).abs() < 1e-6);
+        assert!((samples[1] - 5.0).abs() < 1e-6);
+        assert!((samples[2] - 1.772).abs() < 1e-6);
     }
 }

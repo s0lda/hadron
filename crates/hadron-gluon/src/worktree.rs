@@ -372,9 +372,7 @@ pub fn ensure_with_base_and_carry(
                 branch: current_branch(&path).unwrap_or_default(),
             },
             base,
-        )
-        .unwrap_or(0)
-            > 0
+        )? > 0
     {
         // Interrupted turn carry-forward: branch from the current WIP HEAD so the
         // resumed turn sees its in-progress edits on the new assignment branch while
@@ -1570,13 +1568,23 @@ pub fn branch_diff(wt: &Worktree, base: &str) -> anyhow::Result<String> {
 
 /// How many commits this branch is ahead of `base` — the merge gate's "is there
 /// anything to land?" question.
+///
+/// Propagates git failures and unparseable output as `Err` rather than collapsing
+/// to `0`, so callers fail closed instead of assuming an unmeasurable branch has
+/// no unlanded work.
 pub fn commits_ahead(wt: &Worktree, base: &str) -> anyhow::Result<usize> {
     if !hadron_gatekeeper::is_safe_git_ref(base) {
         anyhow::bail!("refusing unsafe git ref for commits_ahead: {base:?}");
     }
     let range = format!("{base}..HEAD");
-    let out = git_ok(&wt.path, &["rev-list", "--count", &range])?.unwrap_or_default();
-    Ok(out.trim().parse().unwrap_or(0))
+    let out = git(&wt.path, &["rev-list", "--count", &range])?;
+    out.trim().parse::<usize>().with_context(|| {
+        format!(
+            "could not parse `git rev-list --count {range}` output {:?} in {}",
+            out.trim(),
+            wt.path.display()
+        )
+    })
 }
 
 /// The files this branch touched, relative to `base` — the `Kind::Edit` event's paths.
@@ -2913,6 +2921,18 @@ pub(crate) mod tests {
             .expect("must create a named quark/agy/wip-* rescue branch");
         let saved_body = git(repo.path(), &["show", &format!("{wip_branch}:rescued_wip.txt")]).unwrap();
         assert_eq!(saved_body.trim(), "do not lose me");
+    }
+
+    #[test]
+    fn commits_ahead_returns_err_when_base_ref_cannot_be_measured() {
+        let repo = git_repo();
+        let wt = ensure(repo.path(), &q("opus"), "01ERR").unwrap();
+        let err = commits_ahead(&wt, "no-such-base")
+            .expect_err("unresolvable base ref must return Err, not Ok(0)");
+        assert!(
+            err.to_string().contains("rev-list") || err.to_string().contains("no-such-base"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[test]

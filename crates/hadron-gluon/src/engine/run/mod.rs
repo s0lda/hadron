@@ -308,15 +308,26 @@ impl super::Engine {
             err_text = super::quote_paths(err_str),
         );
         if let Some(t) = tree {
-            let ahead = crate::worktree::commits_ahead(&t.wt, &t.base).unwrap_or(0);
-            if ahead > 0 {
-                let sha = crate::worktree::head(&t.wt.path)
-                    .map(|s| s.chars().take(8).collect::<String>())
-                    .unwrap_or_else(|| "unknown".to_string());
-                body.push_str(&format!(
-                    "\n\nUnlanded commits: {ahead} commit(s) ahead of `{}` on branch `{}` (HEAD `{sha}`).",
-                    t.base, t.wt.branch
-                ));
+            match crate::worktree::commits_ahead(&t.wt, &t.base) {
+                Ok(ahead) if ahead > 0 => {
+                    let sha = crate::worktree::head(&t.wt.path)
+                        .map(|s| s.chars().take(8).collect::<String>())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    body.push_str(&format!(
+                        "\n\nUnlanded commits: {ahead} commit(s) ahead of `{}` on branch `{}` (HEAD `{sha}`).",
+                        t.base, t.wt.branch
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let sha = crate::worktree::head(&t.wt.path)
+                        .map(|s| s.chars().take(8).collect::<String>())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    body.push_str(&format!(
+                        "\n\nUnlanded commits: unknown (could not measure `{}` against `{}`: {e}; HEAD `{sha}`).",
+                        t.wt.branch, t.base
+                    ));
+                }
             }
         }
         if let Some(note) = auto_bench_note {
@@ -1154,7 +1165,35 @@ impl super::Engine {
                                         path: wt_dir.clone(),
                                         branch: old_branch.clone(),
                                     };
-                                    if crate::worktree::commits_ahead(&old_wt, &base).unwrap_or(0) > 0 {
+                                    let old_ahead = crate::worktree::commits_ahead(&old_wt, &base);
+                                    let should_gate_old = match old_ahead {
+                                        Ok(n) => n > 0,
+                                        Err(e) => {
+                                            term::warn(
+                                                Source::Gluon,
+                                                &format!(
+                                                    "{}: could not measure superseded branch `{old_branch}` against `{base}`: {e:#}; failing closed",
+                                                    target.as_str()
+                                                ),
+                                            );
+                                            self.append(
+                                                Event::new(
+                                                    Actor::Gluon,
+                                                    None,
+                                                    Kind::Message {
+                                                        body: format!(
+                                                            "Warning: could not measure superseded branch `{old_branch}` of `{}` against `{base}` ({e}); preserving branch instead of assuming 0 commits.",
+                                                            target.as_str(),
+                                                        ),
+                                                    },
+                                                )
+                                                .with_severity(hadron_lattice::Severity::Warning),
+                                            )
+                                            .await?;
+                                            true
+                                        }
+                                    };
+                                    if should_gate_old {
                                         let parsed_old = crate::worktree::parse_assignment_from_branch(&old_branch);
                                         if should_gate_superseded_branch(&events, &target, parsed_old) {
                                             let old_assignment = parsed_old.unwrap_or(driver.assignment);

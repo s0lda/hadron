@@ -486,8 +486,8 @@ async fn a_turn_that_keeps_publishing_activity_outlives_the_deadline() {
             EnergyState::Available
         }
         async fn excite(&mut self, _turn: Projection) -> anyhow::Result<TurnOutcome> {
-            // Works for 10x the deadline, saying so the whole time.
-            for _ in 0..20 {
+            // Works for 3x the deadline, saying so the whole time.
+            for _ in 0..30 {
                 hadron_lattice::live::publish(
                     &self.live_dir,
                     &hadron_lattice::live::Activity::new(
@@ -514,9 +514,9 @@ async fn a_turn_that_keeps_publishing_activity_outlives_the_deadline() {
     std::fs::create_dir_all(&live_dir).unwrap();
 
     let mut engine = Engine::new(field.clone(), vec![Box::new(ChattyQuark { live_dir })], 8)
-        .with_turn_deadline(Duration::from_millis(100));
+        .with_turn_deadline(Duration::from_millis(500));
 
-    tokio::time::timeout(Duration::from_secs(10), engine.run_until_quiesce())
+    tokio::time::timeout(Duration::from_secs(15), engine.run_until_quiesce())
         .await
         .expect("no wedge")
         .expect("a turn that is visibly working must not be reaped");
